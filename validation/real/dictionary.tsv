@@ -1,0 +1,36 @@
+# Dictionary output of the real-world files (the real-dictionary-values and
+# real-dictionary-cost stages): one row per file of validation/real/expected.tsv.
+# values: pass, or the outcome recorded there. The bounds are the ratios to PyArrow
+# read_dictionary (peak, time), or - when not measured.
+# file	values	peak_ratio_max	time_ratio_max
+yellow_tripdata_2024-01.parquet	pass	0.26	0.78
+yellow_tripdata_2023-06.parquet	pass	-	-
+green_tripdata_2024-01.parquet	pass	-	-
+hits_1.parquet	pass	0.15	0.84
+hits_2.parquet	pass	-	-
+hits_3.parquet	pass	-	-
+hits_1x6.parquet	pass	0.06	0.75
+imdb_train.parquet	pass	-	-
+events-nested-200k.parquet	pass	-	-
+events-nested-1m.parquet	pass	-	-
+timeseries-100k.parquet	pass	-	-
+timeseries-1m.parquet	pass	-	-
+matrix-none-v1.parquet	pass	-	-
+matrix-snappy-v1.parquet	pass	-	-
+matrix-gzip-v1.parquet	pass	-	-
+matrix-zstd-v2.parquet	pass	-	-
+matrix-lz4-raw-v2.parquet	pass	-	-
+matrix-brotli-v1.parquet	pass	-	-
+matrix-zstd-nodict-v2.parquet	pass	-	-
+matrix-snappy-oldpages.parquet	pass	-	-
+columns-1.parquet	pass	-	-
+columns-20.parquet	pass	-	-
+columns-100.parquet	pass	-	-
+columns-1000.parquet	pass	-	-
+lineitem_sf0_1_duckdb.parquet	pass	-	-
+orders_sf0_1_duckdb.parquet	pass	-	-
+lineitem_sf1_duckdb.parquet	refused:DecodeTooLarge	-	-
+orders_sf1_duckdb.parquet	refused:DecodeTooLarge	-	-
+lineitem_sf1_pyarrow.parquet	pass	-	-
+lineitem_sf10_duckdb.parquet	refused:DecodeTooLarge	-	-
+stream-100m.parquet	pass	-	-

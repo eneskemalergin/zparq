@@ -4,63 +4,93 @@ Checks of zarrow beyond its unit tests: whole files, independent readers, damage
 
 ```bash
 bash tools/install.sh build python parquet-rs arrow-cpp parquet-testing kcov
+bash validation/run.sh dev                   # development: quick real-world files and conformance outcomes
 bash validation/run.sh                       # integration
 bash validation/run.sh conformance mutate    # several modes in one run
+bash validation/run.sh real                  # real-world files (needs the real-data peer)
+bash validation/run.sh peers                 # the peers on the real-world files (needs them installed)
 bash validation/run.sh release               # everything, with a five-minute campaign
 bash validation/run.sh -- extra.parquet      # add files to the value, leak, and source checks
 ```
 
 ## Which check to run
 
-- **During an edit:** the unit tests it touches, `zig build test -Dtest-filter=TEXT` (`-Dtest-suite=public|internal|all`).
-- **When a change is complete:** `zig build test` in Debug and ReleaseFast, then `bash validation/run.sh` once.
+- **During an edit:** the unit tests it touches, `zig build test -Dtest-filter=TEXT` (`-Dtest-suite=public|internal|all`), then `bash validation/run.sh dev`.
+- **When a change is complete:** `zig build test` in Debug and ReleaseFast, then `bash validation/run.sh integration conformance real --tier quick`.
 - **Reading or decoding:** add `conformance` and `mutate`.
 - **The scripts in `tools/`:** `bash validation/run.sh tools`.
+- **Reading, or changing what the default reader accepts:** `real`, which also records what each real-world file does today.
+- **The peers' comparison on the real-world files:** `peers`, separate from `real` because it takes most of the run's time.
 - **Before a release:** `bash validation/run.sh release`.
+
+## Stages and jobs
+
+Each stage writes its own log. Stages that only read zarrow's built binaries and files run side by side, up to `--jobs N` at a time (default 2). Each runs in a systemd scope with one core and an equal share of `--memory GIB` (default 4), so the stages together stay within the memory budget. A build, a stage that times something, and the stages of a mode that must not share the machine run one at a time, after the stages declared before them finish. Timing stages also take the machine-wide lock `/var/tmp/zarrow-real-time.lock`. Stage lines, `stages.tsv`, and `report.json` keep the order in which the stages are declared.
 
 ## Modes
 
+- **dev**: the ReleaseSafe and ReleaseFast builds, then `real-selftest`, `real-values`, `real-memory`, `conformance`, and `conformance-record` side by side, then `real-time`, all at the quick tier. The corpus sweeps (`corpus-single-stream`, `corpus-leaks`, `corpus-corrupt`, `corpus-sources`) and the robustness modes are not in `dev`. At the end, a table gives each timed file's zarrow and PyArrow time per stream and time ratio, and each file's zarrow and PyArrow peak memory and peak ratio. A file without a time bound has dashes in the time columns.
 - **integration** (default):
-  - `selftest`: the comparators' negative controls (a changed value, a moved null, changed levels, and a crash must each fail), and the features table.
-  - `unit-budget`: every unit test under 250 ms and every suite under 10 s in Debug, with no failure, leak, or logged error. Times go to `timing-*.tsv`.
-  - `values`, `stream`: physical values, null positions, levels, and bounded batches against PyArrow.
-  - `oracles`: the same values against parquet-rs, a decoder that shares no code with PyArrow.
+  - `selftest`: the comparators' negative controls (a changed value, a moved null, changed levels, a crash, a float's sign of zero, and a changed or dropped line of a record dump must each fail), the features table, and the validator's own tests (`zig build validate-test`).
+  - `unit-budget`: every unit test under 250 ms and every suite under 10 s in Debug, with no failure, leak, or logged error. The timing binaries run with seed 0 unless given `--seed=N`. Times go to `timing-*.tsv`.
+  - `values`: physical values against PyArrow, in both the spaced and the dense layout, with null positions and levels.
+  - `record-values`, `record-tiny`: the same values read through `RecordBatchReader`, the default reader, against PyArrow, at its default batch size and at one record per batch.
+  - `single-stream`: one `RecordBatchReader` over every field, at the default limits, must read every fixture that every column reads.
+  - `record-identity`: the default reader's objects equal the spaced whole-column objects byte for byte, at both batch sizes. This is the mapping from batches to one object per leaf and row group.
+  - `stream`, `rows`: bounded batches, and complete repeated records through the row cursor, against PyArrow.
+  - `oracles`: the same values against parquet-rs, a decoder that shares no code with PyArrow. `record-oracles` and `record-oracles-tiny` run the default reader through the same comparison.
+  - `leak-control`: `validate leaks --forced-leak` must fail on a fixture, so the leak check is shown to see a leak.
   - `interop`, `records`: Arrow C Data exchange, record trees, and their lifetimes, read back by PyArrow and DuckDB.
   - `writer`, `ingestion`: files zarrow writes, read back by PyArrow and DuckDB; buffered ingestion and projection against Arrow C++.
-  - `leaks`: every read path over every file with no leaked byte, then every allocation failed in turn with no leak and no crash.
-  - `corrupt`: every byte of each page region flipped in turn; each read ends in a value or an error, with no leak and no crash.
-  - `sources`: buffer input and positional file input give identical batches.
-  - `consumer`: the package, fetched from an archive of the repository's files as a user's project would fetch it, builds and reads in Debug and ReleaseFast.
-- **conformance**: every file of the pinned parquet-testing corpus, compared with parquet-rs, must give its outcome in `conformance/expected.tsv`; then `leaks`, `corrupt`, and `sources` over the corpus.
-- **mutate**: seeded damaged copies of the fixtures and of the corpus files recorded as passing, for `--duration` seconds.
+  - `leaks`: every read path, the default reader included, over every file with no leaked byte, then every allocation failed in turn with no leak and no crash.
+  - `corrupt`: every byte of each page region flipped in turn; each read through every public read path, the default reader included, ends in a value or an error, with no leak and no crash.
+  - `sources`: buffer input and positional file input give identical batches, and identical record batches from the default reader. A file the buffer input refuses must be refused by the file input with the same error.
+  - `consumer`: the package, fetched from an archive of the repository's files as a user's project would fetch it, holds exactly the files `.paths` names in `build.zig.zon` and builds and reads in Debug. `release` also builds it in ReleaseFast.
+- **conformance**: every file of the pinned parquet-testing corpus, compared with parquet-rs, must give its outcome in `conformance/expected.tsv`; a recorded `differ` also needs zarrow's output in `conformance/differ.tsv`. `conformance-record` checks the same outcomes through the default reader. A difference there fails the stage and leaves `expected.tsv` as recorded. The files whose default-reader outcome differs for a documented reason are in `conformance/expected-record.tsv`, which replaces their recorded outcome for that stage only; a stale row fails it. `single-stream` (and `corpus-single-stream`) reads each file through one stream over every field, at the default limits; it fails when that stream refuses a file that every column reads on its own. Then `leaks`, `corrupt`, and `sources` over the corpus.
+- **mutate**: seeded damaged copies of the fixtures and of the corpus files recorded as passing, for `--duration` seconds. It needs the corpus. `mutate` reads zarrow in the spaced layout; `mutate-record` runs the same campaign through the default reader, with the same seed and duration.
 - **coverage**: line coverage of `src/` by the unit tests, with kcov; `coverage.tsv` per file.
 - **tools**: `tools/install.sh check all`, and `checks/tools_test.sh`, which exercises the installer against a throwaway root.
+- **real**: the real-world corpus of the `real-data` peer (`tools/peers/real-data/corpus.tsv` lists each file with its source, tier, use case, writer, codec, and row and field counts), each streamed with the default options through the default reader, as a consumer reads it (`zarrow-stream`, one stream over every top-level field). `--tier quick` (the default) checks the small files, `standard` adds the millions-of-rows files, and `full` is reserved for the multi-GB stream and cold-cache checks, not yet built. `release` runs `standard`. `expected.tsv` records each file's outcome and its bounds; a row whose values are `pass-rows` checks the row count only, because the digests cover flat fields and nested values are not yet digested:
+  - `real-selftest`: the digest comparison on small fixtures, with negative controls that a changed value, a changed null count, and a changed digest each fail.
+  - `real-values`: each field's validity, lengths, and values digests equal PyArrow's. The digests do not depend on batch boundaries, so the two streams need not be cut alike.
+  - `real-memory`: the peak RSS must stay under the bound of the memory formula in `docs/api.md` for the file's layout (the parsed footer, the stored pages, headers, and stream state of every leaf, the default decode and output budgets, and 32 MiB of slack for the process and libzstd). The footer's parsed size comes from `zarrow-stream --footer`. The corpus is the installation named by `ZARROW_REAL_DATA`, or else the one `tools/.local/installs/real-data/current` points to when the run starts; a run never follows the link again after that. The peak must be under the recorded multiple of PyArrow's peak. Files of at least eight row groups must not grow by more than the slack between the first and last quarter of the run.
+  - `real-time`: each file with a recorded time bound, in rounds alternating with PyArrow's `iter_batches` (one thread; one round at `quick`, three at `standard`). A sample streams the file as many times as make the faster reader's sample about half a second (`zarrow-stream --repeat N` and `pyarrow-stream --repeat N`, the same N for both readers), and each stream's time is the sample's time less the reader's startup on a small fixture, divided by N. The median ratio must be under the recorded bound. A file with no time bound is not timed. It holds the lock `/var/tmp/zarrow-real-time.lock`, so timing runs from different checkouts on one machine wait for each other instead of overlapping.
 
-The adapters and the validator are built ReleaseSafe, so undefined behavior in zarrow becomes a crash a check sees. Builds go to `validation/zig-out/`.
+  A file whose recorded outcome is a refusal (`refused:NAME`) passes when it still refuses with that error; its memory and time are then not measured. A file recorded as `pass` is measured and must meet its bounds. Any other outcome fails the stage and names the table row to update.
+- **peers**: the peers of `tools/peers` on the real-world files of the tier, each streaming every column, with `zarrow-stream` as the reference. The peers must be installed; `release` runs them at `standard`. The timed stages take the machine-wide lock and run alone, as `real-time` does:
+  - `real-peers-values`: over the files of the tier, every peer of `tools/peers` (Arrow C++, parquet-rs, PyArrow, DuckDB, Polars, DataFusion, ClickHouse) streams every column to Arrow batches; its digests must equal `zarrow-stream`'s, and each peer's outcome must be the one recorded in `real/peers.tsv`. A file with nested fields has no digest, so its peers are recorded as `unsupported:nested`; a file that `zarrow-stream` refuses under the default options is recorded as `refused:NAME` for each peer.
+  - `real-peers`: the same readers timed in one batch over the same files, one thread each, in rotating order, under a one-core quota and the machine-wide timing lock. Each peer's time ratio to zarrow and peak ratio must lie within the bounds recorded in `real/peers.tsv`. `zarrow-stream`'s time must stay under the recorded ratio to the fastest peer (`fastest_ratio_max` in `real/expected.tsv`).
+  - `real-peers-default`: the same runs with each tool's default threads, under a two-core quota. It reports the table and is not gated.
+  - `real-dictionary-values`: each byte-array field, exported as a dictionary (`--dictionary`), has the digests of PyArrow's `read_dictionary` values, decoded. The other fields have the plain digests.
+  - `real-dictionary-cost`: the dictionary export's peak against PyArrow's `read_dictionary` peak, under the same bound and growth check as `real-memory`, and its time against PyArrow's dictionary read in alternating rounds, under the same lock as `real-time`. Its bounds are in `real/dictionary.tsv`.
+
+The adapters and the validator are built ReleaseSafe, so undefined behavior in zarrow becomes a crash a check sees. `real-time` alone uses a ReleaseFast build of the stream adapter (`real-build`), so its ratios measure the build users run. Builds go to `validation/zig-out/`.
 
 ## Outcomes against parquet-rs
 
-`checks/oracles.py` classifies each file, from worst to best: `crash` (zarrow died or hung), `differ` (both decoded a column to different values), `peer-reject` or `peer-column-error` (parquet-rs failed where zarrow read), `zarrow-reject` or `unsupported:NAME` (zarrow returned a named error where parquet-rs read), `both-reject`, `both-column-error`, and `pass`.
+`checks/oracles.py` classifies each file, from worst to best: `crash` (zarrow died or hung), `differ` (both decoded a column to different values), `peer-crash` (parquet-rs died or hung; never agreement), `peer-reject` or `peer-column-error` (parquet-rs failed where zarrow read), `zarrow-reject` or `unsupported:NAME` (zarrow returned a named error where parquet-rs read), `both-reject`, `both-column-error`, and `pass`. Both readers run under a 1 GiB address-space limit with no core files.
 
-- **Conformance** fails when an outcome changes, a file has no recorded outcome, or zarrow crashes. `--bless` records outcomes for new files only, never a crash or a difference. A recorded `differ` or `peer-*` row is written by hand, with its evidence in the reason column.
+- **Conformance** fails when an outcome changes, a file has no recorded outcome, or zarrow crashes. `--bless` records outcomes for new files only, never a crash or a difference. A recorded `differ` or `peer-*` row is written by hand, with its evidence in the reason column. A recorded `differ` also fails when zarrow's output on the file differs from its line in `conformance/differ.tsv`; a failure prints the current line to copy in once the change is intended.
 - **Mutation** fails on any crash or difference, and on any disagreement that neither `mutate/rules.tsv` nor the undamaged original explains: when parquet-rs fails and zarrow reads every column it can exactly as it reads the original, zarrow is right. A failing case is kept as `mutate/unexplained-CASE.parquet` with its description; `--seed N` and `oracles.py mutate --case K` reproduce it.
 
 `conformance/features.tsv` lists every feature zarrow claims with the checks behind it; `checks/features.py` fails when a feature has no check or a reference does not resolve.
 
 ## Run records
 
-Each run creates a directory under `tmp/validation/` (or `--output DIR`) with one log per stage, `stages.tsv`, and `report.json`: the state (`pass`, `incomplete`, or `fail`), the modes, the Git revision and changed paths, the Zig version, every installed peer's version and identity, and each stage's state, time, and last line. A stage whose peer is not installed is `unavailable` and makes the run `incomplete`; `--strict`, which `release` sets, makes that a failure.
+Each run creates a directory under `tmp/validation/` (or `--output DIR`) with one log per stage, `stages.tsv`, and `report.json`: the state (`pass`, `incomplete`, or `fail`), the modes, the Git revision and changed paths, the Zig version, every installed peer's version and identity, and each stage's state, time, and first failure line (or last line). A stage whose peer is not installed is `unavailable` and makes the run `incomplete`; `--strict`, which `release` sets, makes that a failure. After a failed build, every stage that runs zarrow's binaries is `skipped`, and the run fails.
 
 ## Layout
 
 ```text
 validation/
   run.sh, build.zig, build.zig.zon
-  validate.zig        in-process checks: leaks, corrupt, sources
-  adapters/           dump, rewrite, ingest, and the C Data library the checks drive
-  checks/             comparators and their self-tests, the installer test, the features check
-  conformance/        expected.tsv (corpus outcomes), features.tsv (feature to checks)
+  validate.zig        in-process checks: leaks, corrupt, sources (and its own tests)
+  adapters/           dump, rewrite, ingest, stream (the default reader's Arrow stream, for real), and the C Data library the checks drive
+  checks/             comparators and their self-tests, the record identity check, the Arrow equality helper, the installer test, the features check, the real-file checks (real_data.py), and the peers on the real files (real_peers.py)
+  conformance/        expected.tsv (corpus outcomes), expected-record.tsv (default-reader overrides), differ.tsv (zarrow's output for recorded differs), features.tsv (feature to checks)
   mutate/rules.tsv    explained disagreements on damaged files
+  real/expected.tsv   the real-world files: recorded outcome and bounds
+  real/peers.tsv      each peer's recorded outcome and time and peak ratio bounds, per real-world file
   consumer/           the project that depends on zarrow as a user's would
   unit/               the timing test runner
 ```

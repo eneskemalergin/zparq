@@ -1,45 +1,51 @@
 """Compare zarrow with parquet-rs, an independent decoder, file by file.
 
   oracles.py compare     --zarrow DUMP --parquet-rs DUMP [--allow-unsupported] FILE...
-  oracles.py conformance --zarrow DUMP --parquet-rs DUMP --corpus DIR --expected TSV [--bless]
+  oracles.py conformance --zarrow DUMP --parquet-rs DUMP --corpus DIR --expected TSV [--overrides TSV] [--bless]
   oracles.py mutate      --zarrow DUMP --parquet-rs DUMP --rules TSV --output DIR
                          [--seed N] [--duration SECONDS | --cases N | --case K] FILE...
 
 Both dumps write one JSON object per row group and leaf column (validation
 adapters/dump.zig and tools/peers/parquet-rs). zarrow runs in its spaced
-layout. A column agrees when the physical type, row count, null positions or
+layout unless --zarrow-layout names another dump mode, such as record for the
+default reader. A column agrees when the physical type, row count, null positions or
 levels, and every present value's bytes are equal.
 
 Outcomes of a file, from worst to best: crash (zarrow died or hung, never
-excused), differ (both decoded a column to different values), peer-reject or
-peer-column-error (parquet-rs failed where zarrow read), zarrow-reject or
-unsupported:NAME (zarrow returned a named error where parquet-rs read),
-both-reject, and pass.
+excused), differ (both decoded a column to different values), peer-crash
+(parquet-rs died or hung, never agreement), peer-reject or peer-column-error
+(parquet-rs failed where zarrow read), zarrow-reject or unsupported:NAME
+(zarrow returned a named error where parquet-rs read), both-reject,
+both-column-error, and pass.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 from pathlib import Path
 import random
-import resource
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 # Both readers run with 1 GiB of address space and no core files. A reader
 # that needs more fails fast (zarrow with OutOfMemory, parquet-rs with an
 # abort), and a failure costs no core-dump processing, which takes seconds per
-# crash; the case file reproduces any failure.
+# crash; the case file reproduces any failure. prlimit applies the limits and
+# then execs the reader, so the reader's exit status or signal is its own.
 MEMORY_LIMIT = 1 << 30
+# Mutation cases run this many at a time; each case is seeded by its index,
+# and results are bookkept in index order on the main thread.
+WORKERS = 2
 
 
-def _limit_memory():
-    resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+def limited(argv):
+    return ["prlimit", f"--as={MEMORY_LIMIT}", "--core=0", "--", *argv]
 
 
 class Run:
@@ -50,7 +56,7 @@ class Run:
         self.columns = {}
         self.error = ""
         try:
-            result = subprocess.run(argv, capture_output=True, timeout=timeout, preexec_fn=_limit_memory)
+            result = subprocess.run(limited(argv), capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             self.status = "timeout"
             return
@@ -69,8 +75,8 @@ class Run:
             self.columns[(entry["group"], entry["column"])] = entry
 
 
-def dump_zarrow(binary, path, timeout):
-    return Run([str(binary), str(path), "file", "spaced"], timeout)
+def dump_zarrow(binary, path, timeout, layout="spaced"):
+    return Run([str(binary), str(path), "file", layout], timeout)
 
 
 def dump_parquet_rs(binary, path, timeout):
@@ -121,14 +127,17 @@ class FileResult:
             return "crash"
         if r.status in ("crash", "timeout"):
             self.details.append(f"parquet-rs {r.status}: {r.error}")
-            r = None
+            if z.status == "reject":
+                return "peer-crash"
+            refused = sorted({c["error"] for c in z.columns.values() if "error" in c})
+            return ",".join(["peer-crash", *(f"unsupported:{name}" for name in refused)])
         if z.status == "reject":
-            if r is None or r.status == "reject":
+            if r.status == "reject":
                 return "both-reject"
             self.details.append(f"zarrow: {z.error}")
             return f"zarrow-reject:{z.error.split(':')[0].split()[0]}"
-        if r is None or r.status == "reject":
-            self.details.append(f"parquet-rs: {r.error if r else 'crashed'}")
+        if r.status == "reject":
+            self.details.append(f"parquet-rs: {r.error}")
             refused = sorted({c["error"] for c in z.columns.values() if "error" in c})
             return ",".join(["peer-reject", *(f"unsupported:{name}" for name in refused)])
         outcomes = set()
@@ -156,7 +165,7 @@ class FileResult:
 
 
 def check_file(args, path):
-    return FileResult(path, dump_zarrow(args.zarrow, path, args.timeout), dump_parquet_rs(args.parquet_rs, path, args.timeout))
+    return FileResult(path, dump_zarrow(args.zarrow, path, args.timeout, args.zarrow_layout), dump_parquet_rs(args.parquet_rs, path, args.timeout))
 
 
 def cmd_compare(args):
@@ -183,16 +192,28 @@ def read_tsv(path):
     return rows
 
 
+def zarrow_output(result):
+    """zarrow's dump of a file on one canonical line, the form differ.tsv records."""
+    columns = result.zarrow.columns
+    return json.dumps([columns[key] for key in sorted(columns)], sort_keys=True, separators=(",", ":"))
+
+
 def cmd_conformance(args):
     corpus = args.corpus.resolve()
     files = sorted(p for p in corpus.rglob("*.parquet"))
     expected = read_tsv(args.expected)
+    # An override replaces the recorded outcome of its file for this run only;
+    # a stale override fails like any other changed outcome.
+    overrides = read_tsv(args.overrides) if args.overrides else {}
+    # A recorded differ fixes zarrow's values too: differ.tsv holds them, so a
+    # change in zarrow's output fails even though the outcome stays differ.
+    differences = read_tsv(args.expected.with_name("differ.tsv"))
     failures, blessed, seen = 0, [], set()
     for path in files:
         name = str(path.relative_to(corpus))
         seen.add(name)
         result = check_file(args, path)
-        recorded = expected.get(name)
+        recorded = overrides.get(name, expected.get(name))
         if recorded is None:
             if args.bless and result.outcome not in ("crash", "differ"):
                 blessed.append(f"{name}\t{result.outcome}\t")
@@ -206,12 +227,16 @@ def cmd_conformance(args):
         elif recorded[0] != result.outcome:
             failures += 1
             print(f"FAIL\t{result.outcome} (recorded {recorded[0]})\t{name}")
+        elif recorded[0] == "differ" and differences.get(name, [None])[0] != zarrow_output(result):
+            failures += 1
+            print(f"FAIL\tdiffer, zarrow's output is not the recorded output\t{name}")
+            print(f"\trecord this line in differ.tsv if the change is intended: {zarrow_output(result)}")
         else:
             print(f"pass\t{result.outcome}\t{name}")
             continue
         for detail in result.details[:5]:
             print(f"\t{detail}")
-    for name in sorted(set(expected) - seen):
+    for name in sorted((set(expected) | set(overrides)) - seen):
         failures += 1
         print(f"FAIL\trecorded file is missing from the corpus\t{name}")
     if blessed:
@@ -284,16 +309,161 @@ def matches_original(result, original):
     return all(original.columns.get(key) == column for key, column in readable.items())
 
 
-def explained(result, rules, original):
-    if result.outcome in ("crash", "differ"):
+def explained(result, rules, original, peer=None):
+    """Whether a case's outcome is a known difference, not a defect.
+
+    `peer(result)` gives PyArrow's verdict per column zarrow read: a dict from
+    (group, column) to "agree", "differ", or "refused", or None when PyArrow
+    crashed or timed out. A crash of zarrow is never excused. A column of
+    zarrow's that equals the undamaged file, or that PyArrow reads the same
+    way, is zarrow's reading; a rule only excuses a peer part when every
+    column zarrow read is one of those.
+    """
+    if result.outcome == "crash":
         return False
+    readable = {key: column for key, column in result.zarrow.columns.items() if "error" not in column}
+    matched = original is not None and matches_original(result, original)
+    cache = {}
+
+    def verdicts():
+        if "value" not in cache:
+            cache["value"] = peer(result) if peer is not None else None
+        return cache["value"]
+
+    def agree_all():
+        found = verdicts()
+        return bool(readable) and found is not None and all(found.get(key) == "agree" for key in readable)
+
+    def checked():
+        if matched:
+            return True
+        found = verdicts()
+        if found is None:
+            return False
+        for key, column in readable.items():
+            verdict = found.get(key)
+            if verdict == "agree":
+                continue
+            if verdict == "refused" and original is not None and original.columns.get(key) == column:
+                continue
+            return False
+        return True
+
     for part in result.outcome.split(","):
-        if part in AGREEMENT or any(rule_matches(part, result.details, rule) for rule in rules):
+        if part in AGREEMENT:
             continue
-        if part.startswith("peer") and original is not None and matches_original(result, original):
+        if part == "differ":
+            if agree_all():
+                continue
+            return False
+        if part.startswith("peer") and matched:
+            continue
+        if any(rule_matches(part, result.details, rule) for rule in rules) and checked():
+            continue
+        if part.startswith("peer") and agree_all():
             continue
         return False
     return True
+
+
+class PyArrowChild:
+    """PyArrow's verdicts on damaged cases, from one child process that stays
+    up for the run. A crash or a hang of PyArrow ends the child, never the
+    campaign, and the case that asked is not excused."""
+
+    def __init__(self, timeout):
+        self.timeout = timeout
+        self.process = None
+
+    def start(self):
+        self.process = subprocess.Popen(
+            [sys.executable, "-B", str(Path(__file__).resolve()), "pyarrow-child"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+
+    def verdicts(self, path, zarrow_columns):
+        readable = [[key[0], key[1], column] for key, column in zarrow_columns.items() if "error" not in column]
+        if self.process is None or self.process.poll() is not None:
+            self.start()
+        line = ""
+        timer = threading.Timer(self.timeout, self.process.kill)
+        try:
+            self.process.stdin.write(json.dumps({"path": str(path), "columns": readable}) + "\n")
+            self.process.stdin.flush()
+            timer.start()
+            line = self.process.stdout.readline()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            timer.cancel()
+        if not line.endswith("\n"):
+            self.close()
+            return None
+        return {(group, column): verdict for group, column, verdict in json.loads(line)}
+
+    def close(self):
+        if self.process is not None:
+            self.process.kill()
+            self.process.wait()
+            self.process = None
+
+
+def pyarrow_child():
+    """Serves PyArrowChild: one JSON request per line, one JSON answer per line."""
+    import compare_pyarrow
+
+    for line in sys.stdin:
+        request = json.loads(line)
+        answer = [[group, column, verdict] for group, column, verdict in pyarrow_verdicts(compare_pyarrow, request)]
+        print(json.dumps(answer), flush=True)
+    return 0
+
+
+def pyarrow_verdicts(compare_pyarrow, request):
+    """Compares each requested column with PyArrow's read of the file, by the
+    value, null, level, and path checks of compare_pyarrow. A row group that
+    PyArrow cannot read refuses every requested column in it."""
+    wanted = {(group, column): record for group, column, record in request["columns"]}
+    try:
+        reference = compare_pyarrow.pq.ParquetFile(request["path"])
+    except Exception:
+        return [(group, column, "refused") for group, column in wanted]
+    verdicts = {}
+    for group in range(reference.num_row_groups):
+        keys = [key for key in wanted if key[0] == group]
+        if not keys:
+            continue
+        try:
+            table = reference.read_row_group(group)
+            leaves = compare_pyarrow.expected_leaves(table, reference.schema)
+        except Exception:
+            verdicts.update({key: "refused" for key in keys})
+            continue
+        for key in keys:
+            if key[1] >= len(leaves):
+                verdicts[key] = "refused"
+                continue
+            leaf = leaves[key[1]]
+            record = wanted[key]
+            try:
+                if ".".join(record.get("path", [])) != leaf["column"].path:
+                    raise ValueError("path differs")
+                compare_pyarrow.validate_column(record, leaf, table.num_rows)
+                verdicts[key] = "agree"
+            except Exception:
+                verdicts[key] = "differ"
+    return [(group, column, verdict) for (group, column), verdict in verdicts.items()]
+
+
+def mutation_case(args, inputs, index, work):
+    """Writes case INDEX, checks it, and returns what the main thread records.
+    The case file stays in place until the main thread has kept it or not."""
+    rng = random.Random(f"{args.seed}:{index}")
+    source, data = inputs[rng.randrange(len(inputs))]
+    mutated, changes = mutate_bytes(data, rng)
+    case = work / f"case-{index}.parquet"
+    case.write_bytes(mutated)
+    return source, changes, case, check_file(args, case)
 
 
 def cmd_mutate(args):
@@ -302,38 +472,48 @@ def cmd_mutate(args):
     args.output.mkdir(parents=True, exist_ok=False)
     work = args.output / "cases"
     work.mkdir()
-    originals = {path: dump_zarrow(args.zarrow, path, args.timeout) for path, _ in inputs}
+    originals = {path: dump_zarrow(args.zarrow, path, args.timeout, args.zarrow_layout) for path, _ in inputs}
     counts, unexplained, kept = {}, 0, {}
+    pyarrow = PyArrowChild(args.timeout)
     deadline = time.monotonic() + args.duration if args.duration else None
-    indices = [args.case] if args.case is not None else range(args.cases if args.cases else 1 << 62)
+    indices = iter([args.case] if args.case is not None else range(args.cases if args.cases else 1 << 62))
     total = 0
-    for index in indices:
-        if deadline and time.monotonic() > deadline:
-            break
-        rng = random.Random(f"{args.seed}:{index}")
-        source, data = inputs[rng.randrange(len(inputs))]
-        mutated, changes = mutate_bytes(data, rng)
-        case = work / f"case-{index}.parquet"
-        case.write_bytes(mutated)
-        result = check_file(args, case)
-        total += 1
-        outcome = result.outcome
-        counts[outcome] = counts.get(outcome, 0) + 1
-        bad = outcome in ("crash", "differ") or not explained(result, rules, originals[source])
-        if bad:
-            unexplained += 1
-            kind = outcome.split(":")[0]
-            kept[kind] = kept.get(kind, 0) + 1
-            if kept[kind] <= 3 or args.case is not None:
-                keep = args.output / f"unexplained-{index}.parquet"
-                shutil.copyfile(case, keep)
-                (args.output / f"unexplained-{index}.txt").write_text(
-                    f"seed {args.seed} case {index}\nsource {source}\nchanges {' '.join(changes)}\noutcome {outcome}\n"
-                    + "\n".join(result.details) + "\n")
-            print(f"FAIL\tcase {index}\t{outcome}\t{source.name} {' '.join(changes)}")
-            for detail in result.details[:3]:
-                print(f"\t{detail}")
-        case.unlink()
+    pending = deque()
+
+    def submit(pool):
+        while len(pending) < 2 * WORKERS:
+            if deadline and time.monotonic() > deadline:
+                return
+            index = next(indices, None)
+            if index is None:
+                return
+            pending.append((index, pool.submit(mutation_case, args, inputs, index, work)))
+
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        submit(pool)
+        while pending:
+            index, future = pending.popleft()
+            source, changes, case, result = future.result()
+            submit(pool)
+            total += 1
+            outcome = result.outcome
+            counts[outcome] = counts.get(outcome, 0) + 1
+            bad = not explained(result, rules, originals[source], peer=lambda found: pyarrow.verdicts(case, found.zarrow.columns))
+            if bad:
+                unexplained += 1
+                kind = outcome.split(":")[0]
+                kept[kind] = kept.get(kind, 0) + 1
+                if kept[kind] <= 3 or args.case is not None:
+                    keep = args.output / f"unexplained-{index}.parquet"
+                    shutil.copyfile(case, keep)
+                    (args.output / f"unexplained-{index}.txt").write_text(
+                        f"seed {args.seed} case {index}\nsource {source}\nchanges {' '.join(changes)}\noutcome {outcome}\n"
+                        + "\n".join(result.details) + "\n")
+                print(f"FAIL\tcase {index}\t{outcome}\t{source.name} {' '.join(changes)}")
+                for detail in result.details[:3]:
+                    print(f"\t{detail}")
+            case.unlink()
+    pyarrow.close()
     work.rmdir()
     summary = {"seed": args.seed, "cases": total, "unexplained": unexplained, "outcomes": counts}
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
@@ -351,6 +531,8 @@ def main(argv=None):
     def common(sub):
         sub.add_argument("--zarrow", type=Path, required=True)
         sub.add_argument("--parquet-rs", type=Path, required=True)
+        sub.add_argument("--zarrow-layout", default="spaced",
+                         help="zarrow's dump mode: spaced (whole column), record, or record:N (default reader)")
         sub.add_argument("--timeout", type=float, default=60)
 
     compare = commands.add_parser("compare")
@@ -361,6 +543,7 @@ def main(argv=None):
     common(conformance)
     conformance.add_argument("--corpus", type=Path, required=True)
     conformance.add_argument("--expected", type=Path, required=True)
+    conformance.add_argument("--overrides", type=Path, help="outcomes that replace the recorded ones for their files")
     conformance.add_argument("--bless", action="store_true")
     mutate = commands.add_parser("mutate")
     common(mutate)
@@ -378,4 +561,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(pyarrow_child() if sys.argv[1:] == ["pyarrow-child"] else main())

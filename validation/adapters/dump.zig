@@ -1,6 +1,14 @@
 //! Writes one JSON object per leaf column and row group for value comparisons.
 //! Physical values are hexadecimal bytes, in little-endian order for numbers;
 //! booleans are "0" or "1". Column errors are reported in their JSON objects.
+//!
+//! The mode is the optional third argument: a layout (`spaced` or `dense`),
+//! `stream` (bounded column batches), `rows` (complete repeated records), or
+//! `record[:MAX_ROWS]`, which reads through the default `RecordBatchReader`
+//! with at most MAX_ROWS root records per batch. A `record` object joins every
+//! batch of its leaf within the row group, so it has the bytes of the `spaced`
+//! object for the same leaf. A top-level field that its stream cannot read
+//! reports the same error for each of its leaves.
 
 const std = @import("std");
 
@@ -13,7 +21,9 @@ pub fn main(init: std.process.Init) !void {
     if (!std.mem.eql(u8, source, "file") and !std.mem.eql(u8, source, "buffer")) return error.InvalidArgument;
     const streaming = args.len > 3 and std.mem.eql(u8, args[3], "stream");
     const row_streaming = args.len > 3 and std.mem.eql(u8, args[3], "rows");
-    const layout = if (args.len > 3 and !streaming and !row_streaming)
+    const recording = args.len > 3 and std.mem.startsWith(u8, args[3], "record");
+    const record_options: zarrow.RecordBatchReaderOptions = if (recording) try recordOptions(args[3]) else .{};
+    const layout = if (args.len > 3 and !streaming and !row_streaming and !recording)
         std.meta.stringToEnum(zarrow.Layout, args[3]) orelse return error.InvalidArgument
     else
         .dense;
@@ -37,6 +47,10 @@ pub fn main(init: std.process.Init) !void {
     var output = std.Io.File.stdout().writerStreaming(io, &buffer);
     const writer = &output.interface;
     for (reader.metadata.row_groups, 0..) |_, group| {
+        if (recording) {
+            try writeRecordGroup(allocator, writer, &reader, group, record_options);
+            continue;
+        }
         for (reader.metadata.columns, 0..) |column, index| {
             if (row_streaming) {
                 var cursor = try zarrow.RowCursor.init(&reader, group, index, .{ .max_output_bytes = 1024 * 1024 });
@@ -83,6 +97,150 @@ pub fn main(init: std.process.Init) !void {
     }
     try writer.flush();
 }
+
+/// Parses `record` or `record:MAX_ROWS`.
+fn recordOptions(mode: []const u8) error{InvalidArgument}!zarrow.RecordBatchReaderOptions {
+    var options: zarrow.RecordBatchReaderOptions = .{};
+    const rest = mode["record".len..];
+    if (rest.len == 0) return options;
+    if (rest[0] != ':') return error.InvalidArgument;
+    options.max_rows = std.fmt.parseInt(usize, rest[1..], 10) catch return error.InvalidArgument;
+    return options;
+}
+
+/// Writes the objects of one row group read through `RecordBatchReader`. Each
+/// top-level field has its own stream, so a field that fails reports its error
+/// for its own leaves only and the other fields still compare. Every batch is
+/// appended to its leaf, so each leaf's object holds the values, levels, and
+/// counts that its whole-column object holds.
+fn writeRecordGroup(allocator: std.mem.Allocator, writer: *std.Io.Writer, reader: *const zarrow.Reader, group: usize, options: zarrow.RecordBatchReaderOptions) !void {
+    const columns = reader.metadata.columns;
+    const leaves = try allocator.alloc(Leaf, columns.len);
+    defer allocator.free(leaves);
+    for (leaves, columns) |*leaf, column| leaf.* = Leaf.init(allocator, column);
+    defer for (leaves) |*leaf| leaf.deinit(allocator);
+
+    const groups = [_]usize{group};
+    var selected = options;
+    selected.row_groups = &groups;
+    var first: usize = 0;
+    var field: usize = 0;
+    while (first < columns.len) : (field += 1) {
+        const end = fieldEnd(columns, first);
+        const fields = [_]usize{field};
+        selected.fields = &fields;
+        if (readField(allocator, reader, selected, leaves[first..end])) |_| {
+            for (leaves[first..end], columns[first..end], first..end) |*leaf, column, index| try leaf.write(writer, group, index, column);
+        } else |err| {
+            try writeGroupError(writer, group, columns[first..end], first, err);
+        }
+        first = end;
+    }
+}
+
+/// Appends every batch of one top-level field to that field's leaves.
+fn readField(allocator: std.mem.Allocator, reader: *const zarrow.Reader, options: zarrow.RecordBatchReaderOptions, leaves: []Leaf) !void {
+    var stream = try zarrow.RecordBatchReader.init(allocator, reader, options);
+    defer stream.deinit();
+    while (try stream.next()) |batch| {
+        if (batch.columns.len != leaves.len) return error.LeafCountMismatch;
+        for (batch.columns, leaves) |view, *leaf| try leaf.append(allocator, view);
+    }
+}
+
+/// The index after the last leaf of the top-level field that starts at leaf
+/// `first`. Leaves are in schema order, and a field's leaves share its first
+/// path name.
+fn fieldEnd(columns: []const zarrow.metadata.Column, first: usize) usize {
+    var end = first + 1;
+    while (end < columns.len and std.mem.eql(u8, columns[end].path[0], columns[first].path[0])) : (end += 1) {}
+    return end;
+}
+
+fn writeGroupError(writer: *std.Io.Writer, group: usize, columns: []const zarrow.metadata.Column, first: usize, err: anyerror) !void {
+    for (columns, first..) |column, index| {
+        try writer.print("{{\"group\":{d},\"column\":{d},\"path\":", .{ group, index });
+        try std.json.Stringify.value(column.path, .{}, writer);
+        try writer.print(",\"error\":\"{s}\"}}\n", .{@errorName(err)});
+    }
+}
+
+/// One leaf of a row group, with its values written in spaced layout as they
+/// arrive. The counts are totals over every batch.
+const Leaf = struct {
+    /// Level entries are written when the leaf is nested, and repetition
+    /// levels when it is repeated: the same rule `Batch.definitionLevels` uses.
+    nested: bool,
+    repeated: bool,
+    values: std.Io.Writer.Allocating,
+    /// Value slots written so far; a comma precedes every slot after the first.
+    slots: usize = 0,
+    rows: usize = 0,
+    entries: usize = 0,
+    nulls: usize = 0,
+    definitions: std.ArrayList(u16) = .empty,
+    repetitions: std.ArrayList(u16) = .empty,
+
+    fn init(allocator: std.mem.Allocator, column: zarrow.metadata.Column) Leaf {
+        return .{
+            .nested = column.max_definition_level > 1 or column.max_repetition_level > 0,
+            .repeated = column.max_repetition_level > 0,
+            .values = .init(allocator),
+        };
+    }
+
+    fn deinit(leaf: *Leaf, allocator: std.mem.Allocator) void {
+        leaf.values.deinit();
+        leaf.definitions.deinit(allocator);
+        leaf.repetitions.deinit(allocator);
+        leaf.* = undefined;
+    }
+
+    /// A repeated leaf's batch holds its own level entries and rows. A flat
+    /// leaf's view is a row range of the batch that holds it.
+    fn append(leaf: *Leaf, allocator: std.mem.Allocator, view: zarrow.BatchView) !void {
+        const batch = view.batch;
+        if (leaf.repeated) {
+            for (0..batch.valueCount()) |i| try leaf.appendSlot(batch, i);
+            leaf.rows += batch.rowCount();
+            leaf.entries += batch.len;
+            leaf.nulls += batch.null_count;
+            try leaf.definitions.appendSlice(allocator, batch.definitionLevels() orelse return error.MissingLevels);
+            try leaf.repetitions.appendSlice(allocator, batch.repetitionLevels() orelse return error.MissingLevels);
+            return;
+        }
+        for (0..view.len) |i| {
+            try leaf.appendSlot(batch, view.offset + i);
+            if (view.isNull(i)) leaf.nulls += 1;
+        }
+        leaf.rows += view.len;
+        leaf.entries += view.len;
+        if (leaf.nested) {
+            const levels = batch.definitionLevels() orelse return error.MissingLevels;
+            try leaf.definitions.appendSlice(allocator, levels[view.offset..][0..view.len]);
+        }
+    }
+
+    fn appendSlot(leaf: *Leaf, batch: *const zarrow.Batch, index: usize) !void {
+        if (leaf.slots != 0) try leaf.values.writer.writeByte(',');
+        leaf.slots += 1;
+        if (batch.isNull(index)) try leaf.values.writer.writeAll("null") else try writeValue(&leaf.values.writer, batch, index);
+    }
+
+    fn write(leaf: *Leaf, writer: *std.Io.Writer, group: usize, index: usize, column: zarrow.metadata.Column) !void {
+        try writer.print("{{\"group\":{d},\"column\":{d},\"path\":", .{ group, index });
+        try std.json.Stringify.value(column.path, .{}, writer);
+        try writer.print(",\"physical\":{d},\"rows\":{d},\"entries\":{d},\"nulls\":{d},\"values\":[", .{
+            @intFromEnum(column.physical_type), leaf.rows, leaf.entries, leaf.nulls,
+        });
+        try writer.writeAll(leaf.values.written());
+        try writer.writeAll("],\"definition_levels\":");
+        try std.json.Stringify.value(if (leaf.nested) leaf.definitions.items else null, .{}, writer);
+        try writer.writeAll(",\"repetition_levels\":");
+        try std.json.Stringify.value(if (leaf.repeated) leaf.repetitions.items else null, .{}, writer);
+        try writer.writeAll("}\n");
+    }
+};
 
 fn writeBatch(writer: *std.Io.Writer, batch: *const zarrow.Batch) !void {
     try writer.print(",\"physical\":{d},\"rows\":{d},\"entries\":{d},\"nulls\":{d},\"values\":[", .{

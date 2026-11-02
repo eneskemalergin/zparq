@@ -1,12 +1,19 @@
 """Negative controls for oracles.py: a comparator that cannot see a changed
 value, a moved null, changed levels, or a crash would pass everything."""
 
+import argparse
 import copy
+from contextlib import redirect_stdout
+import io
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from oracles import FileResult, compare_column, explained, mutate_bytes
+from oracles import AGREEMENT, FileResult, Run, cmd_conformance, compare_column, explained, mutate_bytes, zarrow_output
 
 import random
+import sys
 
 FLAT_Z = {"path": ["b"], "physical": 0, "rows": 4, "values": ["1", None, "0", "1"], "definition_levels": None, "repetition_levels": None}
 FLAT_R = {"path": ["b"], "physical": 0, "max_definition_level": 1, "max_repetition_level": 0, "rows": 4, "values": ["1", "0", "1"], "definition_levels": [1, 0, 1, 1], "repetition_levels": []}
@@ -71,6 +78,87 @@ class Classify(unittest.TestCase):
         self.assertEqual(self.result(Fake(columns={(0, 0): FLAT_Z}), Fake(columns={})).outcome, "differ")
 
 
+class PeerCrash(unittest.TestCase):
+    def result(self, z, r):
+        return FileResult("f", z, r)
+
+    def test_peer_crash_is_its_own_outcome(self):
+        crashed = Fake("crash", error="exit -6")
+        self.assertEqual(self.result(Fake(columns={(0, 0): FLAT_Z}), crashed).outcome, "peer-crash")
+        self.assertEqual(self.result(Fake("reject", error="InvalidMagic"), Fake("timeout")).outcome, "peer-crash")
+        z = Fake(columns={(0, 0): {"path": ["b"], "error": "UnsupportedEncoding"}})
+        self.assertEqual(self.result(z, crashed).outcome, "peer-crash,unsupported:UnsupportedEncoding")
+
+    def test_peer_crash_is_never_agreement_and_is_excused_only_like_a_peer_reject(self):
+        same = {(0, 0): FLAT_Z}
+        result = self.result(Fake(columns=same), Fake("crash", error="exit -6"))
+        self.assertNotIn(result.outcome, AGREEMENT)
+        self.assertTrue(explained(result, [], Fake(columns=same)))
+        self.assertFalse(explained(result, [], Fake(columns={(0, 0): FLAT_R})))
+        self.assertFalse(explained(result, [("peer-crash", "-", "a rule may name it")], None))
+        self.assertTrue(explained(result, [("peer-crash", "-", "a rule may name it")], None, peer=lambda found: {(0, 0): "agree"}))
+
+
+class PyArrowTieBreak(unittest.TestCase):
+    """PyArrow's verdict decides a difference, and a rule only excuses a peer part
+    when every column zarrow read equals the undamaged file or agrees with PyArrow."""
+
+    def result(self, z, r):
+        return FileResult("f", z, r)
+
+    def test_differ_is_explained_only_when_pyarrow_agrees_on_every_column(self):
+        changed = {**FLAT_Z, "values": ["0", None, "0", "1"]}
+        result = self.result(Fake(columns={(0, 0): changed}), Fake(columns={(0, 0): FLAT_R}))
+        self.assertEqual(result.outcome, "differ")
+        self.assertTrue(explained(result, [], None, peer=lambda found: {(0, 0): "agree"}))
+        self.assertFalse(explained(result, [], None, peer=lambda found: {(0, 0): "differ"}))
+        self.assertFalse(explained(result, [], None, peer=lambda found: {(0, 0): "refused"}))
+        self.assertFalse(explained(result, [], None, peer=lambda found: None))
+        self.assertFalse(explained(result, [], None))
+
+    def test_crash_is_never_excused_even_when_pyarrow_agrees(self):
+        result = self.result(Fake("crash", error="exit -6"), Fake())
+        self.assertFalse(explained(result, [], None, peer=lambda found: {}))
+
+    def test_peer_reject_with_renamed_column_needs_pyarrow_agreement(self):
+        renamed = {**FLAT_Z, "path": ["c"]}
+        result = self.result(Fake(columns={(0, 0): renamed}), Fake("reject", error="Unexpected CompressionCodec 17"))
+        self.assertEqual(result.outcome, "peer-reject")
+        rule = [("peer-reject", "Unexpected CompressionCodec", "a rule for the cause")]
+        self.assertFalse(explained(result, rule, Fake(columns={(0, 0): FLAT_Z})))
+        self.assertTrue(explained(result, [], None, peer=lambda found: {(0, 0): "agree"}))
+        self.assertFalse(explained(result, [], None, peer=lambda found: {(0, 0): "refused"}))
+
+    def test_rule_excuses_a_refused_column_only_when_it_equals_the_undamaged_file(self):
+        other = {**FLAT_Z, "path": ["c"]}
+        original = Fake(columns={(0, 0): FLAT_Z, (0, 1): other})
+        damaged = Fake(columns={(0, 0): FLAT_Z, (0, 1): {**other, "values": ["0", None, "0", "1"]}})
+        result = self.result(damaged, Fake("reject", error="Unexpected PageType"))
+        rule = [("peer-reject", "Unexpected PageType", "a rule for the cause")]
+        self.assertFalse(explained(result, rule, original, peer=lambda found: {(0, 0): "refused", (0, 1): "refused"}))
+        self.assertFalse(explained(result, rule, original, peer=lambda found: {(0, 0): "refused", (0, 1): "differ"}))
+        self.assertTrue(explained(result, rule, original, peer=lambda found: {(0, 0): "refused", (0, 1): "agree"}))
+
+    def test_reader_disagreement_inside_a_differ_is_never_excused_by_a_rule(self):
+        changed = {**FLAT_Z, "values": ["0", None, "0", "1"]}
+        result = self.result(Fake(columns={(0, 0): changed}), Fake(columns={(0, 0): FLAT_R}))
+        rule = [("differ", "-", "not a rule row")]
+        self.assertFalse(explained(result, rule, None, peer=lambda found: {(0, 0): "differ"}))
+
+
+class Limits(unittest.TestCase):
+    def test_reader_runs_under_the_address_space_limit(self):
+        self.assertEqual(Run([sys.executable, "-c", "bytearray(2 << 30)"], timeout=60).status, "reject")
+
+
+class Differ(unittest.TestCase):
+    def test_recorded_difference_covers_every_zarrow_value(self):
+        changed = {**FLAT_Z, "values": ["1", None, "1", "1"]}
+        original = FileResult("f", Fake(columns={(0, 0): FLAT_Z}), Fake())
+        self.assertEqual(zarrow_output(original), zarrow_output(original))
+        self.assertNotEqual(zarrow_output(original), zarrow_output(FileResult("f", Fake(columns={(0, 0): changed}), Fake())))
+
+
 class Mutate(unittest.TestCase):
     def test_cases_are_reproducible(self):
         data = bytes(range(256)) * 4
@@ -80,8 +168,42 @@ class Mutate(unittest.TestCase):
         rules = [("*", "-", "everything")]
         for outcome in ("crash", "differ"):
             result = FileResult.__new__(FileResult)
-            result.outcome, result.details = outcome, []
+            result.outcome, result.details, result.zarrow = outcome, [], Fake(columns={})
             self.assertFalse(explained(result, rules, None))
+
+
+class ConformanceOverrides(unittest.TestCase):
+    def run_conformance(self, recorded, overrides=None):
+        """Runs the conformance command over one corpus file whose outcome is pass."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            (corpus / "a.parquet").write_bytes(b"")
+            expected = root / "expected.tsv"
+            expected.write_text(recorded)
+            override_path = None
+            if overrides is not None:
+                override_path = root / "expected-record.tsv"
+                override_path.write_text(overrides)
+            args = argparse.Namespace(corpus=corpus, expected=expected, overrides=override_path, bless=False)
+            result = FileResult(corpus / "a.parquet", Fake(), Fake())
+            with patch("oracles.check_file", return_value=result), redirect_stdout(io.StringIO()) as output:
+                status = cmd_conformance(args)
+            return status, output.getvalue()
+
+    def test_matching_recorded_outcome_passes(self):
+        status, _ = self.run_conformance("a.parquet\tpass\t\n")
+        self.assertEqual(status, 0)
+
+    def test_stale_override_fails_the_file(self):
+        status, output = self.run_conformance("a.parquet\tpass\t\n", "a.parquet\tdiffer\tno longer true\n")
+        self.assertEqual(status, 1)
+        self.assertIn("pass (recorded differ)", output)
+
+    def test_current_override_replaces_the_recorded_outcome(self):
+        status, _ = self.run_conformance("a.parquet\tdiffer\t\n", "a.parquet\tpass\tthe default reader reads it\n")
+        self.assertEqual(status, 0)
 
 
 if __name__ == "__main__":

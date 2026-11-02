@@ -15,6 +15,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "zarrow-dump", .source = "adapters/dump.zig" },
         .{ .name = "zarrow-rewrite", .source = "adapters/rewrite.zig" },
         .{ .name = "zarrow-ingest", .source = "adapters/ingest.zig" },
+        .{ .name = "zarrow-stream", .source = "adapters/stream.zig" },
         .{ .name = "validate", .source = "validate.zig" },
     };
     for (programs) |program| {
@@ -40,6 +41,11 @@ pub fn build(b: *std.Build) void {
         }),
     }));
 
+    const validator_tests = b.addTest(.{
+        .root_module = b.createModule(.{ .root_source_file = b.path("validate.zig"), .target = target, .optimize = optimize, .imports = imports }),
+    });
+    b.step("validate-test", "Run the validator's own tests").dependOn(&b.addRunArtifact(validator_tests).step);
+
     // The unit tests, once with the timing runner and once with the LLVM
     // backend, whose line tables kcov reads.
     const timing = b.step("unit-timing", "Install the unit tests built with the timing runner");
@@ -48,7 +54,7 @@ pub fn build(b: *std.Build) void {
     for ([_]bool{ false, true }) |for_coverage| {
         const internal = b.addTest(.{
             .name = "internal",
-            .root_module = b.createModule(.{ .root_source_file = dependency.path("src/root.zig"), .target = target, .optimize = optimize }),
+            .root_module = internalModule(b, dependency.path("src/root.zig"), target, optimize),
             .test_runner = if (for_coverage) null else runner,
             .use_llvm = for_coverage,
         });
@@ -63,4 +69,15 @@ pub fn build(b: *std.Build) void {
         step.dependOn(&b.addInstallArtifact(internal, .{ .dest_dir = .{ .override = directory } }).step);
         step.dependOn(&b.addInstallArtifact(public, .{ .dest_dir = .{ .override = directory } }).step);
     }
+}
+
+/// `src/` as its own module, linked as the root build links the zarrow module.
+fn internalModule(b: *std.Build, root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const module = b.createModule(.{ .root_source_file = root, .target = target, .optimize = optimize, .link_libc = true });
+    module.linkSystemLibrary("zstd", .{});
+    module.linkSystemLibrary("brotlidec", .{});
+    module.linkSystemLibrary("deflate", .{});
+    module.linkSystemLibrary("snappy", .{});
+    module.linkSystemLibrary("lz4", .{});
+    return module;
 }

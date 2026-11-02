@@ -1,7 +1,9 @@
 //! Test runner that times every unit test. Each test runs with a fresh testing
 //! allocator and fails on a leak, like the default runner. One line per test
 //! goes to stdout: result, microseconds, and name, separated by tabs. The exit
-//! status is 1 when any test fails, leaks, or logs an error.
+//! status is 1 when any test fails, leaks, or logs an error. `--seed=N` sets
+//! the seed of the property tests' generators, as the default runner does for
+//! `zig build test`; without it the seed is 0, which the budget stage uses.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -14,6 +16,16 @@ var log_errors: usize = 0;
 const runner_io: Io = Io.Threaded.global_single_threaded.io();
 
 pub fn main(init: std.process.Init.Minimal) void {
+    var args = init.args.iterate();
+    _ = args.next();
+    while (args.next()) |arg| {
+        if (std.mem.startsWith(u8, arg, "--seed=")) {
+            testing.random_seed = std.fmt.parseUnsigned(u32, arg["--seed=".len..], 0) catch
+                @panic("unable to parse --seed command line argument");
+        } else {
+            @panic("unrecognized command line argument");
+        }
+    }
     var failed: usize = 0;
     var line: [1024]u8 = undefined;
     const stdout = Io.File.stdout();

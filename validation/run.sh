@@ -4,59 +4,94 @@
 #   bash validation/run.sh [MODE...] [options] [-- INPUT.parquet...]
 #
 # Modes (default: integration):
+#   dev          the development check: the builds, the conformance outcomes, and the
+#                quick real-world tier (its selftest, values, memory, and time against
+#                PyArrow), then a table of each file's time and peak against PyArrow's
 #   integration  comparator self-tests, unit-test time budget, values against
-#                PyArrow and parquet-rs, bounded batches, Arrow C Data, writer
+#                PyArrow and parquet-rs in the spaced layout and through the
+#                default reader (RecordBatchReader, at the default and at one
+#                record per batch), bounded batches, Arrow C Data, writer
 #                readback, records, buffered ingestion against Arrow C++,
-#                leaks and allocation failures, every single-byte corruption
-#                of each page region, buffer and file input, and the package
-#                as a dependency; the features table is checked in selftest
-#   conformance  the pinned parquet-testing corpus against its recorded outcomes,
-#                with leak and source checks on every corpus file
-#   mutate       damaged files against parquet-rs and the undamaged original
+#                leaks and allocation failures (with a forced-leak control),
+#                every single-byte corruption of each page region, buffer and
+#                file input, and the package as a dependency; the features
+#                table is checked in selftest
+#   conformance  the pinned parquet-testing corpus against its recorded outcomes
+#                in both zarrow layouts, with leak and source checks on every
+#                corpus file
+#   mutate       damaged files against parquet-rs and the undamaged original,
+#                read in the spaced layout and through the default reader
 #   coverage     line coverage of the unit tests with kcov
 #   tools        the installed peers and tools/install.sh itself
-#   release      all of the above, with a five-minute mutation campaign
+#   real         the real-world corpus (the real-data peer, tiers in its corpus.tsv):
+#                each file streamed with the default options through the default
+#                reader, values against PyArrow, peak memory and growth against the
+#                bound of the memory formula, and time against PyArrow; the outcomes
+#                and the ratios are in validation/real/expected.tsv. The corpus is
+#                the installation named by ZARROW_REAL_DATA, or else the one that
+#                tools/.local/installs/real-data/current points to when the run starts
+#   peers        the peers of tools/peers on the real-world files of the tier: each one's
+#                digests against zarrow-stream's, its time and peak ratios to zarrow, and
+#                zarrow's time against the fastest peer (the timed runs take the machine-wide
+#                lock); a default-threads pass reports. Needs the peers installed
+#   release      all of the above, with a five-minute mutation campaign and the
+#                package built in ReleaseFast as well as Debug
 #
 # Options:
 #   --output DIR     run directory (default: a new one under tmp/validation/)
 #   --seed N         mutation seed (default 1)
 #   --duration S     mutation campaign length in seconds (default 60)
-#   --jobs N         build jobs (default 4)
+#   --jobs N         stages that run side by side, and build jobs (default 2)
+#   --memory GIB     memory for the stages that run side by side, shared out
+#                    among the jobs (default 4); each job also gets one core
 #   --strict         a stage whose peer or tool is missing fails the run
 #   --bless          record outcomes for corpus files that have none
+#   --tier TIER      real-world files: quick (default), standard, or full; release uses standard
 #
 # Inputs after -- join the value, leak, and source checks. Peers come from
 # tools/install.sh. Each run writes report.json (state, identity, stages) and
 # one log per stage; the exit status is 0 only when every stage passed.
+#
+# Stages that read only zarrow's built binaries and files run side by side, up to
+# --jobs at a time. A timing stage, a build, and the stages of a mode run one at a
+# time, after the running ones finish, so no timing shares the machine with another
+# stage of the run; timing runs also take the machine-wide lock. The stage lines
+# and stages.tsv keep the order in which the stages are declared.
 set -uo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 validation="$root/validation"
 checks="$validation/checks"
 bin="$root/tools/bin"
-output="" seed=1 duration=60 jobs=4 strict=0 bless=0
+output="" seed=1 duration=60 jobs=2 memory=4 strict=0 bless=0 tier=""
 modes=() inputs=()
 
-usage() { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -uo/{/^set -uo/!p}' "$0" | sed 's/^# \{0,1\}//'; }
 while (( $# )); do
   case $1 in
-    integration | conformance | mutate | coverage | tools | release) modes+=("$1"); shift ;;
+    dev | integration | conformance | mutate | coverage | tools | real | peers | release) modes+=("$1"); shift ;;
     --output) output=$2; shift 2 ;;
     --seed) seed=$2; shift 2 ;;
     --duration) duration=$2; shift 2 ;;
     --jobs) jobs=$2; shift 2 ;;
+    --memory) memory=$2; shift 2 ;;
     --strict) strict=1; shift ;;
     --bless) bless=1; shift ;;
+    --tier) tier=$2; shift 2 ;;
     --) shift; inputs=("$@"); break ;;
     -h | --help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+[[ $jobs =~ ^[1-9][0-9]*$ && $memory =~ ^[1-9][0-9]*$ ]] || { echo "--jobs and --memory take a positive number" >&2; exit 2; }
 (( ${#modes[@]} )) || modes=(integration)
 for i in "${!inputs[@]}"; do inputs[i]=$(realpath -e -- "${inputs[i]}") || { echo "missing input: ${inputs[i]}" >&2; exit 2; }; done
+consumer_modes=Debug
 if [[ " ${modes[*]} " == *" release "* ]]; then
-  modes=(tools integration conformance mutate coverage)
+  modes=(tools integration conformance mutate coverage real peers)
   strict=1
+  tier=${tier:-standard}
+  consumer_modes="Debug ReleaseFast"
   (( duration == 60 )) && duration=300
 fi
 
@@ -76,35 +111,140 @@ python="$bin/peer-python"
 fixtures=("$root"/tests/data/*.parquet)
 flat_fixtures=("$root"/tests/data/{flat_plain,snappy_v1,gzip_v1,zstd_v1,byte_stream_split,delta_byte_array}.parquet)
 corpus=$(realpath -e "$root/tools/.local/installs/parquet-testing/current" 2>/dev/null || true)
+# The real-world corpus that `real` reads. ZARROW_REAL_DATA names an installation
+# directly, so a run does not follow the shared `current` link.
+real_dir=$(realpath -m -- "${ZARROW_REAL_DATA:-$root/tools/.local/installs/real-data/current}")
 
-# stage NAME REQUIREMENT... -- COMMAND...: runs COMMAND with its output in
-# NAME.log; a missing requirement makes the stage unavailable.
-stage() {
-  local name=$1 started status state missing=""
-  shift
-  while [[ $1 != -- ]]; do [[ -e $1 ]] || missing+="$1 "; shift; done
-  shift
-  printf '%-12s ' "$name"
-  if [[ -n $missing ]]; then
-    printf 'unavailable (missing %s)\n' "$missing"
-    printf '%s\tunavailable\t0\tmissing %s\n' "$name" "$missing" >>"$stages"
-    return
+# Stages that do not run zarrow's binaries: they run whatever the build failed.
+build_free="selftest unit-budget tools-check tools-test coverage consumer"
+build_failed=0
+last_state=""
+
+# Each stage's result is two lines in $results/NAME: the text shown after its name,
+# and its row of stages.tsv. Results are shown in declaration order, so a stage that
+# finishes early waits in the file for the stages declared before it.
+results="$output/.results"
+mkdir -p "$results"
+order=() next=0 running=0
+# The memory of one parallel job: the budget shared out among the jobs.
+job_memory=$(( memory * 1024 / jobs ))
+
+record() { # NAME DISPLAY STATE SECONDS SUMMARY
+  printf '%s\n' "$2" >"$results/$1.part"
+  printf '%s\t%s\t%s\t%s\n' "$1" "$3" "$4" "$5" >>"$results/$1.part"
+  mv -- "$results/$1.part" "$results/$1"
+}
+
+# Shows every stage from the next one on that has a result, and records it.
+flush() {
+  local name
+  while (( next < ${#order[@]} )); do
+    name=${order[next]}
+    [[ -e $results/$name ]] || break
+    printf '%-20s ' "$name"
+    sed -n 1p "$results/$name"
+    sed -n 2p "$results/$name" >>"$stages"
+    next=$((next + 1))
+  done
+}
+
+# Waits for every parallel stage still running, then shows the stages in order.
+drain() {
+  while (( running > 0 )); do
+    wait -n
+    running=$((running - 1))
+    flush
+  done
+  flush
+}
+
+# execute NAME KIND COMMAND...: runs COMMAND with its output in NAME.log and records the
+# stage. A parallel stage runs in a systemd scope of its own, capped at one core and
+# job_memory MiB. A shell function runs in a bash of its own, from a job file: systemd-run
+# expands $NAME in its arguments, so the function's text is not passed as an argument.
+execute() {
+  local name=$1 kind=$2 started status state seconds summary job
+  shift 2
+  local -a argv=("$@")
+  if [[ $kind == parallel ]]; then
+    if declare -F "$1" >/dev/null; then
+      job="$results/$name.job"
+      { declare -f "$1"; printf '%s\n' "$1"; } >"$job"
+      argv=(bash "$job")
+    fi
+    if command -v systemd-run >/dev/null; then
+      argv=(systemd-run --user --scope -q -p "MemoryMax=${job_memory}M" -p CPUQuota=100% -- "${argv[@]}")
+    fi
   fi
   started=$(date +%s.%N)
-  "$@" >"$output/$name.log" 2>&1
+  "${argv[@]}" >"$output/$name.log" 2>&1
   status=$?
   if (( status == 0 )); then state=pass; elif (( status == 3 )); then state=unavailable; else state=fail; fi
-  local seconds summary
+  last_state=$state
   seconds=$(awk -v a="$started" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
-  summary=$(grep -v '^\s*$' "$output/$name.log" | tail -1 | tr '\t' ' ' | cut -c1-160)
-  printf '%-11s %6ss  %s\n' "$state" "$seconds" "$summary"
-  printf '%s\t%s\t%s\t%s\n' "$name" "$state" "$seconds" "$summary" >>"$stages"
+  # The first FAIL line says what failed; a stage without one shows its last line.
+  summary=$(grep -m1 '^FAIL' "$output/$name.log" || true)
+  [[ -n $summary ]] || summary=$(grep -v '^\s*$' "$output/$name.log" | tail -1)
+  summary=$(printf '%s' "$summary" | tr '\t' ' ' | cut -c1-160)
+  record "$name" "$(printf '%-11s %6ss  %s' "$state" "$seconds" "$summary")" "$state" "$seconds" "$summary"
+}
+
+# declare_stage KIND NAME REQUIREMENT... -- COMMAND...: a serial stage waits for the
+# parallel stages declared before it and runs alone; a parallel stage runs in the
+# background, at most $jobs at a time. A requirement that does not exist makes the
+# stage unavailable (exit status 3 is the same).
+declare_stage() {
+  local kind=$1 name=$2 missing="" req
+  shift 2
+  local -a requirements=() argv=()
+  while [[ $1 != -- ]]; do requirements+=("$1"); shift; done
+  shift
+  argv=("$@")
+  order+=("$name")
+  if (( build_failed )) && [[ " $build_free " != *" $name "* ]]; then
+    # After a failed build, every stage that runs zarrow's binaries is skipped: the
+    # binaries left by an earlier build would otherwise pass for this one.
+    record "$name" "skipped (build failed)" skipped 0 "build failed"
+  else
+    for req in "${requirements[@]}"; do [[ -e $req ]] || missing+="$req "; done
+    if [[ -n $missing ]]; then
+      record "$name" "unavailable (missing $missing)" unavailable 0 "missing $missing"
+    elif [[ $kind == serial ]]; then
+      drain
+      execute "$name" serial "${argv[@]}"
+      if [[ $name == build || $name == real-build ]] && [[ $last_state != pass ]]; then build_failed=1; fi
+    else
+      if (( running >= jobs )); then
+        wait -n
+        running=$((running - 1))
+      fi
+      execute "$name" parallel "${argv[@]}" &
+      running=$((running + 1))
+    fi
+  fi
+  flush
+}
+
+stage() { declare_stage serial "$@"; }
+parallel_stage() { declare_stage parallel "$@"; }
+
+# The ReleaseFast build: the timed stages measure it, so it is declared once.
+fast_declared=0
+fast_build_stage() {
+  (( fast_declared )) && return
+  fast_declared=1
+  stage real-build "$validation/build.zig" -- build_fast
 }
 
 build() {
   # ReleaseSafe: the adapters and the validator keep Zig's bounds and overflow
   # checks, so undefined behavior in zarrow becomes a crash a check can see.
   (cd "$validation" && zig build -j"$jobs" -Doptimize=ReleaseSafe -p "$safe" --cache-dir "$validation/.zig-cache")
+}
+
+# ReleaseFast: the build users run, so real-world timings compare like with like.
+build_fast() {
+  (cd "$validation" && zig build -j"$jobs" -Doptimize=ReleaseFast -p "$fast" --cache-dir "$validation/.zig-cache")
 }
 
 unit_budget() {
@@ -125,16 +265,27 @@ unit_budget() {
 }
 
 consumer() {
-  local work="$output/consumer" archive="$output/consumer/zarrow.tar.gz" mode
+  local work="$output/consumer" archive="$output/consumer/zarrow.tar.gz" mode hash package
   mkdir -p "$work/project"
   cp -- "$validation/consumer/build.zig" "$validation/consumer/build.zig.zon" "$validation/consumer/main.zig" "$work/project/"
   (cd "$root" && git ls-files --cached --others --exclude-standard -z | tar --null -czf "$archive" --transform 's,^,zarrow/,' -T -) || return 1
   (cd "$work/project" && zig fetch --save=zarrow "file://$archive") || return 1
-  for mode in Debug ReleaseFast; do
+  hash=$(sed -n 's/.*\.hash = "\(.*\)".*/\1/p' "$work/project/build.zig.zon")
+  package="$work/project/zig-pkg/$hash"
+  # The fetched package holds exactly the files that build.zig.zon's .paths
+  # names; a later .paths edit that adds or drops a path fails here.
+  # The package's own list of shipped paths, read from build.zig.zon.
+  local -a package_paths
+  mapfile -t package_paths < <(sed -n '/\.paths = \.{/,/}/p' "$root/build.zig.zon" | grep -o '"[^"]*"' | tr -d '"')
+  (( ${#package_paths[@]} )) || { echo "no .paths in build.zig.zon"; return 1; }
+  (cd "$root" && git ls-files --cached --others --exclude-standard -- "${package_paths[@]}") | LC_ALL=C sort >"$work/expected-paths.txt"
+  (cd "$package" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) >"$work/fetched-paths.txt" || return 1
+  diff "$work/expected-paths.txt" "$work/fetched-paths.txt" || { echo "the fetched files differ from the .paths of build.zig.zon"; return 1; }
+  for mode in $consumer_modes; do
     (cd "$work/project" && zig build run -Doptimize="$mode" --cache-dir "$validation/.zig-cache" -p "$work/out-$mode" -- "$root/tests/data/nested.parquet") >"$work/$mode.txt" || return 1
     grep -qx 'list_i32.list.element rows=4 nulls=3' "$work/$mode.txt" || { echo "unexpected output in $mode:"; cat "$work/$mode.txt"; return 1; }
   done
-  echo "the fetched package builds and reads in Debug and ReleaseFast"
+  echo "the fetched package ($(wc -l <"$work/fetched-paths.txt") files) builds and reads in: $consumer_modes"
 }
 
 corpus_passing() {
@@ -163,46 +314,162 @@ EOF
   echo "line coverage of src/ by the unit tests: $(awk -F'\t' '$1 == "total" { print $4 "%" }' "$output/coverage.tsv"); report in $output/coverage/merged"
 }
 
+# The real-world settings of the modes that check or time the quick, standard, or full tier.
+real_setup() {
+  real_tier=${tier:-quick}
+  real_rounds=3
+  [[ $real_tier == quick ]] && real_rounds=1
+  real_check=("$python" -I -B "$checks/real_data.py")
+  real_common=(--zarrow "$safe/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir")
+  real_timed=(--zarrow "$fast/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir")
+}
+
+# The checks that read the checked build's outputs; $1 declares each stage.
+real_checks() {
+  "$1" real-selftest "$safe/bin/zarrow-stream" -- "${real_check[@]}" selftest --zarrow "$safe/bin/zarrow-stream" --fixtures "$root/tests/data"
+  "$1" real-values "$real_dir/corpus.tsv" -- "${real_check[@]}" values "${real_common[@]}"
+  "$1" real-memory "$real_dir/corpus.tsv" -- "${real_check[@]}" memory "${real_common[@]}"
+}
+
+# Timing runs from every checkout on this machine take one lock, so two runs never
+# load the machine at once and skew each other's ratios. The stage runs alone.
+real_time() {
+  stage real-time "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- flock /var/tmp/zarrow-real-time.lock "${real_check[@]}" time "${real_timed[@]}" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds"
+}
+
+# Dictionary output: byte-array fields as dictionaries, their values against PyArrow's
+# read_dictionary, then their peak and time against the same reader under the lock.
+real_dictionary() {
+  parallel_stage real-dictionary-values "$real_dir/corpus.tsv" -- "${real_check[@]}" dictionary-values --zarrow "$safe/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir"
+  stage real-dictionary-cost "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- flock /var/tmp/zarrow-real-time.lock "${real_check[@]}" dictionary-cost --zarrow "$fast/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds"
+}
+
+# The peers of tools/peers, each full-file streaming every column, over the files of
+# the tier. Outcomes and ratios are recorded in validation/real/peers.tsv; the timed pass
+# runs one thread each under a one-core quota, the default-threads pass reports under two.
+peer_setup() {
+  real_peers=("$python" -I -B "$checks/real_peers.py")
+  real_peer_args=(--zarrow "$fast/bin/zarrow-stream" --bin "$bin" --real "$real_dir" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --peers-table "$validation/real/peers.tsv")
+  peer_requirements=("$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" "$bin/arrow-cpp-stream" "$bin/parquet-rs-stream" "$bin/clickhouse-local" "$bin/peer-python")
+}
+
+# The outcomes against the pinned corpus, in both layouts; $1 declares each stage.
+conformance_outcomes() {
+  local bless_flag=()
+  (( bless )) && bless_flag=(--bless)
+  "$1" conformance "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" conformance --zarrow "$safe/bin/zarrow-dump" --parquet-rs "$bin/parquet-rs-dump" --corpus "$corpus" --expected "$validation/conformance/expected.tsv" "${bless_flag[@]}"
+  "$1" conformance-record "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" conformance --zarrow "$safe/bin/zarrow-dump" --zarrow-layout record --parquet-rs "$bin/parquet-rs-dump" --corpus "$corpus" --expected "$validation/conformance/expected.tsv" --overrides "$validation/conformance/expected-record.tsv"
+}
+
+# The development table: each file's time and peak against PyArrow's, from the logs of
+# real-time and real-memory. A file that is not timed shows dashes in the time columns.
+dev_summary() {
+  awk '
+    function after(key,   i, v) {
+      for (i = 1; i < NF; i++) if ($i == key) { v = $(i + 1); gsub(/[(),]/, "", v); return v }
+      return "-"
+    }
+    /^PASS / && FILENAME ~ /real-memory/ && /: peak [0-9]/ {
+      name = $2; sub(/:$/, "", name)
+      rows[++count] = name
+      memory[name] = after("peak") "\t" after("PyArrow") "\t" after("ratio")
+    }
+    /^PASS / && FILENAME ~ /real-time/ && /median/ {
+      name = $2; sub(/:$/, "", name)
+      timing[name] = after("median") "\t" after("PyArrow") "\t" after("ratio")
+    }
+    END {
+      printf "\n%-34s %9s %9s %8s %11s %11s %8s\n", "file", "zarrow s", "PyArrow s", "time x", "zarrow MiB", "PyArrow MiB", "peak x"
+      for (i = 1; i <= count; i++) {
+        name = rows[i]
+        split(memory[name], m, "\t")
+        split((name in timing) ? timing[name] : "-\t-\t-", t, "\t")
+        printf "%-34s %9s %9s %8s %11s %11s %8s\n", name, t[1], t[2], t[3], m[1], m[2], m[3]
+      }
+    }' "$output/real-memory.log" "$output/real-time.log" 2>/dev/null
+}
+
 safe="$validation/zig-out/safe"
+fast="$validation/zig-out/fast"
+# A shell function that runs as a parallel stage runs in a bash of its own (see execute).
+export root validation output jobs consumer_modes
 echo "run directory: $output"
 stage build "$validation/build.zig" -- build
 for mode in "${modes[@]}"; do
   case $mode in
+    dev)
+      real_setup
+      fast_build_stage
+      conformance_outcomes parallel_stage
+      real_checks parallel_stage
+      real_time
+      ;;
     tools)
       stage tools-check "$root/tools/install.sh" -- bash "$root/tools/install.sh" check all
       stage tools-test "$root/tools/install.sh" -- bash "$checks/tools_test.sh"
       ;;
     integration)
-      stage selftest "$python" -- bash -c "cd '$checks' && '$python' -B oracles_test.py && '$python' -B compare_test.py && '$python' -B features.py '$root'"
       stage unit-budget "$validation/build.zig" -- unit_budget
-      stage values "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
-      stage oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/oracles.py" compare --zarrow "$safe/bin/zarrow-dump" --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
-      stage stream "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --stream --allow-unsupported --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
-      stage interop "$python" "$safe/lib/libzarrow_interop.so" -- "$python" -B "$checks/interop_test.py" "$safe/lib/libzarrow_interop.so"
-      stage writer "$python" "$safe/bin/zarrow-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zarrow-rewrite" --directory "$output/writer"
-      stage records "$python" "$safe/lib/libzarrow_interop.so" -- "$python" -B "$checks/record_test.py" --library "$safe/lib/libzarrow_interop.so" --rewrite "$safe/bin/zarrow-rewrite" --directory "$output/records"
-      stage ingestion "$python" "$safe/bin/zarrow-ingest" "$bin/arrow-cpp-rewrite" -- "$python" -B "$checks/check_ingestion.py" --ingest "$safe/bin/zarrow-ingest" --rewrite "$safe/bin/zarrow-rewrite" --cpp "$bin/arrow-cpp-rewrite" --directory "$output/ingestion" "${flat_fixtures[@]}"
-      stage leaks "$safe/bin/validate" -- "$safe/bin/validate" leaks --max-failures 2000 "${fixtures[@]}" "${inputs[@]}"
-      stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${inputs[@]}"
-      stage corrupt "$safe/bin/validate" -- "$safe/bin/validate" corrupt --max-offsets 4000 "${fixtures[@]}" "${inputs[@]}"
-      stage consumer "$validation/consumer/build.zig" -- consumer
+      parallel_stage selftest "$python" -- bash -c "cd '$checks' && '$python' -B oracles_test.py && '$python' -B compare_test.py && '$python' -B features.py '$root' && cd '$validation' && zig build validate-test -j'$jobs' --cache-dir '$validation/.zig-cache'"
+      parallel_stage values "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/oracles.py" compare --zarrow "$safe/bin/zarrow-dump" --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage stream "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --stream --allow-unsupported --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage rows "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --rows --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage record-values "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --record --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage record-tiny "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --record --record-rows 1 --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage record-identity "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/record_identity.py" --dump "$safe/bin/zarrow-dump" --record-rows 1 "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage record-oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/oracles.py" compare --zarrow "$safe/bin/zarrow-dump" --zarrow-layout record --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage record-oracles-tiny "$python" "$bin/parquet-rs-dump" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/oracles.py" compare --zarrow "$safe/bin/zarrow-dump" --zarrow-layout record:1 --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage leak-control "$safe/bin/validate" -- bash -c 'out=$("$1" leaks --forced-leak "$2" 2>&1); status=$?; sed "s/^/control: /" <<<"$out"; [ "$status" -eq 1 ] && grep -q "^FAIL.*leak reading" <<<"$out"' _ "$safe/bin/validate" "$root/tests/data/flat_plain.parquet"
+      parallel_stage interop "$python" "$safe/lib/libzarrow_interop.so" -- "$python" -B "$checks/interop_test.py" "$safe/lib/libzarrow_interop.so"
+      parallel_stage writer "$python" "$safe/bin/zarrow-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zarrow-rewrite" --directory "$output/writer"
+      parallel_stage records "$python" "$safe/lib/libzarrow_interop.so" -- "$python" -B "$checks/record_test.py" --library "$safe/lib/libzarrow_interop.so" --rewrite "$safe/bin/zarrow-rewrite" --directory "$output/records"
+      parallel_stage ingestion "$python" "$safe/bin/zarrow-ingest" "$bin/arrow-cpp-rewrite" -- "$python" -B "$checks/check_ingestion.py" --ingest "$safe/bin/zarrow-ingest" --rewrite "$safe/bin/zarrow-rewrite" --cpp "$bin/arrow-cpp-rewrite" --directory "$output/ingestion" "${flat_fixtures[@]}"
+      parallel_stage leaks "$safe/bin/validate" -- "$safe/bin/validate" leaks --max-failures 2000 "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage single-stream "$safe/bin/validate" -- "$safe/bin/validate" single-stream "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage corrupt "$safe/bin/validate" -- "$safe/bin/validate" corrupt --max-offsets 4000 "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage consumer "$validation/consumer/build.zig" -- consumer
       ;;
     conformance)
-      bless_flag=(); (( bless )) && bless_flag=(--bless)
-      stage conformance "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" conformance --zarrow "$safe/bin/zarrow-dump" --parquet-rs "$bin/parquet-rs-dump" --corpus "$corpus" --expected "$validation/conformance/expected.tsv" "${bless_flag[@]}"
-      stage corpus-leaks "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' leaks --max-failures 40"
-      stage corpus-corrupt "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' corrupt --max-offsets 300"
-      stage corpus-sources "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' sources"
+      conformance_outcomes parallel_stage
+      parallel_stage corpus-single-stream "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' single-stream"
+      parallel_stage corpus-leaks "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' leaks --max-failures 40"
+      parallel_stage corpus-corrupt "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' corrupt --max-offsets 40"
+      parallel_stage corpus-sources "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' sources"
       ;;
     mutate)
       mapfile -t mutation_inputs < <(printf '%s\n' "${fixtures[@]}"; corpus_passing)
-      stage mutate "$python" "$bin/parquet-rs-dump" -- "$python" -B "$checks/oracles.py" mutate --zarrow "$safe/bin/zarrow-dump" --parquet-rs "$bin/parquet-rs-dump" --rules "$validation/mutate/rules.tsv" --output "$output/mutate" --seed "$seed" --duration "$duration" "${mutation_inputs[@]}"
+      stage mutate "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" mutate --zarrow "$safe/bin/zarrow-dump" --parquet-rs "$bin/parquet-rs-dump" --rules "$validation/mutate/rules.tsv" --output "$output/mutate" --seed "$seed" --duration "$duration" "${mutation_inputs[@]}"
+      stage mutate-record "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" mutate --zarrow "$safe/bin/zarrow-dump" --zarrow-layout record --parquet-rs "$bin/parquet-rs-dump" --rules "$validation/mutate/rules.tsv" --output "$output/mutate-record" --seed "$seed" --duration "$duration" "${mutation_inputs[@]}"
       ;;
     coverage)
       stage coverage "$bin/kcov" "$python" -- coverage
       ;;
+    real)
+      real_setup
+      fast_build_stage
+      real_checks parallel_stage
+      real_time
+      real_dictionary
+      if [[ $real_tier == full ]]; then
+        stage real-cold "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- "${real_check[@]}" cold "${real_timed[@]}"
+      fi
+      ;;
+    peers)
+      real_setup
+      fast_build_stage
+      peer_setup
+      parallel_stage real-peers-values "${peer_requirements[@]}" -- "${real_peers[@]}" values "${real_peer_args[@]}"
+      stage real-peers "${peer_requirements[@]}" -- flock /var/tmp/zarrow-real-time.lock systemd-run --user --scope -q -p CPUQuota=100% -p MemoryMax=4G -- "${real_peers[@]}" time "${real_peer_args[@]}" --rounds 3
+      stage real-peers-default "${peer_requirements[@]}" -- flock /var/tmp/zarrow-real-time.lock systemd-run --user --scope -q -p CPUQuota=200% -p MemoryMax=4G -- "${real_peers[@]}" time "${real_peer_args[@]}" --rounds 3 --default-threads
+      ;;
   esac
 done
+drain
+rm -f -- "$results"/*
+rmdir -- "$results"
+if [[ " ${modes[*]} " == *" dev "* ]]; then dev_summary; fi
 
 state=pass
 grep -qP '\tfail\t' "$stages" && state=fail
@@ -231,7 +498,7 @@ report = {
     "state": state,
     "modes": modes.split(),
     "identity": {
-        "revision": run("git", "rev-parse", "HEAD") or None,
+        "revision": run("git", "rev-parse", "--verify", "-q", "HEAD") or None,
         "changed": [line[3:] for line in run("git", "status", "--porcelain").splitlines()],
         "zig": run("zig", "version"),
         "peers": peers,

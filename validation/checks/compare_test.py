@@ -4,6 +4,7 @@ import unittest
 import io
 import json
 import struct
+import uuid
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,8 +12,9 @@ from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from compare_pyarrow import compare_rows, expected_leaves, unscaled_decimal, validate_block, validate_column
-from check_ingestion import equal_values
+from compare_pyarrow import compare_rows, expected_leaves, physical_values, unscaled_decimal, validate_block, validate_column
+from equality import equal_array, equal_values
+from record_identity import first_difference
 
 
 class ComparisonTests(unittest.TestCase):
@@ -64,6 +66,27 @@ class ComparisonTests(unittest.TestCase):
     def test_decimal_conversion_preserves_more_than_context_precision(self):
         self.assertEqual(unscaled_decimal(Decimal("123456789012345678901234567890123456.78"), 2), 12345678901234567890123456789012345678)
         self.assertEqual(unscaled_decimal(Decimal("-1.25"), 2), -125)
+    def test_float_comparison_sees_the_sign_of_zero(self):
+        self.assertTrue(pa.array([-0.0]).equals(pa.array([0.0])))
+        self.assertFalse(equal_array(pa.array([-0.0]), pa.array([0.0])))
+        self.assertFalse(equal_values(pa.table({"f": [-0.0]}), pa.table({"f": [0.0]})))
+        self.assertTrue(equal_array(pa.array([-0.0]), pa.array([-0.0])))
+
+    def test_byte_array_decimal_compares_its_value_at_any_stored_width(self):
+        column = SimpleNamespace(path="d", physical_type="BYTE_ARRAY", logical_type=SimpleNamespace(type="DECIMAL"))
+        expected = ["-125", "1"]
+        self.assertEqual(list(physical_values(pa.array([Decimal("-1.25"), Decimal("0.01")], pa.decimal128(5, 2)), column)), expected)
+        record = {"offset": 0, "physical": 6, "path": ["d"], "values": ["ff83", "000001"]}
+        self.assertEqual(validate_block(record, 0, iter(expected), column), 2)
+        with self.assertRaises(ValueError):
+            validate_block({**record, "values": ["ff84", "000001"]}, 0, iter(expected), column)
+
+    def test_uuid_is_compared_as_its_sixteen_bytes(self):
+        value = uuid.UUID(int=0x0123456789ABCDEF)
+        array = pa.ExtensionArray.from_storage(pa.uuid(), pa.array([value.bytes], pa.binary(16)))
+        column = SimpleNamespace(physical_type="FIXED_LEN_BYTE_ARRAY", length=16)
+        self.assertEqual(list(physical_values(array, column)), [value.bytes.hex()])
+
     def test_nested_reference_distinguishes_null_empty_and_null_element(self):
         table = pa.table({"x": pa.array([None, [], [None], [1, None, 2], [3]], pa.list_(pa.int32()))})
         column = SimpleNamespace(max_definition_level=3, max_repetition_level=1, physical_type="INT32")
@@ -78,6 +101,18 @@ class ComparisonTests(unittest.TestCase):
         for changes in ({"definition_levels": [1, 0, 2, 3, 2, 3, 3]}, {"repetition_levels": [0, 0, 0, 1, 0, 1, 0]}, {"rows": 4}, {"physical": 2}):
             with self.assertRaises(ValueError):
                 validate_column({**record, **changes}, leaf, 5)
+
+    def test_dense_record_holds_only_the_present_values(self):
+        table = pa.table({"x": pa.array([None, [], [None], [1, None, 2], [3]], pa.list_(pa.int32()))})
+        column = SimpleNamespace(max_definition_level=3, max_repetition_level=1, physical_type="INT32")
+        leaf = expected_leaves(table, SimpleNamespace(column=lambda index: column))[0]
+        dense = {"physical": 1, "rows": 5, "values": ["01000000", "02000000", "03000000"], "entries": 7, "nulls": 4,
+                 "definition_levels": leaf["definitions"], "repetition_levels": leaf["repetitions"]}
+        validate_column(dense, leaf, 5, dense=True)
+        with self.assertRaises(ValueError):
+            validate_column(dense, leaf, 5)
+        with self.assertRaises(ValueError):
+            validate_column({**dense, "values": [None, *dense["values"]]}, leaf, 5, dense=True)
 
     def test_rejects_wrong_values_and_null_positions(self):
         column = SimpleNamespace(path="x", physical_type="INT64")
@@ -94,6 +129,13 @@ class ComparisonTests(unittest.TestCase):
         for changes in ({"offset": 1}, {"physical": 1}, {"path": ["y"]}, {"values": []}):
             with self.assertRaises(ValueError):
                 validate_block({**record, **changes}, 0, iter([None]), column)
+
+    def test_dump_identity_names_the_first_changed_line(self):
+        dump = ['{"group":0,"column":0,"values":["01"]}', '{"group":0,"column":1,"values":["02"]}']
+        self.assertIsNone(first_difference(dump, list(dump)))
+        self.assertEqual(first_difference(dump, [dump[0], dump[1].replace("02", "03")]), "line 2 differs")
+        self.assertEqual(first_difference(dump, dump[:1]), "2 lines, not 1")
+        self.assertEqual(first_difference(dump[:1], dump), "1 lines, not 2")
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from equality import equal_values
 from interop_test import Array, Schema, release
 
 
@@ -97,7 +98,7 @@ def main():
                     expected = reference.read_row_group(group)
                     if selection is not None:
                         expected = expected.select(selection)
-                    if not actual.equals(expected, check_metadata=False):
+                    if not equal_values(expected, actual):
                         raise AssertionError((source.name, group, actual, expected))
                     checked += 1
             finally:
@@ -111,7 +112,7 @@ def main():
                 subprocess.run([str(args.rewrite.resolve()), str(source), str(target), codec], check=True, timeout=120)
                 expected = pq.read_table(source)
                 actual = pq.read_table(target, page_checksum_verification=True)
-                if not actual.equals(expected, check_metadata=False):
+                if not equal_values(expected, actual):
                     raise AssertionError((target.name, actual, expected))
                 difference = connection.execute(
                     "SELECT count(*) FROM ((SELECT * FROM read_parquet(?) EXCEPT ALL SELECT * FROM read_parquet(?)) "

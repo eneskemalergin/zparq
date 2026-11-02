@@ -29,7 +29,23 @@ export fn zarrow_close_reader(reader: *zarrow.Reader) void {
 }
 
 export fn zarrow_open_stream(reader: *zarrow.Reader, column: usize, stream: *zarrow.arrow.Stream) c_int {
-    stream.* = zarrow.arrow.exportStream(std.heap.page_allocator, reader, 0, column, .{ .max_rows = 3 }) catch return 1;
+    var records = zarrow.RecordBatchReader.init(std.heap.page_allocator, reader, .{ .fields = &.{column}, .row_groups = &.{0}, .max_rows = 3 }) catch return 1;
+    stream.* = zarrow.arrow.exportRecordStream(records) catch {
+        records.deinit();
+        return 1;
+    };
+    return 0;
+}
+
+/// Exports one top-level byte-array field of every row group as a stream of
+/// dictionary arrays, at most 700 rows each.
+export fn zarrow_open_dictionary_stream(reader: *zarrow.Reader, column: usize, stream: *zarrow.arrow.Stream) c_int {
+    const fields = [_]usize{column};
+    var records = zarrow.RecordBatchReader.init(std.heap.page_allocator, reader, .{ .fields = &fields, .dictionary_fields = &fields, .max_rows = 700 }) catch return 1;
+    stream.* = zarrow.arrow.exportRecordStream(records) catch {
+        records.deinit();
+        return 1;
+    };
     return 0;
 }
 

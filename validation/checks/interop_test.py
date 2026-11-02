@@ -5,8 +5,11 @@ import ctypes as c
 import gc
 from pathlib import Path
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+from equality import equal_array
 
 
 class Array(c.Structure):
@@ -56,7 +59,7 @@ def main():
                 if library.zarrow_write_array(c.byref(array), c.byref(schema), parquet, len(parquet), c.byref(written)):
                     raise AssertionError("Arrow input to native writer failed")
                 readback = pq.read_table(pa.BufferReader(parquet.raw[:written.value]), page_checksum_verification=True).column(0).combine_chunks()
-                if not readback.equals(source):
+                if not equal_array(source, readback):
                     raise AssertionError("independent native writer readback differs")
                 if library.zarrow_roundtrip(c.byref(array), c.byref(schema), c.byref(output), c.byref(output_schema)):
                     raise AssertionError(f"native import/export failed: {source.type}")
@@ -64,7 +67,7 @@ def main():
                 release(schema)
                 gc.collect()
                 received = pa.Array._import_from_c(c.addressof(output), c.addressof(output_schema))
-                if not received.equals(source):
+                if not equal_array(source, received):
                     raise AssertionError((received, source))
                 checked += 1
             finally:
@@ -92,7 +95,7 @@ def main():
         release(stream)
         library.zarrow_close_reader(reader)
         reader = None
-        received = [pa.Array._import_from_c(c.addressof(a), c.addressof(s)).to_pylist() for a, s in zip(arrays, schemas)]
+        received = [pa.Array._import_from_c(c.addressof(a), c.addressof(s)).field(0).to_pylist() for a, s in zip(arrays, schemas)]
         assert received == [[1, -2, 3], [-4, 5, -6]], received
     finally:
         release(stream)
@@ -101,6 +104,46 @@ def main():
         for value in arrays + schemas:
             release(value)
     print("PASS Arrow stream arrays remain valid after stream and reader release")
+    check_dictionary_stream(library)
+
+
+def check_dictionary_stream(library):
+    """A stream of dictionary arrays read by PyArrow and by DuckDB: every array
+    validates, and the values equal the plain read of the same column."""
+    path = Path(__file__).resolve().parents[2] / "tests/data/dictionary_fallback.parquet"
+    payload = path.read_bytes()
+    expected = pq.read_table(path).column("url").to_pylist()
+    library.zarrow_open_dictionary_stream.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(Stream)]
+    for consumer in ("pyarrow", "duckdb"):
+        buffer = c.create_string_buffer(payload)
+        reader = library.zarrow_open_reader(buffer, len(payload))
+        assert reader
+        stream = Stream()
+        records = None
+        try:
+            assert library.zarrow_open_dictionary_stream(reader, 0, c.byref(stream)) == 0
+            records = pa.RecordBatchReader._import_from_c(c.addressof(stream))
+            if consumer == "pyarrow":
+                table = records.read_all()
+                column = table.column("url")
+                assert pa.types.is_dictionary(column.type) and column.type.value_type == pa.string(), column.type
+                for chunk in column.chunks:
+                    chunk.validate(full=True)
+                values = [value for chunk in column.chunks for value in chunk.dictionary_decode().to_pylist()]
+            else:
+                connection = duckdb.connect()
+                connection.execute("SET threads=1")
+                values = [row[0] for row in connection.from_arrow(records).fetchall()]
+                connection.close()
+            if values != expected:
+                raise AssertionError(f"dictionary stream read by {consumer} differs from the plain column")
+        finally:
+            # The consumer's stream must be released before the reader it borrows.
+            records = None
+            gc.collect()
+            release(stream)
+            library.zarrow_close_reader(reader)
+    print(f"PASS dictionary stream of {len(expected)} rows read by PyArrow and DuckDB, equal to the plain column")
 
 
 if __name__ == "__main__":

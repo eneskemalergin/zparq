@@ -10,6 +10,7 @@ from pathlib import Path
 import struct
 import subprocess
 import threading
+import uuid
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -76,6 +77,10 @@ def physical_values(array, column, spaced=False):
         elif physical == "INT96":
             days, nanos = divmod(scalar.cast(pa.timestamp("ns")).value, 86_400_000_000_000)
             yield struct.pack("<qi", nanos, days + 2_440_588).hex()
+        elif pa.types.is_decimal(typ) and physical == "BYTE_ARRAY":
+            # The format does not fix the width of a byte-array decimal, so
+            # both sides compare its unscaled integer (see wire_value).
+            yield str(unscaled_decimal(scalar.as_py(), typ.scale))
         elif pa.types.is_decimal(typ):
             yield unscaled_decimal(scalar.as_py(), typ.scale).to_bytes(column.length, "big", signed=True).hex()
         elif pa.types.is_float16(typ):
@@ -83,7 +88,22 @@ def physical_values(array, column, spaced=False):
             yield memoryview(array.buffers()[1])[start:start + 2].hex()
         else:
             value = scalar.as_py()
+            if isinstance(value, uuid.UUID):
+                value = value.bytes
             yield (value.encode("utf-8") if isinstance(value, str) else value).hex()
+
+
+def byte_array_decimal(column):
+    logical = getattr(column, "logical_type", None)
+    return column.physical_type == "BYTE_ARRAY" and getattr(logical, "type", None) == "DECIMAL"
+
+
+def wire_value(column, value):
+    """A dumped value in the form physical_values yields. A byte-array decimal
+    is read as one signed integer, so every stored width of a value matches."""
+    if value is None or not byte_array_decimal(column):
+        return value
+    return str(int.from_bytes(bytes.fromhex(value), "big", signed=True))
 
 
 def expected_leaves(table, parquet_schema):
@@ -165,16 +185,20 @@ def validate_block(record, offset, expected, column):
     sentinel = object()
     for value in values:
         want = next(expected, sentinel)
+        value = wire_value(column, value)
         if want is sentinel or value != want:
             raise ValueError(f"value or null position differs at row {offset}")
         offset += 1
     return offset
 
 
-def validate_column(record, leaf, rows):
+def validate_column(record, leaf, rows, dense=False):
+    """Checks one whole-column record. A dense record holds one value per
+    present value, so the reference's null slots are left out of it."""
     if record.get("physical") != PHYSICAL_TYPES.index(leaf["column"].physical_type):
         raise ValueError("physical type differs")
-    if record["rows"] != rows or record["values"] != leaf["values"]:
+    values = [value for value in leaf["values"] if value is not None] if dense else leaf["values"]
+    if record["rows"] != rows or [wire_value(leaf["column"], value) for value in record["values"]] != values:
         raise ValueError("values, null positions, or row count differ")
     definitions = leaf["definitions"] if leaf["max_def"] > 1 or leaf["max_rep"] else None
     repetitions = leaf["repetitions"] if leaf["max_rep"] else None
@@ -239,6 +263,11 @@ def compare_stream(path, args, reference):
     return checks, skipped
 
 
+def record_mode(args):
+    """The dump mode of the default reader: its batch size, when one is set."""
+    return "record" if args.record_rows is None else f"record:{args.record_rows}"
+
+
 def compare(path, args):
     reference = pq.ParquetFile(path, page_checksum_verification=True)
     if args.max_rows is not None and reference.metadata.num_rows > args.max_rows:
@@ -256,28 +285,30 @@ def compare(path, args):
             levels[group, index] = leaf
 
     checks = skipped = 0
+    layouts = (("spaced", "dense") if not args.record else (record_mode(args),))
     for source in ("buffer", "file"):
-        result = subprocess.run(
-            [str(args.dump), str(path), source, "spaced"],
-            check=True, text=True, capture_output=True, timeout=args.timeout,
-        )
-        seen = set()
-        for line in result.stdout.splitlines():
-            column = json.loads(line)
-            key = column["group"], column["column"]
-            if key in seen or key not in levels:
-                raise ValueError(f"unexpected or duplicate column {key}")
-            seen.add(key)
-            if "error" in column:
-                if args.allow_unsupported and column["error"].startswith("Unsupported"):
-                    skipped += 1
-                    continue
-                raise ValueError(f"{source} column {key}: {column['error']}")
-            leaf = levels[key]
-            validate_column(column, leaf, rows[key[0]])
-            checks += 1
-        if seen != set(levels):
-            raise ValueError(f"{source}: missing columns")
+        for layout in layouts:
+            result = subprocess.run(
+                [str(args.dump), str(path), source, layout],
+                check=True, text=True, capture_output=True, timeout=args.timeout,
+            )
+            seen = set()
+            for line in result.stdout.splitlines():
+                column = json.loads(line)
+                key = column["group"], column["column"]
+                if key in seen or key not in levels:
+                    raise ValueError(f"unexpected or duplicate column {key}")
+                seen.add(key)
+                if "error" in column:
+                    if args.allow_unsupported and column["error"].startswith("Unsupported"):
+                        skipped += 1
+                        continue
+                    raise ValueError(f"{source} {layout} column {key}: {column['error']}")
+                leaf = levels[key]
+                validate_column(column, leaf, rows[key[0]], dense=layout == "dense")
+                checks += 1
+            if seen != set(levels):
+                raise ValueError(f"{source} {layout}: missing columns")
     return checks, skipped
 
 
@@ -336,13 +367,17 @@ def main():
     parser.add_argument("--allow-unsupported", action="store_true")
     parser.add_argument("--stream", action="store_true", help="compare bounded flat-leaf batches, including null positions")
     parser.add_argument("--rows", action="store_true", help="compare complete root records and nested levels through RowCursor")
+    parser.add_argument("--record", action="store_true", help="compare whole columns read through RecordBatchReader, the default reader")
+    parser.add_argument("--record-rows", type=int, help="with --record, at most this many root records per batch")
     parser.add_argument("--max-rows", type=int)
     parser.add_argument("--max-file-bytes", type=int)
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("paths", nargs="+", type=Path)
     args = parser.parse_args()
-    if args.stream and args.rows:
-        parser.error("--stream and --rows are mutually exclusive")
+    if sum([args.stream, args.rows, args.record]) > 1:
+        parser.error("--stream, --rows, and --record are mutually exclusive")
+    if args.record_rows is not None and not args.record:
+        parser.error("--record-rows needs --record")
     args.dump = args.dump.resolve()
     if not args.dump.is_file():
         parser.error(f"dump executable does not exist: {args.dump}")

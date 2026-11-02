@@ -5,7 +5,7 @@
 # for a crash or a value difference: such a row is written by hand, with its
 # evidence in the reason column.
 # file	outcome	reason
-bad_data/ARROW-GH-41317.parquet	unsupported:InvalidThrift	malformed by design (bad_data); zarrow refuses the column with a named error where parquet-rs reads values
+bad_data/ARROW-GH-41317.parquet	unsupported:InvalidMetadata,unsupported:Truncated	column 18 path_in_schema timestampWus_no_tz differs from the schema leaf timestamp_us_no_tz in row group 1; in row group 0 the first page of column 18 starts past the chunk's declared end; zarrow refuses both columns with named errors where parquet-rs reads values
 bad_data/ARROW-GH-41321.parquet	both-column-error	malformed by design (bad_data); both readers refuse the column
 bad_data/ARROW-GH-43605.parquet	pass	
 bad_data/ARROW-GH-45185.parquet	unsupported:CorruptPage	malformed by design (bad_data); zarrow refuses the column with a named error where parquet-rs reads values
@@ -74,8 +74,8 @@ data/geospatial/geography-points.parquet	pass
 data/geospatial/geography-polygons.parquet	pass	
 data/geospatial/geospatial-with-nan.parquet	pass	
 data/geospatial/geospatial.parquet	pass	
-data/hadoop_lz4_compressed.parquet	unsupported:UnsupportedCompression	LZ4 codecs are not supported yet; zarrow returns a named error
-data/hadoop_lz4_compressed_larger.parquet	unsupported:UnsupportedCompression	LZ4 codecs are not supported yet; zarrow returns a named error
+data/hadoop_lz4_compressed.parquet	pass	
+data/hadoop_lz4_compressed_larger.parquet	pass	
 data/incorrect_map_schema.parquet	pass	
 data/int32_decimal.parquet	pass	
 data/int32_with_null_pages.parquet	pass	
@@ -84,17 +84,17 @@ data/int64_decimal.parquet	pass
 data/int96_from_spark.parquet	pass	
 data/int96_timestamp_order.parquet	pass	
 data/json.parquet	pass	
-data/large_string_map.brotli.parquet	peer-reject,unsupported:PageTooLarge,unsupported:UnsupportedCompression	a 2 GB Brotli string page; zarrow refuses it with named errors (64 MiB page limit, Brotli unsupported), parquet-rs aborts allocating 2 GiB
+data/large_string_map.brotli.parquet	peer-crash,unsupported:PageTooLarge	one 2 GiB Brotli page (2147483749 bytes declared, 3346 compressed); zarrow refuses it with PageTooLarge (64 MiB page limit) before decoding, parquet-rs aborts allocating 2 GiB
 data/list_columns.parquet	pass	
-data/lz4_raw_compressed.parquet	unsupported:UnsupportedCompression	LZ4 codecs are not supported yet; zarrow returns a named error
-data/lz4_raw_compressed_larger.parquet	unsupported:UnsupportedCompression	LZ4 codecs are not supported yet; zarrow returns a named error
+data/lz4_raw_compressed.parquet	pass	
+data/lz4_raw_compressed_larger.parquet	pass	
 data/map_no_value.parquet	pass	
 data/nan_in_stats.parquet	pass	
 data/nation.dict-malformed.parquet	peer-column-error	PyArrow reads every column with the values zarrow reads; parquet-rs fails on a page header
 data/nested_lists.snappy.parquet	pass	
 data/nested_maps.snappy.parquet	pass	
 data/nested_structs.rust.parquet	pass	
-data/non_hadoop_lz4_compressed.parquet	unsupported:UnsupportedCompression	LZ4 codecs are not supported yet; zarrow returns a named error
+data/non_hadoop_lz4_compressed.parquet	pass	
 data/nonnullable.impala.parquet	pass	
 data/null_list.parquet	pass	
 data/nullable.impala.parquet	pass	

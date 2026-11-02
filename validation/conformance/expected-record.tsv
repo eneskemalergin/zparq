@@ -1,0 +1,8 @@
+# Outcomes of the corpus files that the default reader (RecordBatchReader, read
+# one top-level field at a time by the record dump) gives differently from
+# expected.tsv. `run.sh conformance-record` uses these rows in place of the
+# recorded outcome; every other file must match expected.tsv. A row that no
+# longer matches the default reader's outcome fails the stage.
+# file	outcome	reason
+bad_data/ARROW-GH-41321.parquet	both-column-error,unsupported:InvalidThrift	a record is never split, so the nested field map_float32 fails as a unit: its key leaf refuses with InvalidThrift, which the whole-column path reads
+data/large_string_map.brotli.parquet	peer-crash,unsupported:PageTooLarge	the nested field arr fails as a unit: its stream ends at the first error (PageTooLarge), so the Brotli refusal of its value leaf is not reached
