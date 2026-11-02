@@ -26,16 +26,22 @@ PARQUET_GLIB_RPMS=(
   parquet-glib-devel-23.0.1-1.fc44.x86_64
   libarrow-acero-libs-23.0.1-1.fc44.x86_64
   libarrow-compute-libs-23.0.1-1.fc44.x86_64
-  liborc2
-  thrift
-  protobuf
-  utf8proc
+  liborc2-2.2.2-2.fc44.x86_64
+  thrift-0.20.0-9.fc44.x86_64
+  protobuf-3.19.6-20.fc44.x86_64
+  utf8proc-2.11.3-2.fc44.x86_64
 )
 
 # The conformance corpus: Apache's shared Parquet test files.
 PARQUET_TESTING_COMMIT=0e00127a431f83388d38eebb22cf644d06e86a15
 PARQUET_TESTING_SOURCE="https://github.com/apache/parquet-testing/archive/$PARQUET_TESTING_COMMIT.tar.gz"
 PARQUET_TESTING_SHA256=f7bebef4e76db1cd2ac0ef56f848450a719c36956af6d85d5b055a0fa150cb63
+
+# ClickHouse's local mode, from the release binary of an LTS line. The tarball's
+# published SHA-512 was checked against this download; the pin is its SHA-256.
+CLICKHOUSE_VERSION=26.8.46.6
+CLICKHOUSE_SOURCE="https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE_VERSION-lts/clickhouse-common-static-$CLICKHOUSE_VERSION-amd64.tgz"
+CLICKHOUSE_SHA256=412238232ed780fb667ceb66f896dc0d56bee30ddd3c7cf64150623a627e63bd
 
 # Coverage of the unit tests. kcov builds against the system's libdw; the
 # headers come from the matching Fedora package, extracted, not installed.
@@ -46,3 +52,5 @@ KCOV_ELFUTILS_RPMS=(
   elfutils-devel-0.197-1.fc44.x86_64
   elfutils-libelf-devel-0.197-1.fc44.x86_64
 )
+
+# The real-world corpus (its files, pins, and tiers) is tools/peers/real-data/corpus.tsv.

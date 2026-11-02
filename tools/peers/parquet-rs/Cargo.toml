@@ -12,10 +12,16 @@ path = "src/bin/parquet-rs-scan.rs"
 name = "parquet-rs-dump"
 path = "src/bin/parquet-rs-dump.rs"
 
+[[bin]]
+name = "parquet-rs-stream"
+path = "src/bin/parquet-rs-stream.rs"
+
 [dependencies]
 arrow-array = "57"
+arrow-schema = "57"
 bytes = "1"
 parquet = "57"
+sha2 = "0.10"
 
 [profile.release]
 lto = "thin"

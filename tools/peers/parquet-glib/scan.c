@@ -27,7 +27,8 @@ static const guint8 *bitmap_bytes(GArrowBuffer *buffer, GBytes **out_bytes) {
   return g_bytes_get_data(*out_bytes, &size);
 }
 
-static uint64_t reduce_array(GArrowArray *array, double *float_sum) {
+/* Byte arrays sum their lengths, or with bytes_sum every byte of their values. */
+static uint64_t reduce_array(GArrowArray *array, int bytes_sum) {
   const gint64 length = garrow_array_get_length(array);
   const gint64 offset = garrow_array_get_offset(array);
   const gint64 nulls = garrow_array_get_n_nulls(array);
@@ -54,10 +55,14 @@ static uint64_t reduce_array(GArrowArray *array, double *float_sum) {
       gint64 nvals = 0;
       const gdouble *values =
           garrow_double_array_get_values(GARROW_DOUBLE_ARRAY(array), &nvals);
+      uint64_t bits_sum = 0;
       for (gint64 i = 0; i < length; i++) {
         if (bitmap != NULL && !bit_set(bitmap, offset + i)) continue;
-        *float_sum += values[offset + i];
+        uint64_t bits;
+        memcpy(&bits, &values[offset + i], sizeof bits);
+        bits_sum += bits;
       }
+      acc = bits_sum;
       break;
     }
     case GARROW_TYPE_BOOLEAN: {
@@ -74,29 +79,40 @@ static uint64_t reduce_array(GArrowArray *array, double *float_sum) {
       g_object_unref(data);
       break;
     }
+    case GARROW_TYPE_BINARY:
     case GARROW_TYPE_STRING:
+    case GARROW_TYPE_LARGE_BINARY:
     case GARROW_TYPE_LARGE_STRING: {
-      const int large = garrow_array_get_value_type(array) == GARROW_TYPE_LARGE_STRING;
+      const GArrowType type = garrow_array_get_value_type(array);
+      const int large = type == GARROW_TYPE_LARGE_BINARY || type == GARROW_TYPE_LARGE_STRING;
       GArrowBuffer *offsets_buf =
           large ? garrow_large_binary_array_get_offsets_buffer(GARROW_LARGE_BINARY_ARRAY(array))
                 : garrow_binary_array_get_offsets_buffer(GARROW_BINARY_ARRAY(array));
       GBytes *offset_bytes = NULL;
       const void *raw = bitmap_bytes(offsets_buf, &offset_bytes);
+      /* The value bytes are read only when they are summed. */
+      GArrowBuffer *data_buf = NULL;
+      GBytes *data_bytes = NULL;
+      const guint8 *data = NULL;
+      if (bytes_sum) {
+        data_buf = large ? garrow_large_binary_array_get_data_buffer(GARROW_LARGE_BINARY_ARRAY(array))
+                         : garrow_binary_array_get_data_buffer(GARROW_BINARY_ARRAY(array));
+        if (data_buf != NULL) data = bitmap_bytes(data_buf, &data_bytes);
+      }
       uint64_t total = 0;
-      if (large) {
-        const int64_t *offsets = raw;
-        for (gint64 i = 0; i < length; i++) {
-          if (bitmap != NULL && !bit_set(bitmap, offset + i)) continue;
-          total += (uint64_t)(offsets[offset + i + 1] - offsets[offset + i]);
+      for (gint64 i = 0; i < length; i++) {
+        if (bitmap != NULL && !bit_set(bitmap, offset + i)) continue;
+        const gint64 start = large ? ((const int64_t *)raw)[offset + i] : ((const int32_t *)raw)[offset + i];
+        const gint64 end = large ? ((const int64_t *)raw)[offset + i + 1] : ((const int32_t *)raw)[offset + i + 1];
+        if (!bytes_sum) {
+          total += (uint64_t)(end - start);
+          continue;
         }
-      } else {
-        const int32_t *offsets = raw;
-        for (gint64 i = 0; i < length; i++) {
-          if (bitmap != NULL && !bit_set(bitmap, offset + i)) continue;
-          total += (uint64_t)(offsets[offset + i + 1] - offsets[offset + i]);
-        }
+        for (gint64 j = start; j < end; j++) total += data[j];
       }
       acc = total;
+      if (data_bytes != NULL) g_bytes_unref(data_bytes);
+      if (data_buf != NULL) g_object_unref(data_buf);
       g_bytes_unref(offset_bytes);
       g_object_unref(offsets_buf);
       break;
@@ -112,7 +128,7 @@ static uint64_t reduce_array(GArrowArray *array, double *float_sum) {
 }
 
 static void scan(GArrowBuffer *bytes, const char *column, int64_t *rows, int64_t *nulls,
-                 uint64_t *acc) {
+                 uint64_t *acc, int bytes_sum) {
   GArrowBufferInputStream *stream = garrow_buffer_input_stream_new(bytes);
   GError *error = NULL;
   GParquetArrowFileReader *reader = gparquet_arrow_file_reader_new_arrow(
@@ -134,17 +150,12 @@ static void scan(GArrowBuffer *bytes, const char *column, int64_t *rows, int64_t
   *rows = (int64_t)garrow_chunked_array_get_n_rows(chunks);
   *nulls = (int64_t)garrow_chunked_array_get_n_nulls(chunks);
   *acc = 0;
-  double float_sum = 0;
-  int saw_float = 0;
   const guint nchunks = garrow_chunked_array_get_n_chunks(chunks);
   for (guint i = 0; i < nchunks; i++) {
     GArrowArray *chunk = garrow_chunked_array_get_chunk(chunks, i);
-    if (garrow_array_get_value_type(chunk) == GARROW_TYPE_DOUBLE) saw_float = 1;
-    *acc += reduce_array(chunk, &float_sum);
+    *acc += reduce_array(chunk, bytes_sum);
     g_object_unref(chunk);
   }
-
-  if (saw_float) memcpy(acc, &float_sum, sizeof(*acc));
 
   g_object_unref(chunks);
   g_object_unref(schema);
@@ -180,15 +191,22 @@ static GArrowBuffer *load(const char *path) {
 }
 
 int main(int argc, char **argv) {
-  if (argc < 4) {
-    fprintf(stderr, "usage: parquet_scan <file> <column> <repeats>\n");
+  /* --reduction bytes_sum_mod64 sums every byte of a byte-array column instead of its lengths. */
+  int bytes_sum = 0;
+  int first = 1;
+  if (argc >= 3 && strcmp(argv[1], "--reduction") == 0 && strcmp(argv[2], "bytes_sum_mod64") == 0) {
+    bytes_sum = 1;
+    first = 3;
+  }
+  if (argc - first < 3) {
+    fprintf(stderr, "usage: parquet_scan [--reduction bytes_sum_mod64] <file> <column> <repeats>\n");
     return 2;
   }
-  const int repeats = atoi(argv[3]);
-  GArrowBuffer *bytes = load(argv[1]);
+  const int repeats = atoi(argv[first + 2]);
+  GArrowBuffer *bytes = load(argv[first]);
   int64_t rows = 0, nulls = 0;
   uint64_t acc = 0;
-  for (int i = 0; i < repeats; i++) scan(bytes, argv[2], &rows, &nulls, &acc);
+  for (int i = 0; i < repeats; i++) scan(bytes, argv[first + 1], &rows, &nulls, &acc, bytes_sum);
   printf("rows=%ld nulls=%ld acc=%lu\n", (long)rows, (long)nulls, (unsigned long)acc);
   g_object_unref(bytes);
   return 0;

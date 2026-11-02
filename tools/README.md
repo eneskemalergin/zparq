@@ -10,32 +10,38 @@ bash tools/install.sh check all              # receipts, links, and smoke checks
 
 ## Peers
 
-- `python`: PyArrow and DuckDB in a virtual environment; `tools/bin/peer-python` runs it. The reference readers, and the writers of the test and benchmark inputs.
-- `parquet-rs`: `parquet-rs-scan` and `parquet-rs-dump`, built from `peers/parquet-rs` with its `Cargo.lock`. The dump is validation's second, independent value oracle.
-- `arrow-cpp`: `arrow-cpp-scan`, `arrow-cpp-batches`, and `arrow-cpp-rewrite`, built against the libparquet of the PyArrow wheel.
-- `arrow-cpp-zig`: `arrow-cpp-zig-scan`, the same libparquet column reader driven from Zig.
+- `python`: PyArrow, DuckDB, Polars, and DataFusion in a virtual environment; `tools/bin/peer-python` runs it. The reference readers, the writers of the test and benchmark inputs, and the Python stream adapters of the real-data peers (`peers/py/*_stream.py`). Every wheel is pinned by its SHA-256 in `python-requirements.txt`.
+- `parquet-rs`: `parquet-rs-scan`, `parquet-rs-dump`, and `parquet-rs-stream`, built from `peers/parquet-rs` with its `Cargo.lock`. The dump is validation's second, independent value oracle; the stream adapter reads every column as record batches.
+- `arrow-cpp`: `arrow-cpp-scan`, `arrow-cpp-batches`, `arrow-cpp-rewrite`, and `arrow-cpp-stream`, built against the libparquet of the PyArrow wheel.
+- `clickhouse`: `clickhouse-local`, the release binary of a pinned ClickHouse LTS line, checked against its SHA-256 pin.
 - `parquet-glib`: `parquet-glib-scan`, against Arrow 23's C API from Fedora packages, extracted, not installed.
 - `zig-parquet`: `zig-parquet-scan` and `zig-parquet-c-scan`, with its Zig and its C codecs.
 - `parquet-testing`: the Apache Parquet test files, validation's conformance corpus.
 - `kcov`: line coverage of the unit tests, built against the system's libdw.
+- `real-data`: the real-world corpus, not programs. `peers/real-data/corpus.tsv` lists every file with its source, SHA-256, tier, use case, writer, codec, and row and field counts. Downloads (NYC TLC trips, ClickBench `hits` partitions, a text dataset with a revision-pinned URL) are fetched and checked against their pins. Generated files are written deterministically by `peers/real-data/corpus.py` with the pinned PyArrow and DuckDB (nested events, time series, a codec and page matrix, column counts, TPC-H lineitem and orders at scale factors 0.1 and 1), and each is checked against its pin; `hits_1x6.parquet` is `hits_1` written six times by `make_long.py`. The files are linked from `.local/installs/real-data/current/`; `shape.py` checks each file's rows and fields. Validation's `real` mode and the benchmarks read them from there.
 
 Every scanner prints `rows=N nulls=N acc=N` for `FILE COLUMN REPEATS`. None of them uses more than one thread.
 
+The stream adapters read every column (or `--columns A,B`) as Arrow batches of 65,536 rows, and read every byte of every buffer. They print `pass rows=N batches=N`; with `--digest` they also print one `FIELD` line per column, the digests that validation's real-data check defines, so their output can be compared with `zarrow-stream`'s. `--default-threads` keeps the tool's own thread count; without it each runs on one thread. `stream_smoke.py` checks each adapter against PyArrow's digests on a fixture of three row groups.
+
 ## How an installation works
 
-- `versions.sh` pins each peer: versions, source URLs, and the SHA-256 of each download. Fedora packages are checked against the system's signing keys instead.
+- `versions.sh` pins each peer: versions, source URLs, and the SHA-256 of each download. `python-requirements.txt` holds the PyPI wheels with their SHA-256 digests; pip installs them with `--require-hashes`. Fedora packages are pinned by `name-version-release.arch` and checked against the system's signing keys instead.
 - `recipes.sh` holds one recipe per peer: its version, the peers it needs, the programs it publishes, how it builds, and its smoke check. A recipe builds only inside its installation and a work directory under `/var/tmp`, never in `peers/`.
 - `common.sh` holds the shared parts: work directories, downloads, receipts, links.
-- `install.sh` builds each peer into `.local/installs/PEER/VERSION-IDENTITY/`. The identity covers the pins, the recipe, the adapter sources in `peers/`, the compiler, and the identities of the peers it needs, so a change to any of them builds a new installation and an unchanged one is reused.
-- A build writes `receipt.tsv`, then runs the smoke check: every scanner must reproduce the hand-worked reductions of `peers/smoke.py`, and the dump must read a fixture exactly. Only then are the programs linked into `tools/bin`.
+- `install.sh` builds each peer into `.local/installs/PEER/VERSION-IDENTITY/`. The identity covers the pins, the recipe, the adapter sources in `peers/`, the shared helpers that the recipe calls (directly or through another helper), the compiler, and the identities of the peers it builds from, so a change to any of them builds a new installation and an unchanged one is reused. A helper that only one recipe calls rebuilds only that recipe's peer.
+
+The adapter sources are identified by their SHA-256 digests. The alternatives miss real edits: file modification time and size do not survive a checkout, and git identity does not see uncommitted changes, which is the usual state while a scanner is being edited. A skipped rebuild would time the wrong scanner, and the digest of a few kilobytes costs far less than the process starts of a `status` run. The smoke check is not part of the identity: `check` runs it on every call, from the current `peers/` sources. `parquet-rs`, `parquet-glib`, and `zig-parquet` need Python only for their smoke check. `build` installs Python first to run it, but a Python pin change does not rebuild them.
+- A build writes `receipt.tsv`, then runs the smoke check: every scanner must reproduce the hand-worked reductions of `peers/smoke.py` (including the batches record mode and the Python scanners), the dump must read a fixture exactly, and the `arrow-cpp-rewrite` output must read back to the same table with PyArrow. Only then are the programs linked into `tools/bin`.
 - Downloads are kept in `.local/sources/` and checked on every use. Nothing is installed system-wide.
-- Installations are never deleted. A superseded one stays where it is, a failed one is renamed `*.failed-TIME`, and `status` counts both.
+- Installations are never deleted. A superseded one stays where it is, a failed one is renamed `*.failed-TIME`, and `status` counts both. A prefix left by a killed build (no receipt) is renamed `*.interrupted-TIME` before the peer is built again.
+- One install runs at a time. `build` and `check` stop at once with a message when another install holds `.local/install.lock`; `status` never waits for the lock.
 
 `validation/run.sh tools` runs `check all` and `validation/checks/tools_test.sh`, which exercises the installer itself against a throwaway root.
 
 ## Requirements
 
-Bash, GNU coreutils, curl, tar, git, and, per peer: Python 3 (`python`), Cargo and Rust (`parquet-rs`), g++ (`arrow-cpp`), Zig 0.16 and g++ (`arrow-cpp-zig`, `zig-parquet`), gcc, pkg-config, dnf, rpmkeys, rpm2cpio, and cpio (`parquet-glib`), and CMake, make, dnf, and the system libdw and libelf (`kcov`).
+Bash, GNU coreutils, curl, tar, git, and, per peer: Python 3 (`python`), Cargo and Rust (`parquet-rs`), g++ (`arrow-cpp`), Zig 0.16 (`zig-parquet`), gcc, pkg-config, dnf, rpmkeys, rpm2cpio, and cpio (`parquet-glib`), and CMake, make, dnf, and the system libdw and libelf (`kcov`).
 
 ## Layout
 
@@ -44,12 +50,13 @@ tools/
   install.sh, common.sh, recipes.sh, versions.sh
   peers/
     smoke.py          scanner checks with hand-worked reductions
-    py/               the PyArrow and DuckDB scanners
-    parquet-rs/       the parquet-rs scanner and dump
-    arrow-cpp/        the Arrow C++ scanners and rewrite
-    arrow-cpp-zig/    the Zig scanner over libparquet
+    stream_smoke.py   stream adapter checks against PyArrow's digests
+    py/               the PyArrow and DuckDB scanners, the Python stream adapters, and their shared digest module
+    parquet-rs/       the parquet-rs scanner, dump, and stream adapter
+    arrow-cpp/        the Arrow C++ scanners, rewrite, and stream adapter, with its SHA-256
     parquet-glib/     the parquet-glib scanner
     zig-parquet/      the zig-parquet scanner
+    real-data/        the derived file's writer and the shape check
   bin/                published links (ignored)
   .local/             sources, installations, receipts (ignored)
 ```

@@ -5,8 +5,10 @@
 TOOLS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 ROOT_DIR=$(cd -- "$TOOLS_DIR/.." && pwd -P)
 PEERS_DIR="$TOOLS_DIR/peers"
-LOCAL_DIR="${ZARROW_TOOLS_LOCAL:-$TOOLS_DIR/.local}"
-BIN_DIR="${ZARROW_TOOLS_BIN:-$TOOLS_DIR/bin}"
+# Resolved, so a link published from a checkout whose .local or bin is a symlink
+# names the real directory and keeps working when that checkout goes away.
+LOCAL_DIR=$(realpath -m -- "${ZARROW_TOOLS_LOCAL:-$TOOLS_DIR/.local}")
+BIN_DIR=$(realpath -m -- "${ZARROW_TOOLS_BIN:-$TOOLS_DIR/bin}")
 SOURCES_DIR="$LOCAL_DIR/sources"
 INSTALLS_DIR="$LOCAL_DIR/installs"
 
@@ -85,24 +87,24 @@ fetch() {
   printf '%s' "$target"
 }
 
-# Fedora packages are downloaded once and checked against the system's keys.
+# Fedora packages are named by name-version-release.arch, downloaded once, and
+# checked against the system's keys.
 fetch_rpms() {
   local directory="$SOURCES_DIR/rpms" name file
   local -a missing=()
   require dnf rpmkeys
   mkdir -p -- "$directory"
   for name in "$@"; do
-    compgen -G "$directory/$name*.rpm" >/dev/null || missing+=("$name")
+    [[ -f $directory/$name.rpm ]] || missing+=("$name")
   done
   if (( ${#missing[@]} )); then
     dnf download -q -y --arch x86_64 --arch noarch --destdir "$directory" "${missing[@]}" >&2 || fail "dnf download failed: ${missing[*]}"
   fi
   for name in "$@"; do
-    for file in "$directory/$name"*.rpm; do
-      [[ -f $file ]] || fail "package not downloaded: $name"
-      rpmkeys --checksig -- "$file" >/dev/null || fail "signature check failed: $file"
-      printf '%s\n' "$file"
-    done
+    file="$directory/$name.rpm"
+    [[ -f $file ]] || fail "package not downloaded: $name"
+    rpmkeys --checksig -- "$file" >/dev/null || fail "signature check failed: $file"
+    printf '%s\n' "$file"
   done
 }
 

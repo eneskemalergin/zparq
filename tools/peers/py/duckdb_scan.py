@@ -1,11 +1,10 @@
 """DuckDB half of the same read.
 
 One thread. The query sums a single column, which is the usual DuckDB scan
-people put next to a Parquet reader. DuckDB opens the path itself; the other
-scanners preload the bytes and decode from memory.
+people put next to a Parquet reader. DuckDB opens the path itself and reads
+it; it does not take preloaded bytes.
 """
 
-import struct
 import sys
 
 import duckdb
@@ -15,8 +14,10 @@ def query(column: str) -> str:
     if column == "int64":
         value = "coalesce(sum(int64), 0)"
     elif column == "float64":
-        # Bit pattern of the f64 sum, same reduction as the other scanners.
-        value = "coalesce(sum(float64), 0.0)"
+        # The IEEE-754 bit patterns, as unsigned 64-bit integers. CAST(... AS BIT) gives the 64 bits
+        # of a DOUBLE, and the cast to UBIGINT reads them back as an integer; sum() does not wrap, so
+        # the caller reduces modulo 2**64.
+        value = "coalesce(sum(CAST(CAST(float64 AS BIT) AS UBIGINT)), 0)"
     elif column == "bool":
         value = 'coalesce(sum(CASE WHEN "bool" THEN 1 ELSE 0 END), 0)'
     elif column == "string":
@@ -37,9 +38,7 @@ def main() -> None:
     rows = nulls = acc = 0
     for _ in range(repeats):
         acc, rows, nulls = con.execute(sql, [path]).fetchone()
-        if column == "float64":
-            acc = struct.unpack("<Q", struct.pack("<d", float(acc)))[0]
-        elif column == "int64":
+        if column in ("int64", "float64"):
             acc = int(acc) & ((1 << 64) - 1)
     print(f"rows={rows} nulls={nulls} acc={acc}")
 

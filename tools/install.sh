@@ -20,7 +20,7 @@ source "$TOOLS_DIR/versions.sh"
 # shellcheck source=tools/recipes.sh
 source "$TOOLS_DIR/recipes.sh"
 
-HELPERS=(fetch fetch_rpms extract_rpms adapter_files copy_adapter smoke_scanner pyarrow_dir peer_python)
+HELPERS=(fetch fetch_rpms extract_rpms adapter_files copy_adapter smoke_run smoke_scanner pyarrow_dir peer_python)
 
 known_peer() { local p; for p in "${PEERS[@]}"; do [[ $p == "$1" ]] && return 0; done; return 1; }
 
@@ -30,19 +30,43 @@ installed_prefix() {
   realpath -e -- "$link"
 }
 
+# Prints the definitions of the shared helpers that the given recipe functions
+# reach: the helpers they name, and the helpers those name in turn.
+reached_helpers() {
+  local text name grew=1
+  local -A reached=()
+  text=$(declare -f "$@")
+  while (( grew )); do
+    grew=0
+    for name in "${HELPERS[@]}"; do
+      [[ -z ${reached[$name]:-} ]] || continue
+      if grep -qw -- "$name" <<<"$text"; then
+        reached[$name]=1
+        text+=$'\n'$(declare -f "$name")
+        grew=1
+      fi
+    done
+  done
+  for name in "${HELPERS[@]}"; do
+    [[ -z ${reached[$name]:-} ]] || declare -f "$name"
+  done
+  return 0
+}
+
 identity() {
   local peer=$1 adapter dep file part
+  local -a functions=()
+  for part in version depends programs adapter pins build smoke; do functions+=("$(recipe_fn "$peer" "$part")"); done
   {
     printf 'schema\t1\npeer\t%s\n' "$peer"
-    declare -f "${HELPERS[@]}"
-    for part in version depends programs adapter pins build smoke; do declare -f "$(recipe_fn "$peer" "$part")"; done
+    reached_helpers "${functions[@]}"
+    declare -f "${functions[@]}"
     recipe "$peer" pins
     adapter=$(recipe "$peer" adapter)
     if [[ -n $adapter ]]; then
       while IFS= read -r file; do
         printf 'file\t%s\t%s\n' "$file" "$(sha256sum -- "$PEERS_DIR/$adapter/$file" | cut -d' ' -f1)"
       done < <(adapter_files "$adapter")
-      printf 'smoke\t%s\n' "$(sha256sum -- "$PEERS_DIR/smoke.py" | cut -d' ' -f1)"
     fi
     for dep in $(recipe "$peer" depends); do
       printf 'depends\t%s\t%s\n' "$dep" "$(identity "$dep")"
@@ -96,14 +120,20 @@ write_receipt() {
 }
 
 build_peer() {
-  local peer=$1 dep id prefix current work failed
-  for dep in $(recipe "$peer" depends); do build_peer "$dep"; done
+  local peer=$1 dep id prefix current work failed interrupted
+  for dep in $(recipe "$peer" depends) $(check_depends_of "$peer"); do build_peer "$dep"; done
   id=$(identity "$peer")
   prefix=$(prefix_for "$peer" "$id")
   current=$(installed_prefix "$peer" || true)
   if [[ $current == "$prefix" && $(receipt_get "$prefix/receipt.tsv" identity) == "$id" ]] && links_ok "$peer" "$prefix"; then
     note "$peer: reused $(recipe "$peer" version)"
     return
+  fi
+  # Only a build that was killed leaves a prefix with no receipt; the lock rules out a build still running.
+  if [[ -e $prefix && ! -e $prefix/receipt.tsv && $current != "$prefix" ]]; then
+    interrupted="$prefix.interrupted-$(date -u +%Y%m%dT%H%M%SZ)"
+    mv -- "$prefix" "$interrupted"
+    note "$peer: moved an interrupted build aside to $interrupted"
   fi
   if [[ -e $prefix ]]; then
     [[ $(receipt_get "$prefix/receipt.tsv" identity) == "$id" ]] || fail "$peer: $prefix exists without a matching receipt; move it aside"
@@ -137,11 +167,14 @@ build_peer() {
 }
 
 check_peer() {
-  local peer=$1 id prefix
+  local peer=$1 id prefix dep
   prefix=$(installed_prefix "$peer") || { printf '%-16s missing\n' "$peer"; return 1; }
   id=$(identity "$peer")
   [[ $(receipt_get "$prefix/receipt.tsv" identity) == "$id" ]] || { printf '%-16s stale (pins, recipe, adapter, or compiler changed)\n' "$peer"; return 1; }
   links_ok "$peer" "$prefix" || { printf '%-16s links in %s do not point at %s\n' "$peer" "$BIN_DIR" "$prefix"; return 1; }
+  for dep in $(check_depends_of "$peer"); do
+    installed_prefix "$dep" >/dev/null || { printf '%-16s needs %s installed for its smoke check\n' "$peer" "$dep"; return 1; }
+  done
   smoke "$peer" "$prefix" || { printf '%-16s smoke check failed\n' "$peer"; return 1; }
   printf '%-16s pass  %s\n' "$peer" "$(recipe "$peer" version)"
 }
@@ -179,17 +212,17 @@ main() {
   exec {lock}>"$LOCAL_DIR/install.lock"
   case $action in
     status)
-      flock --shared "$lock"
+      # Read without the lock, so it answers during a build. A receipt being written then can read as stale.
       for peer in "${PEERS[@]}"; do status_peer "$peer"; done
       ;;
     build)
       (( ${#targets[@]} )) || usage_error "build needs a peer or all"
-      flock "$lock"
+      flock --nonblock --exclusive "$lock" || fail "another install holds $LOCAL_DIR/install.lock; try again when it finishes"
       for peer in "${targets[@]}"; do build_peer "$peer"; done
       ;;
     check)
       (( ${#targets[@]} )) || usage_error "check needs a peer or all"
-      flock --shared "$lock"
+      flock --nonblock --shared "$lock" || fail "a build holds $LOCAL_DIR/install.lock; try again when it finishes"
       for peer in "${targets[@]}"; do check_peer "$peer" || status=1; done
       return "$status"
       ;;
@@ -198,4 +231,5 @@ main() {
   esac
 }
 
-main "$@"
+# Sourcing the file defines its functions without running them.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

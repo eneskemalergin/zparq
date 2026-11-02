@@ -84,15 +84,13 @@ void read_bool(parquet::TypedColumnReader<parquet::BooleanType>* reader, int16_t
   }
 }
 
-Reduced scan(const uint8_t* data, size_t len, const std::string& column) {
+Reduced scan(const uint8_t* data, size_t len, const std::string& column, bool bytes_sum) {
   auto buffer = arrow::Buffer::Wrap(data, static_cast<int64_t>(len));
   auto source = std::make_shared<arrow::io::BufferReader>(buffer);
   auto reader = parquet::ParquetFileReader::Open(source);
   const int index = column_index(*reader->metadata(), column);
 
   Reduced out;
-  double float_sum = 0;
-  bool saw_float = false;
   const int groups = reader->metadata()->num_row_groups();
   for (int group = 0; group < groups; ++group) {
     auto column_reader = reader->RowGroup(group)->Column(index);
@@ -112,11 +110,14 @@ Reduced scan(const uint8_t* data, size_t len, const std::string& column) {
             out);
         break;
       case parquet::Type::DOUBLE:
-        saw_float = true;
         read_batch<parquet::DoubleType>(
             static_cast<parquet::TypedColumnReader<parquet::DoubleType>*>(column_reader.get()),
             max_def,
-            [&float_sum](double value, Reduced&) { float_sum += value; },
+            [](double value, Reduced& reduced) {
+              uint64_t bits;
+              std::memcpy(&bits, &value, sizeof bits);
+              reduced.acc += bits;
+            },
             out);
         break;
       case parquet::Type::BOOLEAN:
@@ -129,8 +130,12 @@ Reduced scan(const uint8_t* data, size_t len, const std::string& column) {
             static_cast<parquet::TypedColumnReader<parquet::ByteArrayType>*>(
                 column_reader.get()),
             max_def,
-            [](const parquet::ByteArray& value, Reduced& reduced) {
-              reduced.acc += value.len;
+            [bytes_sum](const parquet::ByteArray& value, Reduced& reduced) {
+              if (!bytes_sum) {
+                reduced.acc += value.len;
+                return;
+              }
+              for (uint32_t i = 0; i < value.len; ++i) reduced.acc += value.ptr[i];
             },
             out);
         break;
@@ -139,7 +144,6 @@ Reduced scan(const uint8_t* data, size_t len, const std::string& column) {
                                  parquet::TypeToString(descr->physical_type()));
     }
   }
-  if (saw_float) std::memcpy(&out.acc, &float_sum, sizeof(out.acc));
   return out;
 }
 
@@ -158,16 +162,23 @@ std::string load(const std::string& path) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 4) {
-    std::cerr << "usage: parquet_scan <file> <column> <repeats>\n";
+  // --reduction bytes_sum_mod64 sums the bytes of a byte-array column instead of its lengths.
+  bool bytes_sum = false;
+  int first = 1;
+  if (argc >= 3 && std::string(argv[1]) == "--reduction" && std::string(argv[2]) == "bytes_sum_mod64") {
+    bytes_sum = true;
+    first = 3;
+  }
+  if (argc - first < 3) {
+    std::cerr << "usage: parquet_scan [--reduction bytes_sum_mod64] <file> <column> <repeats>\n";
     return 2;
   }
   try {
-    const std::string bytes = load(argv[1]);
-    const int repeats = std::stoi(argv[3]);
+    const std::string bytes = load(argv[first]);
+    const int repeats = std::stoi(argv[first + 2]);
     Reduced last;
     for (int i = 0; i < repeats; ++i) {
-      last = scan(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), argv[2]);
+      last = scan(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), argv[first + 1], bytes_sum);
     }
     std::cout << "rows=" << last.rows << " nulls=" << last.nulls << " acc=" << last.acc
               << "\n";

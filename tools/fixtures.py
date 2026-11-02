@@ -1,0 +1,169 @@
+"""Write the small Parquet fixtures that the zarrow unit tests embed.
+
+Run with PyArrow 25.0.1 from the repository root:
+
+    python tools/fixtures.py [DIRECTORY]
+
+The fixtures go to tests/data unless DIRECTORY is given. Each fixture is
+written with fixed writer options so the bytes are stable for a given PyArrow
+version. The tests assert values that PyArrow wrote, not values a zarrow writer
+produced.
+"""
+
+import os
+from decimal import Decimal
+import struct
+import sys
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+output_dir = os.path.join(ROOT, "tests", "data")
+
+
+def flat_table() -> pa.Table:
+    return pa.table(
+        {
+            "b": pa.array([True, None, False, True, None, False, True, True], pa.bool_()),
+            "i32": pa.array([1, -2, 3, -4, 5, -6, 7, -8], pa.int32()),
+            "i64": pa.array([10, None, -30, 40, None, 2**62, -(2**63), 0], pa.int64()),
+            "f32": pa.array([0.5, 1.5, -2.25, None, 4.0, 5.5, float("inf"), -0.0], pa.float32()),
+            "f64": pa.array([1.0, None, 3.25, -4.5, None, 6.0, 7.75, float("nan")], pa.float64()),
+            "s": pa.array(["a", None, "", "hello", None, "zz", "été", "x" * 40], pa.string()),
+            "flba": pa.array([b"abcd", b"efgh", None, b"ijkl", b"mnop", None, b"qrst", b"uvwx"], pa.binary(4)),
+        }
+    )
+
+
+def dictionary_fallback_table() -> pa.Table:
+    """Strings whose dictionary overflows part-way through a chunk, so the
+    chunk ends in PLAIN pages, with nulls, a run of nulls, and repeated values."""
+    rows = 3000
+    url = [None if 1200 <= i < 1700 or i % 7 == 0 else
+           f"u{i * 2654435761 % 100003:05d}/{i}" for i in range(rows)]
+    tag = [None if i % 4 == 1 else ("red", "green", "blue", "été", "")[i * 3 % 5] for i in range(rows)]
+    raw = [None if i % 11 == 0 else bytes([i % 251, (i // 251) % 251]) * (1 + i % 3) for i in range(rows)]
+    return pa.table({
+        "url": pa.array(url, pa.string()),
+        "tag": pa.array(tag, pa.string()),
+        "raw": pa.array(raw, pa.binary()),
+        "n": pa.array(range(rows), pa.int32()),
+    })
+
+
+def write(name: str, table: pa.Table, **options) -> None:
+    path = os.path.join(output_dir, name)
+    pq.write_table(table, path, **options)
+    print(f"wrote {name} ({os.path.getsize(path)} bytes)")
+
+
+def main() -> None:
+    global output_dir
+    if len(sys.argv) > 2:
+        sys.exit(__doc__.strip())
+    if len(sys.argv) == 2:
+        output_dir = sys.argv[1]
+    if pa.__version__ != "25.0.1":
+        sys.exit(f"expected pyarrow 25.0.1, found {pa.__version__}")
+    write("nested_strings.parquet", pa.table({
+        "items": pa.array([None, [], [None], ["a", None, "bb"]], pa.list_(pa.string())),
+    }), compression="zstd", use_dictionary=False, store_schema=False)
+    write("logical_types.parquet", pa.table({
+        "i8": pa.array([-128, None, 127, 0], pa.int8()),
+        "u8": pa.array([255, None, 0, 1], pa.uint8()),
+        "i16": pa.array([-32768, None, 32767, 0], pa.int16()),
+        "u16": pa.array([65535, None, 0, 1], pa.uint16()),
+        "u32": pa.array([2**32 - 1, None, 0, 1], pa.uint32()),
+        "u64": pa.array([2**64 - 1, None, 0, 1], pa.uint64()),
+        "date": pa.array([0, None, -1, 1], pa.date32()),
+        "time_ms": pa.array([0, None, 1, 1000], pa.time32("ms")),
+        "time_us": pa.array([0, None, 1, 1000], pa.time64("us")),
+        "time_ns": pa.array([0, None, 1, 1000], pa.time64("ns")),
+        "timestamp": pa.array([-1, None, 0, 1000], pa.timestamp("ns")),
+        "utc": pa.array([-1, None, 0, 1000], pa.timestamp("us", "UTC")),
+        "decimal": pa.array([Decimal("-123.45"), None, Decimal("0"), Decimal("999999.99")], pa.decimal128(20, 2)),
+        "half": pa.array([0.5, None, -2.0, 65504.0], pa.float16()),
+    }), compression="zstd", use_dictionary=False, store_schema=False)
+    write("int96.parquet", pa.table({"timestamp": pa.array([-1, None, 0, 1_000_000_000_000_000_000], pa.timestamp("ns"))}),
+          compression="none", use_dictionary=False, store_schema=False, use_deprecated_int96_timestamps=True)
+    for version in (1, 2):
+        write(f"zstd_v{version}.parquet", flat_table(), use_dictionary=False,
+              compression="zstd", data_page_version=f"{version}.0",
+              write_page_checksum=True, store_schema=False)
+        write(f"gzip_v{version}.parquet", flat_table(), use_dictionary=False,
+              compression="gzip", data_page_version=f"{version}.0",
+              write_page_checksum=True, store_schema=False)
+    write("byte_stream_split.parquet", flat_table(), use_dictionary=False,
+          compression="none", column_encoding={"f32": "BYTE_STREAM_SPLIT", "f64": "BYTE_STREAM_SPLIT"},
+          write_page_checksum=True, store_schema=False)
+    for encoding in ("DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"):
+        write(encoding.lower() + ".parquet", flat_table(), use_dictionary=False,
+              compression="none", column_encoding={"i32": "DELTA_BINARY_PACKED", "i64": "DELTA_BINARY_PACKED", "s": encoding},
+              write_page_checksum=True, store_schema=False)
+    write("delta_fixed.parquet", flat_table(), use_dictionary=False,
+          compression="zstd", column_encoding={"flba": "DELTA_BYTE_ARRAY"},
+          write_page_checksum=True, store_schema=False)
+    for version in (1, 2):
+        write(
+            f"snappy_v{version}.parquet", flat_table(),
+            use_dictionary=False, compression="snappy",
+            data_page_version=f"{version}.0", write_page_checksum=True,
+            store_schema=False,
+        )
+    write(
+        "dictionary_v2.parquet",
+        pa.table({
+            "x": pa.array([1, None, 2, 1, 2, None, 1, 2, 1], pa.int64()),
+            "s": ["a" * 100, None, "b" * 200, "a" * 100,
+                  "c" * 1024, None, "d" * 2048, "c" * 1024, "z"],
+        }),
+        use_dictionary=True, compression="none", data_page_version="2.0",
+        row_group_size=4, write_page_checksum=True, store_schema=False,
+    )
+    write(
+        "dictionary_fallback.parquet",
+        dictionary_fallback_table(),
+        use_dictionary=True, compression="zstd", data_page_version="1.0",
+        dictionary_pagesize_limit=1024, data_page_size=1024, row_group_size=2600,
+        write_statistics=False, store_schema=False,
+    )
+    write(
+        "plain_crc.parquet",
+        pa.table({
+            "x": pa.array([1, 2, 3], pa.int32()),
+            "f": pa.Array.from_buffers(pa.float32(), 3, [
+                None, pa.py_buffer(struct.pack("<III", 0x7F800001, 0xFF800001, 0x80000000)),
+            ]),
+        }),
+        use_dictionary=False, compression="none", write_page_checksum=True,
+        store_schema=False, write_statistics=False,
+    )
+    write(
+        "flat_plain.parquet",
+        flat_table(),
+        use_dictionary=False,
+        compression="none",
+        data_page_version="1.0",
+        write_statistics=True,
+        store_schema=False,
+    )
+    write(
+        "nested.parquet",
+        pa.table(
+            {
+                "list_i32": pa.array([[1, 2], None, [], [3, None, 4]], pa.list_(pa.int32())),
+                "point": pa.array(
+                    [{"x": 1.0, "y": None}, None, {"x": 3.0, "y": 4.0}, {"x": None, "y": 6.0}],
+                    pa.struct([("x", pa.float64()), ("y", pa.float64())]),
+                ),
+            }
+        ),
+        use_dictionary=False,
+        compression="none",
+        store_schema=False,
+    )
+
+
+if __name__ == "__main__":
+    main()

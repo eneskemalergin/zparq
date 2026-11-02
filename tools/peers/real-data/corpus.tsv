@@ -1,0 +1,38 @@
+# The real-data corpus: one row per file. source is a pinned https URL, a
+# derived file (hits_1x6: hits_1 written six times), or a generated file
+# (generated:KEY, written by corpus.py). tier is the smallest tier that
+# includes the file: quick, standard, or full. rows and fields are the
+# row count and top-level field count; codec is the first column's codec
+# in the first row group, as recorded.
+file	source	sha256	tier	use_case	writer	codec	rows	fields
+yellow_tripdata_2024-01.parquet	https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet	c4d59da7bbc8abaeeeb1727947ee93d9891a71acb42854bd80db1571b2030510	standard	narrow numeric, Zstd	parquet-cpp-arrow 14.0.2	ZSTD	2964624	19
+yellow_tripdata_2023-06.parquet	https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-06.parquet	3e60e29b5df45683948b68acbfb503aa459d14162c610622585c6580fdbfc73a	standard	narrow numeric, Zstd	parquet-cpp-arrow 12.0.0	ZSTD	3307234	19
+green_tripdata_2024-01.parquet	https://d37ci6vzurychx.cloudfront.net/trip-data/green_tripdata_2024-01.parquet	1512a953bed564ac68dcb622827424dfb4f68ad93c2a4572e50ef6ab0b09c1ad	quick	narrow numeric, Zstd	parquet-cpp-arrow 14.0.2	ZSTD	56551	20
+hits_1.parquet	https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet	04f5af123af25d9a6e65584b8fd166fb9b651da11c777ed51379a79bcd52bee3	standard	wide analytics	parquet-cpp 1.5.1	SNAPPY	1000000	105
+hits_2.parquet	https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_2.parquet	089abaab27e608d1c201cdad0ef7b9e1cb8e84e662745d3e3a4372a7780d0ae0	standard	wide analytics	parquet-cpp 1.5.1	SNAPPY	1000000	105
+hits_3.parquet	https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_3.parquet	c28da906c92ee840400c52e29da1d50a9fd622911c8515b9ae30823bc72f2200	standard	wide analytics	parquet-cpp 1.5.1	SNAPPY	1000000	105
+hits_1x6.parquet	derived:hits_1x6	b6df8c80e2863692b1e34227712003862989e2bf07945ffc0ae62f523f826dba	standard	wide, 18 row groups	parquet-cpp-arrow 25.0.1	SNAPPY	6000000	105
+imdb_train.parquet	https://huggingface.co/datasets/stanfordnlp/imdb/resolve/e6281661ce1c48d982bc483cf8a173c1bbeb5d31/plain_text/train-00000-of-00001.parquet	db47d16b5c297cc0dd625e519c81319c24c9149e70e8496de5475f6fa928342c	quick	text, long UTF-8 strings	parquet-cpp-arrow 12.0.0	SNAPPY	25000	2
+events-nested-200k.parquet	generated:events-nested-200k	4e6a7d070edbe25c8601aee4df7eb57126b63b13dbba01ec779e23f437be336a	quick	nested lists, map, structs	pyarrow 25.0.1	SNAPPY	200000	6
+events-nested-1m.parquet	generated:events-nested-1m	560f0aedb0e587bce7a15d6eb861a13eb171bee106f4f6d41259faf960859798	standard	nested lists, map, structs	pyarrow 25.0.1	SNAPPY	1000000	6
+timeseries-100k.parquet	generated:timeseries-100k	1bfc937bd70c6f1bbe0e0387dbe47cdee7345674f964de82ebade02c69461f64	quick	time series, few values per page	pyarrow 25.0.1, data pages v2	ZSTD	100000	15
+timeseries-1m.parquet	generated:timeseries-1m	66d6b052f223f848daf7d4c37c8e3688ab01e8d198c0b437f1dc9b86b274d770	standard	time series, few values per page	pyarrow 25.0.1, data pages v2	ZSTD	1000000	15
+matrix-none-v1.parquet	generated:matrix-none-v1	601389967a949d63010d4aafe493b2e7436e5e848715417b2999cd399abb6cef	quick	codec and page matrix	pyarrow 25.0.1, dictionary, pages v1	UNCOMPRESSED	200000	17
+matrix-snappy-v1.parquet	generated:matrix-snappy-v1	0303ca05a5ab2f9d8ac5d7bef892316f33c22030d1254b42bb068976b31e2d6d	quick	codec and page matrix	pyarrow 25.0.1, dictionary, pages v1	SNAPPY	200000	17
+matrix-gzip-v1.parquet	generated:matrix-gzip-v1	2f886fa0b06ab758e56685aa4cbfcf66567961f90c1a3505b614c29a806d88fb	quick	codec and page matrix	pyarrow 25.0.1, dictionary, pages v1	GZIP	200000	17
+matrix-zstd-v2.parquet	generated:matrix-zstd-v2	dcb5f34f8214d786c014c11b3712870eb2be899639a0efccf0133cc5b2cbc6ae	quick	codec and page matrix	pyarrow 25.0.1, dictionary, pages v2	ZSTD	200000	17
+matrix-lz4-raw-v2.parquet	generated:matrix-lz4-raw-v2	c0300e495771806ee4952c23188a18faf41309a3fb5cb2901dc7fcbef3938d8b	quick	codec and page matrix	pyarrow 25.0.1, dictionary, pages v2	LZ4	200000	17
+matrix-brotli-v1.parquet	generated:matrix-brotli-v1	0d2a69677398718fa67a6b70bd4675f0a310c97dbf44518013bde93af3594991	quick	codec and page matrix	pyarrow 25.0.1, dictionary, pages v1	BROTLI	200000	17
+matrix-zstd-nodict-v2.parquet	generated:matrix-zstd-nodict-v2	8fe51f6b03373daa19f54fda3b39fed2cedc44189b8c0d01cd59d73a400a18e5	quick	codec and page matrix	pyarrow 25.0.1, no dictionary, pages v2	ZSTD	200000	17
+matrix-snappy-oldpages.parquet	generated:matrix-snappy-oldpages	29d6b09da395fd4ba3a540754d731541f0d4e993d996cfa812a82e3747a6e325	quick	old-style pages, large dictionary pages	pyarrow 25.0.1, no row limit per page	SNAPPY	200000	17
+columns-1.parquet	generated:columns-1	07293025e5059984d1aca757105c82ad50d7f9a647ebab91c146fea81cdb5efa	quick	column count 1	pyarrow 25.0.1	SNAPPY	100000	1
+columns-20.parquet	generated:columns-20	c9575cde5785f31a40642464d91229c9c48821dfa1d8c8a8f6939c1cb9552f79	quick	column count 20	pyarrow 25.0.1	SNAPPY	100000	20
+columns-100.parquet	generated:columns-100	606a5569db5414e64f3a65d2492ab6224533c78f34810f4e52bdbe3acb27eb75	standard	column count 100	pyarrow 25.0.1	SNAPPY	50000	100
+columns-1000.parquet	generated:columns-1000	21e729bebab60b7431733b8ac744c9af5bf490d5dc66e724bb45b90aeb649d38	standard	column count 1000	pyarrow 25.0.1	SNAPPY	5000	1000
+lineitem_sf0_1_duckdb.parquet	generated:tpch-sf0_1-duckdb	08e2210f428fe7ae1423155ad0904dbf8ea141d17694b8862346dd86a6e5d466	quick	warehouse, TPC-H lineitem sf 0.1	DuckDB 1.5.5	SNAPPY	600572	16
+orders_sf0_1_duckdb.parquet	generated:tpch-sf0_1-duckdb	4f3cd934215df3e29427ac8c7380e42970f1d2118fae01a0d2a9162b7d74433a	quick	warehouse, TPC-H orders sf 0.1	DuckDB 1.5.5	SNAPPY	150000	9
+lineitem_sf1_duckdb.parquet	generated:tpch-sf1-duckdb	8f2f067bc0ed0de1ffd1d26d38d018294a2f41ecaf5e959d7eb64dc3427f5f70	standard	warehouse, TPC-H lineitem sf 1	DuckDB 1.5.5	SNAPPY	6001215	16
+orders_sf1_duckdb.parquet	generated:tpch-sf1-duckdb	2907b5c299e0fb9863294d54c15d5e3202b3fc24cb971bdc2fef72c85b8601bd	standard	warehouse, TPC-H orders sf 1	DuckDB 1.5.5	SNAPPY	1500000	9
+lineitem_sf1_pyarrow.parquet	generated:tpch-lineitem-sf1-pyarrow	0fc32af45d04f8b4bfc65d147df11d557ea9eb963c17630e645110e9b3fd24cb	standard	warehouse, TPC-H lineitem sf 1, rewritten	pyarrow 25.0.1, 20,000-row pages	SNAPPY	6001215	16
+lineitem_sf10_duckdb.parquet	generated:tpch-sf10-duckdb	0209dd5439bd91f836f1315ce4f81a315e32855e86460e8358610f12d6e7f0b3	full	warehouse, TPC-H lineitem sf 10	DuckDB 1.5.5	SNAPPY	59986052	16
+stream-100m.parquet	generated:stream-100m	cdb28da73c7cbdc19b3227380d828a6813a51639ab327f72e907a970910d4b93	full	long flat stream, 100M rows	pyarrow 25.0.1, 1M-row batches	SNAPPY	100000000	6
