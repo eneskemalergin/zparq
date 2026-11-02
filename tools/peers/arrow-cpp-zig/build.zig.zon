@@ -1,0 +1,10 @@
+.{
+    .name = .arrow_cpp_zig_scan,
+    .version = "0.0.0",
+    .fingerprint = 0xa3956c9dcf314124,
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

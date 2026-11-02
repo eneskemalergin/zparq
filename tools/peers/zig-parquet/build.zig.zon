@@ -1,0 +1,16 @@
+.{
+    .name = .parquet_scan,
+    .version = "0.0.0",
+    .fingerprint = 0x29980b99489ef745,
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+    .dependencies = .{
+        .parquet = .{
+            // tools/install.sh extracts the pinned source beside this adapter.
+            .path = "../zig-parquet-src/zig-parquet",
+        },
+    },
+}

@@ -1,0 +1,22 @@
+[package]
+name = "parquet_rs_peer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "parquet-rs-scan"
+path = "src/bin/parquet-rs-scan.rs"
+
+[[bin]]
+name = "parquet-rs-dump"
+path = "src/bin/parquet-rs-dump.rs"
+
+[dependencies]
+arrow-array = "57"
+bytes = "1"
+parquet = "57"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

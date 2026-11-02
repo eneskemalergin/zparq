@@ -1,0 +1,48 @@
+# shellcheck shell=bash disable=SC2034
+# Pinned peers. Each download is checked against the digest recorded here; the
+# Fedora packages are checked against the signatures of the system's keys.
+# Changing a pin changes the recipe identity, so tools/install.sh rebuilds that
+# peer (and the peers that depend on it) into a new directory.
+
+PYARROW_VERSION=25.0.1
+DUCKDB_VERSION=1.5.5
+
+# parquet-rs is pinned by tools/peers/parquet-rs/Cargo.lock.
+PARQUET_RS_VERSION=57.3.1
+
+ZIG_PARQUET_VERSION=0.2.0
+ZIG_PARQUET_COMMIT=38dec45c665037f2092db1464676afb8406a90d4
+ZIG_PARQUET_SOURCE="https://github.com/akeating/zig-parquet/archive/$ZIG_PARQUET_COMMIT.tar.gz"
+ZIG_PARQUET_SHA256=ed5ec67ade8a969685664d3d9b746143f57f54d8bf48a078ec3a0aaa5624017c
+
+PARQUET_GLIB_VERSION=23.0.1
+PARQUET_GLIB_RPMS=(
+  libarrow-23.0.1-1.fc44.x86_64
+  parquet-libs-23.0.1-1.fc44.x86_64
+  parquet-libs-devel-23.0.1-1.fc44.x86_64
+  libarrow-glib-libs-23.0.1-1.fc44.x86_64
+  libarrow-glib-devel-23.0.1-1.fc44.x86_64
+  parquet-glib-libs-23.0.1-1.fc44.x86_64
+  parquet-glib-devel-23.0.1-1.fc44.x86_64
+  libarrow-acero-libs-23.0.1-1.fc44.x86_64
+  libarrow-compute-libs-23.0.1-1.fc44.x86_64
+  liborc2
+  thrift
+  protobuf
+  utf8proc
+)
+
+# The conformance corpus: Apache's shared Parquet test files.
+PARQUET_TESTING_COMMIT=0e00127a431f83388d38eebb22cf644d06e86a15
+PARQUET_TESTING_SOURCE="https://github.com/apache/parquet-testing/archive/$PARQUET_TESTING_COMMIT.tar.gz"
+PARQUET_TESTING_SHA256=f7bebef4e76db1cd2ac0ef56f848450a719c36956af6d85d5b055a0fa150cb63
+
+# Coverage of the unit tests. kcov builds against the system's libdw; the
+# headers come from the matching Fedora package, extracted, not installed.
+KCOV_VERSION=43
+KCOV_SOURCE="https://github.com/SimonKagstrom/kcov/archive/refs/tags/v$KCOV_VERSION.tar.gz"
+KCOV_SHA256=4cbba86af11f72de0c7514e09d59c7927ed25df7cebdad087f6d3623213b95bf
+KCOV_ELFUTILS_RPMS=(
+  elfutils-devel-0.197-1.fc44.x86_64
+  elfutils-libelf-devel-0.197-1.fc44.x86_64
+)
