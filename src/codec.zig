@@ -8,6 +8,7 @@
 
 const std = @import("std");
 
+const brotli = @import("brotli.zig");
 const metadata = @import("metadata.zig");
 
 pub const Error = error{
@@ -19,210 +20,231 @@ pub const Error = error{
 
 /// Decoder state reused across pages. Owned by the reader's decode scratch.
 pub const Scratch = struct {
-    window: std.ArrayList(u8) = .empty,
+    /// libzstd decompression context, created on the first zstd page. Its
+    /// window and tables are allocated by libzstd, outside `allocator`.
+    zstd_context: ?*ZstdContext = null,
+    /// libdeflate decompressor, created on the first gzip page. Its tables are
+    /// allocated by libdeflate, outside `allocator`.
+    gzip: ?*Decompressor = null,
     pub fn deinit(scratch: *Scratch, allocator: std.mem.Allocator) void {
-        scratch.window.deinit(allocator);
+        _ = allocator;
+        if (scratch.zstd_context) |context| _ = ZSTD_freeDCtx(context);
+        if (scratch.gzip) |decompressor| libdeflate_free_decompressor(decompressor);
         scratch.* = undefined;
     }
 };
 
+// Zstd frames are decoded by the system libzstd, and gzip members are
+// inflated and deflated by the system libdeflate (both linked by build.zig).
+const ZstdContext = opaque {};
+extern fn ZSTD_createDCtx() ?*ZstdContext;
+extern fn ZSTD_freeDCtx(context: *ZstdContext) usize;
+extern fn ZSTD_decompressDCtx(context: *ZstdContext, dst: [*]u8, capacity: usize, src: [*]const u8, size: usize) usize;
+extern fn ZSTD_isError(code: usize) c_uint;
+extern fn ZSTD_getErrorCode(code: usize) c_int;
+const zstd_error_dictionary_wrong = 32;
+const zstd_error_dst_size_too_small = 70;
+
+const Decompressor = opaque {};
+const Compressor = opaque {};
+extern fn libdeflate_alloc_decompressor() ?*Decompressor;
+extern fn libdeflate_free_decompressor(decompressor: *Decompressor) void;
+extern fn libdeflate_gzip_decompress_ex(
+    decompressor: *Decompressor,
+    in: [*]const u8,
+    in_nbytes: usize,
+    out: [*]u8,
+    out_nbytes_avail: usize,
+    actual_in_nbytes_ret: *usize,
+    actual_out_nbytes_ret: *usize,
+) c_int;
+extern fn libdeflate_alloc_compressor(level: c_int) ?*Compressor;
+extern fn libdeflate_free_compressor(compressor: *Compressor) void;
+extern fn libdeflate_gzip_compress(compressor: *Compressor, in: [*]const u8, in_nbytes: usize, out: [*]u8, out_nbytes_avail: usize) usize;
+const libdeflate_success = 0;
+const libdeflate_insufficient_space = 3;
+
 pub fn isSupported(codec: metadata.Codec) bool {
-    return codec == .uncompressed or codec == .snappy or codec == .gzip or codec == .zstd;
+    return switch (codec) {
+        .uncompressed, .snappy, .gzip, .zstd, .lz4, .lz4_raw, .brotli => true,
+        else => false,
+    };
 }
 
 /// Decompresses `src` into exactly `dst.len` bytes. `allocator` grows
 /// `scratch`.
-pub fn decompress(allocator: std.mem.Allocator, scratch: *Scratch, codec: metadata.Codec, src: []const u8, dst: []u8) Error!void {
+pub fn decompress(scratch: *Scratch, codec: metadata.Codec, src: []const u8, dst: []u8) Error!void {
     switch (codec) {
         .uncompressed => {
             if (src.len != dst.len) return error.DecompressedSizeMismatch;
             @memcpy(dst, src);
         },
         .snappy => try decodeSnappy(src, dst),
-        .gzip => try decodeGzip(src, dst),
-        .zstd => try decodeZstd(allocator, scratch, src, dst),
+        .gzip => try decodeGzip(scratch, src, dst),
+        .zstd => try decodeZstd(scratch, src, dst),
+        .lz4 => try decodeLz4Hadoop(src, dst),
+        .lz4_raw => try decodeLz4Block(src, dst),
+        .brotli => try brotli.decode(src, dst),
         else => return error.UnsupportedCompression,
     }
 }
 
-fn decodeZstd(allocator: std.mem.Allocator, scratch: *Scratch, src: []const u8, dst: []u8) Error!void {
-    const zstd = std.compress.zstd;
-    var position: usize = 0;
-    var written: usize = 0;
+fn decodeZstd(scratch: *Scratch, src: []const u8, dst: []u8) Error!void {
     if (src.len == 0) return error.CorruptCompressedData;
-    while (position < src.len) {
-        var input = std.Io.Reader.fixed(src[position..]);
-        const magic = input.takeInt(u32, .little) catch return error.CorruptCompressedData;
-        if (magic >= 0x184d2a50 and magic <= 0x184d2a5f) {
-            const length = input.takeInt(u32, .little) catch return error.CorruptCompressedData;
-            if (length > src.len - position - input.seek) return error.CorruptCompressedData;
-            position += input.seek + length;
-            continue;
+    const context = scratch.zstd_context orelse blk: {
+        const created = ZSTD_createDCtx() orelse return error.OutOfMemory;
+        scratch.zstd_context = created;
+        break :blk created;
+    };
+    // Decodes every frame of `src`, skipping skippable frames, into `dst`.
+    const written = ZSTD_decompressDCtx(context, dst.ptr, dst.len, src.ptr, src.len);
+    if (ZSTD_isError(written) != 0) return switch (ZSTD_getErrorCode(written)) {
+        zstd_error_dst_size_too_small => error.DecompressedSizeMismatch,
+        zstd_error_dictionary_wrong => error.UnsupportedCompression,
+        else => error.CorruptCompressedData,
+    };
+    if (written != dst.len) return error.DecompressedSizeMismatch;
+}
+
+/// Decodes one or more gzip members into `dst`. libdeflate checks each
+/// member's header, deflate data, CRC-32, and length; a member that ends early
+/// or is followed by bytes that are not a member is `CorruptCompressedData`.
+fn decodeGzip(scratch: *Scratch, src: []const u8, dst: []u8) Error!void {
+    if (src.len == 0) return error.CorruptCompressedData;
+    const decompressor = scratch.gzip orelse blk: {
+        const created = libdeflate_alloc_decompressor() orelse return error.OutOfMemory;
+        scratch.gzip = created;
+        break :blk created;
+    };
+    var used: usize = 0;
+    var written: usize = 0;
+    while (used < src.len) {
+        var consumed: usize = 0;
+        var produced: usize = 0;
+        const result = libdeflate_gzip_decompress_ex(decompressor, src.ptr + used, src.len - used, dst.ptr + written, dst.len - written, &consumed, &produced);
+        switch (result) {
+            libdeflate_success => {},
+            libdeflate_insufficient_space => return error.DecompressedSizeMismatch,
+            else => return error.CorruptCompressedData,
         }
-        if (magic != 0xfd2fb528) return error.CorruptCompressedData;
-        const header = zstd.Decompress.Frame.Zstandard.Header.decode(&input) catch return error.CorruptCompressedData;
-        if (header.dictionary_id != null and header.dictionary_id.? != 0) return error.UnsupportedCompression;
-        const window = header.windowSize() orelse return error.CorruptCompressedData;
-        if (window > std.math.maxInt(u32) - zstd.block_size_max) return error.UnsupportedCompression;
-        if (header.content_size) |size| if (size > dst.len - written) return error.DecompressedSizeMismatch;
-        while (true) {
-            const block = input.takeInt(u24, .little) catch return error.CorruptCompressedData;
-            const kind = (block >> 1) & 3;
-            if (kind == 3 or block >> 3 > zstd.block_size_max) return error.CorruptCompressedData;
-            const size: usize = if (kind == 1) 1 else block >> 3;
-            _ = input.take(size) catch return error.CorruptCompressedData;
-            if (block & 1 != 0) break;
-        }
-        const checksum = if (header.descriptor.content_checksum_flag) input.takeInt(u32, .little) catch return error.CorruptCompressedData else null;
-        const frame = src[position..][0..input.seek];
-        try scratch.window.resize(allocator, @as(usize, @intCast(window)) + zstd.block_size_max);
-        var encoded = std.Io.Reader.fixed(frame);
-        var decoder = zstd.Decompress.init(&encoded, scratch.window.items, .{ .window_len = @intCast(window) });
-        var output = std.Io.Writer.fixed(dst[written..]);
-        _ = decoder.reader.streamRemaining(&output) catch |err| return if (err == error.WriteFailed) error.DecompressedSizeMismatch else error.CorruptCompressedData;
-        const bytes = output.buffered();
-        if (checksum) |expected| {
-            if (@as(u32, @truncate(std.hash.XxHash64.hash(0, bytes))) != expected) return error.CorruptCompressedData;
-        }
-        written += bytes.len;
-        position += frame.len;
+        used += consumed;
+        written += produced;
     }
     if (written != dst.len) return error.DecompressedSizeMismatch;
 }
 
-fn decodeGzip(src: []const u8, dst: []u8) Error!void {
-    var input = std.Io.Reader.fixed(src);
-    var written: usize = 0;
-    if (src.len == 0) return error.CorruptCompressedData;
-    while (input.seek < src.len) {
-        try checkGzipHeader(src[input.seek..]);
-        var output = std.Io.Writer.fixed(dst[written..]);
-        var decoder = std.compress.flate.Decompress.init(&input, .gzip, &.{});
-        _ = decoder.reader.streamRemaining(&output) catch |err| return if (err == error.WriteFailed) error.DecompressedSizeMismatch else error.CorruptCompressedData;
-        const bytes = output.buffered();
-        const footer = decoder.container_metadata.gzip;
-        if (footer.count != @as(u32, @truncate(bytes.len)) or footer.crc != std.hash.Crc32.hash(bytes)) return error.CorruptCompressedData;
-        written += bytes.len;
-    }
-    if (written != dst.len) return error.DecompressedSizeMismatch;
-}
+/// Compresses a page into one gzip member at libdeflate level 1, the fastest
+/// level. The compressor is reused across pages.
+pub const GzipEncoder = struct {
+    compressor: ?*Compressor = null,
 
-fn checkGzipHeader(src: []const u8) Error!void {
-    if (src.len < 10 or src[0] != 0x1f or src[1] != 0x8b or src[2] != 8 or src[3] & 0xe0 != 0) return error.CorruptCompressedData;
-    const flags = src[3];
-    var pos: usize = 10;
-    if (flags & 4 != 0) {
-        if (src.len - pos < 2) return error.CorruptCompressedData;
-        const length = std.mem.readInt(u16, src[pos..][0..2], .little);
-        pos += 2;
-        if (length > src.len - pos) return error.CorruptCompressedData;
-        pos += length;
+    pub fn deinit(encoder: *GzipEncoder) void {
+        if (encoder.compressor) |compressor| libdeflate_free_compressor(compressor);
+        encoder.* = undefined;
     }
-    for ([_]u8{ 8, 16 }) |flag| {
-        if (flags & flag == 0) continue;
-        const end = std.mem.indexOfScalarPos(u8, src, pos, 0) orelse return error.CorruptCompressedData;
-        pos = end + 1;
-    }
-    if (flags & 2 != 0) {
-        if (src.len - pos < 2) return error.CorruptCompressedData;
-        const expected: u16 = @truncate(std.hash.Crc32.hash(src[0..pos]));
-        if (std.mem.readInt(u16, src[pos..][0..2], .little) != expected) return error.CorruptCompressedData;
-    }
-}
 
-/// Decodes one raw Snappy block into the caller's separate output buffer.
-fn decodeSnappy(src: []const u8, dst: []u8) Error!void {
-    var pos: usize = 0;
-    var declared: u32 = 0;
-    for (0..5) |i| {
-        if (pos == src.len) return error.CorruptCompressedData;
-        const byte = src[pos];
-        pos += 1;
-        if (i == 4 and byte > 0x0f) return error.CorruptCompressedData;
-        declared |= @as(u32, byte & 0x7f) << @intCast(i * 7);
-        if (byte & 0x80 == 0) break;
-    }
-    if (declared != dst.len) return error.DecompressedSizeMismatch;
-
-    var written: usize = 0;
-    while (pos < src.len) {
-        const tag = src[pos];
-        pos += 1;
-        if (tag & 3 == 0) {
-            var length: usize = tag >> 2;
-            if (length >= 60) {
-                const width = length - 59;
-                if (width > src.len - pos) return error.CorruptCompressedData;
-                var value: u32 = 0;
-                for (src[pos..][0..width], 0..) |byte, i| value |= @as(u32, byte) << @intCast(i * 8);
-                pos += width;
-                length = value;
-            }
-            length = std.math.add(usize, length, 1) catch return error.CorruptCompressedData;
-            if (length > src.len - pos or length > dst.len - written) return error.CorruptCompressedData;
-            @memcpy(dst[written..][0..length], src[pos..][0..length]);
-            pos += length;
-            written += length;
-            continue;
-        }
-
-        var length: usize = undefined;
-        const offset: usize = switch (tag & 3) {
-            1 => blk: {
-                if (pos == src.len) return error.CorruptCompressedData;
-                length = 4 + @as(usize, (tag >> 2) & 7);
-                const value = (@as(usize, tag & 0xe0) << 3) | src[pos];
-                pos += 1;
-                break :blk value;
-            },
-            2 => blk: {
-                if (src.len - pos < 2) return error.CorruptCompressedData;
-                length = 1 + @as(usize, tag >> 2);
-                const value = std.mem.readInt(u16, src[pos..][0..2], .little);
-                pos += 2;
-                break :blk value;
-            },
-            3 => blk: {
-                if (src.len - pos < 4) return error.CorruptCompressedData;
-                length = 1 + @as(usize, tag >> 2);
-                const value = std.mem.readInt(u32, src[pos..][0..4], .little);
-                pos += 4;
-                break :blk value;
-            },
-            else => unreachable,
+    /// Writes the member into `dst` and returns its length. `error.OutputTooSmall`
+    /// means `dst` was shorter than the member.
+    pub fn compress(encoder: *GzipEncoder, src: []const u8, dst: []u8) error{ OutOfMemory, OutputTooSmall }!usize {
+        const compressor = encoder.compressor orelse blk: {
+            const created = libdeflate_alloc_compressor(1) orelse return error.OutOfMemory;
+            encoder.compressor = created;
+            break :blk created;
         };
-        if (offset == 0 or offset > written or length > dst.len - written) return error.CorruptCompressedData;
-        const start = written - offset;
-        const end = written + length;
-        if (offset == 1) {
-            @memset(dst[written..end], dst[start]);
-        } else {
-            var cursor = written;
-            while (cursor < end) {
-                // Each copy ends before its destination. Newly produced bytes
-                // extend the prefix available to the next overlapping match.
-                const take = @min(cursor - start, end - cursor);
-                @memcpy(dst[cursor..][0..take], dst[start..][0..take]);
-                cursor += take;
-            }
-        }
-        written = end;
+        const size = libdeflate_gzip_compress(compressor, src.ptr, src.len, dst.ptr, dst.len);
+        if (size == 0) return error.OutputTooSmall;
+        return size;
     }
-    if (written != dst.len) return error.CorruptCompressedData;
+};
+
+/// Decodes one raw Snappy block into the caller's separate output buffer,
+/// with the system libsnappy. The block's declared length must equal `dst.len`.
+fn decodeSnappy(src: []const u8, dst: []u8) Error!void {
+    var declared: usize = 0;
+    if (snappy_uncompressed_length(src.ptr, src.len, &declared) != 0) return error.CorruptCompressedData;
+    if (declared != dst.len) return error.DecompressedSizeMismatch;
+    var written = dst.len;
+    if (snappy_uncompress(src.ptr, src.len, dst.ptr, &written) != 0) return error.CorruptCompressedData;
+    if (written != dst.len) return error.DecompressedSizeMismatch;
+}
+
+// Snappy blocks and LZ4 blocks are decoded by the system libsnappy and liblz4
+// (linked by build.zig).
+extern fn snappy_uncompressed_length(compressed: [*]const u8, length: usize, result: *usize) c_int;
+extern fn snappy_uncompress(compressed: [*]const u8, length: usize, uncompressed: [*]u8, uncompressed_length: *usize) c_int;
+extern fn LZ4_decompress_safe(src: [*]const u8, dst: [*]u8, compressed_size: c_int, dst_capacity: c_int) c_int;
+
+/// Decodes an `LZ4_RAW` page: one LZ4 block whose output is exactly `dst`,
+/// with liblz4's bounds-checked decoder. A block that is malformed or would
+/// write past `dst` is an error.
+fn decodeLz4Block(src: []const u8, dst: []u8) Error!void {
+    if (src.len == 0) return error.CorruptCompressedData;
+    const size = std.math.cast(c_int, src.len) orelse return error.CorruptCompressedData;
+    const capacity = std.math.cast(c_int, dst.len) orelse return error.DecompressedSizeMismatch;
+    const written = LZ4_decompress_safe(src.ptr, dst.ptr, size, capacity);
+    if (written < 0) return error.CorruptCompressedData;
+    if (@as(usize, @intCast(written)) != dst.len) return error.DecompressedSizeMismatch;
+}
+
+/// Decodes an `LZ4` (codec 5) page. The page is read as Hadoop frames when
+/// they account for every byte; any other page is one raw LZ4 block, as Arrow
+/// C++ and arrow-rs read it. A raw block that fails is an error.
+fn decodeLz4Hadoop(src: []const u8, dst: []u8) Error!void {
+    decodeLz4Frames(src, dst) catch return decodeLz4Block(src, dst);
+}
+
+/// Decodes Hadoop frames: a big-endian u32 output size, a big-endian u32 block
+/// size, and one LZ4 block. Each block decodes alone, so its matches stay
+/// inside its own frame.
+fn decodeLz4Frames(src: []const u8, dst: []u8) Error!void {
+    var ip: usize = 0;
+    var op: usize = 0;
+    while (ip < src.len) {
+        if (src.len - ip < 8) return error.CorruptCompressedData;
+        const output_len = std.mem.readInt(u32, src[ip..][0..4], .big);
+        const block_len = std.mem.readInt(u32, src[ip + 4 ..][0..4], .big);
+        ip += 8;
+        if (block_len > src.len - ip or output_len > dst.len - op) return error.CorruptCompressedData;
+        try decodeLz4Block(src[ip..][0..block_len], dst[op..][0..output_len]);
+        ip += block_len;
+        op += output_len;
+    }
+    if (op != dst.len) return error.DecompressedSizeMismatch;
 }
 
 test "[property] - [gzip]: validates independent members, checksums, and every truncation" {
     const member = [_]u8{ 0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 2, 0xff, 0x4b, 0x4c, 0x4a, 0x4e, 4, 0x23, 0, 0x18, 0x48, 0x2d, 0x46, 9, 0, 0, 0 };
+    var scratch: Scratch = .{};
+    defer scratch.deinit(std.testing.allocator);
     var output: [18]u8 = undefined;
-    try decodeGzip(&member, output[0..9]);
+    try decodeGzip(&scratch, &member, output[0..9]);
     try std.testing.expectEqualStrings("abcabcabc", output[0..9]);
-    try decodeGzip(&(member ++ member), &output);
+    try decodeGzip(&scratch, &(member ++ member), &output);
     try std.testing.expectEqualStrings("abcabcabcabcabcabc", &output);
-    for (0..member.len) |end| try std.testing.expectError(error.CorruptCompressedData, decodeGzip(member[0..end], output[0..9]));
+    for (0..member.len) |end| try std.testing.expectError(error.CorruptCompressedData, decodeGzip(&scratch, member[0..end], output[0..9]));
     var corrupt = member;
     corrupt[17] ^= 1;
-    try std.testing.expectError(error.CorruptCompressedData, decodeGzip(&corrupt, output[0..9]));
-    try std.testing.expectError(error.DecompressedSizeMismatch, decodeGzip(&member, output[0..8]));
+    try std.testing.expectError(error.CorruptCompressedData, decodeGzip(&scratch, &corrupt, output[0..9]));
+    try std.testing.expectError(error.DecompressedSizeMismatch, decodeGzip(&scratch, &member, output[0..8]));
+    try std.testing.expectError(error.DecompressedSizeMismatch, decodeGzip(&scratch, &(member ++ member), output[0..17]));
+    try std.testing.expectError(error.CorruptCompressedData, decodeGzip(&scratch, &(member ++ [_]u8{0}), output[0..9]));
+}
+
+test "[unit] - [gzip]: round-trips pages through the level-1 encoder" {
+    var scratch: Scratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+    var encoder: GzipEncoder = .{};
+    defer encoder.deinit();
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    var raw: [70_000]u8 = undefined;
+    for (&raw, 0..) |*byte, i| byte.* = if (i % 7 == 0) random.int(u8) else @intCast(i % 13);
+    var packed_bytes: [80_000]u8 = undefined;
+    const len = try encoder.compress(&raw, &packed_bytes);
+    var out: [70_000]u8 = undefined;
+    try decodeGzip(&scratch, packed_bytes[0..len], &out);
+    try std.testing.expectEqualSlices(u8, &raw, &out);
+    try std.testing.expectError(error.OutputTooSmall, encoder.compress(&raw, packed_bytes[0..8]));
 }
 
 test "[unit] - [snappy]: decodes literals and every copy tag" {
@@ -332,16 +354,266 @@ test "[property] - [zstd]: validates frame sizes, concatenation, checksums, and 
     var scratch: Scratch = .{};
     defer scratch.deinit(std.testing.allocator);
     var output: [6]u8 = undefined;
-    try decodeZstd(std.testing.allocator, &scratch, &(raw ++ raw), &output);
+    try decodeZstd(&scratch, &(raw ++ raw), &output);
     try std.testing.expectEqualStrings("abcabc", &output);
-    for (0..raw.len) |end| try std.testing.expectError(error.CorruptCompressedData, decodeZstd(std.testing.allocator, &scratch, raw[0..end], output[0..3]));
+    for (0..raw.len) |end| try std.testing.expectError(error.CorruptCompressedData, decodeZstd(&scratch, raw[0..end], output[0..3]));
     var checked: [raw.len + 4]u8 = undefined;
     @memcpy(checked[0..raw.len], &raw);
     checked[4] |= 4;
     std.mem.writeInt(u32, checked[raw.len..], @truncate(std.hash.XxHash64.hash(0, "abc")), .little);
-    try decodeZstd(std.testing.allocator, &scratch, &checked, output[0..3]);
+    try decodeZstd(&scratch, &checked, output[0..3]);
     checked[raw.len] ^= 1;
-    try std.testing.expectError(error.CorruptCompressedData, decodeZstd(std.testing.allocator, &scratch, &checked, output[0..3]));
-    try std.testing.expectError(error.DecompressedSizeMismatch, decodeZstd(std.testing.allocator, &scratch, &raw, output[0..2]));
-    try std.testing.expectError(error.DecompressedSizeMismatch, decodeZstd(std.testing.allocator, &scratch, &raw, &output));
+    try std.testing.expectError(error.CorruptCompressedData, decodeZstd(&scratch, &checked, output[0..3]));
+    try std.testing.expectError(error.DecompressedSizeMismatch, decodeZstd(&scratch, &raw, output[0..2]));
+    try std.testing.expectError(error.DecompressedSizeMismatch, decodeZstd(&scratch, &raw, &output));
+}
+
+test "[unit] - [lz4]: decodes literal runs and length extensions" {
+    var out: [270]u8 = undefined;
+    try decodeLz4Block(&.{0x00}, out[0..0]);
+    try decodeLz4Block(&.{ 0x30, 'a', 'b', 'c' }, out[0..3]);
+    try std.testing.expectEqualStrings("abc", out[0..3]);
+
+    // Token nibble 15 plus extension bytes 255 and 0 gives 270 literals.
+    var block: [3 + 270]u8 = undefined;
+    block[0..3].* = .{ 0xf0, 255, 0 };
+    for (block[3..], 0..) |*byte, i| byte.* = @intCast(i % 251);
+    try decodeLz4Block(&block, &out);
+    try std.testing.expectEqualSlices(u8, block[3..], &out);
+}
+
+/// Final literals that satisfy the LZ4 end-of-block rule: a block ends with
+/// at least five literals, and its last match starts at least 12 bytes
+/// before the end.
+const lz4_tail = "0123456789AB";
+
+/// Decodes `sequences` (one LZ4 sequence with a match) followed by the
+/// literal-only tail, and checks the output is `expected` then the tail.
+fn expectLz4Match(sequence: []const u8, comptime expected: []const u8) !void {
+    var block: [64]u8 = undefined;
+    @memcpy(block[0..sequence.len], sequence);
+    var pos = sequence.len;
+    appendLz4Sequence(&block, &pos, lz4_tail, 0, 0);
+    var out: [expected.len + lz4_tail.len]u8 = undefined;
+    try decodeLz4Block(block[0..pos], &out);
+    try std.testing.expectEqualStrings(expected ++ lz4_tail, &out);
+}
+
+test "[unit] - [lz4]: repeats the previous byte for an offset of one" {
+    try expectLz4Match(&.{ 0x16, 'a', 0x01, 0x00 }, "aaaaaaaaaaa");
+}
+
+test "[unit] - [lz4]: copies overlapping matches from their own output" {
+    try expectLz4Match(&.{ 0x24, 'a', 'b', 0x02, 0x00 }, "ababababab");
+}
+
+test "[edge] - [lz4]: accepts the four-byte minimum match" {
+    try expectLz4Match(&.{ 0x10, 'x', 0x01, 0x00 }, "xxxxx");
+}
+
+test "[failure] - [lz4]: rejects a block that ends with a match or too few literals" {
+    var out: [11]u8 = undefined;
+    // A match as the last sequence.
+    try std.testing.expectError(error.CorruptCompressedData, decodeLz4Block(&.{ 0x16, 'a', 0x01, 0x00, 0x00 }, &out));
+    // A final literal run of three bytes right after a match.
+    try std.testing.expectError(error.CorruptCompressedData, decodeLz4Block(&.{ 0x40, 'a', 'b', 'c', 'd', 0x04, 0x00, 0x30, 'x', 'y', 'z' }, &out));
+}
+
+test "[property] - [lz4]: blocks compressed by liblz4 decode to their input" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    var input: [4096]u8 = undefined;
+    var block: [4096 + 4096 / 255 + 16]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    for (0..200) |_| {
+        const len = random.uintAtMost(usize, input.len);
+        // Few distinct bytes, so the compressor emits matches.
+        for (input[0..len]) |*byte| byte.* = 'a' + random.uintLessThan(u8, 4);
+        const size = LZ4_compress_default(&input, &block, @intCast(len), block.len);
+        try std.testing.expect(size > 0);
+        try decodeLz4Block(block[0..@intCast(size)], out[0..len]);
+        try std.testing.expectEqualSlices(u8, input[0..len], out[0..len]);
+    }
+}
+
+extern fn LZ4_compress_default(src: [*]const u8, dst: [*]u8, src_size: c_int, dst_capacity: c_int) c_int;
+
+test "[property] - [lz4]: every offset and match length copies the periodic pattern" {
+    var expected: [64 + 131 + lz4_tail.len]u8 = undefined;
+    var out: [64 + 131 + lz4_tail.len]u8 = undefined;
+    var block: [256]u8 = undefined;
+    for (1..65) |offset| {
+        for (4..132) |len| {
+            const total = offset + len;
+            for (0..offset) |i| expected[i] = @intCast((i * 37 + 11) % 251);
+            for (offset..total) |k| expected[k] = expected[k - offset];
+            var pos: usize = 0;
+            appendLz4Sequence(&block, &pos, expected[0..offset], offset, len);
+            appendLz4Sequence(&block, &pos, lz4_tail, 0, 0);
+            @memcpy(expected[total..][0..lz4_tail.len], lz4_tail);
+            try decodeLz4Block(block[0..pos], out[0 .. total + lz4_tail.len]);
+            try std.testing.expectEqualSlices(u8, expected[0 .. total + lz4_tail.len], out[0 .. total + lz4_tail.len]);
+        }
+    }
+}
+
+test "[property] - [lz4]: generated sequences decode to their expansion" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    var block: [8192]u8 = undefined;
+    var expected: [8192]u8 = undefined;
+    var out: [8192]u8 = undefined;
+    var literals: [300]u8 = undefined;
+    for (0..300) |_| {
+        var pos: usize = 0;
+        var produced: usize = 0;
+        for (0..random.uintAtMost(usize, 6)) |_| {
+            // A match needs at least one byte before it.
+            const literal_len = 1 + random.uintAtMost(usize, 299);
+            random.bytes(literals[0..literal_len]);
+            @memcpy(expected[produced..][0..literal_len], literals[0..literal_len]);
+            produced += literal_len;
+
+            const offset = 1 + random.uintLessThan(usize, produced);
+            const match_len = 4 + random.uintAtMost(usize, 300);
+            appendLz4Sequence(&block, &pos, literals[0..literal_len], offset, match_len);
+            for (0..match_len) |i| expected[produced + i] = expected[produced + i - offset];
+            produced += match_len;
+        }
+        // The block ends with at least 12 literals, as the format requires.
+        const tail_len = 12 + random.uintAtMost(usize, 12);
+        random.bytes(literals[0..tail_len]);
+        appendLz4Sequence(&block, &pos, literals[0..tail_len], 0, 0);
+        @memcpy(expected[produced..][0..tail_len], literals[0..tail_len]);
+        produced += tail_len;
+
+        try decodeLz4Block(block[0..pos], out[0..produced]);
+        try std.testing.expectEqualSlices(u8, expected[0..produced], out[0..produced]);
+    }
+}
+
+test "[failure] - [lz4]: rejects zero and out-of-block offsets" {
+    var out: [5]u8 = undefined;
+    try std.testing.expectError(error.CorruptCompressedData, decodeLz4Block(&.{ 0x10, 'x', 0x00, 0x00, 0x00 }, &out));
+    try std.testing.expectError(error.CorruptCompressedData, decodeLz4Block(&.{ 0x10, 'x', 0x02, 0x00, 0x00 }, &out));
+}
+
+test "[failure] - [lz4]: rejects truncated tokens, literals, offsets, and lengths" {
+    var out: [11]u8 = undefined;
+    for ([_][]const u8{
+        &.{},
+        &.{ 0x30, 'a' },
+        &.{ 0xf0, 255 },
+        &.{ 0x10, 'x', 0x01 },
+        &.{ 0x40, 'a', 'b', 'c', 'd', 0x04 },
+        &.{ 0x40, 'a', 'b', 'c', 'd', 0x04, 0x00 },
+        &.{ 0x1f, 'x', 0x01, 0x00 },
+    }) |bytes| try std.testing.expectError(error.CorruptCompressedData, decodeLz4Block(bytes, &out));
+}
+
+test "[failure] - [lz4]: rejects output past the declared size and short output" {
+    // Output that would pass the declared size is malformed for its page.
+    var out: [4]u8 = undefined;
+    try std.testing.expectError(error.CorruptCompressedData, decodeLz4Block(&.{ 0x50, 'a', 'b', 'c', 'd', 'e' }, &out));
+    var block: [3 + 270]u8 = undefined;
+    block[0..3].* = .{ 0xf0, 255, 0 };
+    @memset(block[3..], 'q');
+    var short: [269]u8 = undefined;
+    try std.testing.expectError(error.CorruptCompressedData, decodeLz4Block(&block, &short));
+    // Output shorter than the declared size.
+    try std.testing.expectError(error.DecompressedSizeMismatch, decodeLz4Block(&.{ 0x30, 'a', 'b', 'c' }, &out));
+}
+
+test "[property] - [lz4]: bounded arbitrary input never writes outside output" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    var input: [64]u8 = undefined;
+    var guarded: [80]u8 = undefined;
+    for (0..4000) |_| {
+        random.bytes(&input);
+        const used = random.uintAtMost(usize, input.len);
+        const len = random.uintAtMost(usize, 64);
+        inline for (.{ decodeLz4Block, decodeLz4Hadoop }) |decode| {
+            @memset(&guarded, 0xa5);
+            decode(input[0..used], guarded[1..][0..len]) catch |err| {
+                try std.testing.expect(err == error.CorruptCompressedData or err == error.DecompressedSizeMismatch);
+            };
+            try std.testing.expectEqual(@as(u8, 0xa5), guarded[0]);
+            for (guarded[len + 1 ..]) |byte| try std.testing.expectEqual(@as(u8, 0xa5), byte);
+        }
+    }
+}
+
+test "[unit] - [lz4]: reads every Hadoop frame of a page" {
+    const page = [_]u8{ 0, 0, 0, 3, 0, 0, 0, 4, 0x30, 'a', 'b', 'c' } ++
+        [_]u8{ 0, 0, 0, 2, 0, 0, 0, 3, 0x20, 'd', 'e' } ++
+        [_]u8{ 0, 0, 0, 5, 0, 0, 0, 6, 0x50, 'f', 'g', 'h', 'i', 'j' };
+    var out: [10]u8 = undefined;
+    try decodeLz4Hadoop(&page, &out);
+    try std.testing.expectEqualStrings("abcdefghij", &out);
+}
+
+test "[edge] - [lz4]: treats an empty Hadoop page as zero frames" {
+    var out: [0]u8 = undefined;
+    try decodeLz4Hadoop(&.{}, &out);
+}
+
+test "[unit] - [lz4]: falls back to one raw block when frames do not fit" {
+    var out: [12]u8 = undefined;
+    const raw = [_]u8{0xc0} ++ "hello world!".*;
+    try decodeLz4Hadoop(&raw, &out);
+    try std.testing.expectEqualStrings("hello world!", &out);
+
+    // Shorter than one frame header, so no frame can be read.
+    var short: [2]u8 = undefined;
+    try decodeLz4Hadoop(&.{ 0x20, 'a', 'b' }, &short);
+    try std.testing.expectEqualStrings("ab", &short);
+}
+
+test "[failure] - [lz4]: rejects frames that overrun, underrun, or reach a previous frame" {
+    var out: [8]u8 = undefined;
+    // A block length past the page end.
+    try std.testing.expectError(error.CorruptCompressedData, decodeLz4Hadoop(&.{ 0, 0, 0, 3, 0, 0, 0, 9, 0x30, 'a', 'b', 'c' }, out[0..3]));
+    // Bytes after the last frame.
+    try std.testing.expectError(error.CorruptCompressedData, decodeLz4Hadoop(&.{ 0, 0, 0, 3, 0, 0, 0, 4, 0x30, 'a', 'b', 'c', 0x00 }, out[0..3]));
+    // Frames that decode to less than the declared size.
+    try std.testing.expectError(error.CorruptCompressedData, decodeLz4Hadoop(&.{ 0, 0, 0, 3, 0, 0, 0, 4, 0x30, 'a', 'b', 'c' }, out[0..4]));
+    // The second frame's match reaches back past its own first byte.
+    try std.testing.expectError(error.CorruptCompressedData, decodeLz4Hadoop(&.{
+        0,    0, 0, 3, 0, 0, 0, 4, 0x30, 'a', 'b',  'c',
+        0,    0, 0, 5, 0, 0, 0, 5, 0x10, 'x', 0x02, 0x00,
+        0x00,
+    }, out[0..8]));
+}
+
+/// Writes the extension bytes for `length` at `buf[pos.*..]` and returns the
+/// token nibble that announces them.
+fn putLz4Length(buf: []u8, pos: *usize, length: usize) u8 {
+    if (length < 15) return @intCast(length);
+    var rest = length - 15;
+    while (rest >= 255) : (rest -= 255) {
+        buf[pos.*] = 255;
+        pos.* += 1;
+    }
+    buf[pos.*] = @intCast(rest);
+    pos.* += 1;
+    return 15;
+}
+
+/// Writes one LZ4 sequence at `buf[pos.*..]`: the literals, then a match of
+/// `match_len` bytes at `offset`. A `match_len` of 0 writes the final,
+/// literal-only sequence.
+fn appendLz4Sequence(buf: []u8, pos: *usize, literals: []const u8, offset: usize, match_len: usize) void {
+    const token_at = pos.*;
+    pos.* += 1;
+    const literal_nibble = putLz4Length(buf, pos, literals.len);
+    @memcpy(buf[pos.*..][0..literals.len], literals);
+    pos.* += literals.len;
+    var match_nibble: u8 = 0;
+    if (match_len != 0) {
+        std.mem.writeInt(u16, buf[pos.*..][0..2], @intCast(offset), .little);
+        pos.* += 2;
+        match_nibble = putLz4Length(buf, pos, match_len - 4);
+    }
+    buf[token_at] = (literal_nibble << 4) | match_nibble;
 }

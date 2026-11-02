@@ -198,6 +198,9 @@ pub const ColumnChunk = struct {
     /// False when the chunk has no plaintext `ColumnMetaData`, which is the
     /// case for an encrypted column.
     has_metadata: bool = false,
+    /// True when the chunk's `path_in_schema` differs from the schema leaf path.
+    /// The column is refused when it is read; the file still opens.
+    path_mismatch: bool = false,
     /// True when the chunk carries `crypto_metadata` or
     /// `encrypted_column_metadata`.
     encrypted: bool = false,
@@ -293,14 +296,14 @@ pub fn parse(allocator: std.mem.Allocator, footer: []const u8, limits: Limits) E
             meta.schema = nodes;
             meta.columns = try buildColumns(allocator, nodes, limits);
             seen_schema = true;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         3 => if (field.type == .i64) {
             meta.num_rows = try r.readI64();
             seen_num_rows = true;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         4 => if (field.type == .list) {
             if (seen_schema) {
-                meta.row_groups = try parseRowGroups(allocator, &r, meta.columns.len);
+                meta.row_groups = try parseRowGroups(allocator, &r, meta.columns);
                 deferred_groups = null;
             } else {
                 // Thrift fields may arrive in any order. Delay allocations
@@ -310,7 +313,7 @@ pub fn parse(allocator: std.mem.Allocator, footer: []const u8, limits: Limits) E
                 deferred_groups = footer[start..r.pos];
             }
             seen_row_groups = true;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         5 => if (field.type == .list) {
             meta.key_value_metadata = try parseKeyValues(allocator, &r);
         } else try r.skipField(field.type),
@@ -320,17 +323,17 @@ pub fn parse(allocator: std.mem.Allocator, footer: []const u8, limits: Limits) E
         7 => if (field.type == .list) {
             meta.column_orders = try parseColumnOrders(allocator, &r);
         } else try r.skipField(field.type),
-        8 => {
+        8 => if (field.type == .@"struct") {
             meta.encrypted = true;
             try r.skipField(field.type);
-        },
+        } else return error.InvalidThrift,
         else => try r.skipField(field.type),
     };
     if (!seen_schema or !seen_row_groups or !seen_num_rows) return error.InvalidMetadata;
     if (meta.num_rows < 0) return error.InvalidMetadata;
     if (deferred_groups) |bytes| {
         var groups_reader = thrift.Reader.init(bytes);
-        meta.row_groups = try parseRowGroups(allocator, &groups_reader, meta.columns.len);
+        meta.row_groups = try parseRowGroups(allocator, &groups_reader, meta.columns);
     }
     for (meta.row_groups) |group| {
         if (group.columns.len != meta.columns.len) return error.InvalidMetadata;
@@ -369,57 +372,65 @@ fn parseSchemaElement(r: *thrift.Reader) Error!SchemaNode {
     while (try r.readFieldBegin(&last)) |field| switch (field.id) {
         1 => if (field.type == .i32) {
             node.physical_type = @enumFromInt(try r.readI32());
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         2 => if (field.type == .i32) {
             node.type_length = try r.readI32();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         3 => if (field.type == .i32) {
-            node.repetition = @enumFromInt(try r.readI32());
-        } else try r.skipField(field.type),
+            // Checked here, not where the schema is flattened, so the root
+            // element is checked too.
+            const repetition: Repetition = @enumFromInt(try r.readI32());
+            switch (repetition) {
+                .required, .optional, .repeated => node.repetition = repetition,
+                _ => return error.InvalidSchema,
+            }
+        } else return error.InvalidThrift,
         4 => if (field.type == .binary) {
             node.name = try r.readBinary();
             seen_name = true;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         5 => if (field.type == .i32) {
             const count = try r.readI32();
             if (count < 0) return error.InvalidSchema;
             node.num_children = @intCast(count);
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         6 => if (field.type == .i32) {
             node.converted_type = @enumFromInt(try r.readI32());
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         7 => if (field.type == .i32) {
             node.scale = try r.readI32();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         8 => if (field.type == .i32) {
             node.precision = try r.readI32();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         9 => if (field.type == .i32) {
             node.field_id = try r.readI32();
         } else try r.skipField(field.type),
         10 => if (field.type == .@"struct") {
             node.logical_type = try parseLogicalType(r);
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         else => try r.skipField(field.type),
     };
     if (!seen_name) return error.InvalidThrift;
     return node;
 }
 
-/// Returns null for a union with no member set, which Thrift's generated
-/// readers also accept.
-fn parseLogicalType(r: *thrift.Reader) Error!?LogicalType {
+/// A union holds exactly one member. Any field counts as a member, known or
+/// not, so a union with no member or with two is malformed.
+fn parseLogicalType(r: *thrift.Reader) Error!LogicalType {
     try r.enter();
     defer r.depth -= 1;
     var result: ?LogicalType = null;
+    var fields: usize = 0;
     var last: i16 = 0;
     while (try r.readFieldBegin(&last)) |field| {
+        fields += 1;
+        if (fields > 1) return error.InvalidThrift;
         if (field.type != .@"struct") {
+            if (isLogicalTypeMember(field.id)) return error.InvalidThrift;
             try r.skipField(field.type);
             continue;
         }
-        // A union carries one member. A later member replaces an earlier one,
-        // matching Thrift's generated readers.
         result = switch (field.id) {
             1 => try skipEmpty(r, .string),
             2 => try skipEmpty(r, .map),
@@ -445,12 +456,21 @@ fn parseLogicalType(r: *thrift.Reader) Error!?LogicalType {
             },
         };
     }
-    return result;
+    return result orelse error.InvalidThrift;
 }
 
 fn skipEmpty(r: *thrift.Reader, comptime tag: std.meta.Tag(LogicalType)) Error!LogicalType {
     try r.skipStruct();
     return @unionInit(LogicalType, @tagName(tag), {});
+}
+
+/// Ids of the `LogicalType` members this reader maps. Any other id is an
+/// unknown field.
+fn isLogicalTypeMember(id: i16) bool {
+    return switch (id) {
+        1...8, 10...19 => true,
+        else => false,
+    };
 }
 
 fn parseDecimal(r: *thrift.Reader) Error!Decimal {
@@ -462,10 +482,10 @@ fn parseDecimal(r: *thrift.Reader) Error!Decimal {
     while (try r.readFieldBegin(&last)) |field| switch (field.id) {
         1 => if (field.type == .i32) {
             scale = try r.readI32();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         2 => if (field.type == .i32) {
             precision = try r.readI32();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         else => try r.skipField(field.type),
     };
     return .{
@@ -483,10 +503,10 @@ fn parseTime(r: *thrift.Reader) Error!Time {
     while (try r.readFieldBegin(&last)) |field| switch (field.id) {
         1 => if (field.isBool()) {
             utc = field.boolValue();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         2 => if (field.type == .@"struct") {
             unit = try parseTimeUnit(r);
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         else => try r.skipField(field.type),
     };
     return .{
@@ -499,9 +519,15 @@ fn parseTimeUnit(r: *thrift.Reader) Error!TimeUnit {
     try r.enter();
     defer r.depth -= 1;
     var unit: ?TimeUnit = null;
+    var fields: usize = 0;
     var last: i16 = 0;
     while (try r.readFieldBegin(&last)) |field| {
+        // A union carries one member, known or not. An unknown unit cannot
+        // say how timestamps are read, so it is an error.
+        fields += 1;
+        if (fields > 1) return error.InvalidThrift;
         if (field.type != .@"struct") {
+            if (field.id >= 1 and field.id <= 3) return error.InvalidThrift;
             try r.skipField(field.type);
             continue;
         }
@@ -510,7 +536,7 @@ fn parseTimeUnit(r: *thrift.Reader) Error!TimeUnit {
             1 => .millis,
             2 => .micros,
             3 => .nanos,
-            else => unit,
+            else => return error.InvalidThrift,
         };
     }
     return unit orelse error.InvalidThrift;
@@ -525,10 +551,10 @@ fn parseInteger(r: *thrift.Reader) Error!Integer {
     while (try r.readFieldBegin(&last)) |field| switch (field.id) {
         1 => if (field.type == .i8) {
             bit_width = try r.readI8();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         2 => if (field.isBool()) {
             signed = field.boolValue();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         else => try r.skipField(field.type),
     };
     const width = bit_width orelse return error.InvalidThrift;
@@ -544,7 +570,7 @@ fn parseVariant(r: *thrift.Reader) Error!?i8 {
     while (try r.readFieldBegin(&last)) |field| switch (field.id) {
         1 => if (field.type == .i8) {
             version = try r.readI8();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         else => try r.skipField(field.type),
     };
     return version;
@@ -558,7 +584,7 @@ fn parseGeometry(r: *thrift.Reader) Error!?[]const u8 {
     while (try r.readFieldBegin(&last)) |field| switch (field.id) {
         1 => if (field.type == .binary) {
             crs = try r.readBinary();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         else => try r.skipField(field.type),
     };
     return crs;
@@ -572,10 +598,10 @@ fn parseGeography(r: *thrift.Reader) Error!Geography {
     while (try r.readFieldBegin(&last)) |field| switch (field.id) {
         1 => if (field.type == .binary) {
             geography.crs = try r.readBinary();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         2 => if (field.type == .i32) {
             geography.algorithm = try r.readI32();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         else => try r.skipField(field.type),
     };
     return geography;
@@ -648,15 +674,15 @@ pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, lim
 
 // --- Row groups and column chunks ---
 
-fn parseRowGroups(allocator: std.mem.Allocator, r: *thrift.Reader, column_count: usize) Error![]RowGroup {
+fn parseRowGroups(allocator: std.mem.Allocator, r: *thrift.Reader, columns: []const Column) Error![]RowGroup {
     const list = try r.readListBegin();
     if (list.elem != .@"struct") return error.InvalidThrift;
     const groups = try allocator.alloc(RowGroup, list.len);
-    for (groups) |*group| group.* = try parseRowGroup(allocator, r, column_count);
+    for (groups) |*group| group.* = try parseRowGroup(allocator, r, columns);
     return groups;
 }
 
-fn parseRowGroup(allocator: std.mem.Allocator, r: *thrift.Reader, column_count: usize) Error!RowGroup {
+fn parseRowGroup(allocator: std.mem.Allocator, r: *thrift.Reader, columns: []const Column) Error!RowGroup {
     try r.enter();
     defer r.depth -= 1;
     var group: RowGroup = .{ .num_rows = 0, .total_byte_size = 0, .columns = &.{} };
@@ -667,19 +693,19 @@ fn parseRowGroup(allocator: std.mem.Allocator, r: *thrift.Reader, column_count: 
         1 => if (field.type == .list) {
             const list = try r.readListBegin();
             if (list.elem != .@"struct") return error.InvalidThrift;
-            if (list.len != column_count) return error.InvalidMetadata;
+            if (list.len != columns.len) return error.InvalidMetadata;
             const chunks = try allocator.alloc(ColumnChunk, list.len);
-            for (chunks) |*chunk| chunk.* = try parseColumnChunk(r);
+            for (chunks, columns) |*chunk, column| chunk.* = try parseColumnChunk(r, column.path);
             group.columns = chunks;
             seen_columns = true;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         2 => if (field.type == .i64) {
             group.total_byte_size = try r.readI64();
         } else try r.skipField(field.type),
         3 => if (field.type == .i64) {
             group.num_rows = try r.readI64();
             seen_num_rows = true;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         5 => if (field.type == .i64) {
             group.file_offset = try r.readI64();
         } else try r.skipField(field.type),
@@ -696,7 +722,7 @@ fn parseRowGroup(allocator: std.mem.Allocator, r: *thrift.Reader, column_count: 
     return group;
 }
 
-fn parseColumnChunk(r: *thrift.Reader) Error!ColumnChunk {
+fn parseColumnChunk(r: *thrift.Reader, path: []const []const u8) Error!ColumnChunk {
     try r.enter();
     defer r.depth -= 1;
     var chunk: ColumnChunk = .{};
@@ -708,11 +734,11 @@ fn parseColumnChunk(r: *thrift.Reader) Error!ColumnChunk {
     while (try r.readFieldBegin(&last)) |field| switch (field.id) {
         1 => if (field.type == .binary) {
             chunk.file_path = try r.readBinary();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         3 => if (field.type == .@"struct") {
-            try parseColumnMetaData(r, &chunk);
+            try parseColumnMetaData(r, &chunk, path);
             chunk.has_metadata = true;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         4 => if (field.type == .i64) {
             offset_index_offset = try r.readI64();
         } else try r.skipField(field.type),
@@ -725,10 +751,14 @@ fn parseColumnChunk(r: *thrift.Reader) Error!ColumnChunk {
         7 => if (field.type == .i32) {
             column_index_length = try r.readI32();
         } else try r.skipField(field.type),
-        8, 9 => {
+        8 => if (field.type == .@"struct") {
             chunk.encrypted = true;
             try r.skipField(field.type);
-        },
+        } else return error.InvalidThrift,
+        9 => if (field.type == .binary) {
+            chunk.encrypted = true;
+            try r.skipField(field.type);
+        } else return error.InvalidThrift,
         else => try r.skipField(field.type),
     };
     if (offset_index_offset) |offset| {
@@ -740,7 +770,9 @@ fn parseColumnChunk(r: *thrift.Reader) Error!ColumnChunk {
     return chunk;
 }
 
-fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnChunk) Error!void {
+/// `path` is the leaf's name path in the schema. The chunk's copy of it is
+/// checked against it; a mismatch is recorded, and the column is refused when read.
+fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnChunk, path: []const []const u8) Error!void {
     try r.enter();
     defer r.depth -= 1;
     var seen: u8 = 0;
@@ -749,9 +781,11 @@ fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnChunk) Error!void {
         1 => if (field.type == .i32) {
             chunk.physical_type = @enumFromInt(try r.readI32());
             seen |= 1;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         2 => if (field.type == .list) {
             const list = try r.readListBegin();
+            // Some writers emit i16 elements. Nothing decodes from this set,
+            // so elements of another type are skipped.
             for (0..list.len) |_| {
                 if (list.elem != .i32) {
                     try r.skipElement(list.elem);
@@ -759,32 +793,42 @@ fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnChunk) Error!void {
                 }
                 chunk.encodings.add(@enumFromInt(try r.readI32()));
             }
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
+        3 => if (field.type == .list) {
+            const list = try r.readListBegin();
+            if (list.elem != .binary) return error.InvalidThrift;
+            if (list.len != path.len) {
+                chunk.path_mismatch = true;
+                for (0..list.len) |_| try r.skipElement(.binary);
+            } else for (path) |name| {
+                if (!std.mem.eql(u8, try r.readBinary(), name)) chunk.path_mismatch = true;
+            }
+        } else return error.InvalidThrift,
         4 => if (field.type == .i32) {
             chunk.codec = @enumFromInt(try r.readI32());
             seen |= 2;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         5 => if (field.type == .i64) {
             chunk.num_values = try r.readI64();
             seen |= 4;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         6 => if (field.type == .i64) {
             chunk.total_uncompressed_size = try r.readI64();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         7 => if (field.type == .i64) {
             chunk.total_compressed_size = try r.readI64();
             seen |= 8;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         9 => if (field.type == .i64) {
             chunk.data_page_offset = try r.readI64();
             seen |= 16;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         10 => if (field.type == .i64) {
             chunk.index_page_offset = try r.readI64();
         } else try r.skipField(field.type),
         11 => if (field.type == .i64) {
             chunk.dictionary_page_offset = try r.readI64();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         12 => if (field.type == .@"struct") {
             chunk.statistics = try parseStatistics(r);
         } else try r.skipField(field.type),
@@ -797,6 +841,8 @@ fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnChunk) Error!void {
         else => try r.skipField(field.type),
     };
     if (seen != 31) return error.InvalidMetadata;
+    // A chunk with values has at least one page, and every page has a header.
+    if (chunk.num_values > 0 and chunk.total_compressed_size == 0) return error.InvalidMetadata;
 }
 
 /// Parses a `Statistics` struct whose field header was just read. Page
@@ -867,12 +913,18 @@ fn parseColumnOrders(allocator: std.mem.Allocator, r: *thrift.Reader) Error![]Co
     const list = try r.readListBegin();
     if (list.elem != .@"struct") return error.InvalidThrift;
     const orders = try allocator.alloc(ColumnOrder, list.len);
+    errdefer allocator.free(orders);
     for (orders) |*order| {
         try r.enter();
         defer r.depth -= 1;
+        // A union holds exactly one member. An unknown member id is kept as
+        // `unrecognized`; a known id must be an empty struct.
         order.* = .unrecognized;
+        var members: usize = 0;
         var last: i16 = 0;
         while (try r.readFieldBegin(&last)) |field| {
+            members += 1;
+            if (members > 1) return error.InvalidThrift;
             if (field.type == .@"struct") {
                 order.* = switch (field.id) {
                     1 => .type_defined,
@@ -880,9 +932,110 @@ fn parseColumnOrders(allocator: std.mem.Allocator, r: *thrift.Reader) Error![]Co
                     3 => .int96_timestamp,
                     else => .unrecognized,
                 };
-            }
+            } else if (field.id >= 1 and field.id <= 3) return error.InvalidThrift;
             try r.skipField(field.type);
         }
+        if (members == 0) return error.InvalidThrift;
     }
     return orders;
+}
+
+test "[failure] - [column metadata]: flags a path_in_schema that differs from the schema" {
+    // INT32, path_in_schema ["y"], uncompressed, 2 values, 10 compressed
+    // bytes at offset 4. The schema leaf path is ["x"].
+    const bytes = [_]u8{ 0x15, 0x02, 0x29, 0x18, 0x01, 'y', 0x15, 0x00, 0x16, 0x04, 0x26, 0x14, 0x26, 0x08, 0x00 };
+    var r = thrift.Reader.init(&bytes);
+    var chunk: ColumnChunk = .{};
+    const path = [_][]const u8{"x"};
+    try parseColumnMetaData(&r, &chunk, &path);
+    try std.testing.expect(chunk.path_mismatch);
+}
+
+test "[unit] - [column metadata]: accepts a path_in_schema that matches the schema" {
+    const bytes = [_]u8{ 0x15, 0x02, 0x29, 0x18, 0x01, 'y', 0x15, 0x00, 0x16, 0x04, 0x26, 0x14, 0x26, 0x08, 0x00 };
+    var r = thrift.Reader.init(&bytes);
+    var chunk: ColumnChunk = .{};
+    const path = [_][]const u8{"y"};
+    try parseColumnMetaData(&r, &chunk, &path);
+    try std.testing.expect(!chunk.path_mismatch);
+}
+
+test "[failure] - [schema element]: rejects an unknown repetition type" {
+    // INT32 type, repetition -64 (field 3, zigzag 127), name "x".
+    var r = thrift.Reader.init(&.{ 0x15, 0x02, 0x25, 0x7f, 0x18, 0x01, 'x', 0x00 });
+    try std.testing.expectError(error.InvalidSchema, parseSchemaElement(&r));
+}
+
+test "[unit] - [column order]: reads a union with one member" {
+    // One element: a union whose only member is TYPE_ORDER (field 1).
+    var r = thrift.Reader.init(&.{ 0x1c, 0x1c, 0x00, 0x00 });
+    const orders = try parseColumnOrders(std.testing.allocator, &r);
+    defer std.testing.allocator.free(orders);
+    try std.testing.expectEqual(ColumnOrder.type_defined, orders[0]);
+}
+
+test "[failure] - [column order]: rejects a union with two members" {
+    // TYPE_ORDER (field 1) and field 2, both empty structs.
+    var r = thrift.Reader.init(&.{ 0x1c, 0x1c, 0x00, 0x1c, 0x00, 0x00 });
+    try std.testing.expectError(error.InvalidThrift, parseColumnOrders(std.testing.allocator, &r));
+}
+
+test "[failure] - [column order]: rejects an empty union" {
+    var r = thrift.Reader.init(&.{ 0x1c, 0x00 });
+    try std.testing.expectError(error.InvalidThrift, parseColumnOrders(std.testing.allocator, &r));
+}
+
+test "[failure] - [column order]: rejects a known member with a scalar type" {
+    // TYPE_ORDER written as an i32 (field 1, wire type 5).
+    var r = thrift.Reader.init(&.{ 0x1c, 0x15, 0x00, 0x00 });
+    try std.testing.expectError(error.InvalidThrift, parseColumnOrders(std.testing.allocator, &r));
+}
+
+test "[failure] - [schema element]: rejects a known field with the wrong wire type" {
+    // INT32 type, repetition written as an empty binary (field 3, wire type 8), name "x".
+    var r = thrift.Reader.init(&.{ 0x15, 0x02, 0x28, 0x00, 0x18, 0x01, 'x', 0x00 });
+    try std.testing.expectError(error.InvalidThrift, parseSchemaElement(&r));
+}
+
+test "[unit] - [schema element]: skips an unknown field id" {
+    // INT32 type, required, name "x", then field 11 (not defined by the
+    // format) as an i32 with value 1.
+    var r = thrift.Reader.init(&.{ 0x15, 0x02, 0x25, 0x00, 0x18, 0x01, 'x', 0x75, 0x02, 0x00 });
+    const node = try parseSchemaElement(&r);
+    try std.testing.expectEqualStrings("x", node.name);
+    try std.testing.expectEqual(PhysicalType.int32, node.physical_type.?);
+    try std.testing.expectEqual(Repetition.required, node.repetition.?);
+    try std.testing.expectEqual(@as(usize, 0), r.remaining());
+}
+
+test "[failure] - [logical type]: rejects a union with two members" {
+    // STRING (field 1) and MAP (field 2), both empty structs.
+    var two_members = thrift.Reader.init(&.{ 0x1c, 0x00, 0x1c, 0x00, 0x00 });
+    try std.testing.expectError(error.InvalidThrift, parseLogicalType(&two_members));
+    // Member 1 as a binary instead of a struct.
+    var scalar_member = thrift.Reader.init(&.{ 0x18, 0x00, 0x00 });
+    try std.testing.expectError(error.InvalidThrift, parseLogicalType(&scalar_member));
+}
+
+test "[failure] - [logical type]: rejects an empty union" {
+    var r = thrift.Reader.init(&.{0x00});
+    try std.testing.expectError(error.InvalidThrift, parseLogicalType(&r));
+}
+
+test "[failure] - [logical type]: rejects an unknown scalar field alongside a member" {
+    // The empty STRING member (field 1), then an i32 field 9 that is not a
+    // member id: two fields set.
+    var r = thrift.Reader.init(&.{ 0x1c, 0x00, 0x85, 0x00, 0x00 });
+    try std.testing.expectError(error.InvalidThrift, parseLogicalType(&r));
+}
+
+test "[failure] - [time unit]: rejects an empty union" {
+    var r = thrift.Reader.init(&.{0x00});
+    try std.testing.expectError(error.InvalidThrift, parseTimeUnit(&r));
+}
+
+test "[failure] - [time unit]: rejects a union with two members" {
+    // MILLIS (field 1) and MICROS (field 2), both empty structs.
+    var r = thrift.Reader.init(&.{ 0x1c, 0x00, 0x1c, 0x00, 0x00 });
+    try std.testing.expectError(error.InvalidThrift, parseTimeUnit(&r));
 }

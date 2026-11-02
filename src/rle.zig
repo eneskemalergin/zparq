@@ -24,8 +24,9 @@ pub const Decoder = struct {
     rle_value: u32 = 0,
     /// Bit offset of the next bit-packed value, from the start of `bytes`.
     bit_pos: usize = 0,
-    /// Bit offset where the current bit-packed run's values start.
-    run_start_bit: usize = 0,
+    /// Values of the current bit-packed run consumed, modulo 8. Zero at a
+    /// group boundary.
+    phase: u3 = 0,
 
     pub fn init(bytes: []const u8, bit_width: u8) Error!Decoder {
         if (bit_width > MAX_BIT_WIDTH) return error.CorruptPage;
@@ -43,7 +44,7 @@ pub const Decoder = struct {
             if (d.bit_packed) {
                 d.readPackedRun(T, dest);
             } else {
-                @memset(dest, @truncate(d.rle_value));
+                fillRun(T, dest, @truncate(d.rle_value));
             }
             d.run_left -= n;
             filled += n;
@@ -56,7 +57,10 @@ pub const Decoder = struct {
         while (left > 0) {
             if (d.run_left == 0) try d.nextRun();
             const n: usize = @intCast(@min(d.run_left, left));
-            if (d.bit_packed) d.bit_pos += n * d.bit_width;
+            if (d.bit_packed) {
+                d.bit_pos += n * d.bit_width;
+                d.phase +%= @truncate(n);
+            }
             d.run_left -= n;
             left -= n;
         }
@@ -72,7 +76,7 @@ pub const Decoder = struct {
             const values = if (d.bit_width == 0) count * 8 else @min(count * 8, @as(u64, bytes) * 8 / d.bit_width);
             d.bit_packed = true;
             d.bit_pos = d.pos * 8;
-            d.run_start_bit = d.bit_pos;
+            d.phase = 0;
             d.pos += bytes;
             d.run_left = values;
         } else {
@@ -88,24 +92,23 @@ pub const Decoder = struct {
     }
 
     /// Decodes `dest.len` values of the current bit-packed run. Whole groups
-    /// of 8 values that start on a group boundary decode with one load per
-    /// group; the rest decode one at a time.
+    /// of 8 values decode with one load per group, when the run's position
+    /// is at a group boundary; the values around them decode one at a time.
     fn readPackedRun(d: *Decoder, comptime T: type, dest: []T) void {
         if (d.bit_width == 0) return @memset(dest, 0);
         var i: usize = 0;
-        const group_bits = @as(usize, d.bit_width) * 8;
-        while (i < dest.len and (d.bit_pos - d.runStartBits()) % group_bits != 0) : (i += 1) {
-            dest[i] = @truncate(d.readPacked());
-        }
+        while (i < dest.len and d.phase != 0) : (i += 1) dest[i] = @truncate(d.readPacked());
         switch (d.bit_width) {
             inline 1...MAX_BIT_WIDTH => |width| {
                 while (dest.len - i >= 8) : (i += 8) {
-                    const byte = d.bit_pos >> 3;
-                    // The run holds these 8 values, so their `width` bytes
-                    // are inside the input.
-                    const group = d.bytes[byte..][0..width];
-                    unpack8(width, T, group, dest[i..][0..8]);
-                    d.bit_pos += group_bits;
+                    const rest = d.bytes[d.bit_pos >> 3 ..];
+                    if (rest.len >= width + 8) {
+                        unpack8(width, T, rest, dest[i..][0..8]);
+                        d.bit_pos += @as(usize, width) * 8;
+                    } else {
+                        // The last bytes of the input: one value at a time.
+                        for (dest[i..][0..8]) |*slot| slot.* = @truncate(d.readPacked());
+                    }
                 }
             },
             else => unreachable,
@@ -113,43 +116,61 @@ pub const Decoder = struct {
         while (i < dest.len) : (i += 1) dest[i] = @truncate(d.readPacked());
     }
 
-    fn runStartBits(d: *const Decoder) usize {
-        // A bit-packed run starts on a byte boundary, and its groups are
-        // `bit_width` bytes long, so group boundaries are multiples of
-        // `8 * bit_width` bits from any earlier group boundary of the run.
-        // Byte 0 of the input is such a boundary only for runs whose start
-        // has the same remainder; track the start explicitly instead.
-        return d.run_start_bit;
-    }
-
+    /// Reads the next bit-packed value. A value's bits lie inside `bytes`,
+    /// and the load reads the eight bytes that start at its first byte, so
+    /// it is one unaligned load while those bytes are present.
     fn readPacked(d: *Decoder) u32 {
         if (d.bit_width == 0) return 0;
         const first = d.bit_pos >> 3;
         const shift: u6 = @intCast(d.bit_pos & 7);
-        // nextRun limited the run to whole values inside `bytes`, so the
-        // value's bits end inside the input; only the load may run short.
         var word: u64 = 0;
-        const end = @min(first + 8, d.bytes.len);
-        for (d.bytes[first..end], 0..) |byte, i| word |= @as(u64, byte) << @intCast(i * 8);
+        if (first + 8 <= d.bytes.len) {
+            word = std.mem.readInt(u64, d.bytes[first..][0..8], .little);
+        } else {
+            // nextRun limited the run to whole values inside `bytes`, so the
+            // value's bits end inside the input; only the load may run short.
+            const end = @min(first + 8, d.bytes.len);
+            for (d.bytes[first..end], 0..) |byte, i| word |= @as(u64, byte) << @intCast(i * 8);
+        }
         d.bit_pos += d.bit_width;
+        d.phase +%= 1;
         const mask = (@as(u64, 1) << d.bit_width) - 1;
         return @intCast((word >> shift) & mask);
     }
 };
 
-/// Unpacks 8 values of `width` bits, packed LSB first in `width` bytes.
-fn unpack8(comptime width: comptime_int, comptime T: type, group: *const [width]u8, out: *[8]T) void {
-    const Word = @Int(.unsigned, width * 8);
-    const word = std.mem.readInt(Word, group, .little);
-    const mask: Word = (@as(Word, 1) << width) - 1;
-    inline for (0..8) |j| out[j] = @truncate((word >> (j * width)) & mask);
+/// Writes `value` to every slot of `dest`, eight slots per store. Runs of
+/// dictionary indices and levels are long, and a scalar loop costs a store
+/// per slot.
+fn fillRun(comptime T: type, dest: []T, value: T) void {
+    const splat: @Vector(8, T) = @splat(value);
+    var i: usize = 0;
+    while (i + 8 <= dest.len) : (i += 8) dest[i..][0..8].* = splat;
+    while (i < dest.len) : (i += 1) dest[i] = value;
 }
 
-/// Decodes `count` 1-bit values, such as the definition levels of a column
-/// whose maximum level is 1, into `out` starting at bit `start`, and returns
-/// how many are 1. A run value above 1 returns `error.CorruptPage`.
+/// Unpacks 8 values of `width` bits, packed LSB first from the start of
+/// `bytes`, which holds at least `width + 8` bytes. Each value is one
+/// unaligned 64-bit load at its first byte, shifted down to its bit.
+fn unpack8(comptime width: comptime_int, comptime T: type, bytes: []const u8, out: *[8]T) void {
+    const mask: u64 = (@as(u64, 1) << width) - 1;
+    inline for (0..8) |j| {
+        const bit = j * width;
+        const word = std.mem.readInt(u64, bytes[bit >> 3 ..][0..8], .little);
+        out[j] = @truncate((word >> (bit & 7)) & mask);
+    }
+}
+
+/// Decodes `count` one-bit values into `out` starting at bit `start`, and
+/// returns how many are 1. A run value above 1 returns `error.CorruptPage`.
+/// The decoder must have been initialized with bit width 1.
 pub fn decodeBitmap(bytes: []const u8, count: usize, out: []u8, start: usize) Error!usize {
     var d = try Decoder.init(bytes, 1);
+    return decodeBitsFrom(&d, out, start, count);
+}
+
+/// Resumable form of `decodeBitmap`: decodes the next `count` one-bit values.
+pub fn decodeBitsFrom(d: *Decoder, out: []u8, start: usize, count: usize) Error!usize {
     var done: usize = 0;
     var ones: usize = 0;
     while (done < count) {
@@ -159,6 +180,7 @@ pub fn decodeBitmap(bytes: []const u8, count: usize, out: []u8, start: usize) Er
             bits.copy(out, start + done, d.bytes, d.bit_pos, n);
             ones += bits.count(d.bytes, d.bit_pos, n);
             d.bit_pos += n;
+            d.phase +%= @truncate(n);
         } else {
             if (d.rle_value > 1) return error.CorruptPage;
             bits.fill(out, start + done, n, d.rle_value == 1);
@@ -170,26 +192,44 @@ pub fn decodeBitmap(bytes: []const u8, count: usize, out: []u8, start: usize) Er
     return ones;
 }
 
-/// Decodes `out.len` values of the deprecated `BIT_PACKED` encoding, which
-/// packs values from the most significant bit of each byte, and returns the
-/// number of bytes consumed.
-pub fn decodeBitPackedMsb(comptime T: type, bytes: []const u8, bit_width: u8, out: []T) Error!usize {
-    if (bit_width > MAX_BIT_WIDTH) return error.CorruptPage;
-    const total_bits = std.math.mul(usize, out.len, bit_width) catch return error.CorruptPage;
-    const len = (total_bits + 7) / 8;
-    if (len > bytes.len) return error.CorruptPage;
-    var bit: usize = 0;
-    for (out) |*slot| {
-        var value: u32 = 0;
-        for (0..bit_width) |_| {
-            const byte = bytes[bit >> 3];
-            const b: u1 = @truncate(byte >> @intCast(7 - (bit & 7)));
-            value = (value << 1) | b;
-            bit += 1;
-        }
-        slot.* = @truncate(value);
+/// Resumable decoder of the deprecated `BIT_PACKED` encoding, which packs
+/// values from the most significant bit of each byte.
+pub const MsbDecoder = struct {
+    bytes: []const u8,
+    bit_width: u8,
+    /// Bit offset of the next value.
+    bit_pos: usize = 0,
+
+    pub fn init(bytes: []const u8, bit_width: u8) Error!MsbDecoder {
+        if (bit_width > MAX_BIT_WIDTH) return error.CorruptPage;
+        return .{ .bytes = bytes, .bit_width = bit_width };
     }
-    return len;
+
+    /// Decodes the next `out.len` values. Input that ends early returns
+    /// `error.CorruptPage`.
+    pub fn decode(d: *MsbDecoder, comptime T: type, out: []T) Error!void {
+        const width: usize = d.bit_width;
+        const total = std.math.add(usize, d.bit_pos, std.math.mul(usize, out.len, width) catch return error.CorruptPage) catch return error.CorruptPage;
+        if (total > d.bytes.len * 8) return error.CorruptPage;
+        for (out) |*slot| {
+            var value: u32 = 0;
+            for (0..width) |_| {
+                const byte = d.bytes[d.bit_pos >> 3];
+                const b: u1 = @truncate(byte >> @intCast(7 - (d.bit_pos & 7)));
+                value = (value << 1) | b;
+                d.bit_pos += 1;
+            }
+            slot.* = @truncate(value);
+        }
+    }
+};
+
+/// Decodes `out.len` values of the deprecated `BIT_PACKED` encoding and
+/// returns the number of bytes consumed.
+pub fn decodeBitPackedMsb(comptime T: type, bytes: []const u8, bit_width: u8, out: []T) Error!usize {
+    var d = try MsbDecoder.init(bytes, bit_width);
+    try d.decode(T, out);
+    return (d.bit_pos + 7) / 8;
 }
 
 /// Returns the number of bits needed to store `max_value`.
@@ -286,15 +326,18 @@ test "[property] - [rle hybrid]: decodeBitmap matches the value decoder" {
 test "[property] - [rle hybrid]: grouped unpacking matches one-at-a-time decoding" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     const random = prng.random();
-    var encoded: [1 + 40 * 32]u8 = undefined;
+    var encoded: [1 + 40 * 32 + 16]u8 = undefined;
     var fast: [320]u32 = undefined;
     for (1..MAX_BIT_WIDTH + 1) |width| {
         for (0..20) |_| {
             const groups = random.intRangeAtMost(usize, 1, 40);
-            encoded[0] = @intCast(((groups << 1) | 1) & 0x7f);
             if (groups << 1 | 1 > 0x7f) continue;
-            random.bytes(encoded[1..][0 .. groups * width]);
-            const input = encoded[0 .. 1 + groups * width];
+            random.bytes(&encoded);
+            encoded[0] = @intCast((groups << 1) | 1);
+            // Some inputs end right after the packed bytes, and others carry
+            // bytes past them, which the wide loads may read.
+            const slack = random.uintAtMost(usize, 16);
+            const input = encoded[0 .. 1 + groups * width + slack];
             // Reference: one value at a time, by bit arithmetic.
             const values = groups * 8;
             const split = random.uintAtMost(usize, values);

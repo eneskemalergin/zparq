@@ -5,8 +5,10 @@ const zarrow = @import("zarrow");
 const support = @import("../support.zig");
 const gpa = std.testing.allocator;
 
+/// Only the writer takes `allocator`, so an allocation sweep over this round
+/// trip fails writer allocations; the source and verification reads use `gpa`.
 fn roundtrip(allocator: std.mem.Allocator, compression: zarrow.Codec, groups: usize) !void {
-    var source = try zarrow.openBuffer(allocator, support.fixtures.flat_plain, .{});
+    var source = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer source.deinit();
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
@@ -19,8 +21,8 @@ fn roundtrip(allocator: std.mem.Allocator, compression: zarrow.Codec, groups: us
     for (0..groups) |_| {
         try writer.beginRowGroup(8);
         for (0..fields.len) |column| {
-            var batch = try source.readColumn(allocator, 0, column, .{});
-            defer batch.deinit(allocator);
+            var batch = try source.readColumn(gpa, 0, column, .{});
+            defer batch.deinit(gpa);
             try writer.appendColumn(.{ .batch = &batch, .offset = 0, .len = 2 });
             try writer.appendColumn(.{ .batch = &batch, .offset = 2, .len = 6 });
             try writer.endColumn();
@@ -28,15 +30,15 @@ fn roundtrip(allocator: std.mem.Allocator, compression: zarrow.Codec, groups: us
     }
     try writer.finish();
     try std.testing.expectError(error.InvalidState, writer.finish());
-    var reader = try zarrow.openBuffer(allocator, output.written(), .{});
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
     try std.testing.expectEqual(@as(i64, @intCast(8 * groups)), reader.metadata.num_rows);
     for (0..groups) |group| {
         for (0..fields.len) |column| {
-            var expected = try source.readColumn(allocator, 0, column, .{});
-            defer expected.deinit(allocator);
-            var actual = try reader.readColumn(allocator, group, column, .{});
-            defer actual.deinit(allocator);
+            var expected = try source.readColumn(gpa, 0, column, .{});
+            defer expected.deinit(gpa);
+            var actual = try reader.readColumn(gpa, group, column, .{});
+            defer actual.deinit(gpa);
             try std.testing.expectEqualSlices(u8, expected.value_bytes.items, actual.value_bytes.items);
             try std.testing.expectEqualSlices(u8, expected.validity_bits.items, actual.validity_bits.items);
             try std.testing.expectEqualSlices(u32, expected.offsets.items, actual.offsets.items);
@@ -326,4 +328,435 @@ test "[failure] - [writer]: rejects invalid UTF-8 before emission and bounds met
 test "[integration] - [nested writer]: preserves levels and records across page boundaries" {
     try nestedRoundtrip(gpa);
     try std.testing.checkAllAllocationFailures(gpa, nestedRoundtrip, .{});
+}
+
+test "[failure] - [writer init]: rejects invalid schemas and options before writing the magic" {
+    const int32: zarrow.writer.Field = .{ .name = "x", .physical_type = .int32 };
+    const Case = struct { fields: []const zarrow.writer.Field, options: zarrow.writer.Options, expected: anyerror };
+    const cases = [_]Case{
+        .{ .fields = &.{}, .options = .{}, .expected = error.InvalidSchema },
+        .{ .fields = &.{ int32, int32 }, .options = .{}, .expected = error.InvalidSchema },
+        .{ .fields = &.{.{ .name = "", .physical_type = .int32 }}, .options = .{}, .expected = error.InvalidSchema },
+        .{ .fields = &.{.{ .name = "f", .physical_type = .fixed_len_byte_array }}, .options = .{}, .expected = error.InvalidSchema },
+        .{ .fields = &.{.{ .name = "x", .physical_type = .int32, .utf8 = true }}, .options = .{}, .expected = error.InvalidSchema },
+        .{ .fields = &.{int32}, .options = .{ .max_page_rows = 0 }, .expected = error.InvalidSchema },
+        .{ .fields = &.{int32}, .options = .{ .compression = .snappy }, .expected = error.UnsupportedCompression },
+    };
+    for (cases) |case| {
+        var storage: [8]u8 = undefined;
+        var sink = std.Io.Writer.fixed(&storage);
+        try std.testing.expectError(case.expected, zarrow.writer.Writer.init(gpa, &sink, case.fields, case.options));
+        try std.testing.expectEqual(@as(usize, 0), sink.buffered().len);
+    }
+}
+
+test "[edge] - [writer]: writeBatch adds no row group for empty views" {
+    var source = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer source.deinit();
+    var batch = try source.readColumn(gpa, 0, 1, .{});
+    defer batch.deinit(gpa);
+    const fields = [_]zarrow.writer.Field{ .{ .name = "a", .physical_type = .int32 }, .{ .name = "b", .physical_type = .int32 } };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &fields, .{});
+    defer writer.deinit();
+    const empty: zarrow.BatchView = .{ .batch = &batch, .offset = 0, .len = 0 };
+    try writer.writeBatch(&.{ empty, empty });
+    try writer.finish();
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(usize, 0), reader.metadata.row_groups.len);
+    try std.testing.expectEqual(@as(i64, 0), reader.metadata.num_rows);
+}
+
+test "[failure] - [writer]: writeBatch rejects column-count and length mismatches" {
+    var source = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer source.deinit();
+    var batch = try source.readColumn(gpa, 0, 1, .{});
+    defer batch.deinit(gpa);
+    const fields = [_]zarrow.writer.Field{ .{ .name = "a", .physical_type = .int32 }, .{ .name = "b", .physical_type = .int32 } };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &fields, .{});
+    defer writer.deinit();
+    const full: zarrow.BatchView = .{ .batch = &batch, .offset = 0, .len = 8 };
+    try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{full}));
+    try std.testing.expectError(error.RowCountMismatch, writer.writeBatch(&.{ full, .{ .batch = &batch, .offset = 0, .len = 7 } }));
+
+    // The rejected calls emitted nothing, so the writer still accepts a group.
+    try writer.writeBatch(&.{ full, full });
+    try writer.finish();
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(usize, 1), reader.metadata.row_groups.len);
+    var decoded = try reader.readColumn(gpa, 0, 1, .{});
+    defer decoded.deinit(gpa);
+    try std.testing.expectEqualSlices(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try decoded.values(i32));
+}
+
+test "[failure] - [writer]: rejects a zero-row group and nested leaves before emission" {
+    var nested = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    defer nested.deinit();
+    var repeated = try nested.readColumn(gpa, 0, 0, .{});
+    defer repeated.deinit(gpa);
+    var flat = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer flat.deinit();
+    var ints = try flat.readColumn(gpa, 0, 1, .{});
+    defer ints.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    const fields = [_]zarrow.writer.Field{.{ .name = "x", .physical_type = .int32 }};
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &fields, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.RowCountMismatch, writer.beginRowGroup(0));
+    try writer.beginRowGroup(8);
+    try std.testing.expectError(error.UnsupportedNesting, writer.appendColumn(.{ .batch = &repeated, .offset = 0, .len = 4 }));
+    try writer.appendColumn(.{ .batch = &ints, .offset = 0, .len = 8 });
+    try writer.endColumn();
+    try writer.finish();
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(i64, 8), reader.metadata.num_rows);
+}
+
+test "[failure] - [buffered writer]: rejects zero group limits, nested and dense input" {
+    var nested = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    defer nested.deinit();
+    var repeated = try nested.readColumn(gpa, 0, 0, .{});
+    defer repeated.deinit(gpa);
+    var flat = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer flat.deinit();
+    var dense = try flat.readColumn(gpa, 0, 1, .{ .layout = .dense });
+    defer dense.deinit(gpa);
+    const fields = [_]zarrow.writer.Field{.{ .name = "x", .physical_type = .int32 }};
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try std.testing.expectError(error.InvalidSchema, zarrow.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_rows = 0 }));
+    try std.testing.expectError(error.InvalidSchema, zarrow.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_bytes = 0 }));
+    var writer = try zarrow.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.UnsupportedNesting, writer.append(&.{.{ .batch = &repeated, .offset = 0, .len = 4 }}));
+    try std.testing.expectError(error.InvalidBatch, writer.append(&.{.{ .batch = &dense, .offset = 0, .len = 8 }}));
+    try std.testing.expectEqual(@as(usize, 0), writer.rows);
+}
+
+test "[unit] - [writer]: writes the PLAIN V1 bytes of three int32 values without statistics" {
+    // Statistics and the page index are off, so this pins the page and footer layout alone.
+    // Each segment follows the Parquet thrift layout: the magic, a page header
+    // (type, sizes, CRC32 of the payload, data page header), the payload (a
+    // 4-byte length 2, then one bit-packed group: header (1 << 1) | 1 = 0x03 and
+    // the level bits 1, 1, 1 with five zero pad bits = 0x07, then the values), the
+    // FileMetaData footer (one optional INT32 column `x`, 3 rows, created_by
+    // "zarrow"), the footer length, and the magic. The CRC32 was computed with zlib.
+    const header = [_]u8{
+        0x05, 0x02, 0x00, 0x05, 0x04, 0x24, 0x05, 0x06, 0x24, 0x05, 0x08, 0x9d, 0xf1,
+        0xbc, 0xf1, 0x0a, 0x0c, 0x0a, 0x05, 0x02, 0x06, 0x05, 0x04, 0x00, 0x05, 0x06,
+        0x06, 0x05, 0x08, 0x06, 0x00, 0x00,
+    };
+    const payload = [_]u8{
+        0x02, 0x00, 0x00, 0x00, 0x03, 0x07, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+        0x00, 0x03, 0x00, 0x00, 0x00,
+    };
+    const footer = [_]u8{
+        0x05, 0x02, 0x02, 0x09, 0x04, 0x2c, 0x08, 0x08, 0x06, 0x73, 0x63, 0x68, 0x65,
+        0x6d, 0x61, 0x05, 0x0a, 0x02, 0x00, 0x05, 0x02, 0x02, 0x05, 0x06, 0x02, 0x08,
+        0x08, 0x01, 0x78, 0x00, 0x06, 0x06, 0x06, 0x09, 0x08, 0x1c, 0x09, 0x02, 0x1c,
+        0x06, 0x04, 0x08, 0x0c, 0x06, 0x05, 0x02, 0x02, 0x09, 0x04, 0x25, 0x00, 0x06,
+        0x09, 0x06, 0x18, 0x01, 0x78, 0x05, 0x08, 0x00, 0x06, 0x0a, 0x06, 0x06, 0x0c,
+        0x64, 0x06, 0x0e, 0x64, 0x06, 0x12, 0x08, 0x00, 0x00, 0x06, 0x04, 0x64, 0x06,
+        0x06, 0x06, 0x00, 0x08, 0x0c, 0x06, 0x7a, 0x61, 0x72, 0x72, 0x6f, 0x77, 0x00,
+    };
+    const expected = "PAR1".* ++ header ++ payload ++ footer ++ [_]u8{ 0x5b, 0x00, 0x00, 0x00 } ++ "PAR1".*;
+
+    var source = try zarrow.openBuffer(gpa, support.fixtures.plain_crc, .{});
+    defer source.deinit();
+    var batch = try source.readColumn(gpa, 0, 0, .{});
+    defer batch.deinit(gpa);
+    const fields = [_]zarrow.writer.Field{.{ .name = "x", .physical_type = .int32 }};
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &fields, .{ .statistics = false, .page_index = false });
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 3 }});
+    try writer.finish();
+    try std.testing.expectEqualSlices(u8, &expected, output.written());
+
+    var reader = try zarrow.openBuffer(gpa, &expected, .{});
+    defer reader.deinit();
+    var decoded = try reader.readColumn(gpa, 0, 0, .{});
+    defer decoded.deinit(gpa);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, try decoded.values(i32));
+}
+
+/// A spaced INT32 batch; `valid[i]` false makes row i null, and its value must be 0.
+fn nullableInt32(allocator: std.mem.Allocator, values: []const i32, valid: []const bool) !zarrow.Batch {
+    var batch: zarrow.Batch = .{ .physical_type = .int32, .max_definition_level = 1, .len = values.len, .value_count = values.len, .row_count = values.len };
+    errdefer batch.deinit(allocator);
+    try batch.validity_bits.appendNTimes(allocator, 0, (values.len + 7) / 8);
+    var nulls: usize = 0;
+    for (valid, 0..) |present, i| {
+        if (present) batch.validity_bits.items[i / 8] |= @as(u8, 1) << @intCast(i % 8) else nulls += 1;
+    }
+    batch.null_slots = nulls;
+    batch.null_count = nulls;
+    try batch.value_bytes.appendSlice(allocator, std.mem.sliceAsBytes(values));
+    return batch;
+}
+
+/// A required batch of one fixed-width physical type.
+fn requiredBatch(allocator: std.mem.Allocator, physical: zarrow.PhysicalType, values: anytype) !zarrow.Batch {
+    var batch: zarrow.Batch = .{ .physical_type = physical, .len = values.len, .value_count = values.len, .row_count = values.len };
+    errdefer batch.deinit(allocator);
+    try batch.value_bytes.appendSlice(allocator, std.mem.sliceAsBytes(values));
+    return batch;
+}
+
+/// A required BYTE_ARRAY batch; each string is one value.
+fn stringBatch(allocator: std.mem.Allocator, strings: []const []const u8) !zarrow.Batch {
+    var batch: zarrow.Batch = .{ .physical_type = .byte_array, .len = strings.len, .value_count = strings.len, .row_count = strings.len };
+    errdefer batch.deinit(allocator);
+    try batch.offsets.append(allocator, 0);
+    for (strings) |value| {
+        try batch.bytes.appendSlice(allocator, value);
+        try batch.offsets.append(allocator, @intCast(batch.bytes.items.len));
+    }
+    return batch;
+}
+
+test "[unit] - [writer statistics]: int32 chunk bounds and null counts span pages" {
+    var batch = try nullableInt32(gpa, &.{ 5, 0, -3, 7, 0, 0 }, &.{ true, false, true, true, false, false });
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "x", .physical_type = .int32 }}, .{ .max_page_rows = 2 });
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 6 }});
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const chunk = reader.metadata.row_groups[0].columns[0];
+    const stats = chunk.statistics.?;
+    try std.testing.expectEqual(@as(i64, 3), stats.null_count.?);
+    try std.testing.expectEqualSlices(u8, &.{ 0xfd, 0xff, 0xff, 0xff }, stats.min_value.?);
+    try std.testing.expectEqualSlices(u8, &.{ 7, 0, 0, 0 }, stats.max_value.?);
+    try std.testing.expect(stats.is_min_value_exact.? and stats.is_max_value_exact.?);
+    try std.testing.expect(chunk.column_index != null and chunk.offset_index != null);
+}
+
+test "[unit] - [writer statistics]: unsigned annotations compare as unsigned" {
+    const schema = [_]zarrow.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 1 },
+        .{ .name = "u", .physical_type = .int32, .repetition = .required, .converted_type = .uint_32, .logical_type = .{ .integer = .{ .bit_width = 32, .signed = false } } },
+    };
+    var batch = try requiredBatch(gpa, .int32, @as([]const i32, &.{ 1, -1 }));
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(2);
+    try writer.appendLeaf(&batch);
+    try writer.endColumn();
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0 }, stats.min_value.?);
+    try std.testing.expectEqualSlices(u8, &.{ 0xff, 0xff, 0xff, 0xff }, stats.max_value.?);
+}
+
+test "[unit] - [writer statistics]: decimal bounds compare as signed big-endian" {
+    const schema = [_]zarrow.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 1 },
+        .{ .name = "d", .physical_type = .byte_array, .repetition = .required, .converted_type = .decimal, .scale = 2, .precision = 9, .logical_type = .{ .decimal = .{ .scale = 2, .precision = 9 } } },
+    };
+    var batch = try stringBatch(gpa, &.{ "\x00\x05", "\xff\xfb", "\x01\x00" });
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(3);
+    try writer.appendLeaf(&batch);
+    try writer.endColumn();
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
+    try std.testing.expectEqualStrings("\xff\xfb", stats.min_value.?);
+    try std.testing.expectEqualStrings("\x01\x00", stats.max_value.?);
+}
+
+/// Writes one required DOUBLE column and checks its bounds bit for bit.
+/// Null bounds are checked as absent. A NaN count is always written.
+fn expectDoubleBounds(values: []const f64, min: ?f64, max: ?f64, nans: i64) !void {
+    var batch = try requiredBatch(gpa, .double, values);
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "d", .physical_type = .double, .nullable = false }}, .{});
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = values.len }});
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
+    try std.testing.expectEqual(nans, stats.nan_count.?);
+    if (min) |expected| {
+        try std.testing.expectEqual(@as(u64, @bitCast(expected)), std.mem.readInt(u64, stats.min_value.?[0..8], .little));
+    } else {
+        try std.testing.expect(stats.min_value == null);
+    }
+    if (max) |expected| {
+        try std.testing.expectEqual(@as(u64, @bitCast(expected)), std.mem.readInt(u64, stats.max_value.?[0..8], .little));
+    } else {
+        try std.testing.expect(stats.max_value == null);
+    }
+}
+
+test "[unit] - [writer statistics]: float bounds skip NaN and keep the zero rules" {
+    const nan = std.math.nan(f64);
+    // NaN is not a bound. A zero minimum is written as -0.0 and a zero maximum as +0.0.
+    try expectDoubleBounds(&.{ nan, -0.0, 2.5 }, -0.0, 2.5, 1);
+    try expectDoubleBounds(&.{ 0.0, -0.0 }, -0.0, 0.0, 0);
+    try expectDoubleBounds(&.{nan}, null, null, 1);
+}
+
+test "[unit] - [writer statistics]: byte-array bounds compare unsigned and byte-wise" {
+    var batch = try stringBatch(gpa, &.{ "apple", "zz", "Zebra", "\xc3\xa9" });
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .nullable = false }}, .{});
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 4 }});
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
+    try std.testing.expectEqualStrings("Zebra", stats.min_value.?);
+    try std.testing.expectEqualStrings("\xc3\xa9", stats.max_value.?);
+    try std.testing.expect(stats.is_min_value_exact.? and stats.is_max_value_exact.?);
+}
+
+test "[edge] - [writer statistics]: truncated bounds stay valid and are marked inexact" {
+    var batch = try stringBatch(gpa, &.{ "apple", "cherry" });
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .nullable = false }}, .{ .truncate_bounds = 4 });
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 2 }});
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
+    // The minimum keeps a prefix. The maximum keeps "cher" and raises its last byte: "ches".
+    try std.testing.expectEqualStrings("appl", stats.min_value.?);
+    try std.testing.expectEqualStrings("ches", stats.max_value.?);
+    try std.testing.expect(!stats.is_min_value_exact.? and !stats.is_max_value_exact.?);
+}
+
+test "[edge] - [writer statistics]: bounds over max_bound_bytes are omitted with the column index" {
+    var batch = try stringBatch(gpa, &.{ "apple", "cherry" });
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .nullable = false }}, .{ .max_bound_bytes = 4 });
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 2 }});
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const chunk = reader.metadata.row_groups[0].columns[0];
+    try std.testing.expect(chunk.statistics.?.min_value == null and chunk.statistics.?.max_value == null);
+    try std.testing.expect(chunk.column_index == null and chunk.offset_index != null);
+}
+
+test "[edge] - [writer statistics]: an all-null chunk writes its null count and no bounds" {
+    var batch = try nullableInt32(gpa, &.{ 0, 0, 0 }, &.{ false, false, false });
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "x", .physical_type = .int32 }}, .{});
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 3 }});
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const chunk = reader.metadata.row_groups[0].columns[0];
+    try std.testing.expectEqual(@as(i64, 3), chunk.statistics.?.null_count.?);
+    try std.testing.expect(chunk.statistics.?.min_value == null and chunk.statistics.?.max_value == null);
+    try std.testing.expect(chunk.column_index != null);
+}
+
+test "[unit] - [writer statistics]: statistics and page index are off on request" {
+    var batch = try nullableInt32(gpa, &.{ 1, 2 }, &.{ true, true });
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "x", .physical_type = .int32 }}, .{ .statistics = false, .page_index = false });
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 2 }});
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const chunk = reader.metadata.row_groups[0].columns[0];
+    try std.testing.expect(chunk.statistics == null and chunk.column_index == null and chunk.offset_index == null);
+    try std.testing.expectEqual(@as(usize, 0), reader.metadata.column_orders.len);
+}
+
+test "[unit] - [writer statistics]: repeated leaves keep bounds and no page index" {
+    var source = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    defer source.deinit();
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.initSchema(gpa, &output.writer, source.metadata.schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(4);
+    for (0..source.metadata.columns.len) |column| {
+        var batch = try source.readColumn(gpa, 0, column, .{});
+        defer batch.deinit(gpa);
+        try writer.appendLeaf(&batch);
+        try writer.endColumn();
+    }
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    for (reader.metadata.row_groups[0].columns, reader.metadata.columns) |chunk, column| {
+        try std.testing.expect(chunk.statistics != null);
+        const indexed = column.max_repetition_level == 0;
+        try std.testing.expectEqual(indexed, chunk.column_index != null);
+        try std.testing.expectEqual(indexed, chunk.offset_index != null);
+    }
+}
+
+test "[unit] - [writer statistics]: INT96 chunks carry null counts and no column orders" {
+    var source = try zarrow.openBuffer(gpa, support.fixtures.int96, .{});
+    defer source.deinit();
+    var batch = try source.readColumn(gpa, 0, 0, .{});
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "t", .physical_type = .int96 }}, .{});
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = batch.len }});
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
+    try std.testing.expectEqual(@as(i64, @intCast(batch.null_count)), stats.null_count.?);
+    try std.testing.expect(stats.min_value == null and stats.max_value == null);
+    try std.testing.expectEqual(@as(usize, 0), reader.metadata.column_orders.len);
 }

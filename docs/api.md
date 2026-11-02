@@ -32,9 +32,67 @@ Cursor defaults limit returned views to 65,536 rows and 8 MiB of logical output,
 
 Whole-column defaults remain unchanged: chunk and decode limits are opt-in. Neither API promises a fixed process-memory limit.
 
-Read codecs are uncompressed, Snappy, Gzip, and Zstd. Gzip and Zstd accept concatenated frames/members and verify their content checksums. Zstd dictionary-dependent frames are unsupported. Zstd work-buffer capacity is charged to the decode budget. Encodings include PLAIN, dictionaries, Boolean RLE, level RLE/bit packing, BYTE_STREAM_SPLIT, DELTA_BINARY_PACKED integers, and delta length/prefix byte arrays, including fixed-width delta byte arrays. Other codecs and value encodings return explicit errors. Metadata recognition does not imply typed logical conversion.
+Read codecs are uncompressed, Snappy, Gzip, Zstd, LZ4_RAW, LZ4, and Brotli. Snappy pages are decoded by the system libsnappy and LZ4 blocks by liblz4. LZ4 pages are read as Hadoop frames when the frames account for every byte of the page; otherwise the page is one raw LZ4 block. A block must follow the LZ4 end-of-block rule (it ends with at least five literals), as every LZ4 encoder writes it. Brotli pages are decoded by the system libbrotlidec, which the package links and which holds the static dictionary of RFC 7932; a malformed or truncated stream, or bytes after its end, returns `CorruptCompressedData`. Zstd pages are decoded by the system libzstd, which the package links. Gzip pages are inflated by the system libdeflate, and gzip output is written by libdeflate at level 1. Gzip and Zstd accept concatenated frames/members and verify their content checksums. Zstd dictionary-dependent frames are unsupported. libzstd, libdeflate, and libbrotlidec allocate their state outside the reader's allocator, so it is not charged to the decode budget. Encodings include PLAIN, dictionaries, Boolean RLE, level RLE/bit packing, BYTE_STREAM_SPLIT, DELTA_BINARY_PACKED integers, and delta length/prefix byte arrays, including fixed-width delta byte arrays. Other codecs and value encodings return explicit errors. Metadata recognition does not imply typed logical conversion.
 
 `RowCursor.init(&reader, group, column, options)` accepts repeated and nonrepeated leaves. Each `next()` returns a borrowed `*const Batch` containing one complete root record, including entries that cross pages. The next call or `rewind()` invalidates that batch. `deinit()` releases the cursor. Row limits cannot split a nested record: a record exceeding `max_output_bytes` fails with `OutputTooLarge`. This output limit uses conservative per-entry storage accounting, including levels and value slots. Retained capacity, page buffers, and consumer copies remain separate. A failure requires rewind or destruction. Row counts are checked when the chunk ends, so callers must read through the final result to establish completeness.
+
+### Record batches
+
+`RecordBatchReader` streams batches of whole root records over selected top-level fields. It crosses pages and row groups, and it reads repeated leaves as well as flat ones:
+
+```zig
+var stream = try parquet.RecordBatchReader.init(allocator, &reader, .{
+    .fields = &.{ 0, 3 },
+    .max_rows = 65_536,
+    .max_output_bytes = 8 * 1024 * 1024,
+});
+defer stream.deinit();
+while (try stream.next()) |batch| {
+    for (batch.columns) |view| consume(view);
+}
+```
+
+This fragment assumes an existing reader, allocator, and consumer.
+
+- `init` checks the options, the selected fields and row groups, and the chunks of the first row group. `allocator` owns the stream's storage, including the decoded windows that exported arrays adopt, so it must outlive every array the stream returns. The reader must outlive the stream.
+- `fields` lists top-level field indices in output order. An empty list selects every field. A field with several leaves contributes all of them, in schema order. `row_groups` selects and orders row groups; null selects all of them.
+- `next()` returns a `RecordBatch` with `rows` root records and one `BatchView` per selected leaf, in output order. Every view has `len == rows`.
+- A flat leaf's view is a row range of `view.batch`, starting at `view.offset`. The range is borrowed from the leaf's decoded window, which the stream fills across page boundaries as the batch needs it.
+- A repeated leaf's view holds copied level entries and values for the rows. Read it through `view.batch`, whose `rowCount()` is `rows`, with `definitionLevels`, `repetitionLevels`, and `listView`. Its `offset` is 0.
+- A dictionary field's view (see `dictionary_fields` below) has `indices()`, one index per row, and `dictionary()`, the entries the batch references. Its `byteArray(i)` returns the value of row `i`, and a null row returns an empty slice.
+- A batch never splits a root record and never spans two row groups. A batch is shorter than `max_rows` only when the output limit or the end of a row group ends it; page boundaries do not end a batch.
+- A batch and its views are valid until the next `next()`, `rewind()`, or `deinit()`. Copy values that must outlive the call.
+- `rewind()` restarts at the first selected row group and keeps the page buffers. After an error the stream must be rewound or destroyed; every call returns `CursorFailed` until then.
+- `max_rows` and `max_output_bytes` bound each batch. The output limit counts each entry as `RowCursor` does, including levels and value slots, and the per-batch cost of the first offset of each byte-array leaf.
+- Pages decode in steps: each batch decodes only the values it takes, so a leaf's decoded window is about one batch wide whatever the page's value count. A page's decompressed body and its dictionary stay in memory until the page or chunk is finished.
+- `max_stored_page_bytes` and `max_header_bytes` apply to each selected leaf. `max_decode_bytes` is one budget for the whole stream: the decoded windows, page bodies, scratch, and dictionaries of every leaf together, including their retained capacity, and the released storage kept for the next Arrow batches. The codec state (the libzstd context, the libdeflate decompressor, and the libbrotlidec state) is one set shared by all leaves, because every page is an independent frame. The libraries allocate that state, so it is not counted in the decode budget.
+- `dictionary_fields` lists top-level field indices, each of which must be selected. Such a field must be a flat BYTE_ARRAY leaf. Its values are exported as `dictionary<int32, utf8>` for an annotated UTF-8 field and `dictionary<int32, binary>` otherwise, in the same stream as the other fields, with one schema for every row group. A batch's dictionary holds the entries its rows reference, in first-use order, so its size follows the batch rather than the chunk. Values that PLAIN or delta encodings store are added without deduplication, so a dictionary can hold equal entries. A null row has index 0, and a batch whose rows are all null has one empty entry. The views of a dictionary field are valid until the next `next()`, as the rest of the batch is. An exported array keeps its own indices and dictionary until it is released.
+- Errors for `dictionary_fields`: `InvalidOptions` when a field is listed twice, is out of range, or is not selected, or when `max_rows` exceeds 2^31 - 1; `DictionaryUnsupported` when a field is nested, not flat, or not a byte array. Both fail at `init`. Numeric, decimal, and fixed-length dictionaries, and dictionaries inside nested fields, are not provided.
+- A root record that alone exceeds `max_output_bytes` fails with `OutputTooLarge`. No fragment of it is returned. A page that does not fit the decode budget fails with `DecodeTooLarge`. Bad options, repeated fields, and out-of-range fields fail with `InvalidOptions`, `ColumnOutOfRange`, or `RowGroupOutOfRange` at `init`.
+- The defaults are 65,536 rows, 8 MiB of output per batch, 64 MiB per stored page, 64 KiB per header, and a decode budget of 64 MiB plus 4 MiB for each selected leaf. The 64 MiB base covers one page body at the default page limit. A leaf's share covers what the reader holds for it beyond that: the bodies of its other pages, its dictionary, and its window of one batch. The leaves of a row group are decoded in step, so the current page body of every selected leaf is held at once. A writer that stores a whole row group column in one page makes those bodies large; DuckDB does so for row groups of about a million rows. The least budget that reads TPC-H lineitem at scale factor 1 (16 leaves, largest page 29 MiB) is 65 MiB, and for orders at scale factor 1 (9 leaves, largest page 50 MiB) it is 81 MiB; the defaults give 128 and 100 MiB. Pass `max_decode_bytes` to set the budget yourself.
+
+Peak requested live bytes of a stream over a file source are bounded by:
+
+```text
+peak <= F + sum over selected leaves (S_l + H + L) + D + O
+
+F   footer metadata parsed at open, at most max_footer_bytes
+S_l stored bytes of the leaf's current page, at most max_stored_page_bytes
+H   header buffer of the leaf, at most max_header_bytes
+L   the record stream's state for the leaf: its page reader, two batches, and a view;
+    about 1.8 KiB per leaf on this build
+D   max_decode_bytes: retained decode state of all leaves, the released storage
+    kept for reuse, plus the shared codec state
+O   copied rows of one batch, at most max_output_bytes, and their retained capacity
+```
+
+Adopted flat rows add nothing to `O`: an array that adopts a window keeps that window's buffers, capacity included, until it is released, and that memory is consumer-retained. The stream's next window is counted in `D`. A buffer source has `S_l = 0`. Consumer copies, allocator overhead, stack, and process memory are outside the bound.
+
+A dictionary field is charged as its plain output plus 4 bytes per row, so `O` bounds it too. Its window keeps the indices and the cumulative byte offsets, 4 bytes per row each, and the window's dictionary, all in `D`. `D` also holds a map of 8 bytes per entry of the chunk dictionary and a table of 4 bytes per entry that a compaction keeps.
+
+`nextArray()` returns the next batch as an owned Arrow struct array, with one child per selected field and the batch's rows. Flat leaves whose values Arrow stores as they are (booleans, byte arrays, and fixed-width values without conversion) are adopted: the array takes the leaf's decoded window, and the stream continues with a fresh one that holds the records the batch did not take. Other leaves are copied. `nextArrow()` also returns the struct schema, and `arrowSchema()` returns the schema alone. Nested fields are rebuilt as `readRowGroup` builds them: standard structs, three-level lists, and maps. Unsupported annotations fail with their named errors. The output limits above bound each batch's logical size, and the array's memory is the block described in [Arrow exchange](#arrow-exchange). A failed `nextArray` leaves the stream failed, as a failed `next` does.
+
+Not yet provided: selection by field name. `readRowGroup` and `readRowGroupColumns` still build a whole row group, with plain values.
 
 ## Arrow exchange
 
@@ -42,9 +100,11 @@ Read codecs are uncompressed, Snappy, Gzip, and Zstd. Gzip and Zstd accept conca
 
 `arrow.importArray(allocator, &array, &schema)` copies borrowed primitive C Data buffers, including sliced and unaligned input. It does not consume the producer's release responsibility. The caller guarantees readable pointers and extents for the duration of the call. Metadata validation cannot prove arbitrary pointer safety. Signed/unsigned integer imports preserve physical bits; binary/string imports preserve bytes. Logical annotations are not stored in `Batch` and exports use physical signed numeric or binary schemas.
 
-`arrow.exportStream` returns primitive array batches for one nonrepeated leaf. The reader must outlive the stream. Returned arrays and schemas own independent storage and remain valid after stream or reader destruction. They copy selected page slices because the cursor reuses its storage. The allocator must outlive all returned objects. Calls on one stream must be serialized. A successful end returns an array with null `release`; it is distinct from an empty array. Consumer-retained arrays are outside the cursor's memory budget.
+`arrow.exportRecordStream(records)` exports a `RecordBatchReader` as an Arrow C stream. Each `get_next` returns one owned struct array with one child per selected top-level field, and `get_schema` returns the struct schema. The stream takes ownership of `records`; on error the caller keeps it and must deinitialize it. Arrays and the schema release independently of the stream and the reader, in any order, and stay valid after both are destroyed. The allocator given to `RecordBatchReader.init` must outlive every returned array and schema. Calls on one stream must be serialized. A successful end returns an array with null `release`; it is distinct from an empty array.
 
-These primitive interchange functions do not reinterpret logical annotations or reconstruct nesting. IPC and dictionary-preserving Arrow output remain unsupported.
+The descriptors of an array and the buffers of its copied fields form one block. The adopted windows of its flat leaves are separate and owned by the array. When an array is released, its block and windows go back to the stream's pool, and the next batch reuses them when they are large enough. The pool keeps one block and at most one window per selected leaf, and only within the decode budget that the stream's own windows leave, so retained memory is that storage until the stream and every array from it are released. Once the stream is destroyed, released storage is freed instead of kept. A consumer that holds several arrays at once allocates storage for each. Consumer-retained arrays are outside the stream's limits.
+
+These primitive interchange functions do not reinterpret logical annotations or reconstruct nesting. Arrow IPC remains unsupported. Dictionary arrays come from `RecordBatchReader` with `dictionary_fields`, and their dictionaries are part of each array.
 
 `readRowGroup(allocator, &reader, group)` returns an `arrow.Export` whose root is a struct array with aligned fields. It reconstructs standard structs, three-level lists, and maps, including null parents, empty containers, and nullable elements. It maps signed/unsigned integers, UTF-8, dates, times, timestamps, Decimal128, FLOAT16, and INT96 timestamps to Arrow layouts. INT96 values must fit nanoseconds in `i64`; decimal precision must fit Decimal128. Unsupported annotations and legacy list shapes fail explicitly. Timestamp timezone names and arbitrary Arrow schema metadata are not restored; UTC-adjusted timestamps use `UTC`.
 
@@ -67,9 +127,13 @@ For ordered columns:
 
 Appends borrow input only during the call and emit PLAIN V1 pages. By default they emit pages immediately. Row and byte limits split larger appends; smaller appends can produce smaller pages. `coalesce_pages = true` copies small appends into one bounded pending page before encoding, reducing compressor resets at the cost of that extra buffer and copy. No full row-group value buffer is required. Defaults are 8192 rows and 1 MiB of uncompressed payload per page. Footer metadata grows with row groups and is capped separately. The footer limit also bounds a conservative serialization reservation. Gzip uses the Zig standard library's level-1 compressor with reusable scratch; uncompressed output is the default. Both can include page checksums.
 
+Statistics and page indexes are on by default (`statistics = true`, `page_index = true`). Each column chunk carries its null count, its min and max when the column has a defined order, and for floats its NaN count. Min and max use the column order of the logical type: signed or unsigned integers, IEEE floats with NaN excluded and a zero minimum written as -0.0 and a zero maximum as +0.0, bytes compared unsigned and byte-wise for strings and binary, and signed big-endian for decimals. INT96 and NULL columns carry null counts only, and the footer then has no column orders. Each flat column chunk also gets a ColumnIndex and an OffsetIndex, written after the last row group and located from the chunk metadata. Repeated leaves have statistics but no page index, because their pages may begin inside a record. Setting both to `false` writes the same bytes as a writer without these fields.
+
+`truncate_bounds` (default `null`) truncates byte-array bounds longer than that many bytes. The minimum keeps a prefix and the maximum keeps a prefix with its last byte raised; a truncated bound is marked inexact. `max_bound_bytes` (default 4096) omits any bound still longer than that. A chunk whose page bounds are missing has no ColumnIndex, but keeps its OffsetIndex. Bounds are computed while each page is encoded, and their retained bytes count against `max_footer_bytes`.
+
 Validation before emission can leave a writer usable. Errors once encoding/emission starts leave it failed. `finish` rejects incomplete groups and cannot be repeated. `deinit` frees resources and never performs fallible finalization. The caller owns destination cleanup and durability policy; flushing is not an fsync guarantee.
 
-`writer.Writer.initSchema(allocator, sink, schema_nodes, options)` borrows a flattened Parquet schema and derives its leaf paths. Use `appendLeaf(&batch)` for each ordered leaf and `endColumn()` after the declared root row count. Batches must contain complete root records in spaced layout with the schema's definition/repetition levels. Pages can split repeated records; `max_page_rows` bounds level entries on this path. This path preserves nested schemas and the supported logical annotations, emits PLAIN V1 pages, and does not coalesce appends. It does not buffer interleaved record batches into row groups or write statistics/indexes. Input batches and the borrowed schema must satisfy their documented shapes.
+`writer.Writer.initSchema(allocator, sink, schema_nodes, options)` borrows a flattened Parquet schema and derives its leaf paths. Use `appendLeaf(&batch)` for each ordered leaf and `endColumn()` after the declared root row count. Batches must contain complete root records in spaced layout with the schema's definition/repetition levels. Pages can split repeated records; `max_page_rows` bounds level entries on this path. This path preserves nested schemas and the supported logical annotations, emits PLAIN V1 pages, and does not coalesce appends. It does not buffer interleaved record batches into row groups. Its leaves get statistics; the page index is written only for flat leaves. Input batches and the borrowed schema must satisfy their documented shapes.
 
 For small aligned primitive batches, use `writer.BufferedWriter.init(allocator, sink, fields, options)`, call `append(column_views)` repeatedly, then `finish()`. Appends copy the selected rows, so input can be reused immediately. Each view must describe the same logical rows; equal lengths are checked, while callers supply the matching row positions. Nested and dense batches are rejected. The immutable fields, names, and sink remain borrowed until `deinit()`. The wrapper owns its inner writer and buffers; keep stored options unchanged and operate through the wrapper's methods.
 

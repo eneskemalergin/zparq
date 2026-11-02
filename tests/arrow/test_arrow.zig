@@ -38,30 +38,116 @@ fn roundtrip(allocator: std.mem.Allocator) !void {
     }
 }
 
-fn consumeStream(allocator: std.mem.Allocator, max_rows: usize) !void {
-    var reader = try zarrow.openBuffer(allocator, support.fixtures.flat_plain, .{});
-    defer reader.deinit();
-    var stream = try zarrow.arrow.exportStream(allocator, &reader, 0, 1, .{ .max_rows = max_rows });
+/// Streams every batch of `reader`'s row groups through the C stream and
+/// returns the rows read. Checks the struct schema and each array's children.
+fn recordStreamRows(allocator: std.mem.Allocator, reader: *const zarrow.Reader, fields: []const usize, max_rows: usize) !i64 {
+    var records = try zarrow.RecordBatchReader.init(allocator, reader, .{ .fields = fields, .max_rows = max_rows });
+    var stream = zarrow.arrow.exportRecordStream(records) catch |err| {
+        records.deinit();
+        return err;
+    };
     defer stream.release.?(&stream);
     var schema: zarrow.arrow.Schema = .{};
-    if (stream.get_schema.?(&stream, &schema) != 0) {
-        if (std.mem.eql(u8, std.mem.span(stream.get_last_error.?(&stream).?), "OutOfMemory")) return error.OutOfMemory;
-        return error.TestUnexpectedResult;
-    }
+    if (stream.get_schema.?(&stream, &schema) != 0) return streamFailure(&stream);
     defer schema.release.?(&schema);
+    const field_count = if (fields.len == 0) reader.metadata.schema[0].num_children else fields.len;
+    try std.testing.expectEqual(@as(i64, @intCast(field_count)), schema.n_children);
     var rows: i64 = 0;
     while (true) {
         var array: zarrow.arrow.Array = .{};
-        if (stream.get_next.?(&stream, &array) != 0) {
-            try std.testing.expect(array.release == null);
-            if (std.mem.eql(u8, std.mem.span(stream.get_last_error.?(&stream).?), "OutOfMemory")) return error.OutOfMemory;
-            return error.TestUnexpectedResult;
-        }
+        if (stream.get_next.?(&stream, &array) != 0) return streamFailure(&stream);
         const release = array.release orelse break;
         defer release(&array);
+        try std.testing.expectEqual(schema.n_children, array.n_children);
         rows += array.length;
     }
-    try std.testing.expectEqual(@as(i64, 8), rows);
+    return rows;
+}
+
+fn streamFailure(stream: *zarrow.arrow.Stream) anyerror {
+    if (std.mem.eql(u8, std.mem.span(stream.get_last_error.?(stream).?), "OutOfMemory")) return error.OutOfMemory;
+    return error.TestUnexpectedResult;
+}
+
+fn validAt(array: *const zarrow.arrow.Array, i: usize) bool {
+    const validity: ?[*]const u8 = if (array.buffers.?[0]) |ptr| @ptrCast(ptr) else null;
+    const bitmap = validity orelse return true;
+    return (bitmap[i / 8] >> @intCast(i % 8)) & 1 == 1;
+}
+
+/// Bytes of one fixed-width value for an Arrow format string.
+fn fixedWidth(format: []const u8) usize {
+    if (std.mem.startsWith(u8, format, "w:")) return std.fmt.parseInt(usize, format[2..], 10) catch unreachable;
+    if (std.mem.startsWith(u8, format, "d:")) return 16;
+    if (std.mem.startsWith(u8, format, "ts")) return 8;
+    if (std.mem.startsWith(u8, format, "tt")) return if (format[2] == 'm') 4 else 8;
+    if (std.mem.startsWith(u8, format, "td")) return 4;
+    return switch (format[0]) {
+        'c', 'C' => 1,
+        's', 'S', 'e' => 2,
+        'i', 'I', 'f' => 4,
+        'l', 'L', 'g' => 8,
+        else => unreachable,
+    };
+}
+
+/// Checks that `streamed` holds the rows `[start, start + streamed.length)` of
+/// `expected`, recursively: validity, offsets rebased to the batch, and value
+/// bytes. Null slots compare equal only when both hold zero.
+fn expectSameRows(schema: *const zarrow.arrow.Schema, expected: *const zarrow.arrow.Array, start: usize, streamed: *const zarrow.arrow.Array) !void {
+    const format = std.mem.span(schema.format.?);
+    const len: usize = @intCast(streamed.length);
+    for (0..len) |i| try std.testing.expectEqual(validAt(expected, start + i), validAt(streamed, i));
+    if (std.mem.eql(u8, format, "+s")) {
+        try std.testing.expectEqual(expected.n_children, streamed.n_children);
+        for (0..@intCast(streamed.n_children)) |i| try expectSameRows(schema.children.?[i], expected.children.?[i], start, streamed.children.?[i]);
+        return;
+    }
+    if (std.mem.eql(u8, format, "+l") or std.mem.eql(u8, format, "+m")) {
+        const offsets_e: [*]align(1) const i32 = @ptrCast(expected.buffers.?[1].?);
+        const offsets_s: [*]align(1) const i32 = @ptrCast(streamed.buffers.?[1].?);
+        for (0..len + 1) |i| try std.testing.expectEqual(offsets_e[start + i] - offsets_e[start], offsets_s[i] - offsets_s[0]);
+        const child_start: usize = @intCast(offsets_e[start]);
+        try expectSameRows(schema.children.?[0], expected.children.?[0], child_start, streamed.children.?[0]);
+        return;
+    }
+    if (std.mem.eql(u8, format, "z") or std.mem.eql(u8, format, "u")) {
+        const offsets_e: [*]align(1) const i32 = @ptrCast(expected.buffers.?[1].?);
+        const offsets_s: [*]align(1) const i32 = @ptrCast(streamed.buffers.?[1].?);
+        for (0..len + 1) |i| try std.testing.expectEqual(offsets_e[start + i] - offsets_e[start], offsets_s[i] - offsets_s[0]);
+        const from: usize = @intCast(offsets_e[start]);
+        const to: usize = @intCast(offsets_e[start + len]);
+        const bytes_e: [*]const u8 = @ptrCast(expected.buffers.?[2].?);
+        const bytes_s: [*]const u8 = @ptrCast(streamed.buffers.?[2].?);
+        try std.testing.expectEqualSlices(u8, bytes_e[from..to], bytes_s[0 .. to - from]);
+        return;
+    }
+    if (std.mem.eql(u8, format, "b")) {
+        const bits_e: [*]const u8 = @ptrCast(expected.buffers.?[1].?);
+        const bits_s: [*]const u8 = @ptrCast(streamed.buffers.?[1].?);
+        for (0..len) |i| try std.testing.expectEqual((bits_e[(start + i) / 8] >> @intCast((start + i) % 8)) & 1, (bits_s[i / 8] >> @intCast(i % 8)) & 1);
+        return;
+    }
+    const width = fixedWidth(format);
+    const values_e: [*]const u8 = @ptrCast(expected.buffers.?[1].?);
+    const values_s: [*]const u8 = @ptrCast(streamed.buffers.?[1].?);
+    try std.testing.expectEqualSlices(u8, values_e[start * width ..][0 .. len * width], values_s[0 .. len * width]);
+}
+
+/// Checks that the stream's batches of `group`, concatenated, equal `readRowGroupColumns` over the same fields.
+fn expectStreamMatchesRecords(allocator: std.mem.Allocator, reader: *zarrow.Reader, group: usize, fields: []const usize) !void {
+    var expected = try zarrow.readRowGroupColumns(allocator, reader, group, fields);
+    defer expected.deinit();
+    var records = try zarrow.RecordBatchReader.init(allocator, reader, .{ .fields = fields, .row_groups = &.{group}, .max_rows = 1000 });
+    defer records.deinit();
+    var start: usize = 0;
+    while (try records.nextArray()) |value| {
+        var streamed = value;
+        defer streamed.release.?(&streamed);
+        try expectSameRows(&expected.schema, &expected.array, start, &streamed);
+        start += @intCast(streamed.length);
+    }
+    try std.testing.expectEqual(@as(usize, @intCast(expected.array.length)), start);
 }
 
 fn foreignArrayRelease(array: *zarrow.arrow.Array) callconv(.c) void {
@@ -115,29 +201,218 @@ test "[integration] - [Arrow release]: array and schema survive reader destructi
 }
 
 test "[integration] - [Arrow stream]: returned arrays survive stream release and early termination" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
-    var stream = try zarrow.arrow.exportStream(gpa, &reader, 0, 1, .{ .max_rows = 3 });
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    const records = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .max_rows = 3 });
+    var stream = try zarrow.arrow.exportRecordStream(records);
     var schema: zarrow.arrow.Schema = .{};
     try std.testing.expectEqual(@as(c_int, 0), stream.get_schema.?(&stream, &schema));
     defer schema.release.?(&schema);
     var first: zarrow.arrow.Array = .{};
     try std.testing.expectEqual(@as(c_int, 0), stream.get_next.?(&stream, &first));
-    defer first.release.?(&first);
     var second: zarrow.arrow.Array = .{};
     try std.testing.expectEqual(@as(c_int, 0), stream.get_next.?(&stream, &second));
-    defer second.release.?(&second);
+    try std.testing.expect(first.length >= 1 and first.length <= 3);
     stream.release.?(&stream);
     reader.deinit();
-    var copied = try zarrow.arrow.importArray(gpa, &first, &schema);
-    defer copied.deinit(gpa);
-    try std.testing.expectEqualSlices(i32, &.{ 1, -2, 3 }, try copied.values(i32));
+    second.release.?(&second);
+    const offsets: [*]align(1) const i32 = @ptrCast(first.children.?[0].buffers.?[1].?);
+    try std.testing.expectEqual(@as(i32, 2), offsets[1]);
+    first.release.?(&first);
 }
 
-test "[failure] - [Arrow stream]: cleans up callback failures and distinguishes end of stream" {
-    for ([_]usize{ 3, 65536 }) |max_rows| {
-        try consumeStream(gpa, max_rows);
-        try std.testing.checkAllAllocationFailures(gpa, consumeStream, .{max_rows});
+test "[integration] - [Arrow stream]: array and schema release in either order from the stream" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    var records = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{1} });
+    var exported = (try records.nextArrow()) orelse return error.TestUnexpectedResult;
+    records.deinit();
+    try std.testing.expectEqualStrings("+s", std.mem.span(exported.schema.format.?));
+    var copied = try zarrow.arrow.importArray(gpa, exported.array.children.?[0], exported.schema.children.?[0]);
+    defer copied.deinit(gpa);
+    exported.schema.release.?(&exported.schema);
+    try std.testing.expect(exported.array.release != null);
+    try std.testing.expectEqual(@as(i32, 1), (try copied.values(i32))[0]);
+    exported.array.release.?(&exported.array);
+}
+
+test "[integration] - [Arrow stream]: projects fields in the requested order and ends with a null release" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    defer reader.deinit();
+    const records = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 1, 0 }, .max_rows = 2 });
+    var stream = try zarrow.arrow.exportRecordStream(records);
+    defer stream.release.?(&stream);
+    var schema: zarrow.arrow.Schema = .{};
+    try std.testing.expectEqual(@as(c_int, 0), stream.get_schema.?(&stream, &schema));
+    defer schema.release.?(&schema);
+    try std.testing.expectEqualStrings("point", std.mem.span(schema.children.?[0].name.?));
+    try std.testing.expectEqualStrings("list_i32", std.mem.span(schema.children.?[1].name.?));
+    var rows: i64 = 0;
+    var batches: usize = 0;
+    while (true) {
+        var array: zarrow.arrow.Array = .{};
+        try std.testing.expectEqual(@as(c_int, 0), stream.get_next.?(&stream, &array));
+        const release = array.release orelse break;
+        defer release(&array);
+        try std.testing.expectEqual(@as(i64, 2), array.n_children);
+        try std.testing.expect(array.length <= 2);
+        rows += array.length;
+        batches += 1;
     }
+    try std.testing.expectEqual(@as(i64, 4), rows);
+    try std.testing.expect(batches >= 2);
+}
+
+test "[integration] - [Arrow stream]: every fixture streams the same arrays as readRowGroupColumns" {
+    inline for (@typeInfo(support.fixtures).@"struct".decls) |decl| {
+        var reader = try zarrow.openBuffer(gpa, @field(support.fixtures, decl.name), .{});
+        defer reader.deinit();
+        const fields = try gpa.alloc(usize, reader.metadata.schema[0].num_children);
+        defer gpa.free(fields);
+        for (fields, 0..) |*field, i| field.* = i;
+        for (0..reader.metadata.row_groups.len) |group| {
+            try expectStreamMatchesRecords(gpa, &reader, group, fields);
+        }
+    }
+}
+
+test "[integration] - [Arrow stream]: streams several row groups and an empty file" {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var source = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    defer source.deinit();
+    var writer = try zarrow.writer.Writer.initSchema(gpa, &output.writer, source.metadata.schema, .{});
+    defer writer.deinit();
+    for (0..3) |_| {
+        try writer.beginRowGroup(4);
+        for (0..source.metadata.columns.len) |column| {
+            var batch = try source.readColumn(gpa, 0, column, .{});
+            defer batch.deinit(gpa);
+            try writer.appendLeaf(&batch);
+            try writer.endColumn();
+        }
+    }
+    try writer.finish();
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(i64, 12), try recordStreamRows(gpa, &reader, &.{ 0, 1 }, 3));
+    for (0..3) |group| try expectStreamMatchesRecords(gpa, &reader, group, &.{ 0, 1 });
+
+    var empty_output: std.Io.Writer.Allocating = .init(gpa);
+    defer empty_output.deinit();
+    var empty_writer = try zarrow.writer.Writer.initSchema(gpa, &empty_output.writer, source.metadata.schema, .{});
+    defer empty_writer.deinit();
+    try empty_writer.finish();
+    var empty = try zarrow.openBuffer(gpa, empty_output.written(), .{});
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(i64, 0), try recordStreamRows(gpa, &empty, &.{ 0, 1 }, 3));
+}
+
+/// Counts allocation calls of a backing allocator.
+const CountingAllocator = struct {
+    backing: std.mem.Allocator,
+    allocs: usize = 0,
+
+    fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.allocs += 1;
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.allocs += 1;
+        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "[integration] - [Arrow stream]: a released batch's block serves the next batch without allocating" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    var counting: CountingAllocator = .{ .backing = gpa };
+    var records = try zarrow.RecordBatchReader.init(counting.allocator(), &reader, .{ .fields = &.{1}, .max_rows = 1 });
+    defer records.deinit();
+    var batch_index: usize = 0;
+    while (true) {
+        const before = counting.allocs;
+        var array = (try records.nextArray()) orelse break;
+        const allocated = counting.allocs - before;
+        array.release.?(&array);
+        if (batch_index == 0) {
+            try std.testing.expect(allocated > 0);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), allocated);
+        }
+        batch_index += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 8), batch_index);
+}
+
+test "[integration] - [Arrow stream]: held arrays keep their values while later batches decode" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    defer reader.deinit();
+    var expected = try zarrow.readRowGroupColumns(gpa, &reader, 0, &.{ 0, 1 });
+    defer expected.deinit();
+    var records = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 1 });
+    defer records.deinit();
+    // Every array is held until the stream has ended, then checked row by row.
+    var held: std.ArrayList(zarrow.arrow.Array) = .empty;
+    defer {
+        for (held.items) |*array| array.release.?(array);
+        held.deinit(gpa);
+    }
+    var starts: std.ArrayList(usize) = .empty;
+    defer starts.deinit(gpa);
+    var start: usize = 0;
+    while (try records.nextArray()) |array| {
+        try held.append(gpa, array);
+        try starts.append(gpa, start);
+        start += @intCast(array.length);
+    }
+    try std.testing.expectEqual(@as(usize, @intCast(expected.array.length)), start);
+    for (held.items, starts.items) |*array, first| try expectSameRows(&expected.schema, &expected.array, first, array);
+}
+
+test "[integration] - [Arrow stream]: arrays released between next, rewind, and deinit leave no storage" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    defer reader.deinit();
+    var expected = try zarrow.readRowGroupColumns(gpa, &reader, 0, &.{ 0, 1 });
+    defer expected.deinit();
+    var records = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 2 });
+    var first = (try records.nextArray()) orelse return error.TestUnexpectedResult;
+    var second = (try records.nextArray()) orelse return error.TestUnexpectedResult;
+    first.release.?(&first);
+    records.rewind();
+    var third = (try records.nextArray()) orelse return error.TestUnexpectedResult;
+    try expectSameRows(&expected.schema, &expected.array, 0, &third);
+    records.deinit();
+    try expectSameRows(&expected.schema, &expected.array, 2, &second);
+    second.release.?(&second);
+    third.release.?(&third);
+}
+
+test "[failure] - [Arrow stream]: allocation failures leave no leak in any stream path" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    defer reader.deinit();
+    const Sweep = struct {
+        fn run(allocator: std.mem.Allocator, source: *const zarrow.Reader) !void {
+            try std.testing.expectEqual(@as(i64, 4), try recordStreamRows(allocator, source, &.{}, 1));
+            try std.testing.expectEqual(@as(i64, 4), try recordStreamRows(allocator, source, &.{1}, 65536));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Sweep.run, .{&reader});
 }
 
 test "[integration] - [Arrow import]: copies unaligned unsigned values and binary offsets" {
@@ -268,4 +543,45 @@ test "[integration] - [Arrow logical values]: maps widths, temporal units, decim
     defer converted.deinit();
     const values: [*]align(1) const i64 = @ptrCast(converted.array.children.?[0].buffers.?[1].?);
     for ([_]i64{ -1, 0, 0, 1_000_000_000_000_000_000 }, 0..) |expected, i| try std.testing.expectEqual(expected, values[i]);
+}
+
+test "[failure] - [Arrow exchange]: refuses dense batches and unmapped descriptors without consuming them" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    var dense = try reader.readColumn(gpa, 0, 1, .{ .layout = .dense });
+    defer dense.deinit(gpa);
+    try std.testing.expectError(error.DenseLayout, zarrow.arrow.exportBatch(gpa, &dense, "value"));
+    try std.testing.expectEqualSlices(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try dense.values(i32));
+
+    const values = [_]i32{ 1, 2 };
+    const buffers = [_]?*const anyopaque{ null, &values };
+    var array: zarrow.arrow.Array = .{ .length = 2, .n_buffers = 2, .buffers = &buffers, .release = foreignArrayRelease };
+    var schema: zarrow.arrow.Schema = .{ .format = "y", .release = foreignSchemaRelease };
+    try std.testing.expectError(error.UnsupportedType, zarrow.arrow.importArray(gpa, &array, &schema));
+    schema.format = "w:0";
+    try std.testing.expectError(error.UnsupportedType, zarrow.arrow.importArray(gpa, &array, &schema));
+    schema.format = "i";
+    array.length = std.math.maxInt(i64);
+    array.offset = std.math.maxInt(i64);
+    try std.testing.expectError(error.OffsetOverflow, zarrow.arrow.importArray(gpa, &array, &schema));
+    try std.testing.expect(array.release != null and schema.release != null);
+}
+
+test "[failure] - [Arrow records]: refuses unsupported group annotations and legacy list shapes" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    defer reader.deinit();
+    const schema = reader.metadata.schema;
+    try std.testing.expectEqualStrings("list_i32", schema[1].name);
+    try std.testing.expectEqualStrings("point", schema[4].name);
+
+    schema[4].logical_type = .json;
+    try std.testing.expectError(error.UnsupportedLogicalType, zarrow.readRowGroup(gpa, &reader, 0));
+    // The excluded list still fails the projection of the point field alone.
+    schema[1].logical_type = .json;
+    try std.testing.expectError(error.UnsupportedLogicalType, zarrow.readRowGroupColumns(gpa, &reader, 0, &.{1}));
+    schema[1].logical_type = .list;
+    schema[4].logical_type = null;
+
+    schema[2].repetition = .required;
+    try std.testing.expectError(error.UnsupportedNesting, zarrow.readRowGroup(gpa, &reader, 0));
 }

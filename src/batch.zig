@@ -38,6 +38,12 @@ pub const Batch = struct {
     max_repetition_level: u16 = 0,
     element_definition_level: u16 = 0,
     layout: Layout = .spaced,
+    /// A BYTE_ARRAY batch in dictionary form. `value_bytes` holds one u32 index
+    /// per value slot into the dictionary, and `bytes` with `dict_offsets` hold
+    /// the dictionary entries. `offsets` then holds the cumulative output charge
+    /// of the slots, each slot's plain byte length plus its 4-byte index, so the
+    /// cost of a span reads it as it reads plain offsets. See `dictionaryLen`.
+    dictionary: bool = false,
     /// Level entries decoded. Equals the row count of a flat column.
     len: usize = 0,
     /// Level entries without a value: null rows of a flat column; null
@@ -51,6 +57,8 @@ pub const Batch = struct {
     value_bytes: std.array_list.Aligned(u8, .@"16") = .empty,
     offsets: std.ArrayList(u32) = .empty,
     bytes: std.ArrayList(u8) = .empty,
+    /// Dictionary entry ends in `bytes`, with a leading 0, when `dictionary` is set.
+    dict_offsets: std.ArrayList(u32) = .empty,
     def_levels: std.ArrayList(u16) = .empty,
     rep_levels: std.ArrayList(u16) = .empty,
 
@@ -59,9 +67,50 @@ pub const Batch = struct {
         batch.value_bytes.deinit(allocator);
         batch.offsets.deinit(allocator);
         batch.bytes.deinit(allocator);
+        batch.dict_offsets.deinit(allocator);
         batch.def_levels.deinit(allocator);
         batch.rep_levels.deinit(allocator);
         batch.* = undefined;
+    }
+
+    /// Empties the batch and keeps its buffers. The column fields are kept.
+    pub fn clear(batch: *Batch) void {
+        batch.len = 0;
+        batch.null_count = 0;
+        batch.value_count = 0;
+        batch.null_slots = 0;
+        batch.row_count = 0;
+        batch.validity_bits.clearRetainingCapacity();
+        batch.value_bytes.clearRetainingCapacity();
+        batch.offsets.clearRetainingCapacity();
+        batch.bytes.clearRetainingCapacity();
+        batch.dict_offsets.clearRetainingCapacity();
+        batch.def_levels.clearRetainingCapacity();
+        batch.rep_levels.clearRetainingCapacity();
+    }
+
+    /// The indices of a dictionary batch, one per value slot.
+    pub fn dictionaryIndices(batch: *const Batch) []const u32 {
+        std.debug.assert(batch.dictionary);
+        return @as([*]const u32, @ptrCast(batch.value_bytes.items.ptr))[0 .. batch.value_bytes.items.len / 4];
+    }
+
+    /// Entries of the dictionary that the first `rows` slots reference: 0 when
+    /// no slot among them holds a value. The window's dictionary takes entries
+    /// in first-use order, so the entries those slots reference are the first
+    /// ones, and the largest index among them, plus one, is their count. Null
+    /// slots hold index 0, which never exceeds that largest index.
+    pub fn dictionaryLen(batch: *const Batch, rows: usize) usize {
+        std.debug.assert(batch.dictionary and rows <= batch.value_count);
+        if (rows == 0) return 0;
+        if (batch.null_slots != 0 and bits.count(batch.validity_bits.items, 0, rows) == 0) return 0;
+        return largestIndex(batch.dictionaryIndices()[0..rows]) + 1;
+    }
+
+    /// The bytes of dictionary entry `index`.
+    pub fn dictionaryEntry(batch: *const Batch, index: u32) []const u8 {
+        std.debug.assert(batch.dictionary and index + 1 < batch.dict_offsets.items.len);
+        return batch.bytes.items[batch.dict_offsets.items[index]..batch.dict_offsets.items[index + 1]];
     }
 
     /// Number of value slots.
@@ -138,9 +187,10 @@ pub const Batch = struct {
     }
 
     /// Returns value slot `i` of a BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY batch.
-    /// The slice borrows from the batch.
+    /// The slice borrows from the batch. A dictionary batch has no byte
+    /// offsets of its own: use `dictionaryEntry` on its indices.
     pub fn byteArray(batch: *const Batch, i: usize) []const u8 {
-        std.debug.assert(i < batch.value_count);
+        std.debug.assert(i < batch.value_count and !batch.dictionary);
         switch (batch.physical_type) {
             .byte_array => return batch.bytes.items[batch.offsets.items[i]..batch.offsets.items[i + 1]],
             .fixed_len_byte_array => {
@@ -215,6 +265,16 @@ pub const Batch = struct {
         return .{ .offsets = offsets, .validity_bits = row_bits };
     }
 };
+
+/// Dictionary offsets of a dictionary with one empty entry, which a dictionary
+/// with no referenced entries presents so that index 0 stays in range.
+pub const empty_dictionary_offsets = [2]u32{ 0, 0 };
+
+fn largestIndex(indices: []const u32) u32 {
+    var largest: u32 = 0;
+    for (indices) |index| largest = @max(largest, index);
+    return largest;
+}
 
 /// Row offsets of a repeated column, built by `Batch.listView`.
 pub const ListView = struct {

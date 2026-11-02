@@ -33,6 +33,9 @@ pub const ColumnCursor = @import("stream.zig").ColumnCursor;
 pub const RowCursor = @import("stream.zig").RowCursor;
 pub const StreamOptions = @import("stream.zig").Options;
 pub const BatchView = @import("stream.zig").View;
+pub const RecordBatchReader = @import("record_batch.zig").RecordBatchReader;
+pub const RecordBatch = @import("record_batch.zig").RecordBatch;
+pub const RecordBatchReaderOptions = @import("record_batch.zig").RecordBatchReaderOptions;
 
 pub const PhysicalType = metadata.PhysicalType;
 pub const LogicalType = metadata.LogicalType;
@@ -56,4 +59,5 @@ test {
     std.testing.refAllDecls(reader);
     std.testing.refAllDecls(rle);
     std.testing.refAllDecls(thrift);
+    std.testing.refAllDecls(writer);
 }

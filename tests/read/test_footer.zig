@@ -1,6 +1,6 @@
 //! Footer location and `FileMetaData` parsing through the public open
 //! functions. Expected values are the metadata PyArrow 25.0.1 reports for the
-//! fixtures written by `data/generate.py`.
+//! fixtures written by `tools/fixtures.py`.
 
 const std = @import("std");
 
@@ -104,10 +104,10 @@ test "[failure] - [footer]: rejects missing or wrong magic and impossible footer
     const footer_len = std.mem.readInt(u32, copy[copy.len - 8 ..][0..4], .little);
     std.mem.writeInt(u32, copy[copy.len - 8 ..][0..4], @intCast(copy.len - 11), .little);
     try std.testing.expectError(error.Truncated, zarrow.openBuffer(gpa, &copy, .{}));
-    // The longest legal footer starts at the first page header, which parses
-    // as a struct without FileMetaData's required fields.
+    // The longest legal footer starts at the first page header. Its field 2 is
+    // an i32 where FileMetaData's schema list belongs, which is malformed.
     std.mem.writeInt(u32, copy[copy.len - 8 ..][0..4], @intCast(copy.len - 12), .little);
-    try std.testing.expectError(error.InvalidMetadata, zarrow.openBuffer(gpa, &copy, .{}));
+    try std.testing.expectError(error.InvalidThrift, zarrow.openBuffer(gpa, &copy, .{}));
     std.mem.writeInt(u32, copy[copy.len - 8 ..][0..4], footer_len, .little);
     try std.testing.expectError(error.FooterTooLarge, zarrow.openBuffer(gpa, &copy, .{ .max_footer_bytes = footer_len - 1 }));
     var reader = try zarrow.openBuffer(gpa, &copy, .{ .max_footer_bytes = footer_len });
@@ -127,7 +127,7 @@ test "[failure] - [footer]: every truncation of the footer bytes returns an erro
             var reader = opened;
             reader.deinit();
             return error.TestUnexpectedResult;
-        } else |_| {}
+        } else |err| try std.testing.expect(err == error.InvalidMetadata or err == error.InvalidThrift);
 
         const tail_cut = footer_start + footer_len - cut;
         var shortened: [flat_plain.len]u8 = undefined;
@@ -138,7 +138,7 @@ test "[failure] - [footer]: every truncation of the footer bytes returns an erro
             var reader = opened;
             reader.deinit();
             return error.TestUnexpectedResult;
-        } else |_| {}
+        } else |err| try std.testing.expectEqual(error.InvalidThrift, err);
     }
 }
 
@@ -186,4 +186,14 @@ test "[integration] - [footer]: accepts row groups before the schema" {
     try std.testing.expectEqual(@as(usize, 0), reader.metadata.row_groups.len);
     try std.testing.expectEqual(@as(?usize, 0), reader.findColumn("x"));
     try std.testing.checkAllAllocationFailures(std.testing.allocator, openAndClose, .{@as([]const u8, &bytes)});
+}
+
+test "[failure] - [footer]: rejects a column chunk with values and a zero declared size" {
+    // Byte 729 of snappy_v1.parquet is column `b`'s total_compressed_size (49).
+    // Zeroed, the footer declares an empty chunk for 8 values. parquet-rs and
+    // PyArrow read no rows of `b`; zarrow refuses the file at open.
+    var bytes: [support.fixtures.snappy_v1.len]u8 = support.fixtures.snappy_v1.*;
+    try std.testing.expectEqual(@as(u8, 0x62), bytes[729]);
+    bytes[729] = 0;
+    try std.testing.expectError(error.InvalidMetadata, zarrow.openBuffer(std.testing.allocator, &bytes, .{}));
 }

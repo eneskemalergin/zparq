@@ -142,7 +142,10 @@ pub const Reader = struct {
         return .{ .id = id, .type = field_type };
     }
 
-    /// Skips the value of a struct field whose header was just read.
+    /// Skips the value of a struct field whose header was just read. Use it for
+    /// unknown field ids and for known ids whose value the caller does not use.
+    /// A field the caller uses with an unexpected wire type is malformed, so
+    /// the caller returns `InvalidThrift`.
     pub fn skipField(r: *Reader, field_type: Type) Error!void {
         switch (field_type) {
             .bool_true, .bool_false => {},
@@ -268,8 +271,8 @@ test "[unit] - [thrift]: skips nested structs, lists, maps, and bool list elemen
         // field 2: map<binary, i32> { "k": 7 }
         0x1b, 0x01, 0x85, 0x01, 'k',  0x0e,
         // field 3: double, field 4: uuid
-        0x17, 0,    0,    0,    0,    0,    0,
-        0,    0,    0x1d,
+        0x17, 0,
+        0,    0,    0,    0,    0,    0,    0,    0x1d,
     } ++ [_]u8{0xaa} ** 16 ++ [_]u8{
         // field 5: i8, stop, then one trailing byte the skip must not consume.
         0x13, 0x7f, 0x00, 0xee,

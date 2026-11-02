@@ -6,6 +6,7 @@
 
 const std = @import("std");
 
+const plain = @import("plain.zig");
 const rle = @import("../rle.zig");
 
 pub const Error = error{ CorruptPage, OutOfMemory };
@@ -36,28 +37,41 @@ pub fn gatherFixedBytes(dictionary: []const u8, width: usize, indices: []const u
     }
 }
 
-/// Gathers byte arrays from a dictionary stored as end offsets plus bytes.
+/// Indices decoded per call of the index decoder by `gatherByteArrays`.
+pub const BLOCK = 1024;
+
+/// Gathers `ends.len` byte arrays from a dictionary stored as end offsets plus
+/// bytes, taking their indices from `decoder` one block at a time. Each block
+/// sizes its reservation from the entry lengths, then copies the entries.
 /// Appends the values to `bytes` and writes their end offsets to `ends`.
 pub fn gatherByteArrays(
     allocator: std.mem.Allocator,
     dictionary_ends: []const u32,
     dictionary_bytes: []const u8,
-    indices: []const u32,
+    decoder: *rle.Decoder,
     ends: []u32,
     bytes: *std.ArrayList(u8),
 ) Error!void {
-    std.debug.assert(indices.len == ends.len);
-    var total: u64 = 0;
-    for (indices) |index| {
-        if (index >= dictionary_ends.len) return error.CorruptPage;
-        total += entryLength(dictionary_ends, index);
-    }
-    if (bytes.items.len + total > std.math.maxInt(u32)) return error.CorruptPage;
-    try bytes.ensureUnusedCapacity(allocator, @intCast(total));
-    for (indices, ends) |index, *end| {
-        const start = if (index == 0) 0 else dictionary_ends[index - 1];
-        bytes.appendSliceAssumeCapacity(dictionary_bytes[start..dictionary_ends[index]]);
-        end.* = @intCast(bytes.items.len);
+    var indices: [BLOCK]u32 = undefined;
+    var done: usize = 0;
+    while (done < ends.len) {
+        const n = @min(BLOCK, ends.len - done);
+        const block = indices[0..n];
+        try decoder.decode(u32, block);
+        var total: u64 = 0;
+        for (block) |index| {
+            if (index >= dictionary_ends.len) return error.CorruptPage;
+            total += entryLength(dictionary_ends, index);
+        }
+        if (bytes.items.len + total > std.math.maxInt(u32)) return error.CorruptPage;
+        try bytes.ensureUnusedCapacity(allocator, @intCast(total));
+        for (block, ends[done..][0..n]) |index, *end| {
+            const start = if (index == 0) 0 else dictionary_ends[index - 1];
+            const value = dictionary_bytes[start..dictionary_ends[index]];
+            plain.copyBytes(bytes.addManyAsSliceAssumeCapacity(value.len), value);
+            end.* = @intCast(bytes.items.len);
+        }
+        done += n;
     }
 }
 
@@ -82,9 +96,14 @@ test "[unit] - [dictionary]: gathers byte arrays into one buffer" {
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(std.testing.allocator);
     var ends: [3]u32 = undefined;
-    // Dictionary "ab", "", "cde".
-    try gatherByteArrays(std.testing.allocator, &.{ 2, 2, 5 }, "abcde", &.{ 2, 0, 1 }, &ends, &bytes);
+    // Dictionary "ab", "", "cde"; indices 2, 0, 1 as the first three values of
+    // one bit-packed group of width 2 (the group's other values are padding).
+    var decoder = try rle.Decoder.init(&.{ 0x03, 0x12, 0x00 }, 2);
+    try gatherByteArrays(std.testing.allocator, &.{ 2, 2, 5 }, "abcde", &decoder, &ends, &bytes);
     try std.testing.expectEqualStrings("cdeab", bytes.items);
     try std.testing.expectEqualSlices(u32, &.{ 3, 5, 5 }, &ends);
-    try std.testing.expectError(error.CorruptPage, gatherByteArrays(std.testing.allocator, &.{ 2, 2, 5 }, "abcde", &.{3}, ends[0..1], &bytes));
+
+    // Index 2 is past a two-entry dictionary.
+    var short = try rle.Decoder.init(&.{ 0x03, 0x12, 0x00 }, 2);
+    try std.testing.expectError(error.CorruptPage, gatherByteArrays(std.testing.allocator, &.{ 2, 2 }, "ab", &short, ends[0..1], &bytes));
 }

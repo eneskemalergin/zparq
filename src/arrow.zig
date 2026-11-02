@@ -1,4 +1,5 @@
-//! Primitive Arrow C Data exchange with independent array and schema releases.
+//! Arrow C Data exchange with independent array and schema releases, and the
+//! Arrow C stream of record batches.
 //!
 //! Export moves Batch storage without copying payloads. Import copies borrowed
 //! foreign buffers; callers must supply valid readable pointers and extents.
@@ -8,8 +9,7 @@ const std = @import("std");
 const batch_mod = @import("batch.zig");
 const bits = @import("bits.zig");
 const metadata = @import("metadata.zig");
-const stream_mod = @import("stream.zig");
-const reader_mod = @import("reader.zig");
+const record_batch = @import("record_batch.zig");
 
 pub const Array = extern struct {
     length: i64 = 0,
@@ -44,81 +44,68 @@ pub const Stream = extern struct {
     private_data: ?*anyopaque = null,
 };
 
-const StreamOwner = struct {
+const RecordStreamOwner = struct {
     allocator: std.mem.Allocator,
-    cursor: stream_mod.ColumnCursor,
+    records: record_batch.RecordBatchReader,
     last_error: ?[*:0]const u8 = null,
 };
 
-/// Exports one flat primitive leaf as independently owned Arrow batches.
-/// Reader and allocator outlive the stream; allocator also outlives every
-/// returned array/schema. Calls on one stream must be serialized by its caller.
-pub fn exportStream(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, group: usize, column: usize, options: stream_mod.Options) (Error || stream_mod.Error)!Stream {
-    var cursor = try stream_mod.ColumnCursor.init(reader, group, column, options);
-    errdefer cursor.deinit();
-    if (cursor.column.max_definition_level > 1) return error.UnsupportedNesting;
-    var empty: batch_mod.Batch = .{ .physical_type = cursor.column.physical_type, .type_length = if (cursor.column.physical_type == .fixed_len_byte_array) @intCast(cursor.column.type_length) else 0 };
-    var check = try exportBatch(allocator, &empty, "");
-    check.deinit();
-    const owner = try allocator.create(StreamOwner);
-    owner.* = .{ .allocator = allocator, .cursor = cursor };
-    return .{ .get_schema = streamSchema, .get_next = streamNext, .get_last_error = streamError, .release = releaseStream, .private_data = owner };
+/// Exports the batches of `records` as an Arrow C stream of owned struct
+/// arrays, one child per selected top-level field, with the struct schema.
+/// The stream takes `records`; on error the caller keeps it. Each array
+/// releases independently of the stream and the reader, and stays valid after
+/// both are destroyed. The end of the stream is an array with a null `release`.
+/// The allocator given to `records.init` must outlive every returned array and
+/// schema. Calls on one stream must be serialized.
+pub fn exportRecordStream(records: record_batch.RecordBatchReader) error{OutOfMemory}!Stream {
+    const owner = try records.allocator.create(RecordStreamOwner);
+    owner.* = .{ .allocator = records.allocator, .records = records };
+    return .{ .get_schema = recordSchema, .get_next = recordNext, .get_last_error = recordError, .release = releaseRecordStream, .private_data = owner };
 }
 
-fn streamOwner(stream: *Stream) *StreamOwner {
+fn recordOwner(stream: *Stream) *RecordStreamOwner {
     return @ptrCast(@alignCast(stream.private_data.?));
 }
 
-fn streamSchema(stream: *Stream, schema: *Schema) callconv(.c) c_int {
+/// C Stream status for an error: 5 (EIO) or 12 (ENOMEM), as the flat stream used.
+fn streamStatus(err: anyerror) c_int {
+    return if (err == error.OutOfMemory) 12 else 5;
+}
+
+fn recordSchema(stream: *Stream, schema: *Schema) callconv(.c) c_int {
     schema.* = .{};
-    const owner = streamOwner(stream);
-    const column = owner.cursor.column;
-    var batch: batch_mod.Batch = .{ .physical_type = column.physical_type, .type_length = if (column.physical_type == .fixed_len_byte_array) @intCast(column.type_length) else 0 };
-    var exported = exportBatch(owner.allocator, &batch, column.path[column.path.len - 1]) catch |err| {
+    const owner = recordOwner(stream);
+    schema.* = owner.records.arrowSchema() catch |err| {
         owner.last_error = @errorName(err).ptr;
-        return 12;
+        return streamStatus(err);
     };
-    schema.* = exported.schema;
-    exported.array.release.?(&exported.array);
     owner.last_error = null;
     return 0;
 }
 
-fn streamNext(stream: *Stream, array: *Array) callconv(.c) c_int {
+fn recordNext(stream: *Stream, array: *Array) callconv(.c) c_int {
     array.* = .{};
-    const owner = streamOwner(stream);
-    const view = owner.cursor.next() catch |err| {
+    const owner = recordOwner(stream);
+    const next = owner.records.nextArray() catch |err| {
         owner.last_error = @errorName(err).ptr;
-        return 5;
+        return streamStatus(err);
     } orelse {
         owner.last_error = null;
         return 0;
     };
-    var batch = view.copy(owner.allocator) catch |err| {
-        owner.cursor.failed = true;
-        owner.last_error = @errorName(err).ptr;
-        return 12;
-    };
-    defer batch.deinit(owner.allocator);
-    var exported = exportBatch(owner.allocator, &batch, "") catch |err| {
-        owner.cursor.failed = true;
-        owner.last_error = @errorName(err).ptr;
-        return 12;
-    };
-    array.* = exported.array;
-    exported.schema.release.?(&exported.schema);
+    array.* = next;
     owner.last_error = null;
     return 0;
 }
 
-fn streamError(stream: *Stream) callconv(.c) ?[*:0]const u8 {
-    return streamOwner(stream).last_error;
+fn recordError(stream: *Stream) callconv(.c) ?[*:0]const u8 {
+    return recordOwner(stream).last_error;
 }
 
-fn releaseStream(stream: *Stream) callconv(.c) void {
-    const owner = streamOwner(stream);
+fn releaseRecordStream(stream: *Stream) callconv(.c) void {
+    const owner = recordOwner(stream);
     const allocator = owner.allocator;
-    owner.cursor.deinit();
+    owner.records.deinit();
     allocator.destroy(owner);
     stream.release = null;
     stream.private_data = null;

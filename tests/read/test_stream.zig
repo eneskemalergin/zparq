@@ -118,7 +118,11 @@ test "[integration] - [column cursor]: page slices preserve values and null posi
 }
 
 test "[failure] - [column cursor]: releases partial state on allocation failures" {
-    inline for (fixtures) |bytes| try std.testing.checkAllAllocationFailures(gpa, readStreaming, .{@as([]const u8, bytes)});
+    // Each failure point reopens the file, so the sweep costs grow with the
+    // allocation count. One plain, one dictionary, one Snappy, and one Zstd
+    // fixture cover the page paths; validation's leaks mode samples the rest.
+    const swept = .{ support.fixtures.flat_plain, support.fixtures.dictionary_v2, support.fixtures.snappy_v1, support.fixtures.zstd_v1 };
+    inline for (swept) |bytes| try std.testing.checkAllAllocationFailures(gpa, readStreaming, .{@as([]const u8, bytes)});
 }
 
 test "[failure] - [column cursor]: limits output, stored pages, and decode allocations" {
@@ -210,11 +214,11 @@ test "[edge] - [column cursor]: exact string output budget and stored-page trunc
     try std.testing.expectError(error.OutputTooLarge, cursor.next());
     cursor.options.max_output_bytes = 1024;
     cursor.rewind();
-    cursor.end = cursor.start + 1;
+    cursor.pages.end = cursor.pages.start + 1;
     try std.testing.expectError(error.InvalidThrift, cursor.next());
     try cursor.select(0, 5);
     // Selection includes compatibility padding, so truncate inside the actual payload.
-    cursor.end = cursor.start + @as(u64, @intCast(reader.metadata.row_groups[0].columns[5].total_compressed_size)) - 1;
+    cursor.pages.end = cursor.pages.start + @as(u64, @intCast(reader.metadata.row_groups[0].columns[5].total_compressed_size)) - 1;
     try std.testing.expectError(error.Truncated, cursor.next());
 }
 
@@ -246,4 +250,15 @@ test "[failure] - [row cursor]: bounds oversized records and cleans up partial o
 test "[integration] - [row cursor]: retains binary offset sentinels for empty and null lists" {
     try readStringRows(gpa);
     try std.testing.checkAllAllocationFailures(gpa, readStringRows, .{});
+}
+
+test "[failure] - [column cursor]: refuses repeated leaves and external chunks at selection" {
+    var nested = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    defer nested.deinit();
+    try std.testing.expectError(error.UnsupportedNesting, zarrow.ColumnCursor.init(&nested, 0, 0, .{}));
+
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    reader.metadata.row_groups[0].columns[1].file_path = "other.parquet";
+    try std.testing.expectError(error.ExternalColumnChunk, zarrow.ColumnCursor.init(&reader, 0, 1, .{}));
 }

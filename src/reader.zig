@@ -109,7 +109,7 @@ pub const Reader = struct {
         const chunk = meta.row_groups[row_group].columns[column];
         const leaf = meta.columns[column];
         if (chunk.encrypted) return error.Encrypted;
-        if (!chunk.has_metadata) return error.InvalidMetadata;
+        if (!chunk.has_metadata or chunk.path_mismatch) return error.InvalidMetadata;
         if (chunk.file_path != null) return error.ExternalColumnChunk;
         if (chunk.physical_type != leaf.physical_type) return error.InvalidMetadata;
         if (chunk.num_values < 0 or chunk.total_compressed_size < 0 or chunk.data_page_offset < 0) {
@@ -137,6 +137,7 @@ pub const Reader = struct {
             .column = leaf,
             .codec = chunk.codec,
             .num_values = @intCast(chunk.num_values),
+            .declared_bytes = @intCast(declared - start),
         }, options.layout, .{
             .verify_checksums = reader.options.verify_checksums,
             .max_page_bytes = reader.options.max_page_bytes,

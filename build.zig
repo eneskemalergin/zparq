@@ -1,4 +1,5 @@
-//! Builds the `zarrow` module and runs its unit tests.
+//! Builds the `zarrow` module, runs its unit tests, and checks the formatting of
+//! the shipped sources and build files.
 
 const std = @import("std");
 
@@ -13,7 +14,19 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
+    // Zstd pages are decoded by the system libzstd, Brotli pages by
+    // libbrotlidec, Snappy pages by libsnappy, LZ4 pages by liblz4, and gzip
+    // pages are inflated and deflated by libdeflate.
+    module.linkSystemLibrary("zstd", .{});
+    module.linkSystemLibrary("brotlidec", .{});
+    module.linkSystemLibrary("deflate", .{});
+    module.linkSystemLibrary("snappy", .{});
+    module.linkSystemLibrary("lz4", .{});
+
+    const fmt = b.addFmt(.{ .paths = &.{ "src", "tests", "build.zig", "build.zig.zon" }, .check = true });
+    b.step("fmt", "Fail when src/, tests/, or the build files are not zig fmt clean").dependOn(&fmt.step);
 
     const test_step = b.step("test", "Run the unit tests in src/ and tests/");
     if (suite != .public) {

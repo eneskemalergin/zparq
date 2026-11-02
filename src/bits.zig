@@ -67,23 +67,23 @@ pub fn copy(dst: []u8, dst_start: usize, src: []const u8, src_start: usize, len:
     }
 }
 
-/// Writes the low `len` bits of `word` (at most 64) at bit `start`.
+/// Writes the low `len` bits of `word` (at most 64) at bit `start`. Each
+/// byte the bits touch is merged in one step, so a range costs one step per
+/// byte whatever its alignment.
 pub fn store(bits: []u8, start: usize, word: u64, len: usize) void {
     std.debug.assert(len <= 64 and start + len <= bits.len * 8);
     var k: usize = 0;
     var w = word;
-    // Head bits up to a byte boundary, then whole bytes, then the tail.
-    while (k < len and (start + k) & 7 != 0) : (k += 1) {
-        set(bits, start + k, w & 1 == 1);
-        w >>= 1;
-    }
-    while (len - k >= 8) : (k += 8) {
-        bits[(start + k) >> 3] = @truncate(w);
-        w >>= 8;
-    }
-    while (k < len) : (k += 1) {
-        set(bits, start + k, w & 1 == 1);
-        w >>= 1;
+    var pos = start;
+    while (k < len) {
+        const shift: u3 = @intCast(pos & 7);
+        const take = @min(8 - @as(usize, shift), len - k);
+        const mask: u8 = @truncate(((@as(u16, 1) << @intCast(take)) - 1) << shift);
+        const value = (@as(u8, @truncate(w)) << shift) & mask;
+        bits[pos >> 3] = (bits[pos >> 3] & ~mask) | value;
+        w >>= @intCast(take);
+        k += take;
+        pos += take;
     }
 }
 

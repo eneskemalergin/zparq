@@ -36,6 +36,33 @@ pub fn decodeBooleans(src: []const u8, count: usize, out: []u8, out_bit: usize) 
     return len;
 }
 
+/// Copies `src` into `dst`, which has the same length. Short runs move in
+/// overlapping 8-byte words, so a value costs a few loads and stores instead of
+/// a call to the general copy; runs of 128 bytes or more use `@memcpy`.
+pub fn copyBytes(dst: []u8, src: []const u8) void {
+    std.debug.assert(dst.len == src.len);
+    const n = src.len;
+    if (n >= 128) return @memcpy(dst, src);
+    if (n >= 8) {
+        var i: usize = 0;
+        while (i + 8 < n) : (i += 8) wordCopy(dst, src, i);
+        wordCopy(dst, src, n - 8);
+    } else if (n >= 4) {
+        const head = std.mem.readInt(u32, src[0..4], .little);
+        const tail = std.mem.readInt(u32, src[n - 4 ..][0..4], .little);
+        std.mem.writeInt(u32, dst[0..4], head, .little);
+        std.mem.writeInt(u32, dst[n - 4 ..][0..4], tail, .little);
+    } else if (n > 0) {
+        dst[0] = src[0];
+        dst[n / 2] = src[n / 2];
+        dst[n - 1] = src[n - 1];
+    }
+}
+
+fn wordCopy(dst: []u8, src: []const u8, at: usize) void {
+    std.mem.writeInt(u64, dst[at..][0..8], std.mem.readInt(u64, src[at..][0..8], .little), .little);
+}
+
 /// Decodes `count` length-prefixed byte arrays. Appends their bytes to
 /// `bytes` and writes each value's end offset, measured from the start of
 /// `bytes`, to `ends`. Returns the bytes consumed.
@@ -45,16 +72,26 @@ pub fn decodeByteArrays(
     ends: []u32,
     bytes: *std.ArrayList(u8),
 ) Error!usize {
-    // The values cannot hold more bytes than the page, so one reservation
-    // covers every append below.
-    try bytes.ensureUnusedCapacity(allocator, src.len);
+    // One pass over the length prefixes sizes the reservation to the bytes
+    // these values hold, so a step does not reserve the rest of the page.
+    var total: usize = 0;
+    var scan: usize = 0;
+    for (ends) |_| {
+        if (src.len - scan < 4) return error.CorruptPage;
+        const len = std.mem.readInt(u32, src[scan..][0..4], .little);
+        scan += 4;
+        if (len > src.len - scan) return error.CorruptPage;
+        total += len;
+        scan += len;
+    }
+    try bytes.ensureUnusedCapacity(allocator, total);
     var pos: usize = 0;
     for (ends) |*end| {
         if (src.len - pos < 4) return error.CorruptPage;
         const len = std.mem.readInt(u32, src[pos..][0..4], .little);
         pos += 4;
         if (len > src.len - pos) return error.CorruptPage;
-        bytes.appendSliceAssumeCapacity(src[pos..][0..len]);
+        copyBytes(bytes.addManyAsSliceAssumeCapacity(len), src[pos..][0..len]);
         pos += len;
         end.* = std.math.cast(u32, bytes.items.len) orelse return error.CorruptPage;
     }
@@ -98,6 +135,18 @@ test "[failure] - [plain]: rejects lengths past the page and short fixed input" 
     try std.testing.expectError(error.CorruptPage, decodeFixed(i64, &.{ 1, 2, 3, 4, 5, 6, 7 }, &longs));
     var flba: [8]u8 = undefined;
     try std.testing.expectError(error.CorruptPage, decodeFixedLenByteArrays(&.{ 1, 2, 3 }, 4, &flba));
+}
+
+test "[unit] - [plain]: copies byte runs of every short length exactly" {
+    var source: [300]u8 = undefined;
+    for (&source, 0..) |*byte, i| byte.* = @truncate(i * 37 + 11);
+    var target: [300]u8 = undefined;
+    for (0..source.len + 1) |len| {
+        @memset(&target, 0xee);
+        copyBytes(target[0..len], source[0..len]);
+        try std.testing.expectEqualSlices(u8, source[0..len], target[0..len]);
+        try std.testing.expectEqual(@as(u8, 0xee), if (len < target.len) target[len] else 0xee);
+    }
 }
 
 test "[unit] - [plain]: copies booleans to an unaligned bit offset" {

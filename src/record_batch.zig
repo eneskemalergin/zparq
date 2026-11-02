@@ -1,0 +1,1055 @@
+//! Streams batches of whole root records over selected top-level fields.
+//!
+//! A `RecordBatchReader` reads row groups in order. Each selected leaf has a
+//! `PageReader` whose batch is a window of its decoded entries, and the leaves
+//! are aligned on root records. A batch takes the records that are complete in
+//! every leaf's window. Windows grow across page boundaries as a batch needs
+//! them, so a batch is not cut where one leaf's page ends. A flat leaf is
+//! returned as a borrowed range of its window. A repeated leaf's records are
+//! copied into a per-leaf output batch that the stream reuses. A record that
+//! does not fit the batch stays in its window for the next one, so records are
+//! never split across batches.
+//!
+//! The batch and its views are valid until the next `next`, `rewind`, or
+//! `deinit`. The stream borrows the reader, which must outlive it. Its storage,
+//! including the windows that exported arrays adopt, uses the allocator given
+//! to `init`. Limits: `max_rows` and `max_output_bytes` bound
+//! each batch (output counted per entry as `RowCursor` does), `max_decode_bytes`
+//! is one budget for every leaf's windows, pages, and scratch, and the stored
+//! page and header limits apply to each leaf. A window holds about one batch of
+//! decoded values, so memory follows the batch rather than the page size.
+//!
+//! `nextArray` and `nextArrow` return the same batch as an owned Arrow struct
+//! array, one child per selected field. The schema plan is built on first use,
+//! so callers that only read Parquet do not pay for it.
+
+const std = @import("std");
+
+const arrow = @import("arrow.zig");
+const batch_mod = @import("batch.zig");
+const bits = @import("bits.zig");
+const codec = @import("codec.zig");
+const decode = @import("decode.zig");
+const metadata = @import("metadata.zig");
+const page_reader = @import("page_reader.zig");
+const reader_mod = @import("reader.zig");
+const record = @import("record.zig");
+const stream = @import("stream.zig");
+
+const Batch = batch_mod.Batch;
+const PageReader = page_reader.PageReader;
+
+/// Most entries one step adds to a leaf's window. Bounds how far a window
+/// overshoots the batch when the batch is cut by the output limit.
+const MAX_STEP = 8192;
+
+/// Entries a step adds to an empty window, before the window has a record cost to go by.
+const FIRST_STEP = 256;
+
+pub const RecordBatchReaderOptions = struct {
+    /// Top-level field indices in output order. Empty selects every field.
+    fields: []const usize = &.{},
+    /// Top-level flat BYTE_ARRAY fields exported as dictionary arrays with int32
+    /// indices. Each must be selected. Empty keeps every field as plain values.
+    dictionary_fields: []const usize = &.{},
+    /// Row groups in order. Null selects every row group.
+    row_groups: ?[]const usize = null,
+    /// Root records in one batch.
+    max_rows: usize = 65_536,
+    /// Logical output bytes of one batch, counted per entry as `RowCursor` does.
+    max_output_bytes: usize = 8 * 1024 * 1024,
+    /// Compressed bytes of one stored page, per selected leaf.
+    max_stored_page_bytes: usize = 64 * 1024 * 1024,
+    /// One page header, per selected leaf.
+    max_header_bytes: usize = 64 * 1024,
+    /// Decoded windows, pages, scratch, dictionaries, and codec state of all
+    /// selected leaves together. Null allows `default_decode_base_bytes` plus
+    /// `default_decode_leaf_bytes` for each selected leaf.
+    max_decode_bytes: ?usize = null,
+};
+
+/// Default decode budget: a base for one page at the default page limit, plus
+/// a share for each selected leaf's other pages, dictionary, and window. See
+/// docs/api.md.
+pub const default_decode_base_bytes = 64 * 1024 * 1024;
+pub const default_decode_leaf_bytes = 4 * 1024 * 1024;
+
+pub const Error = page_reader.Error || record.Error || error{ InvalidOptions, OutputTooLarge, CursorFailed };
+
+/// One batch of whole root records. Every column has `rows` rows.
+pub const RecordBatch = struct {
+    rows: usize = 0,
+    /// One view per selected leaf, in output order. For a flat leaf the view
+    /// is a row range. For a repeated leaf, `len` is `rows` and the view's
+    /// batch holds the level entries and values of those records; read it
+    /// through `view.batch`, whose `rowCount()` equals `rows`.
+    columns: []const stream.View = &.{},
+};
+
+const Limits = struct {
+    max_rows: usize,
+    max_output_bytes: usize,
+    max_stored_page_bytes: usize,
+    max_header_bytes: usize,
+    max_decode_bytes: usize,
+};
+
+const Leaf = struct {
+    column: usize,
+    pages: PageReader,
+    /// First entry and value slot of `pages.batch` that no returned batch
+    /// has taken. Entries before them are dropped when the next batch starts.
+    entry: usize = 0,
+    slot: usize = 0,
+    /// The batch returns this leaf's rows as a borrowed range of `pages.batch`.
+    borrowed: bool = false,
+    borrow_slot: usize = 0,
+    /// Copied records of the batch being returned.
+    out: Batch = .{},
+    /// Storage for compacting the window, which keeps the entries not yet taken.
+    spare: Batch = .{},
+    /// Span of the first records of a repeated leaf's window, extended record by
+    /// record as the batch grows; see `spanOf`.
+    cursor: Cursor = .{},
+    /// The cursor one record further, set while a batch tries that record.
+    next: Cursor = .{},
+    /// Entries of the window that `completeRecords` has counted, and the record
+    /// starts among them. Relative to `entry`, and reset when `entry` moves.
+    scanned: usize = 0,
+    starts: usize = 0,
+
+    fn deinit(leaf: *Leaf, allocator: std.mem.Allocator) void {
+        leaf.pages.deinit();
+        leaf.out.deinit(allocator);
+        leaf.spare.deinit(allocator);
+        leaf.* = undefined;
+    }
+};
+
+const Fit = struct { records: usize, cost: usize };
+
+const RecordSpan = struct { entries: usize, slots: usize, cost: usize };
+
+/// The entries and slots of the first `records` records of a repeated leaf.
+const Cursor = struct { records: usize = 0, entries: usize = 0, slots: usize = 0 };
+
+const Entry = struct { cost: usize, has_slot: bool };
+
+pub const RecordBatchReader = struct {
+    allocator: std.mem.Allocator,
+    reader: *const reader_mod.Reader,
+    limits: Limits,
+    leaves: []Leaf,
+    /// Codec state (the libzstd, libdeflate, and libbrotlidec decoders) shared by every leaf. Each
+    /// page is an independent frame, and the stream decodes one page at a time.
+    codec_scratch: codec.Scratch = .{},
+    views: []stream.View,
+    groups: []usize,
+    /// Index in `groups` of the next row group to load.
+    group_pos: usize = 0,
+    /// Whether `leaves` hold a row group that has not been finished.
+    loaded: bool = false,
+    /// Root records of the loaded group that are neither in a batch nor staged.
+    group_remaining: usize = 0,
+    /// Output bytes that every batch charges for byte-array leaves' first offset.
+    base_cost: usize = 0,
+    /// Footprint of every leaf, kept current while a batch fills its windows.
+    retained: u128 = 0,
+    /// Records of the batch being built that every repeated leaf's cursor has walked.
+    walked: usize = 0,
+    batch: RecordBatch = .{},
+    failed: bool = false,
+    /// Top-level fields in output order, owned.
+    fields: []usize = &.{},
+    /// Top-level fields exported in dictionary form, owned.
+    dictionary: []usize = &.{},
+    /// Window dictionary index of each entry that a compaction or a commit keeps,
+    /// by its old index, or unmapped. The leaves take turns, so one buffer serves them all.
+    remap: std.ArrayList(u32) = .empty,
+    /// Schema plan for the Arrow methods, built on first use.
+    plan: ?record.Plan = null,
+    /// Storage of released Arrow batches, reused by the next batch. Created on first use.
+    pool: ?*record.Pool = null,
+    /// Windows that the Arrow batch being built adopts, one per adopted leaf
+    /// of `plan`. Empty between calls.
+    taken: []Batch = &.{},
+
+    /// Opens the stream and loads the first row group, so a bad chunk fails here.
+    pub fn init(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error!RecordBatchReader {
+        var result = try allocate(allocator, reader, options);
+        errdefer result.deinit();
+        // The plan checks the dictionary fields' types, so a bad option fails here.
+        if (result.dictionary.len > 0) _ = try result.ensurePlan();
+        _ = try result.startGroup();
+        return result;
+    }
+
+    pub fn deinit(stream_reader: *RecordBatchReader) void {
+        for (stream_reader.leaves) |*leaf| leaf.deinit(stream_reader.allocator);
+        for (stream_reader.taken) |*window| window.deinit(stream_reader.allocator);
+        stream_reader.allocator.free(stream_reader.taken);
+        stream_reader.codec_scratch.deinit(stream_reader.reader.gpa);
+        stream_reader.allocator.free(stream_reader.leaves);
+        stream_reader.allocator.free(stream_reader.views);
+        stream_reader.allocator.free(stream_reader.groups);
+        stream_reader.allocator.free(stream_reader.fields);
+        stream_reader.allocator.free(stream_reader.dictionary);
+        stream_reader.remap.deinit(stream_reader.allocator);
+        if (stream_reader.plan) |*plan| plan.deinit();
+        if (stream_reader.pool) |pool| {
+            pool.close();
+            pool.release();
+        }
+        stream_reader.* = undefined;
+    }
+
+    /// Restarts from the first selected row group. Keeps page buffers.
+    pub fn rewind(stream_reader: *RecordBatchReader) void {
+        stream_reader.group_pos = 0;
+        stream_reader.loaded = false;
+        stream_reader.group_remaining = 0;
+        stream_reader.failed = false;
+    }
+
+    /// Returns the next batch, or null after the last record of the last group.
+    /// The batch is valid until the next call, `rewind`, or `deinit`. After an
+    /// error the stream must be rewound or destroyed.
+    pub fn next(stream_reader: *RecordBatchReader) Error!?*const RecordBatch {
+        if (stream_reader.failed) return error.CursorFailed;
+        errdefer stream_reader.failed = true;
+        for (stream_reader.leaves) |*leaf| {
+            leaf.borrowed = false;
+            leaf.out.clear();
+            try compact(stream_reader.allocator, leaf, &stream_reader.remap);
+        }
+        while (stream_reader.group_remaining == 0) {
+            if (stream_reader.loaded) try stream_reader.finishGroup();
+            if (!try stream_reader.startGroup()) return null;
+        }
+        stream_reader.totalFootprint();
+
+        const limit = @min(stream_reader.limits.max_rows, stream_reader.group_remaining);
+        const complete = try stream_reader.fillWindows(limit);
+        try checkRecordStarts(stream_reader.leaves);
+        const fit = try stream_reader.fitRecords(complete, stream_reader.base_cost);
+        if (fit.records == 0) return if (complete > 0) error.OutputTooLarge else error.InvalidMetadata;
+        for (stream_reader.leaves) |*leaf| try commitRecords(stream_reader.allocator, leaf, fit.records, &stream_reader.remap);
+        stream_reader.group_remaining -= fit.records;
+        stream_reader.walked = 0;
+
+        stream_reader.batch.rows = fit.records;
+        for (stream_reader.leaves, stream_reader.views) |*leaf, *view| {
+            leaf.out.row_count = fit.records;
+            view.* = if (leaf.borrowed)
+                .{ .batch = &leaf.pages.batch, .offset = leaf.borrow_slot, .len = fit.records }
+            else
+                .{ .batch = &leaf.out, .offset = 0, .len = fit.records };
+        }
+        stream_reader.batch.columns = stream_reader.views;
+        return &stream_reader.batch;
+    }
+
+    /// Returns the next batch as an owned Arrow struct array with one child per
+    /// selected field. The array releases independently of the stream and the
+    /// reader, and its allocator is the one given to `init`. End of stream is
+    /// null. After an error the stream must be rewound or destroyed.
+    ///
+    /// Flat leaves are adopted: the array takes the leaf's window and the stream
+    /// continues with a fresh one, which starts with the records the batch did
+    /// not take.
+    pub fn nextArray(stream_reader: *RecordBatchReader) Error!?arrow.Array {
+        errdefer stream_reader.failed = true;
+        const batch = (try stream_reader.next()) orelse return null;
+        const plan = try stream_reader.ensurePlan();
+        if (plan.columns.len != batch.columns.len) return error.InvalidMetadata;
+        for (batch.columns, plan.columns) |view, *column| column.* = columnOf(view);
+        const pool = try stream_reader.ensurePool(plan);
+        const taken = stream_reader.taken;
+        errdefer for (taken) |*window| pool.giveBatch(window);
+        for (plan.adopt_leaves, taken) |index, *window| {
+            window.* = try stream_reader.detachWindow(index, batch.rows, pool);
+            plan.columns[index] = .{ .batch = window, .entry = 0, .entry_end = batch.rows, .slot = 0, .slot_end = batch.rows };
+        }
+        stream_reader.totalFootprint();
+        pool.byte_limit = if (stream_reader.retained >= stream_reader.limits.max_decode_bytes) 0 else stream_reader.limits.max_decode_bytes - stream_reader.retained;
+        return try record.assemble(stream_reader.allocator, plan, batch.rows, pool, taken);
+    }
+
+    /// Moves the window of leaf `index` out for an export, which adopts its
+    /// first `rows` entries. The window continues in a batch from `pool` that
+    /// holds the entries after them, so the adopted buffers never change again.
+    fn detachWindow(stream_reader: *RecordBatchReader, index: usize, rows: usize, pool: *record.Pool) Error!Batch {
+        const leaf = &stream_reader.leaves[index];
+        if (!leaf.borrowed or leaf.borrow_slot != 0) return error.InvalidMetadata;
+        var fresh = pool.takeBatch() orelse Batch{};
+        errdefer pool.giveBatch(&fresh);
+        var old = leaf.pages.batch;
+        fresh.physical_type = old.physical_type;
+        fresh.type_length = old.type_length;
+        fresh.max_definition_level = old.max_definition_level;
+        fresh.max_repetition_level = old.max_repetition_level;
+        fresh.element_definition_level = old.element_definition_level;
+        fresh.layout = old.layout;
+        fresh.dictionary = old.dictionary;
+        dropUnused(stream_reader.allocator, &fresh);
+        // The window that follows starts with the capacity of the one it replaces,
+        // so decoding into it does not grow it again.
+        try reserveLike(stream_reader.allocator, &fresh.validity_bits, old.validity_bits.capacity);
+        try reserveLike(stream_reader.allocator, &fresh.value_bytes, old.value_bytes.capacity);
+        try reserveLike(stream_reader.allocator, &fresh.offsets, old.offsets.capacity);
+        try reserveLike(stream_reader.allocator, &fresh.bytes, old.bytes.capacity);
+        try reserveLike(stream_reader.allocator, &fresh.def_levels, old.def_levels.capacity);
+        try reserveLike(stream_reader.allocator, &fresh.rep_levels, old.rep_levels.capacity);
+        if (old.len > rows) try appendRange(stream_reader.allocator, &fresh, &old, rows, old.len, rows, old.value_count, &stream_reader.remap);
+        fresh.row_count = rowCountOf(&fresh);
+        maskPadding(&old, rows);
+        leaf.pages.batch = fresh;
+        leaf.entry = 0;
+        leaf.slot = 0;
+        if (old.dictionary) leaf.pages.scratch.renumberDictionary();
+        return old;
+    }
+
+    /// The pool of released storage, created on first use with one batch per adopted leaf.
+    fn ensurePool(stream_reader: *RecordBatchReader, plan: *const record.Plan) error{OutOfMemory}!*record.Pool {
+        if (stream_reader.pool == null) stream_reader.pool = try record.Pool.create(stream_reader.allocator, plan.adopt_leaves.len);
+        return stream_reader.pool.?;
+    }
+
+    /// Like `nextArray`, and also returns an owned schema for the array.
+    pub fn nextArrow(stream_reader: *RecordBatchReader) Error!?arrow.Export {
+        var array = (try stream_reader.nextArray()) orelse return null;
+        errdefer if (array.release) |release| release(&array);
+        const schema = try stream_reader.arrowSchema();
+        return .{ .array = array, .schema = schema };
+    }
+
+    /// The struct schema of the selected fields. Each call returns an
+    /// independent schema, released by its caller.
+    pub fn arrowSchema(stream_reader: *RecordBatchReader) Error!arrow.Schema {
+        return (try stream_reader.ensurePlan()).exportSchema(stream_reader.allocator);
+    }
+
+    fn ensurePlan(stream_reader: *RecordBatchReader) record.Error!*record.Plan {
+        if (stream_reader.plan == null) {
+            var plan = try record.Plan.init(stream_reader.allocator, stream_reader.reader.metadata.schema, stream_reader.reader.metadata.columns.len, stream_reader.fields, stream_reader.dictionary);
+            errdefer plan.deinit();
+            const taken = try stream_reader.allocator.alloc(Batch, plan.adopt_leaves.len);
+            @memset(taken, .{});
+            stream_reader.taken = taken;
+            stream_reader.plan = plan;
+        }
+        return &stream_reader.plan.?;
+    }
+
+    // --- Row groups ---
+
+    /// Validates every selected chunk of the next row group and keeps the
+    /// buffers of the previous one. Returns false when no group is left.
+    fn startGroup(stream_reader: *RecordBatchReader) Error!bool {
+        if (stream_reader.group_pos == stream_reader.groups.len) return false;
+        const group = stream_reader.groups[stream_reader.group_pos];
+        for (stream_reader.leaves) |*leaf| {
+            var fresh = try PageReader.init(stream_reader.reader, group, leaf.column);
+            fresh.allocator = leaf.pages.allocator;
+            fresh.dictionary = leaf.pages.dictionary;
+            fresh.scratch = leaf.pages.scratch;
+            fresh.batch = leaf.pages.batch;
+            fresh.stored = leaf.pages.stored;
+            fresh.header_bytes = leaf.pages.header_bytes;
+            fresh.rewind();
+            leaf.pages = fresh;
+            leaf.entry = 0;
+            leaf.slot = 0;
+            leaf.cursor = .{};
+            leaf.scanned = 0;
+            leaf.starts = 0;
+        }
+        stream_reader.walked = 0;
+        const rows = stream_reader.reader.metadata.row_groups[group].num_rows;
+        stream_reader.group_remaining = std.math.cast(usize, rows) orelse return error.InvalidMetadata;
+        stream_reader.group_pos += 1;
+        stream_reader.loaded = true;
+        return true;
+    }
+
+    /// Checks that every selected chunk ended with its row group.
+    fn finishGroup(stream_reader: *RecordBatchReader) Error!void {
+        for (stream_reader.leaves) |*leaf| {
+            if (leaf.pages.pending() != 0 or leaf.entry != leaf.pages.batch.len) return error.InvalidMetadata;
+        }
+        stream_reader.loaded = false;
+    }
+
+    // --- Windows and records ---
+
+    /// Fills the windows until `limit` records are complete in every leaf, or
+    /// until the output limit or the end of the group stops the batch. Returns
+    /// the complete records of the batch.
+    fn fillWindows(stream_reader: *RecordBatchReader, limit: usize) Error!usize {
+        while (true) {
+            const complete = completeAll(stream_reader.leaves, limit);
+            if (complete == limit) return complete;
+            if (complete > 0 and !try stream_reader.fitsComplete(complete)) return complete;
+            // Only the leaves that hold the batch back need more entries. The room
+            // for a step is the same for every leaf of the round, and the round's
+            // appends leave it unchanged, so it is computed once.
+            var room: ?usize = null;
+            var filled = false;
+            for (stream_reader.leaves, 0..) |*leaf, index| {
+                if (leaf.pages.pending() == 0 or completeRecords(leaf, limit) != complete) continue;
+                if (room == null and complete > 0) room = try stream_reader.stepRoom(complete);
+                const want = stepEntries(leaf, limit - complete, complete, room orelse 0);
+                _ = try stream_reader.fillLeaf(index, want);
+                filled = true;
+            }
+            if (!filled) return complete;
+        }
+    }
+
+    /// Whether the first `complete` records fit the batch's output limit.
+    fn fitsComplete(stream_reader: *RecordBatchReader, complete: usize) Error!bool {
+        if (stream_reader.anyRepeated()) return (try stream_reader.walkFit(complete, stream_reader.base_cost)).records == complete;
+        return (try stream_reader.costOf(complete, stream_reader.base_cost)) <= stream_reader.limits.max_output_bytes;
+    }
+
+    fn anyRepeated(stream_reader: *const RecordBatchReader) bool {
+        for (stream_reader.leaves) |*leaf| if (leaf.pages.batch.max_repetition_level != 0) return true;
+        return false;
+    }
+
+    /// Rows that still fit in the output limit once the batch has `complete`
+    /// records, at the batch's cost per record. Sizing by the whole batch keeps
+    /// a cheap leaf from decoding far past the batch's end.
+    fn stepRoom(stream_reader: *RecordBatchReader, complete: usize) Error!usize {
+        const total = try stream_reader.costOf(complete, stream_reader.base_cost);
+        const per_record = @max(1, total / complete);
+        return if (total >= stream_reader.limits.max_output_bytes) 0 else (stream_reader.limits.max_output_bytes - total) / per_record;
+    }
+
+    /// Decodes up to `want` more entries into the window of leaf `index`,
+    /// within the decode budget that the other leaves' retained buffers leave.
+    fn fillLeaf(stream_reader: *RecordBatchReader, index: usize, want: usize) Error!usize {
+        const budget = stream_reader.limits.max_decode_bytes;
+        const leaf = &stream_reader.leaves[index];
+        const before = footprint(leaf);
+        // The decode call counts this leaf's window and scratch against its own
+        // budget; every other byte the stream holds comes off the top.
+        const windows = stream_reader.retained - decode.retainedBytes(&leaf.pages.batch, &leaf.pages.scratch);
+        // Released storage is a cache: it keeps only the budget that every leaf's
+        // storage and one batch of decoding room leave over.
+        const room: u128 = @as(u128, budget) -| (stream_reader.retained + stream_reader.limits.max_output_bytes);
+        if (stream_reader.pool) |pool| pool.trimTo(room);
+        const others = windows + stream_reader.poolBytes();
+        if (others > budget) return error.DecodeTooLarge;
+        // The codec state is attached to this leaf for this page only. Every
+        // page is its own frame, so one set of codec decoders serves all
+        // leaves, and no leaf keeps it between pages. The libraries allocate
+        // that state, so it is not counted in the decode budget.
+        std.mem.swap(codec.Scratch, &leaf.pages.scratch.codec, &stream_reader.codec_scratch);
+        defer std.mem.swap(codec.Scratch, &leaf.pages.scratch.codec, &stream_reader.codec_scratch);
+        const filled = try leaf.pages.fill(.{
+            .max_stored_page_bytes = stream_reader.limits.max_stored_page_bytes,
+            .max_header_bytes = stream_reader.limits.max_header_bytes,
+            .max_decode_bytes = budget - @as(usize, @intCast(others)),
+        }, want);
+        stream_reader.retained = stream_reader.retained - before + footprint(leaf);
+        return filled;
+    }
+
+    /// Bytes of released storage the pool keeps for the next batches. Counted
+    /// in the decode budget with the leaves' own buffers.
+    fn poolBytes(stream_reader: *const RecordBatchReader) u128 {
+        return if (stream_reader.pool) |pool| pool.retainedBytes() else 0;
+    }
+
+    /// Bytes the stream holds for one leaf: its window, scratch, and the batches
+    /// it returns or compacts.
+    fn footprint(leaf: *const Leaf) u128 {
+        return decode.retainedBytes(&leaf.pages.batch, &leaf.pages.scratch) + decode.batchBytes(&leaf.spare) + decode.dictionaryBytes(&leaf.spare) + decode.batchBytes(&leaf.out) + decode.dictionaryBytes(&leaf.out);
+    }
+
+    /// Recomputes the footprint of every leaf. Called where leaves change in
+    /// bulk: when a row group starts and when a batch compacts or returns.
+    fn totalFootprint(stream_reader: *RecordBatchReader) void {
+        var total: u128 = @as(u128, stream_reader.remap.capacity) * @sizeOf(u32);
+        for (stream_reader.leaves) |*leaf| total += footprint(leaf);
+        stream_reader.retained = total;
+    }
+
+    /// Largest record count in `[0, complete]` whose total output, starting from
+    /// `cost`, stays within the batch limit. The cost is monotone in the count.
+    fn fitRecords(stream_reader: *RecordBatchReader, complete: usize, cost: usize) Error!Fit {
+        if (stream_reader.anyRepeated()) return stream_reader.walkFit(complete, cost);
+        var low: usize = 0;
+        var high: usize = complete;
+        var low_cost = cost;
+        while (low < high) {
+            const middle = low + (high - low + 1) / 2;
+            const total = try stream_reader.costOf(middle, cost);
+            if (total <= stream_reader.limits.max_output_bytes) {
+                low = middle;
+                low_cost = total;
+            } else {
+                high = middle - 1;
+            }
+        }
+        return .{ .records = low, .cost = low_cost };
+    }
+
+    /// Largest count of records in `[walked, complete]` whose output stays within
+    /// the batch limit, with the cost of those records. The records already walked
+    /// are kept; the walk extends every repeated leaf's cursor to the count it
+    /// returns, so `commitRecords` finds the spans in place. When all `complete`
+    /// records fit, which is the usual batch, one walk over the window decides it.
+    fn walkFit(stream_reader: *RecordBatchReader, complete: usize, cost: usize) Error!Fit {
+        const budget = stream_reader.limits.max_output_bytes;
+        if (stream_reader.walked > complete) return error.InvalidMetadata;
+        var whole = cost;
+        for (stream_reader.leaves) |*leaf| {
+            if (leaf.pages.batch.max_repetition_level == 0) {
+                whole += (try recordSpan(leaf, complete)).cost;
+            } else {
+                leaf.next = try advanceTo(leaf, leaf.cursor, complete);
+                whole += try spanCost(leaf, leaf.next.entries, leaf.next.slots);
+            }
+        }
+        if (whole <= budget) {
+            for (stream_reader.leaves) |*leaf| {
+                if (leaf.pages.batch.max_repetition_level != 0) leaf.cursor = leaf.next;
+            }
+            stream_reader.walked = complete;
+            return .{ .records = complete, .cost = whole };
+        }
+        var records = stream_reader.walked;
+        var total = try stream_reader.costOf(records, cost);
+        while (records < complete) {
+            var next_total = cost;
+            for (stream_reader.leaves) |*leaf| {
+                if (leaf.pages.batch.max_repetition_level == 0) {
+                    next_total += (try recordSpan(leaf, records + 1)).cost;
+                } else {
+                    leaf.next = try stepRecord(leaf, leaf.cursor);
+                    next_total += try spanCost(leaf, leaf.next.entries, leaf.next.slots);
+                }
+            }
+            if (next_total > budget) break;
+            for (stream_reader.leaves) |*leaf| {
+                if (leaf.pages.batch.max_repetition_level != 0) leaf.cursor = leaf.next;
+            }
+            records += 1;
+            total = next_total;
+        }
+        stream_reader.walked = records;
+        return .{ .records = records, .cost = total };
+    }
+
+    fn costOf(stream_reader: *RecordBatchReader, records: usize, cost: usize) Error!usize {
+        var total = cost;
+        for (stream_reader.leaves) |*leaf| total += (try spanOf(leaf, records)).cost;
+        return total;
+    }
+
+    fn allocate(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error!RecordBatchReader {
+        if (options.max_rows == 0 or options.max_output_bytes == 0 or options.max_header_bytes == 0) return error.InvalidOptions;
+        const schema = reader.metadata.schema;
+        const column_count = reader.metadata.columns.len;
+        var leaf_total: usize = column_count;
+        if (options.fields.len > 0) {
+            leaf_total = 0;
+            for (options.fields, 0..) |field, i| {
+                for (options.fields[0..i]) |previous| if (previous == field) return error.InvalidOptions;
+                leaf_total += (try topLevelLeaves(schema, field)).count;
+            }
+        }
+        const dictionary = try checkDictionaryFields(allocator, reader, options);
+        errdefer allocator.free(dictionary);
+        const group_count = reader.metadata.row_groups.len;
+        const groups = try allocator.alloc(usize, if (options.row_groups) |list| list.len else group_count);
+        errdefer allocator.free(groups);
+        for (groups, 0..) |*group, i| {
+            group.* = if (options.row_groups) |list| list[i] else i;
+            if (group.* >= group_count) return error.RowGroupOutOfRange;
+        }
+        const leaves = try allocator.alloc(Leaf, leaf_total);
+        errdefer allocator.free(leaves);
+        const views = try allocator.alloc(stream.View, leaf_total);
+        errdefer allocator.free(views);
+        if (schema.len == 0) return error.InvalidSchema;
+        const field_count = if (options.fields.len == 0) @as(usize, schema[0].num_children) else options.fields.len;
+        const fields = try allocator.alloc(usize, field_count);
+        errdefer allocator.free(fields);
+        for (fields, 0..) |*field, i| field.* = if (options.fields.len == 0) i else options.fields[i];
+        if (options.fields.len == 0) {
+            for (leaves, 0..) |*leaf, column| leaf.* = try newLeaf(allocator, reader, column);
+        } else {
+            var n: usize = 0;
+            for (options.fields) |field| {
+                const span = try topLevelLeaves(schema, field);
+                for (span.first..span.first + span.count) |column| {
+                    leaves[n] = try newLeaf(allocator, reader, column);
+                    n += 1;
+                }
+            }
+        }
+        for (dictionary) |field| {
+            const first = (try topLevelLeaves(schema, field)).first;
+            for (leaves) |*leaf| {
+                if (leaf.column == first) leaf.pages.dictionary = true;
+            }
+        }
+        var base_cost: usize = 0;
+        for (leaves) |leaf| {
+            if (reader.metadata.columns[leaf.column].physical_type == .byte_array) base_cost += 4;
+        }
+        const decode_bytes = options.max_decode_bytes orelse blk: {
+            const per_leaf = std.math.mul(usize, leaf_total, default_decode_leaf_bytes) catch std.math.maxInt(usize);
+            break :blk default_decode_base_bytes +| per_leaf;
+        };
+        return .{
+            .allocator = allocator,
+            .reader = reader,
+            .limits = .{
+                .max_rows = options.max_rows,
+                .max_output_bytes = options.max_output_bytes,
+                .max_stored_page_bytes = options.max_stored_page_bytes,
+                .max_header_bytes = options.max_header_bytes,
+                .max_decode_bytes = decode_bytes,
+            },
+            .leaves = leaves,
+            .views = views,
+            .groups = groups,
+            .fields = fields,
+            .dictionary = dictionary,
+            .base_cost = base_cost,
+        };
+    }
+};
+
+/// The leaf range that `record.assemble` reads for one batch view. A flat view
+/// is its row range. A repeated view holds every entry and slot of its batch.
+fn columnOf(view: stream.View) record.Column {
+    if (view.batch.max_repetition_level != 0) return .ofBatch(view.batch);
+    const end = view.offset + view.len;
+    return .{ .batch = view.batch, .entry = view.offset, .entry_end = end, .slot = view.offset, .slot_end = end };
+}
+
+fn newLeaf(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, column: usize) Error!Leaf {
+    if (column >= reader.metadata.columns.len) return error.InvalidMetadata;
+    var pages = PageReader.detached(reader, column);
+    pages.allocator = allocator;
+    return .{ .column = column, .pages = pages };
+}
+
+/// Frees the buffers of `batch` that its column does not fill. Released storage
+/// is pooled across columns, so a window can start with buffers of another
+/// column's type, or with levels its column does not use.
+fn dropUnused(allocator: std.mem.Allocator, batch: *Batch) void {
+    if (batch.physical_type == .byte_array) {
+        // A dictionary batch keeps its indices in `value_bytes`.
+        if (!batch.dictionary) batch.value_bytes.clearAndFree(allocator);
+    } else {
+        batch.offsets.clearAndFree(allocator);
+        batch.bytes.clearAndFree(allocator);
+    }
+    if (!batch.dictionary) batch.dict_offsets.clearAndFree(allocator);
+    if (batch.max_definition_level == 0) batch.validity_bits.clearAndFree(allocator);
+    if (batch.max_definition_level <= 1 and batch.max_repetition_level == 0) batch.def_levels.clearAndFree(allocator);
+    if (batch.max_repetition_level == 0) batch.rep_levels.clearAndFree(allocator);
+}
+
+/// Grows `list` to at least `capacity` elements, without shrinking it.
+fn reserveLike(allocator: std.mem.Allocator, list: anytype, capacity: usize) Error!void {
+    if (list.capacity < capacity) try list.ensureTotalCapacityPrecise(allocator, capacity);
+}
+
+/// Clears the bits past `rows` in the last byte of the bitmaps an export reads,
+/// so the array holds zeros there, as a copy of the rows would.
+fn maskPadding(batch: *Batch, rows: usize) void {
+    const rest = rows % 8;
+    if (rest == 0) return;
+    const mask: u8 = (@as(u8, 1) << @intCast(rest)) - 1;
+    const last = rows / 8;
+    if (batch.null_slots != 0 and last < batch.validity_bits.items.len) batch.validity_bits.items[last] &= mask;
+    if (batch.physical_type == .boolean and last < batch.value_bytes.items.len) batch.value_bytes.items[last] &= mask;
+}
+
+/// Copies `options.dictionary_fields` after checking it. Each field must be
+/// listed once, be selected when `fields` selects some, and be a flat
+/// BYTE_ARRAY leaf. A dictionary's int32 indices stay below 2^31, so `max_rows`
+/// is bounded when any field is in dictionary form.
+fn checkDictionaryFields(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error![]usize {
+    const dictionary = try allocator.dupe(usize, options.dictionary_fields);
+    errdefer allocator.free(dictionary);
+    if (dictionary.len == 0) return dictionary;
+    if (options.max_rows > std.math.maxInt(i32)) return error.InvalidOptions;
+    const schema = reader.metadata.schema;
+    if (schema.len == 0) return error.InvalidSchema;
+    for (dictionary, 0..) |field, i| {
+        if (field >= schema[0].num_children) return error.InvalidOptions;
+        for (dictionary[0..i]) |previous| if (previous == field) return error.InvalidOptions;
+        if (options.fields.len > 0 and std.mem.indexOfScalar(usize, options.fields, field) == null) return error.InvalidOptions;
+        const span = try topLevelLeaves(schema, field);
+        if (span.count != 1) return error.DictionaryUnsupported;
+        const column = reader.metadata.columns[span.first];
+        if (column.physical_type != .byte_array or column.max_repetition_level != 0) return error.DictionaryUnsupported;
+    }
+    return dictionary;
+}
+
+/// Leaves of one top-level field: the first leaf index and their count.
+const TopLevel = struct { first: usize, count: usize };
+
+fn topLevelLeaves(schema: []const metadata.SchemaNode, field: usize) Error!TopLevel {
+    if (schema.len == 0 or field >= schema[0].num_children) return error.ColumnOutOfRange;
+    var index: usize = 1;
+    var leaf: usize = 0;
+    for (0..field) |_| index = skipSubtree(schema, index, &leaf) orelse return error.InvalidMetadata;
+    const first = leaf;
+    _ = skipSubtree(schema, index, &leaf) orelse return error.InvalidMetadata;
+    return .{ .first = first, .count = leaf - first };
+}
+
+/// Returns the index after the subtree at `index`, adding its leaves to `leaves`.
+fn skipSubtree(schema: []const metadata.SchemaNode, index: usize, leaves: *usize) ?usize {
+    if (index >= schema.len) return null;
+    const node = schema[index];
+    if (!node.isGroup()) {
+        leaves.* += 1;
+        return index + 1;
+    }
+    var next = index + 1;
+    for (0..node.num_children) |_| next = skipSubtree(schema, next, leaves) orelse return null;
+    return next;
+}
+
+/// Every repeated leaf must start a record at the first entry no batch has
+/// taken, so a window that begins inside a record is corrupt.
+fn checkRecordStarts(leaves: []const Leaf) Error!void {
+    for (leaves) |*leaf| {
+        const batch = &leaf.pages.batch;
+        if (batch.max_repetition_level != 0 and leaf.entry < batch.len and batch.rep_levels.items[leaf.entry] != 0) return error.CorruptPage;
+    }
+}
+
+/// Entries to add to a leaf's window: at most `want` and `MAX_STEP`, and, once
+/// the batch has `complete` records, at most `room` (see `RecordBatchReader.stepRoom`).
+fn stepEntries(leaf: *Leaf, want: usize, complete: usize, room: usize) usize {
+    const records = completeRecords(leaf, want);
+    if (records == 0 or complete == 0) return @min(want, FIRST_STEP);
+    return @min(want, MAX_STEP, @max(1, room));
+}
+
+/// Records complete in every leaf's window, at most `limit`.
+fn completeAll(leaves: []Leaf, limit: usize) usize {
+    var complete = limit;
+    for (leaves) |*leaf| complete = @min(complete, completeRecords(leaf, complete));
+    return complete;
+}
+
+/// Number of records of `leaf`, at most `limit`, that end inside its window.
+/// A repeated leaf's last record may continue in entries not decoded yet, so
+/// it is not counted while the chunk has entries beyond the window. The record
+/// starts are counted once: `scanned` entries of the window are kept counted.
+fn completeRecords(leaf: *Leaf, limit: usize) usize {
+    const batch = &leaf.pages.batch;
+    if (batch.max_repetition_level == 0) return @min(limit, batch.len - leaf.entry);
+    var index = leaf.entry + leaf.scanned;
+    while (index < batch.len and leaf.starts <= limit) : (index += 1) {
+        leaf.starts += @intFromBool(batch.rep_levels.items[index] == 0);
+    }
+    leaf.scanned = index - leaf.entry;
+    if (leaf.pages.pending() != 0) return @min(limit, leaf.starts -| 1);
+    return @min(limit, leaf.starts);
+}
+
+/// Entries and slots of the next `records` records of flat `leaf`. A flat leaf
+/// has one entry and one slot per record.
+fn recordSpan(leaf: *const Leaf, records: usize) Error!RecordSpan {
+    const entries = records;
+    return .{ .entries = entries, .slots = records, .cost = try spanCost(leaf, entries, records) };
+}
+
+/// Output cost of a span of `entries` level entries holding `slots` slots, as
+/// `RowCursor` charges it: 4 bytes per entry, and for each slot a value of its
+/// width and one byte of validity. A byte-array slot costs its length, and a
+/// span's slots are contiguous, so their lengths come from two offsets.
+fn spanCost(leaf: *const Leaf, entries: usize, slots: usize) Error!usize {
+    const batch = &leaf.pages.batch;
+    const per_entry = 4 * entries;
+    return switch (batch.physical_type) {
+        .byte_array => {
+            if (slots == 0) return per_entry;
+            if (batch.offsets.items.len < leaf.slot + slots + 1) return error.InvalidMetadata;
+            const bytes = batch.offsets.items[leaf.slot + slots] - batch.offsets.items[leaf.slot];
+            return per_entry + 5 * slots + bytes;
+        },
+        else => per_entry + (try fixedWidth(batch) + 1) * slots,
+    };
+}
+
+/// The span of the first `records` records of `leaf`. A repeated leaf keeps
+/// its span in `cursor` and extends it one record at a time, so a count that
+/// grows costs only the new records; a smaller count walks from the start.
+fn spanOf(leaf: *Leaf, records: usize) Error!RecordSpan {
+    if (leaf.pages.batch.max_repetition_level == 0) return recordSpan(leaf, records);
+    if (records < leaf.cursor.records) leaf.cursor = .{};
+    leaf.cursor = try advanceTo(leaf, leaf.cursor, records);
+    return .{ .entries = leaf.cursor.entries, .slots = leaf.cursor.slots, .cost = try spanCost(leaf, leaf.cursor.entries, leaf.cursor.slots) };
+}
+
+/// Extends the span `from` of repeated `leaf` to `records` records.
+fn advanceTo(leaf: *const Leaf, from: Cursor, records: usize) Error!Cursor {
+    var cursor = from;
+    while (cursor.records < records) cursor = try stepRecord(leaf, cursor);
+    return cursor;
+}
+
+/// The span one record past `from` in a repeated leaf: the entries of the next
+/// record and the slots among them. A slot is an entry at or above the
+/// element's definition level, nulls included.
+fn stepRecord(leaf: *const Leaf, from: Cursor) Error!Cursor {
+    const batch = &leaf.pages.batch;
+    var entry = leaf.entry + from.entries;
+    var slot = leaf.slot + from.slots;
+    var first = true;
+    while (entry < batch.len and (first or batch.rep_levels.items[entry] != 0)) : (first = false) {
+        const definition: u16 = if (batch.definitionLevels()) |levels| levels[entry] else if (batch.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(slot));
+        slot += @intFromBool(definition >= batch.element_definition_level);
+        entry += 1;
+    }
+    return .{ .records = from.records + 1, .entries = entry - leaf.entry, .slots = slot - leaf.slot };
+}
+
+/// Output cost of one level entry, as `RowCursor` charges it.
+fn entryCost(batch: *const Batch, entry: usize, slot: usize) Error!Entry {
+    const definition: u16 = if (batch.definitionLevels()) |levels| levels[entry] else if (batch.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(slot));
+    const has_slot = definition >= batch.element_definition_level;
+    const width: usize = switch (batch.physical_type) {
+        .byte_array => if (has_slot) batch.byteArray(slot).len + 4 else 0,
+        else => try fixedWidth(batch),
+    };
+    return .{ .cost = 4 + (if (has_slot) width + 1 else 0), .has_slot = has_slot };
+}
+
+fn fixedWidth(batch: *const Batch) Error!usize {
+    return switch (batch.physical_type) {
+        .boolean => 1,
+        .int32, .float => 4,
+        .int64, .double => 8,
+        .int96 => 12,
+        .fixed_len_byte_array => batch.type_length,
+        else => error.UnsupportedPhysicalType,
+    };
+}
+
+/// Drops the entries that earlier batches took, so the window starts at the
+/// first entry no batch has taken.
+fn compact(allocator: std.mem.Allocator, leaf: *Leaf, remap: *std.ArrayList(u32)) Error!void {
+    if (leaf.entry == 0) return;
+    const window = &leaf.pages.batch;
+    if (leaf.entry == window.len) {
+        window.clear();
+    } else {
+        leaf.spare.clear();
+        try appendRange(allocator, &leaf.spare, window, leaf.entry, window.len, leaf.slot, window.value_count, remap);
+        leaf.spare.row_count = rowCountOf(&leaf.spare);
+        std.mem.swap(Batch, window, &leaf.spare);
+        // The old window holds the whole batch's capacity; the next compaction
+        // copies only what the batch leaves, so keeping it would double a window.
+        leaf.spare.deinit(allocator);
+        leaf.spare = .{};
+    }
+    if (window.dictionary) leaf.pages.scratch.renumberDictionary();
+    leaf.entry = 0;
+    leaf.slot = 0;
+}
+
+/// Records in a batch: its entries for a flat column, its record starts for a repeated one.
+fn rowCountOf(batch: *const Batch) usize {
+    if (batch.max_repetition_level == 0) return batch.len;
+    var rows: usize = 0;
+    for (batch.rep_levels.items) |level| rows += @intFromBool(level == 0);
+    return rows;
+}
+
+/// Copies entries `[entry_from, entry_to)` and slots `[slot_from, slot_to)` of
+/// `src` onto the end of `dst`.
+fn appendRange(allocator: std.mem.Allocator, dst: *Batch, src: *const Batch, entry_from: usize, entry_to: usize, slot_from: usize, slot_to: usize, remap: *std.ArrayList(u32)) Error!void {
+    const slots = slot_to - slot_from;
+    const first_slot = dst.value_count;
+    dst.physical_type = src.physical_type;
+    dst.type_length = src.type_length;
+    dst.max_definition_level = src.max_definition_level;
+    dst.max_repetition_level = src.max_repetition_level;
+    dst.element_definition_level = src.element_definition_level;
+    dst.layout = .spaced;
+    dst.dictionary = src.dictionary;
+
+    var nulls: usize = 0;
+    if (src.max_definition_level > 0) {
+        const old_len = dst.validity_bits.items.len;
+        try dst.validity_bits.resize(allocator, (first_slot + slots + 7) / 8);
+        @memset(dst.validity_bits.items[old_len..], 0);
+        if (src.null_slots == 0) {
+            bits.fill(dst.validity_bits.items, first_slot, slots, true);
+        } else {
+            bits.copy(dst.validity_bits.items, first_slot, src.validity_bits.items, slot_from, slots);
+            nulls = slots - bits.count(src.validity_bits.items, slot_from, slots);
+        }
+    }
+    switch (src.physical_type) {
+        .byte_array => if (src.dictionary) {
+            try appendDictionarySlots(allocator, dst, src, slot_from, slot_to, remap);
+        } else {
+            if (dst.offsets.items.len == 0) try dst.offsets.append(allocator, 0);
+            const base = src.offsets.items[slot_from];
+            const end = src.offsets.items[slot_to];
+            const dst_base = dst.bytes.items.len;
+            try dst.bytes.appendSlice(allocator, src.bytes.items[base..end]);
+            try dst.offsets.ensureUnusedCapacity(allocator, slots);
+            for (src.offsets.items[slot_from + 1 .. slot_to + 1]) |offset| {
+                const rebased = dst_base + (offset - base);
+                dst.offsets.appendAssumeCapacity(std.math.cast(u32, rebased) orelse return error.OutputTooLarge);
+            }
+        },
+        .boolean => {
+            const old_len = dst.value_bytes.items.len;
+            try dst.value_bytes.resize(allocator, (first_slot + slots + 7) / 8);
+            @memset(dst.value_bytes.items[old_len..], 0);
+            bits.copy(dst.value_bytes.items, first_slot, src.value_bytes.items, slot_from, slots);
+        },
+        else => {
+            const width = try fixedWidth(src);
+            try dst.value_bytes.appendSlice(allocator, src.value_bytes.items[slot_from * width ..][0 .. slots * width]);
+        },
+    }
+    if (src.max_definition_level > 1 or src.max_repetition_level != 0) try dst.def_levels.appendSlice(allocator, src.def_levels.items[entry_from..entry_to]);
+    if (src.max_repetition_level != 0) try dst.rep_levels.appendSlice(allocator, src.rep_levels.items[entry_from..entry_to]);
+    if (src.definitionLevels()) |levels| {
+        for (levels[entry_from..entry_to]) |level| dst.null_count += @intFromBool(level != src.max_definition_level);
+    } else {
+        dst.null_count += nulls;
+    }
+    dst.len += entry_to - entry_from;
+    dst.value_count += slots;
+    dst.null_slots += nulls;
+}
+
+/// Copies slots `[slot_from, slot_to)` of a dictionary `src` onto the end of
+/// `dst`, with the dictionary entries those slots reference, numbered in their
+/// first-use order. Each slot's length is the difference of the source's
+/// cumulative offsets, which already carry the slot's output charge. `remap`
+/// holds the new index of each source entry while the copy runs.
+fn appendDictionarySlots(allocator: std.mem.Allocator, dst: *Batch, src: *const Batch, slot_from: usize, slot_to: usize, remap: *std.ArrayList(u32)) Error!void {
+    const unmapped = std.math.maxInt(u32);
+    if (dst.dict_offsets.items.len == 0) try dst.dict_offsets.append(allocator, 0);
+    if (dst.offsets.items.len == 0) try dst.offsets.append(allocator, 0);
+    try remap.resize(allocator, if (src.dict_offsets.items.len == 0) 0 else src.dict_offsets.items.len - 1);
+    @memset(remap.items, unmapped);
+    try dst.value_bytes.ensureUnusedCapacity(allocator, (slot_to - slot_from) * @sizeOf(u32));
+    try dst.offsets.ensureUnusedCapacity(allocator, slot_to - slot_from);
+    const indices = src.dictionaryIndices();
+    var total: usize = dst.offsets.items[dst.offsets.items.len - 1];
+    for (slot_from..slot_to) |slot| {
+        var index: u32 = 0;
+        if (src.null_slots == 0 or bits.get(src.validity_bits.items, slot)) {
+            const old = indices[slot];
+            if (remap.items[old] == unmapped) {
+                const entry = src.dictionaryEntry(old);
+                if (dst.bytes.items.len + entry.len > std.math.maxInt(u32)) return error.OutputTooLarge;
+                try dst.bytes.appendSlice(allocator, entry);
+                try dst.dict_offsets.append(allocator, @intCast(dst.bytes.items.len));
+                remap.items[old] = @intCast(dst.dict_offsets.items.len - 2);
+            }
+            index = remap.items[old];
+        }
+        dst.value_bytes.appendSliceAssumeCapacity(std.mem.asBytes(&index));
+        total += src.offsets.items[slot + 1] - src.offsets.items[slot];
+        dst.offsets.appendAssumeCapacity(std.math.cast(u32, total) orelse return error.OutputTooLarge);
+    }
+}
+
+/// Commits the next `records` records of `leaf`: a borrowed range for a flat
+/// leaf, a copy into `out` for a repeated one.
+fn commitRecords(allocator: std.mem.Allocator, leaf: *Leaf, records: usize, remap: *std.ArrayList(u32)) Error!void {
+    const span = try spanOf(leaf, records);
+    if (leaf.pages.batch.max_repetition_level == 0) {
+        leaf.borrowed = true;
+        leaf.borrow_slot = leaf.slot;
+    } else {
+        try appendRange(allocator, &leaf.out, &leaf.pages.batch, leaf.entry, leaf.entry + span.entries, leaf.slot, leaf.slot + span.slots, remap);
+    }
+    leaf.entry += span.entries;
+    leaf.slot += span.slots;
+    // The walk and the count were relative to the entry that just moved.
+    leaf.cursor = .{};
+    leaf.scanned = 0;
+    leaf.starts = 0;
+}
+
+test "[unit] - [record batch]: compacts a window to the entries no batch has taken" {
+    const allocator = std.testing.allocator;
+    var leaf: Leaf = undefined;
+    leaf.entry = 2;
+    leaf.slot = 2;
+    leaf.borrowed = false;
+    leaf.out = .{};
+    leaf.spare = .{};
+    leaf.pages = undefined;
+    leaf.pages.batch = .{ .physical_type = .int32, .layout = .spaced };
+    var remap: std.ArrayList(u32) = .empty;
+    defer remap.deinit(allocator);
+    defer leaf.spare.deinit(allocator);
+    defer leaf.pages.batch.deinit(allocator);
+    try leaf.pages.batch.value_bytes.appendSlice(allocator, std.mem.sliceAsBytes(&[_]i32{ 10, 11, 12, 13 }));
+    leaf.pages.batch.len = 4;
+    leaf.pages.batch.value_count = 4;
+    try compact(allocator, &leaf, &remap);
+    try std.testing.expectEqual(@as(usize, 0), leaf.entry);
+    try std.testing.expectEqual(@as(usize, 2), leaf.pages.batch.len);
+    try std.testing.expectEqualSlices(i32, &.{ 12, 13 }, leaf.pages.batch.values(i32) catch unreachable);
+    // The window it replaced is freed, not kept as the spare.
+    try std.testing.expectEqual(@as(u128, 0), decode.batchBytes(&leaf.spare));
+}
+
+test "[unit] - [record batch]: a pooled window keeps only the buffers its column fills" {
+    const allocator = std.testing.allocator;
+    var required: Batch = .{ .physical_type = .int64, .layout = .spaced };
+    defer required.deinit(allocator);
+    try required.value_bytes.ensureTotalCapacity(allocator, 64);
+    try required.offsets.ensureTotalCapacity(allocator, 16);
+    try required.bytes.ensureTotalCapacity(allocator, 16);
+    try required.validity_bits.ensureTotalCapacity(allocator, 8);
+    try required.def_levels.ensureTotalCapacity(allocator, 8);
+    dropUnused(allocator, &required);
+    try std.testing.expect(required.value_bytes.capacity >= 64);
+    try std.testing.expectEqual(@as(usize, 0), required.offsets.capacity);
+    try std.testing.expectEqual(@as(usize, 0), required.bytes.capacity);
+    try std.testing.expectEqual(@as(usize, 0), required.validity_bits.capacity);
+    try std.testing.expectEqual(@as(usize, 0), required.def_levels.capacity);
+
+    var optional: Batch = .{ .physical_type = .byte_array, .max_definition_level = 1, .layout = .spaced };
+    defer optional.deinit(allocator);
+    try optional.value_bytes.ensureTotalCapacity(allocator, 64);
+    try optional.offsets.ensureTotalCapacity(allocator, 16);
+    try optional.bytes.ensureTotalCapacity(allocator, 16);
+    try optional.validity_bits.ensureTotalCapacity(allocator, 8);
+    dropUnused(allocator, &optional);
+    try std.testing.expectEqual(@as(usize, 0), optional.value_bytes.capacity);
+    try std.testing.expect(optional.offsets.capacity >= 16);
+    try std.testing.expect(optional.bytes.capacity >= 16);
+    try std.testing.expect(optional.validity_bits.capacity >= 8);
+
+    var window: Batch = .{ .physical_type = .byte_array, .max_definition_level = 1, .layout = .spaced, .dictionary = true };
+    defer window.deinit(allocator);
+    try window.value_bytes.ensureTotalCapacity(allocator, 64);
+    try window.offsets.ensureTotalCapacity(allocator, 16);
+    try window.bytes.ensureTotalCapacity(allocator, 16);
+    try window.dict_offsets.ensureTotalCapacity(allocator, 8);
+    dropUnused(allocator, &window);
+    try std.testing.expect(window.value_bytes.capacity >= 64);
+    try std.testing.expect(window.offsets.capacity >= 16);
+    try std.testing.expect(window.bytes.capacity >= 16);
+    try std.testing.expect(window.dict_offsets.capacity >= 8);
+}

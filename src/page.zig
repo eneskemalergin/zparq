@@ -72,27 +72,27 @@ pub fn parseHeader(bytes: []const u8) Error!struct { header: Header, len: usize 
         1 => if (field.type == .i32) {
             header.page_type = @enumFromInt(try r.readI32());
             seen |= 1;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         2 => if (field.type == .i32) {
             header.uncompressed_size = try readSize(&r);
             seen |= 2;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         3 => if (field.type == .i32) {
             header.compressed_size = try readSize(&r);
             seen |= 4;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         4 => if (field.type == .i32) {
             header.crc = @bitCast(try r.readI32());
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         5 => if (field.type == .@"struct") {
             header.data = try parseDataPage(&r);
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         7 => if (field.type == .@"struct") {
             header.dictionary = try parseDictionaryPage(&r);
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         8 => if (field.type == .@"struct") {
             header.data_v2 = try parseDataPageV2(&r);
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         else => try r.skipField(field.type),
     };
     if (seen != 7) return error.InvalidThrift;
@@ -114,9 +114,13 @@ pub fn parseHeader(bytes: []const u8) Error!struct { header: Header, len: usize 
 pub const Iterator = struct {
     bytes: []const u8,
     pos: usize = 0,
+    /// A page must start before this offset. Bytes past the chunk's declared
+    /// end are padding: they let a page that starts inside the chunk finish
+    /// past its end, never a page that starts there.
+    start_limit: usize = std.math.maxInt(usize),
 
     pub fn next(it: *Iterator) Error!?Page {
-        if (it.pos == it.bytes.len) return null;
+        if (it.pos == it.bytes.len or it.pos >= it.start_limit) return null;
         const start = it.pos;
         const parsed = try parseHeader(it.bytes[start..]);
         const payload_start = start + parsed.len;
@@ -155,19 +159,19 @@ fn parseDataPage(r: *thrift.Reader) thrift.Error!DataPage {
         1 => if (field.type == .i32) {
             page.num_values = try readSize(r);
             seen |= 1;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         2 => if (field.type == .i32) {
             page.encoding = @enumFromInt(try r.readI32());
             seen |= 2;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         3 => if (field.type == .i32) {
             page.definition_level_encoding = @enumFromInt(try r.readI32());
             seen |= 4;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         4 => if (field.type == .i32) {
             page.repetition_level_encoding = @enumFromInt(try r.readI32());
             seen |= 8;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         else => try r.skipField(field.type),
     };
     if (seen != 15) return error.InvalidThrift;
@@ -192,30 +196,30 @@ fn parseDataPageV2(r: *thrift.Reader) thrift.Error!DataPageV2 {
         1 => if (field.type == .i32) {
             page.num_values = try readSize(r);
             seen |= 1;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         2 => if (field.type == .i32) {
             page.num_nulls = try readSize(r);
             seen |= 2;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         3 => if (field.type == .i32) {
             page.num_rows = try readSize(r);
             seen |= 4;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         4 => if (field.type == .i32) {
             page.encoding = @enumFromInt(try r.readI32());
             seen |= 8;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         5 => if (field.type == .i32) {
             page.definition_levels_byte_length = try readSize(r);
             seen |= 16;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         6 => if (field.type == .i32) {
             page.repetition_levels_byte_length = try readSize(r);
             seen |= 32;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         7 => if (field.isBool()) {
             page.is_compressed = field.boolValue();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         else => try r.skipField(field.type),
     };
     if (seen != 63) return error.InvalidThrift;
@@ -232,11 +236,11 @@ fn parseDictionaryPage(r: *thrift.Reader) thrift.Error!DictionaryPage {
         1 => if (field.type == .i32) {
             page.num_values = try readSize(r);
             seen |= 1;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         2 => if (field.type == .i32) {
             page.encoding = @enumFromInt(try r.readI32());
             seen |= 2;
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         else => try r.skipField(field.type),
     };
     if (seen != 3) return error.InvalidThrift;
@@ -262,6 +266,14 @@ test "[unit] - [page header]: parses a v1 data page header and its payload bound
     try std.testing.expectError(error.Truncated, short.next());
 }
 
+test "[failure] - [page iterator]: returns no page that starts past the declared end" {
+    // A complete v1 data page, but the chunk declares zero bytes: the page
+    // starts at the declared end and is not returned.
+    const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15, 0x01, 0x1c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 'a', 'b', 'c' };
+    var it: Iterator = .{ .bytes = &bytes, .start_limit = 0 };
+    try std.testing.expectEqual(@as(?Page, null), try it.next());
+}
+
 test "[failure] - [page header]: rejects negative sizes and oversized v2 level lengths" {
     // compressed size -1.
     const negative = [_]u8{ 0x15, 0x00, 0x15, 0x00, 0x15, 0x01, 0x00 };
@@ -272,4 +284,23 @@ test "[failure] - [page header]: rejects negative sizes and oversized v2 level l
     // A data page without its data_page_header.
     const missing = [_]u8{ 0x15, 0x00, 0x15, 0x00, 0x15, 0x00, 0x00 };
     try std.testing.expectError(error.InvalidThrift, parseHeader(&missing));
+}
+
+test "[failure] - [page header]: rejects a known field with the wrong wire type" {
+    // The v1 data page header from the parsing test, with field 2 (uncompressed
+    // size) written as an empty binary.
+    const binary_size = [_]u8{ 0x15, 0x00, 0x18, 0x00, 0x15, 0x06, 0x15, 0x01, 0x1c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 'a', 'b', 'c' };
+    try std.testing.expectError(error.InvalidThrift, parseHeader(&binary_size));
+    // data_page_header (field 5) written as an i32 with value 1.
+    const struct_as_scalar = [_]u8{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15, 0x01, 0x15, 0x02, 0x00, 'a', 'b', 'c' };
+    try std.testing.expectError(error.InvalidThrift, parseHeader(&struct_as_scalar));
+}
+
+test "[unit] - [page header]: skips an unknown field id" {
+    // The v1 data page header from the parsing test, followed by field 9 (not
+    // defined by the format) as an i32 with value 7.
+    const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15, 0x01, 0x1c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x45, 0x0e, 0x00, 'a', 'b', 'c' };
+    const parsed = try parseHeader(&bytes);
+    try std.testing.expectEqual(@as(u32, 2), parsed.header.data.?.num_values);
+    try std.testing.expectEqual(bytes.len - 3, parsed.len);
 }

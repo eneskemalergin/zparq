@@ -3,16 +3,13 @@
 zig-out/
 zig-pkg/
 
-# Rust build output
-target/
-
 # Python
 __pycache__/
 *.py[cod]
 
 # Installed peers, local datasets, and run output
-tools/.local/
-tools/bin/
+/tools/.local
+/tools/bin
 /data/
 /tmp/
 
@@ -23,6 +20,7 @@ perf.data.old
 .vscode/
 .idea/
 
-# Private development material
+# Private development material and local agent worktrees
+/.claude/
 /plan/
 /AGENTS.md

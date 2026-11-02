@@ -1,5 +1,5 @@
 //! Column decoding through `Reader.readColumn`. Expected values are the
-//! values `data/generate.py` gave PyArrow 25.0.1 to write.
+//! values `tools/fixtures.py` gave PyArrow 25.0.1 to write.
 
 const std = @import("std");
 
@@ -349,4 +349,32 @@ fn readAllColumns(allocator: std.mem.Allocator, bytes: []const u8) !void {
 test "[failure] - [columns]: frees partial state on every allocation failure" {
     try std.testing.checkAllAllocationFailures(gpa, readAllColumns, .{@as([]const u8, flat_plain)});
     try std.testing.checkAllAllocationFailures(gpa, readAllColumns, .{@as([]const u8, nested)});
+}
+
+test "[failure] - [columns]: refuses encrypted, external, unsupported, and mismatched chunks" {
+    var reader = try zarrow.openBuffer(gpa, flat_plain, .{});
+    defer reader.deinit();
+    const chunk = &reader.metadata.row_groups[0].columns[2];
+
+    chunk.encrypted = true;
+    try std.testing.expectError(error.Encrypted, reader.readColumn(gpa, 0, 2, .{}));
+    chunk.encrypted = false;
+    chunk.has_metadata = false;
+    try std.testing.expectError(error.InvalidMetadata, reader.readColumn(gpa, 0, 2, .{}));
+    chunk.has_metadata = true;
+    chunk.file_path = "other.parquet";
+    try std.testing.expectError(error.ExternalColumnChunk, reader.readColumn(gpa, 0, 2, .{}));
+    chunk.file_path = null;
+    chunk.physical_type = .int32;
+    try std.testing.expectError(error.InvalidMetadata, reader.readColumn(gpa, 0, 2, .{}));
+    chunk.physical_type = .int64;
+    chunk.total_compressed_size = -1;
+    try std.testing.expectError(error.InvalidMetadata, reader.readColumn(gpa, 0, 2, .{}));
+    chunk.total_compressed_size = 117;
+    chunk.codec = .lzo;
+    try std.testing.expectError(error.UnsupportedCompression, reader.readColumn(gpa, 0, 2, .{}));
+    chunk.codec = .uncompressed;
+    var batch = try reader.readColumn(gpa, 0, 2, .{});
+    defer batch.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 8), batch.rowCount());
 }

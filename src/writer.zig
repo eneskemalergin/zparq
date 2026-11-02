@@ -1,15 +1,24 @@
-//! Writes primitive PLAIN Parquet pages to a caller-owned synchronous sink.
+//! Writes PLAIN Parquet pages to a caller-owned synchronous sink.
 //!
 //! Columns arrive in schema order. Each append borrows its input only for the
 //! call and emits bounded pages, optionally combining small appends. Footer metadata grows with row
-//! groups. finish writes the footer and flushes; deinit only frees memory.
+//! groups. finish writes the page indexes, then the footer, and flushes;
+//! deinit only frees memory.
+//!
+//! Statistics are computed while each page is encoded. Bounds follow the
+//! column order of the logical type: signed or unsigned integers, IEEE floats
+//! without NaN (with the zero rules of the format), byte-wise for strings and
+//! binary, and signed big-endian for decimals. Columns without a defined order
+//! (INT96, NULL) carry null counts only.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const codec = @import("codec.zig");
 const metadata = @import("metadata.zig");
 const stream = @import("stream.zig");
 const batch_mod = @import("batch.zig");
 const bits = @import("bits.zig");
+const rle = @import("rle.zig");
 
 pub const BufferedWriter = @import("buffered_writer.zig").BufferedWriter;
 pub const BufferedOptions = @import("buffered_writer.zig").Options;
@@ -34,6 +43,19 @@ pub const Options = struct {
     max_row_groups: usize = 65_536,
     max_footer_bytes: usize = 64 * 1024 * 1024,
     checksums: bool = true,
+    /// Writes column chunk statistics: null counts, NaN counts for floats, and
+    /// min and max when the column has a defined order.
+    statistics: bool = true,
+    /// Writes a ColumnIndex and an OffsetIndex for each flat column chunk.
+    /// Repeated leaves have none, because their pages may begin inside a record.
+    page_index: bool = true,
+    /// Byte-array bounds longer than this are truncated and marked inexact:
+    /// min keeps a prefix, max keeps a prefix with its last byte raised. Null
+    /// keeps every bound whole.
+    truncate_bounds: ?usize = null,
+    /// Bounds longer than this many bytes after truncation are not written.
+    /// The page index is then omitted for the chunk.
+    max_bound_bytes: usize = 4096,
 };
 
 pub const Error = std.Io.Writer.Error || error{
@@ -49,8 +71,131 @@ pub const Error = std.Io.Writer.Error || error{
     MetadataTooLarge,
 };
 
-const Chunk = struct { offset: u64, size: u64, raw_size: u64, values: u64 };
 const Group = struct { rows: u64, bytes: u64 };
+
+/// Sort order that bounds use for one leaf. `none` writes null counts only.
+const Order = enum { signed, unsigned, float, float16, bytes, decimal_bytes, none };
+
+const sign_bit: u64 = 1 << 63;
+
+/// A stored bound: a span of `Writer.bound_bytes`. `exact` is false when the
+/// bound was truncated.
+const Bound = struct { start: usize = 0, len: usize = 0, exact: bool = true };
+
+/// Running bounds of one page or column chunk. Numeric orders keep order keys
+/// (see `floatKey` and `signedKey`); byte orders keep copies of the bounds.
+const Bounds = struct {
+    nulls: u64 = 0,
+    nans: u64 = 0,
+    /// Values with a bound: non-null and, for floats, not NaN.
+    count: u64 = 0,
+    lo: u64 = 0,
+    hi: u64 = 0,
+    lo_bytes: std.ArrayList(u8) = .empty,
+    hi_bytes: std.ArrayList(u8) = .empty,
+
+    fn reset(bounds: *Bounds) void {
+        bounds.nulls = 0;
+        bounds.nans = 0;
+        bounds.count = 0;
+        bounds.lo_bytes.clearRetainingCapacity();
+        bounds.hi_bytes.clearRetainingCapacity();
+    }
+
+    fn deinit(bounds: *Bounds, allocator: std.mem.Allocator) void {
+        bounds.lo_bytes.deinit(allocator);
+        bounds.hi_bytes.deinit(allocator);
+    }
+
+    inline fn addKey(bounds: *Bounds, key: u64) void {
+        if (bounds.count == 0) {
+            bounds.lo = key;
+            bounds.hi = key;
+        } else {
+            bounds.lo = @min(bounds.lo, key);
+            bounds.hi = @max(bounds.hi, key);
+        }
+        bounds.count += 1;
+    }
+
+    fn addBytes(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, value: []const u8) Error!void {
+        if (bounds.count == 0 or compareBytes(order, value, bounds.lo_bytes.items) == .lt) {
+            bounds.lo_bytes.clearRetainingCapacity();
+            try bounds.lo_bytes.appendSlice(allocator, value);
+        }
+        if (bounds.count == 0 or compareBytes(order, value, bounds.hi_bytes.items) == .gt) {
+            bounds.hi_bytes.clearRetainingCapacity();
+            try bounds.hi_bytes.appendSlice(allocator, value);
+        }
+        bounds.count += 1;
+    }
+
+    /// Folds a finished page into a chunk's bounds.
+    fn merge(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, page: *const Bounds) Error!void {
+        bounds.nulls += page.nulls;
+        bounds.nans += page.nans;
+        if (page.count == 0) return;
+        switch (order) {
+            .bytes, .decimal_bytes => {
+                if (bounds.count == 0 or compareBytes(order, page.lo_bytes.items, bounds.lo_bytes.items) == .lt) {
+                    bounds.lo_bytes.clearRetainingCapacity();
+                    try bounds.lo_bytes.appendSlice(allocator, page.lo_bytes.items);
+                }
+                if (bounds.count == 0 or compareBytes(order, page.hi_bytes.items, bounds.hi_bytes.items) == .gt) {
+                    bounds.hi_bytes.clearRetainingCapacity();
+                    try bounds.hi_bytes.appendSlice(allocator, page.hi_bytes.items);
+                }
+            },
+            else => {
+                if (bounds.count == 0) {
+                    bounds.lo = page.lo;
+                    bounds.hi = page.hi;
+                } else {
+                    bounds.lo = @min(bounds.lo, page.lo);
+                    bounds.hi = @max(bounds.hi, page.hi);
+                }
+            },
+        }
+        bounds.count += page.count;
+    }
+};
+
+/// Column statistics of one chunk, or of one page in the page index.
+const ChunkStats = struct {
+    nulls: u64,
+    nans: u64,
+    min: ?Bound,
+    max: ?Bound,
+};
+
+/// One page of a flat column, for the OffsetIndex and ColumnIndex.
+const PageEntry = struct {
+    offset: u64,
+    size: u64,
+    first_row: u64,
+    nulls: u64,
+    null_page: bool,
+    /// False when the page has values but no bound could be written.
+    valid: bool,
+    lo: Bound = .{},
+    hi: Bound = .{},
+    lo_key: u64 = 0,
+    hi_key: u64 = 0,
+};
+
+const Location = struct { offset: u64, length: u64 };
+
+const Chunk = struct {
+    offset: u64,
+    size: u64,
+    raw_size: u64,
+    values: u64,
+    stats: ?ChunkStats,
+    first_page: usize,
+    page_count: usize,
+    column_index: ?Location = null,
+    offset_index: ?Location = null,
+};
 
 pub const Writer = struct {
     allocator: std.mem.Allocator,
@@ -66,8 +211,9 @@ pub const Writer = struct {
     payload: std.Io.Writer.Allocating,
     header: std.Io.Writer.Allocating,
     compressed: std.Io.Writer.Allocating,
-    compressor: ?*std.compress.flate.Compress = null,
-    window: std.ArrayList(u8) = .empty,
+    gzip: codec.GzipEncoder = .{},
+    /// Definition levels of the page being written, when the batch carries none.
+    levels: std.ArrayList(u16) = .empty,
     column_raw: u64 = 0,
     group_raw: u64 = 0,
     pending: batch_mod.Batch = .{},
@@ -79,12 +225,24 @@ pub const Writer = struct {
     column_start: u64 = 4,
     group_start: u64 = 4,
     column: usize = 0,
+    /// Sort order of each leaf, owned by the writer.
+    orders: []Order = &.{},
+    /// Bounds of the page being encoded and of the column being written.
+    page: Bounds = .{},
+    column_bounds: Bounds = .{},
+    page_first_row: u64 = 0,
+    /// Pages of finished flat columns, in file order; a chunk names its range.
+    pages: std.ArrayList(PageEntry) = .empty,
+    /// Bound bytes referenced by `pages` and by chunk statistics.
+    bound_bytes: std.ArrayList(u8) = .empty,
+    column_pages: usize = 0,
 
     /// Borrows fields, their names, and sink until deinit. A successful init
     /// writes the leading magic. Failure may leave a partial destination.
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, options: Options) Error!Writer {
         if (options.compression != .uncompressed and options.compression != .gzip) return error.UnsupportedCompression;
         if (fields.len == 0 or fields.len > std.math.maxInt(i32) or options.max_page_rows == 0 or options.max_page_rows > std.math.maxInt(i32) or options.max_page_bytes < 8 or options.max_page_bytes > std.math.maxInt(i32)) return error.InvalidSchema;
+        if (options.truncate_bounds == 0) return error.InvalidSchema;
         for (fields, 0..) |field, i| {
             if (field.name.len == 0 or field.name.len > std.math.maxInt(i32)) return error.InvalidSchema;
             for (fields[0..i]) |other| if (std.mem.eql(u8, field.name, other.name)) return error.InvalidSchema;
@@ -95,18 +253,26 @@ pub const Writer = struct {
             }
             if (field.utf8 and field.physical_type != .byte_array) return error.InvalidSchema;
         }
+        const orders = try allocator.alloc(Order, fields.len);
+        errdefer allocator.free(orders);
+        for (orders, fields) |*order, field| order.* = fieldOrder(field.physical_type);
         try sink.writeAll("PAR1");
-        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator) };
+        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator), .orders = orders };
     }
 
     pub fn deinit(writer: *Writer) void {
         writer.chunks.deinit(writer.allocator);
         writer.groups.deinit(writer.allocator);
+        writer.pages.deinit(writer.allocator);
+        writer.bound_bytes.deinit(writer.allocator);
+        writer.page.deinit(writer.allocator);
+        writer.column_bounds.deinit(writer.allocator);
+        writer.allocator.free(writer.orders);
         writer.payload.deinit();
         writer.header.deinit();
         writer.compressed.deinit();
-        writer.window.deinit(writer.allocator);
-        if (writer.compressor) |compressor| writer.allocator.destroy(compressor);
+        writer.levels.deinit(writer.allocator);
+        writer.gzip.deinit();
         writer.pending.deinit(writer.allocator);
         if (writer.schema_arena) |*arena| arena.deinit();
         writer.* = undefined;
@@ -133,6 +299,7 @@ pub const Writer = struct {
             field.name = try std.fmt.allocPrint(arena.allocator(), "{d}", .{i});
         }
         var writer = try init(allocator, sink, names, options);
+        for (writer.orders, leaves) |*order, leaf| order.* = leafOrder(schema[leaf.node], leaf.physical_type);
         writer.fields = fields;
         writer.schema = schema;
         writer.leaves = leaves;
@@ -242,6 +409,12 @@ pub const Writer = struct {
             const first = entry;
             const first_slot = slot;
             var cost: usize = 8;
+            var page_rows: u64 = 0;
+            const computed_levels = batch.definitionLevels() == null and leaf.max_definition_level > 0;
+            if (computed_levels) {
+                writer.levels.clearRetainingCapacity();
+                try writer.levels.ensureTotalCapacityPrecise(writer.allocator, @min(writer.options.max_page_rows, batch.len - first));
+            }
             while (entry < batch.len and entry - first < writer.options.max_page_rows) {
                 const definition: u16 = if (batch.definitionLevels()) |levels| levels[entry] else if (leaf.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(slot));
                 if (definition > leaf.max_definition_level or (leaf.max_repetition_level > 0 and batch.rep_levels.items[entry] > leaf.max_repetition_level)) return error.InvalidBatch;
@@ -261,6 +434,8 @@ pub const Writer = struct {
                 if (next > writer.options.max_page_bytes) break;
                 cost = next;
                 slot += @intFromBool(has_slot);
+                if (computed_levels) writer.levels.appendAssumeCapacity(definition);
+                page_rows += @intFromBool(leaf.max_repetition_level == 0 or batch.rep_levels.items[entry] == 0);
                 entry += 1;
             }
             if (entry == first) return error.PageTooLarge;
@@ -268,27 +443,21 @@ pub const Writer = struct {
             writer.payload.clearRetainingCapacity();
             try writer.header.ensureTotalCapacityPrecise(128);
             const out = &writer.payload.writer;
-            if (leaf.max_repetition_level > 0) try writeLevels(out, batch.rep_levels.items[first..entry], leaf.max_repetition_level);
+            if (leaf.max_repetition_level > 0) try writeLevels(&writer.payload, batch.rep_levels.items[first..entry], leaf.max_repetition_level);
             if (leaf.max_definition_level > 0) {
-                const width: usize = if (leaf.max_definition_level > 255) 2 else 1;
-                try out.writeInt(u32, @intCast((entry - first) * (1 + width)), .little);
-                var current_slot = first_slot;
-                for (first..entry) |i| {
-                    const definition: u16 = if (batch.definitionLevels()) |levels| levels[i] else @intFromBool(!batch.isNull(current_slot));
-                    try out.writeByte(2);
-                    try out.writeByte(@truncate(definition));
-                    if (width == 2) try out.writeByte(@intCast(definition >> 8));
-                    current_slot += @intFromBool(definition >= leaf.element_definition_level);
-                }
+                const def_levels: []const u16 = if (batch.definitionLevels()) |levels| levels[first..entry] else writer.levels.items;
+                try writeLevels(&writer.payload, def_levels, leaf.max_definition_level);
             }
             var current_slot = first_slot;
             var boolean_byte: u8 = 0;
             var boolean_count: u4 = 0;
             for (first..entry) |i| {
                 const definition: u16 = if (batch.definitionLevels()) |levels| levels[i] else if (leaf.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(current_slot));
+                if (definition < leaf.max_definition_level) writer.page.nulls += 1;
                 if (definition == leaf.max_definition_level) switch (batch.physical_type) {
                     .boolean => {
                         if (batch.boolean(current_slot)) boolean_byte |= @as(u8, 1) << @intCast(boolean_count);
+                        writer.page.addKey(@intFromBool(batch.boolean(current_slot)));
                         boolean_count += 1;
                         if (boolean_count == 8) {
                             try out.writeByte(boolean_byte);
@@ -300,6 +469,7 @@ pub const Writer = struct {
                         const bytes = batch.byteArray(current_slot);
                         try out.writeInt(u32, @intCast(bytes.len), .little);
                         try out.writeAll(bytes);
+                        try writer.observe(.byte_array, writer.orders[writer.column], bytes);
                     },
                     else => {
                         const width: usize = switch (batch.physical_type) {
@@ -309,13 +479,15 @@ pub const Writer = struct {
                             .fixed_len_byte_array => batch.type_length,
                             else => unreachable,
                         };
-                        try out.writeAll(batch.value_bytes.items[current_slot * width ..][0..width]);
+                        const bytes = batch.value_bytes.items[current_slot * width ..][0..width];
+                        try writer.observe(batch.physical_type, writer.orders[writer.column], bytes);
+                        try out.writeAll(bytes);
                     },
                 };
                 current_slot += @intFromBool(definition >= leaf.element_definition_level);
             }
             if (boolean_count != 0) try out.writeByte(boolean_byte);
-            try writer.emitPage(entry - first);
+            try writer.emitPage(entry - first, page_rows);
         }
         if (slot != batch.value_count) return error.InvalidBatch;
         writer.column_rows += batch.rowCount();
@@ -328,7 +500,19 @@ pub const Writer = struct {
         if (writer.column_rows != writer.group_rows) return error.RowCountMismatch;
         errdefer writer.state = .failed;
         try writer.flushPending(writer.fields[writer.column]);
-        writer.chunks.appendAssumeCapacity(.{ .offset = writer.column_start, .size = writer.position - writer.column_start, .raw_size = writer.column_raw, .values = writer.column_values });
+        const stats: ?ChunkStats = if (writer.options.statistics) try writer.chunkStats() else null;
+        writer.chunks.appendAssumeCapacity(.{
+            .offset = writer.column_start,
+            .size = writer.position - writer.column_start,
+            .raw_size = writer.column_raw,
+            .values = writer.column_values,
+            .stats = stats,
+            .first_page = writer.column_pages,
+            .page_count = writer.pages.items.len - writer.column_pages,
+        });
+        writer.column_pages = writer.pages.items.len;
+        writer.column_bounds.reset();
+        writer.page_first_row = 0;
         writer.group_raw += writer.column_raw;
         writer.column_raw = 0;
         writer.column += 1;
@@ -424,6 +608,7 @@ pub const Writer = struct {
     pub fn finish(writer: *Writer) Error!void {
         if (writer.state != .ready) return error.InvalidState;
         errdefer writer.state = .failed;
+        try writer.writeIndexes();
         var schema_bytes: usize = 128;
         var group_bytes: usize = 64;
         for (writer.fields) |field| {
@@ -487,7 +672,20 @@ pub const Writer = struct {
                 try compact.long(6, @intCast(chunk.raw_size));
                 try compact.long(7, @intCast(chunk.size));
                 try compact.long(9, @intCast(chunk.offset));
+                if (chunk.stats) |stats| {
+                    try compact.field(12, 12);
+                    try writer.writeStatistics(&compact, stats, writer.orders[column]);
+                    try compact.stop();
+                }
                 try compact.stop();
+                if (chunk.offset_index) |location| {
+                    try compact.long(4, @intCast(location.offset));
+                    try compact.integer(5, @intCast(location.length));
+                }
+                if (chunk.column_index) |location| {
+                    try compact.long(6, @intCast(location.offset));
+                    try compact.integer(7, @intCast(location.length));
+                }
                 try compact.stop();
             }
             try compact.long(2, @intCast(group.bytes));
@@ -496,6 +694,16 @@ pub const Writer = struct {
             if (writer.header.written().len > writer.options.max_footer_bytes) return error.MetadataTooLarge;
         }
         try compact.binary(6, "zarrow");
+        if (writer.options.statistics and writer.ordersDefined()) {
+            // TYPE_ORDER for every leaf: a union whose member 1 is an empty struct.
+            try compact.field(7, 9);
+            try compact.list(writer.orders.len, 12);
+            for (writer.orders) |_| {
+                try compact.field(1, 12);
+                try compact.stop();
+                try compact.stop();
+            }
+        }
         try compact.stop();
         const footer = writer.header.written();
         if (footer.len > writer.options.max_footer_bytes or footer.len > std.math.maxInt(u32)) return error.MetadataTooLarge;
@@ -514,23 +722,10 @@ pub const Writer = struct {
         writer.payload.clearRetainingCapacity();
         const out = &writer.payload.writer;
         if (field.nullable) {
-            var level_header: [9]u8 = undefined;
-            var level_writer = std.Io.Writer.fixed(&level_header);
-            var compact: Compact = .{ .out = &level_writer };
-            const groups = (view.len + 7) / 8;
-            try compact.unsigned((groups << 1) | 1);
-            const encoded_header = level_writer.buffered();
-            var length: [4]u8 = undefined;
-            std.mem.writeInt(u32, &length, @intCast(encoded_header.len + groups), .little);
-            try out.writeAll(&length);
-            try out.writeAll(encoded_header);
-            for (0..groups) |group| {
-                var byte: u8 = 0;
-                for (0..@min(8, view.len - group * 8)) |i| {
-                    if (!view.isNull(group * 8 + i)) byte |= @as(u8, 1) << @intCast(i);
-                }
-                try out.writeByte(byte);
-            }
+            writer.levels.clearRetainingCapacity();
+            try writer.levels.ensureTotalCapacityPrecise(writer.allocator, view.len);
+            for (0..view.len) |i| writer.levels.appendAssumeCapacity(@intFromBool(!view.isNull(i)));
+            try writeLevels(&writer.payload, writer.levels.items, 1);
         }
         var boolean_byte: u8 = 0;
         var boolean_bits: u4 = 0;
@@ -543,13 +738,23 @@ pub const Writer = struct {
                 .fixed_len_byte_array => field.type_length,
                 else => unreachable,
             };
+            const order = writer.orders[writer.column];
+            if (order != .none) for (0..view.len) |i| {
+                const start = (view.offset + i) * width;
+                try writer.observe(field.physical_type, order, view.batch.value_bytes.items[start..][0..width]);
+            };
             try out.writeAll(view.batch.value_bytes.items[view.offset * width ..][0 .. view.len * width]);
         } else for (0..view.len) |i| {
-            if (view.isNull(i)) continue;
+            if (view.isNull(i)) {
+                writer.page.nulls += 1;
+                continue;
+            }
+            const order = writer.orders[writer.column];
             var number: [8]u8 = undefined;
             switch (field.physical_type) {
                 .boolean => {
                     if (view.boolean(i)) boolean_byte |= @as(u8, 1) << @intCast(boolean_bits);
+                    writer.page.addKey(@intFromBool(view.boolean(i)));
                     boolean_bits += 1;
                     if (boolean_bits == 8) {
                         try out.writeByte(boolean_byte);
@@ -560,41 +765,56 @@ pub const Writer = struct {
                 .int32, .float => {
                     const value: u32 = if (field.physical_type == .int32) @bitCast((view.values(i32) catch return error.InvalidBatch)[i]) else @bitCast((view.values(f32) catch return error.InvalidBatch)[i]);
                     std.mem.writeInt(u32, number[0..4], value, .little);
+                    try writer.observe(field.physical_type, order, number[0..4]);
                     try out.writeAll(number[0..4]);
                 },
                 .int64, .double => {
                     const value: u64 = if (field.physical_type == .int64) @bitCast((view.values(i64) catch return error.InvalidBatch)[i]) else @bitCast((view.values(f64) catch return error.InvalidBatch)[i]);
                     std.mem.writeInt(u64, &number, value, .little);
+                    try writer.observe(field.physical_type, order, &number);
                     try out.writeAll(&number);
                 },
-                .int96 => try out.writeAll(&(view.values([12]u8) catch return error.InvalidBatch)[i]),
+                .int96 => {
+                    const bytes = &(view.values([12]u8) catch return error.InvalidBatch)[i];
+                    try writer.observe(field.physical_type, order, bytes);
+                    try out.writeAll(bytes);
+                },
                 .byte_array => {
                     const bytes = view.byteArray(i);
                     if (bytes.len > std.math.maxInt(i32)) return error.PageTooLarge;
                     std.mem.writeInt(u32, number[0..4], @intCast(bytes.len), .little);
                     try out.writeAll(number[0..4]);
                     try out.writeAll(bytes);
+                    try writer.observe(field.physical_type, order, bytes);
                 },
-                .fixed_len_byte_array => try out.writeAll(view.byteArray(i)),
+                .fixed_len_byte_array => {
+                    const bytes = view.byteArray(i);
+                    try writer.observe(field.physical_type, order, bytes);
+                    try out.writeAll(bytes);
+                },
                 else => return error.UnsupportedType,
             }
         }
         if (boolean_bits > 0) try out.writeByte(boolean_byte);
-        try writer.emitPage(view.len);
+        try writer.emitPage(view.len, view.len);
     }
 
-    fn emitPage(writer: *Writer, entries: usize) Error!void {
+    /// Writes one page whose header counts `entries` level or value slots and
+    /// that holds `rows` rows. The page's bounds are recorded before any byte
+    /// reaches the sink.
+    fn emitPage(writer: *Writer, entries: usize, rows: u64) Error!void {
         const payload = writer.payload.written();
         if (payload.len > writer.options.max_page_bytes) return error.PageTooLarge;
         const stored = if (writer.options.compression == .gzip) blk: {
-            try writer.compressed.ensureTotalCapacityPrecise(payload.len + payload.len / 8 + 1024);
+            const bound = payload.len + payload.len / 8 + 1024;
+            try writer.compressed.ensureTotalCapacityPrecise(bound);
             writer.compressed.clearRetainingCapacity();
-            try writer.window.resize(writer.allocator, std.compress.flate.max_window_len);
-            if (writer.compressor == null) writer.compressor = try writer.allocator.create(std.compress.flate.Compress);
-            const compressor = writer.compressor.?;
-            compressor.* = try .init(&writer.compressed.writer, writer.window.items, .gzip, .fastest);
-            try compressor.writer.writeAll(payload);
-            try compressor.finish();
+            const out = try writer.compressed.writer.writableSliceGreedy(bound);
+            const size = writer.gzip.compress(payload, out[0..bound]) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.OutputTooSmall => error.PageTooLarge,
+            };
+            writer.compressed.writer.end = size;
             break :blk writer.compressed.written();
         } else payload;
         if (stored.len > std.math.maxInt(i32)) return error.PageTooLarge;
@@ -616,19 +836,470 @@ pub const Writer = struct {
         if (next > std.math.maxInt(i64)) return error.MetadataTooLarge;
         writer.column_raw = std.math.add(u64, writer.column_raw, header.len + payload.len) catch return error.MetadataTooLarge;
         if (writer.column_raw > std.math.maxInt(i64) - writer.group_raw) return error.MetadataTooLarge;
+        try writer.recordPage(writer.position, header.len + stored.len, rows);
         try writer.sink.writeAll(header);
         try writer.sink.writeAll(stored);
         writer.position = next;
     }
+
+    /// Folds the finished page into the column and, for an indexed column,
+    /// keeps its index entry. Pages of a column that is not indexed keep no entry.
+    fn recordPage(writer: *Writer, offset: u64, size: u64, rows: u64) Error!void {
+        const page = &writer.page;
+        if (writer.pageIndexed()) {
+            var entry: PageEntry = .{
+                .offset = offset,
+                .size = size,
+                .first_row = writer.page_first_row,
+                .nulls = page.nulls,
+                .null_page = page.count == 0 and page.nans == 0,
+                .valid = true,
+            };
+            if (!entry.null_page) {
+                entry.valid = page.count > 0 and blk: {
+                    entry.lo = (try writer.storeBoundOf(page, false)) orelse break :blk false;
+                    entry.hi = (try writer.storeBoundOf(page, true)) orelse break :blk false;
+                    break :blk true;
+                };
+                entry.lo_key = page.lo;
+                entry.hi_key = page.hi;
+            }
+            if (writer.pages.items.len * @sizeOf(PageEntry) + writer.bound_bytes.items.len >= writer.options.max_footer_bytes) return error.MetadataTooLarge;
+            try writer.pages.append(writer.allocator, entry);
+        }
+        writer.page_first_row += rows;
+        try writer.column_bounds.merge(writer.allocator, writer.orders[writer.column], page);
+        page.reset();
+    }
+
+    /// Stores the bound of a finished page or column in the writer's order.
+    fn storeBoundOf(writer: *Writer, bounds: *const Bounds, is_max: bool) Error!?Bound {
+        const order = writer.orders[writer.column];
+        switch (order) {
+            .bytes, .decimal_bytes => return writer.storeBound(if (is_max) bounds.hi_bytes.items else bounds.lo_bytes.items, is_max, true),
+            else => {
+                var buffer: [8]u8 = undefined;
+                const key = if (is_max) bounds.hi else bounds.lo;
+                const bytes = encodeKey(writer.fields[writer.column].physical_type, order, key, is_max, &buffer);
+                return writer.storeBound(bytes, is_max, false);
+            },
+        }
+    }
+
+    /// Appends a bound to `bound_bytes`, truncating it when allowed. Returns
+    /// null when the stored bound would exceed `max_bound_bytes`.
+    fn storeBound(writer: *Writer, bytes: []const u8, is_max: bool, truncatable: bool) Error!?Bound {
+        const start = writer.bound_bytes.items.len;
+        var keep = bytes.len;
+        var exact = true;
+        var raise_last = false;
+        if (truncatable) if (writer.options.truncate_bounds) |limit| {
+            if (bytes.len > limit) {
+                keep = limit;
+                exact = false;
+                if (is_max) {
+                    // A prefix ending in 0xff has no shorter upper bound; the whole value is kept.
+                    while (keep > 0 and bytes[keep - 1] == 0xff) keep -= 1;
+                    if (keep == 0) {
+                        keep = bytes.len;
+                        exact = true;
+                    } else raise_last = true;
+                }
+            }
+        };
+        try writer.bound_bytes.appendSlice(writer.allocator, bytes[0..keep]);
+        if (raise_last) writer.bound_bytes.items[start + keep - 1] += 1;
+        if (keep > writer.options.max_bound_bytes) {
+            writer.bound_bytes.shrinkRetainingCapacity(start);
+            return null;
+        }
+        return .{ .start = start, .len = keep, .exact = exact };
+    }
+
+    /// Chunk statistics of the column just written. Its pages are already merged.
+    fn chunkStats(writer: *Writer) Error!ChunkStats {
+        const column = &writer.column_bounds;
+        var stats: ChunkStats = .{ .nulls = column.nulls, .nans = column.nans, .min = null, .max = null };
+        if (column.count > 0) {
+            stats.min = try writer.storeBoundOf(column, false);
+            stats.max = try writer.storeBoundOf(column, true);
+        }
+        return stats;
+    }
+
+    /// Whether the current column gets a page index: flat, ordered, and enabled.
+    fn pageIndexed(writer: *const Writer) bool {
+        if (!writer.options.page_index or writer.orders[writer.column] == .none) return false;
+        if (writer.leaves) |leaves| return leaves[writer.column].max_repetition_level == 0;
+        return true;
+    }
+
+    /// Adds one plain-encoded non-null value to the page bounds. Byte arrays
+    /// pass their bytes without the length prefix.
+    inline fn observe(writer: *Writer, physical: metadata.PhysicalType, order: Order, bytes: []const u8) Error!void {
+        const page = &writer.page;
+        switch (order) {
+            .none => {},
+            .bytes, .decimal_bytes => try page.addBytes(writer.allocator, order, bytes),
+            .float16 => {
+                const value: f16 = @bitCast(std.mem.readInt(u16, bytes[0..2], .little));
+                if (std.math.isNan(value)) page.nans += 1 else page.addKey(floatKey(value));
+            },
+            .signed, .unsigned, .float => switch (physical) {
+                .int32 => {
+                    const raw = std.mem.readInt(u32, bytes[0..4], .little);
+                    page.addKey(if (order == .signed) signedKey(@as(i32, @bitCast(raw))) else raw);
+                },
+                .int64 => {
+                    const raw = std.mem.readInt(u64, bytes[0..8], .little);
+                    page.addKey(if (order == .signed) raw ^ sign_bit else raw);
+                },
+                .float => {
+                    const value: f32 = @bitCast(std.mem.readInt(u32, bytes[0..4], .little));
+                    if (std.math.isNan(value)) page.nans += 1 else page.addKey(floatKey(value));
+                },
+                .double => {
+                    const value: f64 = @bitCast(std.mem.readInt(u64, bytes[0..8], .little));
+                    if (std.math.isNan(value)) page.nans += 1 else page.addKey(floatKey(value));
+                },
+                else => unreachable,
+            },
+        }
+    }
+
+    /// Writes the fields of a Statistics struct in id order. NaN counts are
+    /// written for floating-point columns even when zero, so a reader can tell a
+    /// count of zero from an absent count.
+    fn writeStatistics(writer: *const Writer, compact: *Compact, stats: ChunkStats, order: Order) Error!void {
+        try compact.long(3, @intCast(stats.nulls));
+        if (stats.max) |max| try compact.binary(5, writer.bound_bytes.items[max.start..][0..max.len]);
+        if (stats.min) |min| try compact.binary(6, writer.bound_bytes.items[min.start..][0..min.len]);
+        if (stats.max) |max| try compact.field(7, if (max.exact) 1 else 2);
+        if (stats.min) |min| try compact.field(8, if (min.exact) 1 else 2);
+        if (order == .float or order == .float16) try compact.long(9, @intCast(stats.nans));
+    }
+
+    /// Whether every leaf has a defined order. Otherwise the footer has no
+    /// column orders, and readers ignore the bounds.
+    fn ordersDefined(writer: *const Writer) bool {
+        for (writer.orders) |order| if (order == .none) return false;
+        return true;
+    }
+
+    /// Writes the ColumnIndex and OffsetIndex of each indexed chunk, and
+    /// their locations in the chunk. Runs after the last row group.
+    fn writeIndexes(writer: *Writer) Error!void {
+        for (writer.chunks.items, 0..) |*chunk, index| {
+            if (chunk.page_count == 0) continue;
+            const order = writer.orders[index % writer.orders.len];
+            const pages = writer.pages.items[chunk.first_page..][0..chunk.page_count];
+            chunk.offset_index = try writer.writeOffsetIndex(pages);
+            if (columnIndexValid(pages)) chunk.column_index = try writer.writeColumnIndex(pages, order);
+        }
+    }
+
+    fn writeOffsetIndex(writer: *Writer, pages: []const PageEntry) Error!Location {
+        writer.header.clearRetainingCapacity();
+        var compact: Compact = .{ .out = &writer.header.writer };
+        try compact.field(1, 9);
+        try compact.list(pages.len, 12);
+        for (pages) |page| {
+            try compact.long(1, @intCast(page.offset));
+            try compact.integer(2, @intCast(page.size));
+            try compact.long(3, @intCast(page.first_row));
+            try compact.stop();
+        }
+        try compact.stop();
+        return writer.emitIndex();
+    }
+
+    fn writeColumnIndex(writer: *Writer, pages: []const PageEntry, order: Order) Error!Location {
+        writer.header.clearRetainingCapacity();
+        var compact: Compact = .{ .out = &writer.header.writer };
+        try compact.field(1, 9);
+        try compact.list(pages.len, 1);
+        for (pages) |page| try compact.out.writeByte(if (page.null_page) 1 else 2);
+        try compact.field(2, 9);
+        try compact.list(pages.len, 8);
+        for (pages) |page| try compact.string(if (page.null_page) "" else writer.bound_bytes.items[page.lo.start..][0..page.lo.len]);
+        try compact.field(3, 9);
+        try compact.list(pages.len, 8);
+        for (pages) |page| try compact.string(if (page.null_page) "" else writer.bound_bytes.items[page.hi.start..][0..page.hi.len]);
+        try compact.integer(4, boundaryOrder(writer, pages, order));
+        try compact.field(5, 9);
+        try compact.list(pages.len, 6);
+        for (pages) |page| try compact.signed(@intCast(page.nulls));
+        try compact.stop();
+        return writer.emitIndex();
+    }
+
+    /// Writes the serialized index held in `header` before the footer and
+    /// returns where it went.
+    fn emitIndex(writer: *Writer) Error!Location {
+        const bytes = writer.header.written();
+        const location: Location = .{ .offset = writer.position, .length = bytes.len };
+        try writer.sink.writeAll(bytes);
+        writer.position = std.math.add(u64, writer.position, bytes.len) catch return error.MetadataTooLarge;
+        if (writer.position > std.math.maxInt(i64) or bytes.len > std.math.maxInt(i32)) return error.MetadataTooLarge;
+        return location;
+    }
 };
 
-fn writeLevels(out: *std.Io.Writer, levels: []const u16, maximum: u16) Error!void {
-    const width: usize = if (maximum > 255) 2 else 1;
-    try out.writeInt(u32, @intCast(levels.len * (1 + width)), .little);
-    for (levels) |level| {
-        try out.writeByte(2);
-        try out.writeByte(@truncate(level));
-        if (width == 2) try out.writeByte(@intCast(level >> 8));
+/// Sort order of a leaf whose schema node carries no annotation or only the
+/// physical type matters.
+fn fieldOrder(physical: metadata.PhysicalType) Order {
+    return switch (physical) {
+        .boolean => .unsigned,
+        .int32, .int64 => .signed,
+        .float, .double => .float,
+        .byte_array, .fixed_len_byte_array => .bytes,
+        else => .none,
+    };
+}
+
+/// Sort order of a leaf from its logical or converted type. An unknown annotation
+/// falls back to the physical type.
+fn leafOrder(node: metadata.SchemaNode, physical: metadata.PhysicalType) Order {
+    const base = fieldOrder(physical);
+    if (node.logical_type) |logical| return switch (logical) {
+        .integer => |integer| integerOrder(integer.signed, physical),
+        .decimal => decimalOrder(physical),
+        .float16 => if (physical == .fixed_len_byte_array) .float16 else base,
+        .unknown => .none,
+        else => base,
+    };
+    if (node.converted_type) |converted| return switch (converted) {
+        .uint_8, .uint_16, .uint_32, .uint_64 => integerOrder(false, physical),
+        .int_8, .int_16, .int_32, .int_64 => integerOrder(true, physical),
+        .decimal => decimalOrder(physical),
+        .interval => .none,
+        else => base,
+    };
+    return base;
+}
+
+fn integerOrder(signed: bool, physical: metadata.PhysicalType) Order {
+    return switch (physical) {
+        .int32, .int64 => if (signed) .signed else .unsigned,
+        else => fieldOrder(physical),
+    };
+}
+
+/// Decimals compare by value: as integers when stored as INT32 or INT64, and
+/// as signed big-endian two's complement when stored as bytes.
+fn decimalOrder(physical: metadata.PhysicalType) Order {
+    return switch (physical) {
+        .int32, .int64 => .signed,
+        .byte_array, .fixed_len_byte_array => .decimal_bytes,
+        else => .none,
+    };
+}
+
+/// Maps a signed integer to an unsigned key with the same order.
+fn signedKey(value: i64) u64 {
+    return @as(u64, @bitCast(value)) ^ sign_bit;
+}
+
+/// Maps a non-NaN float to an unsigned key with the float order. -0.0 and +0.0
+/// share one key, so `floatFromKey` applies the zero rule of the bound.
+fn floatKey(value: f64) u64 {
+    if (value == 0) return sign_bit;
+    const raw: u64 = @bitCast(value);
+    return if (raw & sign_bit != 0) ~raw else raw | sign_bit;
+}
+
+/// Inverts `floatKey`. A zero bound is -0.0 when it is a minimum and +0.0
+/// when it is a maximum, as the format requires.
+fn floatFromKey(key: u64, is_max: bool) f64 {
+    const raw = if (key & sign_bit != 0) key & ~sign_bit else ~key;
+    const value: f64 = @bitCast(raw);
+    if (value == 0) return if (is_max) 0.0 else -0.0;
+    return value;
+}
+
+/// Writes a bound of a numeric order in PLAIN encoding into `out`.
+fn encodeKey(physical: metadata.PhysicalType, order: Order, key: u64, is_max: bool, out: *[8]u8) []const u8 {
+    switch (physical) {
+        // The low 32 bits of a signed key are the bits of the value.
+        .boolean => {
+            out[0] = @truncate(key);
+            return out[0..1];
+        },
+        .int32 => {
+            std.mem.writeInt(u32, out[0..4], @truncate(key), .little);
+            return out[0..4];
+        },
+        .int64 => {
+            std.mem.writeInt(u64, out, if (order == .signed) key ^ sign_bit else key, .little);
+            return out[0..8];
+        },
+        .float => {
+            const value: f32 = @floatCast(floatFromKey(key, is_max));
+            std.mem.writeInt(u32, out[0..4], @bitCast(value), .little);
+            return out[0..4];
+        },
+        .double => {
+            std.mem.writeInt(u64, out, @bitCast(floatFromKey(key, is_max)), .little);
+            return out[0..8];
+        },
+        .fixed_len_byte_array => {
+            const value: f16 = @floatCast(floatFromKey(key, is_max));
+            std.mem.writeInt(u16, out[0..2], @bitCast(value), .little);
+            return out[0..2];
+        },
+        else => unreachable,
+    }
+}
+
+fn compareBytes(order: Order, a: []const u8, b: []const u8) std.math.Order {
+    return switch (order) {
+        .decimal_bytes => compareSignedBigEndian(a, b),
+        else => std.mem.order(u8, a, b),
+    };
+}
+
+/// Compares two's complement big-endian values of any length. The shorter
+/// value is sign-extended, so the first byte compares as signed.
+fn compareSignedBigEndian(a: []const u8, b: []const u8) std.math.Order {
+    const n = @max(a.len, b.len);
+    const pad_a = n - a.len;
+    const pad_b = n - b.len;
+    const fill_a: u8 = if (a.len > 0 and a[0] & 0x80 != 0) 0xff else 0;
+    const fill_b: u8 = if (b.len > 0 and b[0] & 0x80 != 0) 0xff else 0;
+    for (0..n) |i| {
+        const x = if (i < pad_a) fill_a else a[i - pad_a];
+        const y = if (i < pad_b) fill_b else b[i - pad_b];
+        if (x != y) {
+            if (i == 0) return std.math.order(@as(i8, @bitCast(x)), @as(i8, @bitCast(y)));
+            return std.math.order(x, y);
+        }
+    }
+    return .eq;
+}
+
+/// Compares two stored bounds of one column.
+fn compareBounds(writer: *const Writer, order: Order, a_key: u64, a: Bound, b_key: u64, b: Bound) std.math.Order {
+    return switch (order) {
+        .bytes, .decimal_bytes => compareBytes(order, writer.bound_bytes.items[a.start..][0..a.len], writer.bound_bytes.items[b.start..][0..b.len]),
+        else => std.math.order(a_key, b_key),
+    };
+}
+
+/// BoundaryOrder over the non-null pages: ascending or descending when both
+/// bounds are ordered across the pages, otherwise unordered (0). A single
+/// non-null page is ascending.
+fn boundaryOrder(writer: *const Writer, pages: []const PageEntry, order: Order) i32 {
+    var ascending = true;
+    var descending = true;
+    var previous: ?*const PageEntry = null;
+    var non_null: usize = 0;
+    for (pages) |*page| {
+        if (page.null_page) continue;
+        non_null += 1;
+        if (previous) |prev| {
+            const low = compareBounds(writer, order, prev.lo_key, prev.lo, page.lo_key, page.lo);
+            const high = compareBounds(writer, order, prev.hi_key, prev.hi, page.hi_key, page.hi);
+            if (low == .gt or high == .gt) ascending = false;
+            if (low == .lt or high == .lt) descending = false;
+        }
+        previous = page;
+    }
+    if (non_null == 0) return 0;
+    if (ascending) return 1;
+    if (descending) return 2;
+    return 0;
+}
+
+/// Whether every page with values has a bound, so a ColumnIndex can list them.
+fn columnIndexValid(pages: []const PageEntry) bool {
+    for (pages) |page| if (!page.valid) return false;
+    return true;
+}
+
+/// Shortest run of equal levels written as an RLE run. Packed, a run of n
+/// levels costs n * bit_width / 8 bytes; an RLE run costs a header, its value,
+/// and a split of the bit-packed run around it, about 3 bytes at width 1. So
+/// the break-even is 24 / bit_width values, and never below one group of 8.
+fn minRleRun(bit_width: u8) usize {
+    return @max(8, 24 / @max(1, @as(usize, bit_width)));
+}
+
+/// Writes one v1 level section: a 4-byte little-endian length, then the
+/// RLE/bit-packed hybrid of `levels` at the bit width of `maximum`. The caller
+/// has checked that no level exceeds `maximum`.
+fn writeLevels(payload: *std.Io.Writer.Allocating, levels: []const u16, maximum: u16) Error!void {
+    const start = payload.written().len;
+    try payload.writer.writeInt(u32, 0, .little);
+    try writeHybrid(&payload.writer, levels, rle.bitWidth(maximum));
+    const length = std.math.cast(u32, payload.written().len - start - 4) orelse return error.PageTooLarge;
+    std.mem.writeInt(u32, payload.written()[start..][0..4], length, .little);
+}
+
+/// Encodes `levels` as RLE runs and bit-packed runs at `bit_width`. A
+/// bit-packed run holds whole groups of 8 values, so a literal run that stops
+/// inside a group takes the values it needs from the RLE run after it. Only
+/// the final run of a section is zero-padded.
+fn writeHybrid(out: *std.Io.Writer, levels: []const u16, bit_width: u8) Error!void {
+    const threshold = minRleRun(bit_width);
+    var i: usize = 0;
+    while (i < levels.len) {
+        const run = equalRun(levels[i..], levels.len);
+        if (run >= threshold) {
+            try writeRleRun(out, levels[i], run, bit_width);
+            i += run;
+            continue;
+        }
+        var end = i + run;
+        while (end < levels.len) {
+            const next = equalRun(levels[end..], threshold);
+            if (next < threshold) {
+                end += next;
+                continue;
+            }
+            const pad = (8 - (end - i) % 8) % 8;
+            if (pad == 0) break;
+            end += pad;
+        }
+        try writePackedRun(out, levels[i..end], bit_width);
+        i = end;
+    }
+}
+
+/// Returns how many leading values of `values` (not empty) are equal, counting
+/// at most `cap`.
+fn equalRun(values: []const u16, cap: usize) usize {
+    const limit = @min(values.len, cap);
+    var n: usize = 1;
+    while (n < limit and values[n] == values[0]) n += 1;
+    return n;
+}
+
+fn writeRleRun(out: *std.Io.Writer, value: u16, count: usize, bit_width: u8) Error!void {
+    var compact: Compact = .{ .out = out };
+    try compact.unsigned(@as(u64, count) << 1);
+    for (0..(@as(usize, bit_width) + 7) / 8) |byte| {
+        try out.writeByte(@truncate(@as(u32, value) >> @intCast(8 * byte)));
+    }
+}
+
+/// Packs `levels` least significant bit first, 8 values per group of
+/// `bit_width` bytes. The last group is zero-filled.
+fn writePackedRun(out: *std.Io.Writer, levels: []const u16, bit_width: u8) Error!void {
+    const width: usize = bit_width;
+    const groups = (levels.len + 7) / 8;
+    var compact: Compact = .{ .out = out };
+    try compact.unsigned((@as(u64, groups) << 1) | 1);
+    for (0..groups) |group| {
+        var word: u128 = 0;
+        for (0..8) |j| {
+            const index = group * 8 + j;
+            if (index >= levels.len) break;
+            std.debug.assert(@as(u32, levels[index]) >> @intCast(width) == 0);
+            word |= @as(u128, levels[index]) << @intCast(j * width);
+        }
+        var bytes: [16]u8 = undefined;
+        std.mem.writeInt(u128, &bytes, word, .little);
+        try out.writeAll(bytes[0..width]);
     }
 }
 
@@ -733,3 +1404,140 @@ const Compact = struct {
         try c.out.writeByte(0);
     }
 };
+
+fn expectHybrid(levels: []const u16, bit_width: u8, expected: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    try writeHybrid(&out, levels, bit_width);
+    try std.testing.expectEqualSlices(u8, expected, out.buffered());
+    var decoder = try rle.Decoder.init(out.buffered(), bit_width);
+    var decoded: [256]u16 = undefined;
+    try decoder.decode(u16, decoded[0..levels.len]);
+    try std.testing.expectEqualSlices(u16, levels, decoded[0..levels.len]);
+}
+
+test "[unit] - [level encoder]: thirty equal levels form one RLE run" {
+    // Header 30 << 1 = 0x3c, then the one-byte value 1.
+    try expectHybrid(&([_]u16{1} ** 30), 1, &.{ 0x3c, 0x01 });
+}
+
+test "[edge] - [level encoder]: eight equal levels at bit width 1 stay bit-packed" {
+    // Below the bit width 1 threshold of 24 values, the run is packed: header 0x03, byte 0xff.
+    try expectHybrid(&([_]u16{1} ** 8), 1, &.{ 0x03, 0xff });
+}
+
+test "[unit] - [level encoder]: alternating levels form one bit-packed group" {
+    // Header (1 << 1) | 1 = 0x03. Level 1 at positions 1, 3, 5, 7 sets bits 1, 3, 5, 7.
+    try expectHybrid(&.{ 0, 1, 0, 1, 0, 1, 0, 1 }, 1, &.{ 0x03, 0xaa });
+}
+
+test "[edge] - [level encoder]: all-null levels form one RLE run of zeros" {
+    // Header 24 << 1 = 0x30, then the value 0.
+    try expectHybrid(&([_]u16{0} ** 24), 1, &.{ 0x30, 0x00 });
+}
+
+test "[edge] - [level encoder]: a section ending mid-group zero-fills its last group" {
+    // Two groups: the first holds 0,1,0,1,0,1,0,1 (0xaa); the second holds
+    // 0,1,0,1,0 and three zero pad values (0x0a). Header (2 << 1) | 1 = 0x05.
+    try expectHybrid(&.{ 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0 }, 1, &.{ 0x05, 0xaa, 0x0a });
+}
+
+test "[edge] - [level encoder]: a literal run takes values from the RLE run after it" {
+    // Levels 0,1 are the literal run. It is padded to a group with six zeros
+    // from the 41-zero run that follows; the 35 zeros left form one RLE run.
+    // Header (1 << 1) | 1 = 0x03, the group 0,1,0,0,0,0,0,0 = 0x02, then the RLE
+    // header 35 << 1 = 0x46 and the value 0.
+    var levels: [43]u16 = @splat(0);
+    levels[1] = 1;
+    try expectHybrid(&levels, 1, &.{ 0x03, 0x02, 0x46, 0x00 });
+}
+
+test "[unit] - [level encoder]: runs around a group of 8 mix RLE and bit-packed runs" {
+    // Two bit width 2 values per level. Literal group 1,2,1,2,1,2,1,2 packs to
+    // 0x99 0x99 under header 0x03. Twelve 3s form one RLE run: header 12 << 1 = 0x18,
+    // value 0x03. The tail 0,1,2 is one group, 0x24 0x00, under header 0x03.
+    var levels: [23]u16 = undefined;
+    for (levels[0..8], 0..) |*level, i| level.* = if (i % 2 == 0) 1 else 2;
+    @memset(levels[8..20], 3);
+    levels[20..23].* = .{ 0, 1, 2 };
+    try expectHybrid(&levels, 2, &.{ 0x03, 0x99, 0x99, 0x18, 0x03, 0x03, 0x24, 0x00 });
+}
+
+test "[unit] - [level encoder]: bit width 9 stores RLE values in two bytes" {
+    // Header 8 << 1 = 0x10, then the value 300 = 0x012c little-endian.
+    try expectHybrid(&([_]u16{300} ** 8), 9, &.{ 0x10, 0x2c, 0x01 });
+}
+
+test "[unit] - [level encoder]: bit width 9 packs a group into nine bytes" {
+    // Value 256 sets bit 8, which is bit 0 of the second byte.
+    try expectHybrid(&.{ 256, 0, 0, 0, 0, 0, 0, 0 }, 9, &.{ 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 });
+}
+
+test "[unit] - [level encoder]: a level section starts with its byte length" {
+    var payload: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer payload.deinit();
+    try writeLevels(&payload, &([_]u16{1} ** 30), 1);
+    try std.testing.expectEqualSlices(u8, &.{ 0x02, 0x00, 0x00, 0x00, 0x3c, 0x01 }, payload.written());
+}
+
+test "[property] - [level encoder]: levels decode to the input through the reader's decoder" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    const maxima = [_]u16{ 1, 2, 3, 7, 255, 256, 65535 };
+    var levels: [200]u16 = undefined;
+    var encoded: [2048]u8 = undefined;
+    for (0..200) |_| {
+        const maximum = maxima[random.uintLessThan(usize, maxima.len)];
+        const count = random.uintLessThan(usize, levels.len + 1);
+        var i: usize = 0;
+        while (i < count) {
+            const value = random.uintAtMost(u16, maximum);
+            const run = @min(count - i, 1 + random.uintLessThan(usize, 20));
+            @memset(levels[i..][0..run], value);
+            i += run;
+        }
+        var out = std.Io.Writer.fixed(&encoded);
+        try writeHybrid(&out, levels[0..count], rle.bitWidth(maximum));
+        var decoder = try rle.Decoder.init(out.buffered(), rle.bitWidth(maximum));
+        var decoded: [200]u16 = undefined;
+        try decoder.decode(u16, decoded[0..count]);
+        try std.testing.expectEqualSlices(u16, levels[0..count], decoded[0..count]);
+    }
+}
+
+fn testIntPage(low: i64, high: i64) PageEntry {
+    return .{ .offset = 0, .size = 0, .first_row = 0, .nulls = 0, .null_page = false, .valid = true, .lo_key = signedKey(low), .hi_key = signedKey(high) };
+}
+
+test "[unit] - [page index]: boundary order is ascending, descending, or unordered" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var writer = try Writer.init(std.testing.allocator, &out.writer, &.{.{ .name = "x", .physical_type = .int32 }}, .{});
+    defer writer.deinit();
+    const null_page: PageEntry = .{ .offset = 0, .size = 0, .first_row = 0, .nulls = 2, .null_page = true, .valid = true };
+
+    try std.testing.expectEqual(@as(i32, 1), boundaryOrder(&writer, &.{ testIntPage(1, 2), testIntPage(2, 5), testIntPage(5, 9) }, .signed));
+    try std.testing.expectEqual(@as(i32, 2), boundaryOrder(&writer, &.{ testIntPage(5, 9), testIntPage(2, 5), testIntPage(1, 2) }, .signed));
+    try std.testing.expectEqual(@as(i32, 0), boundaryOrder(&writer, &.{ testIntPage(1, 9), testIntPage(2, 3) }, .signed));
+    // Null pages are skipped when the order is checked.
+    try std.testing.expectEqual(@as(i32, 1), boundaryOrder(&writer, &.{ testIntPage(1, 2), null_page, testIntPage(2, 5) }, .signed));
+    try std.testing.expectEqual(@as(i32, 0), boundaryOrder(&writer, &.{null_page}, .signed));
+}
+
+test "[unit] - [decimal order]: compares two's complement values of different lengths" {
+    try std.testing.expectEqual(std.math.Order.lt, compareSignedBigEndian(&.{0xff}, &.{0x00}));
+    try std.testing.expectEqual(std.math.Order.lt, compareSignedBigEndian(&.{0xff}, &.{ 0x00, 0x00 }));
+    try std.testing.expectEqual(std.math.Order.eq, compareSignedBigEndian(&.{0xff}, &.{ 0xff, 0xff }));
+    try std.testing.expectEqual(std.math.Order.lt, compareSignedBigEndian(&.{0x7f}, &.{ 0x00, 0x80 }));
+    try std.testing.expectEqual(std.math.Order.gt, compareSignedBigEndian(&.{ 0x00, 0x05 }, &.{ 0xff, 0xfb }));
+    try std.testing.expectEqual(std.math.Order.eq, compareSignedBigEndian(&.{}, &.{0x00}));
+}
+
+test "[unit] - [float order]: keys follow the float order with -0.0 and +0.0 equal" {
+    const values = [_]f64{ -std.math.inf(f64), -2.0, -0.5, 0.0, 0.5, 2.0, std.math.inf(f64) };
+    for (values[0 .. values.len - 1], values[1..]) |low, high| try std.testing.expect(floatKey(low) < floatKey(high));
+    try std.testing.expectEqual(floatKey(-0.0), floatKey(0.0));
+    try std.testing.expect(std.math.signbit(floatFromKey(floatKey(0.0), false)));
+    try std.testing.expect(!std.math.signbit(floatFromKey(floatKey(0.0), true)));
+    try std.testing.expectEqual(@as(f64, -2.0), floatFromKey(floatKey(-2.0), true));
+}
