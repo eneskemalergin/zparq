@@ -1,0 +1,66 @@
+//! Builds what validation runs: the adapters that drive the zarrow public
+//! module for the checks in `checks/`, the in-process validator, and the unit
+//! tests again, timed or for coverage. The root build knows nothing of this.
+
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const dependency = b.dependency("zarrow", .{ .target = target, .optimize = optimize });
+    const zarrow = dependency.module("zarrow");
+    const imports: []const std.Build.Module.Import = &.{.{ .name = "zarrow", .module = zarrow }};
+
+    const programs = [_]struct { name: []const u8, source: []const u8 }{
+        .{ .name = "zarrow-dump", .source = "adapters/dump.zig" },
+        .{ .name = "zarrow-rewrite", .source = "adapters/rewrite.zig" },
+        .{ .name = "zarrow-ingest", .source = "adapters/ingest.zig" },
+        .{ .name = "validate", .source = "validate.zig" },
+    };
+    for (programs) |program| {
+        b.installArtifact(b.addExecutable(.{
+            .name = program.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(program.source),
+                .target = target,
+                .optimize = optimize,
+                .strip = optimize == .ReleaseFast,
+                .imports = imports,
+            }),
+        }));
+    }
+    b.installArtifact(b.addLibrary(.{
+        .name = "zarrow_interop",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("adapters/arrow_bridge.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = imports,
+        }),
+    }));
+
+    // The unit tests, once with the timing runner and once with the LLVM
+    // backend, whose line tables kcov reads.
+    const timing = b.step("unit-timing", "Install the unit tests built with the timing runner");
+    const coverage = b.step("unit-coverage", "Install the unit tests built for kcov");
+    const runner: std.Build.Step.Compile.TestRunner = .{ .path = b.path("unit/timing_runner.zig"), .mode = .simple };
+    for ([_]bool{ false, true }) |for_coverage| {
+        const internal = b.addTest(.{
+            .name = "internal",
+            .root_module = b.createModule(.{ .root_source_file = dependency.path("src/root.zig"), .target = target, .optimize = optimize }),
+            .test_runner = if (for_coverage) null else runner,
+            .use_llvm = for_coverage,
+        });
+        const public = b.addTest(.{
+            .name = "public",
+            .root_module = b.createModule(.{ .root_source_file = dependency.path("tests/root.zig"), .target = target, .optimize = optimize, .imports = imports }),
+            .test_runner = if (for_coverage) null else runner,
+            .use_llvm = for_coverage,
+        });
+        const step = if (for_coverage) coverage else timing;
+        const directory: std.Build.InstallDir = .{ .custom = if (for_coverage) "coverage" else "timing" };
+        step.dependOn(&b.addInstallArtifact(internal, .{ .dest_dir = .{ .override = directory } }).step);
+        step.dependOn(&b.addInstallArtifact(public, .{ .dest_dir = .{ .override = directory } }).step);
+    }
+}

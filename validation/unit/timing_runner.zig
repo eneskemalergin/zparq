@@ -1,0 +1,52 @@
+//! Test runner that times every unit test. Each test runs with a fresh testing
+//! allocator and fails on a leak, like the default runner. One line per test
+//! goes to stdout: result, microseconds, and name, separated by tabs. The exit
+//! status is 1 when any test fails, leaks, or logs an error.
+
+const builtin = @import("builtin");
+const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
+
+pub const std_options: std.Options = .{ .logFn = log };
+
+var log_errors: usize = 0;
+const runner_io: Io = Io.Threaded.global_single_threaded.io();
+
+pub fn main(init: std.process.Init.Minimal) void {
+    var failed: usize = 0;
+    var line: [1024]u8 = undefined;
+    const stdout = Io.File.stdout();
+    for (builtin.test_functions) |test_fn| {
+        testing.allocator_instance = .{};
+        testing.io_instance = .init(testing.allocator, .{ .argv0 = .init(init.args), .environ = init.environ });
+        testing.log_level = .warn;
+        testing.environ = init.environ;
+        const errors_before = log_errors;
+        const started = Io.Timestamp.now(runner_io, .awake);
+        const outcome: []const u8 = if (test_fn.func()) |_| "pass" else |err| switch (err) {
+            error.SkipZigTest => "skip",
+            else => "fail",
+        };
+        const elapsed = started.untilNow(runner_io, .awake).toMicroseconds();
+        testing.io_instance.deinit();
+        const leaked = testing.allocator_instance.deinit() == .leak;
+        const result = if (leaked) "leak" else if (log_errors != errors_before and std.mem.eql(u8, outcome, "pass")) "logged-error" else outcome;
+        if (!std.mem.eql(u8, result, "pass") and !std.mem.eql(u8, result, "skip")) failed += 1;
+        const text = std.fmt.bufPrint(&line, "{s}\t{d}\t{s}\n", .{ result, elapsed, test_fn.name }) catch continue;
+        stdout.writeStreamingAll(runner_io, text) catch {};
+    }
+    if (failed != 0) std.process.exit(1);
+}
+
+pub fn log(
+    comptime level: std.log.Level,
+    comptime scope: @EnumLiteral(),
+    comptime format: []const u8,
+    args: anytype,
+) void {
+    if (@intFromEnum(level) <= @intFromEnum(std.log.Level.err)) log_errors +|= 1;
+    if (@intFromEnum(level) <= @intFromEnum(testing.log_level)) {
+        std.debug.print("[" ++ @tagName(scope) ++ "] (" ++ @tagName(level) ++ "): " ++ format ++ "\n", args);
+    }
+}

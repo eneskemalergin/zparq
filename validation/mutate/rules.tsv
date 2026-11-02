@@ -1,0 +1,15 @@
+# Disagreements between zarrow and parquet-rs on damaged files that a rule
+# explains (validation/checks/oracles.py mutate). A row matches one part of a
+# case's outcome, exactly or by prefix when the pattern ends in *, and, unless
+# the detail is "-", only when that text occurs in the case's details. Columns
+# both readers refuse are agreement. Where parquet-rs fails and zarrow reads
+# every readable column exactly as it reads the undamaged file, the case is
+# explained without a row. A crash or a value difference is never excused.
+# outcome	detail	reason
+unsupported:*	-	zarrow refuses a damaged column with a named error where parquet-rs returns values; zarrow verifies page CRC32 and footer fields that parquet-rs does not, and a refusal never yields wrong values
+zarrow-reject:*	-	zarrow refuses a damaged footer with a named error where parquet-rs reads it; a refusal never yields wrong values
+peer-reject	invalid utf8	parquet-rs validates UTF-8 in the footer; zarrow returns physical bytes and leaves UTF-8 to the logical layer
+peer-reject	invalid utf-8	parquet-rs validates UTF-8 in the footer; zarrow returns physical bytes and leaves UTF-8 to the logical layer
+peer-reject	cannot skip field type	parquet-rs cannot skip a Thrift map or set field; zarrow skips every Thrift type ([thrift] unit tests)
+peer-reject	Unexpected Encoding	parquet-rs validates the footer's list of encodings; zarrow decodes each page by the encoding in its own header
+peer-column-error	Unexpected Encoding	parquet-rs validates the footer's list of encodings; zarrow decodes each page by the encoding in its own header

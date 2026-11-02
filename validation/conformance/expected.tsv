@@ -1,0 +1,250 @@
+# Recorded outcome of every file in the pinned parquet-testing corpus
+# (tools/versions.sh), as validation/checks/oracles.py classifies it against
+# parquet-rs. A run fails when an outcome changes, a file has no row, or zarrow
+# crashes. `run.sh conformance --bless` adds rows only for new files, and never
+# for a crash or a value difference: such a row is written by hand, with its
+# evidence in the reason column.
+# file	outcome	reason
+bad_data/ARROW-GH-41317.parquet	unsupported:InvalidThrift	malformed by design (bad_data); zarrow refuses the column with a named error where parquet-rs reads values
+bad_data/ARROW-GH-41321.parquet	both-column-error	malformed by design (bad_data); both readers refuse the column
+bad_data/ARROW-GH-43605.parquet	pass	
+bad_data/ARROW-GH-45185.parquet	unsupported:CorruptPage	malformed by design (bad_data); zarrow refuses the column with a named error where parquet-rs reads values
+bad_data/ARROW-GH-47662.parquet	both-column-error	malformed by design (bad_data); both readers refuse the column
+bad_data/ARROW-RS-GH-11261-FLBA-DICT.parquet	both-column-error	malformed by design (bad_data); both readers refuse the column
+bad_data/ARROW-RS-GH-6229-DICTHEADER.parquet	both-column-error,unsupported:InvalidThrift	malformed by design (bad_data); both refuse one column, zarrow also refuses another with a named error
+bad_data/ARROW-RS-GH-6229-LEVELS.parquet	both-column-error	malformed by design (bad_data); both readers refuse the column
+bad_data/PARQUET-1481.parquet	peer-reject,unsupported:UnsupportedPhysicalType	schema holds an invalid physical type; zarrow refuses that column with a named error, parquet-rs rejects the file
+bad_data/variants/duplicate_field_offsets.parquet	pass	
+bad_data/variants/field_id_out_of_range.parquet	pass	
+bad_data/variants/int_overflow_in_bounds_check.parquet	pass	
+bad_data/variants/malformed_child_inside_well_formed_parent.parquet	pass	
+bad_data/variants/negative_dictionary_size.parquet	pass	
+bad_data/variants/out_of_range_child_offset.parquet	pass	
+bad_data/variants/out_of_range_dictionary_size.parquet	pass	
+bad_data/variants/out_of_range_element_count.parquet	pass	
+bad_data/variants/over_deep_nested_children.parquet	pass	
+bad_data/variants/oversized_primitive_size.parquet	pass	
+bad_data/variants/short_string_length_exceeds_buffer.parquet	pass	
+bad_data/variants/truncated_primitive_size.parquet	pass	
+bad_data/variants/unknown_primitive_type.parquet	pass	
+bad_data/variants/variant_version_2_header.parquet	pass	
+data/alltypes_dictionary.parquet	pass	
+data/alltypes_plain.parquet	pass	
+data/alltypes_plain.snappy.parquet	pass	
+data/alltypes_tiny_pages.parquet	pass	
+data/alltypes_tiny_pages_plain.parquet	pass	
+data/alp_extended.zstd.parquet	peer-reject,unsupported:UnsupportedEncoding	ALP encoding is not supported yet; zarrow reads the PLAIN columns and refuses the ALP ones, parquet-rs rejects the file
+data/binary.parquet	pass	
+data/binary_truncated_min_max.parquet	pass	
+data/bson.parquet	pass	
+data/byte_array_decimal.parquet	pass	
+data/byte_stream_split.zstd.parquet	pass	
+data/byte_stream_split_extended.gzip.parquet	pass	
+data/column_chunk_key_value_metadata.parquet	pass	
+data/concatenated_gzip_members.parquet	pass	
+data/data_index_bloom_encoding_stats.parquet	pass	
+data/data_index_bloom_encoding_with_length.parquet	pass	
+data/datapage_v1-corrupt-checksum.parquet	unsupported:PageChecksumMismatch	page CRC is wrong by design; zarrow verifies page checksums by default, parquet-rs does not
+data/datapage_v1-snappy-compressed-checksum.parquet	pass	
+data/datapage_v1-uncompressed-checksum.parquet	pass	
+data/datapage_v2.snappy.parquet	pass	
+data/datapage_v2_empty_datapage.snappy.parquet	pass	
+data/delta_binary_packed.parquet	pass	
+data/delta_byte_array.parquet	pass	
+data/delta_encoding_optional_column.parquet	pass	
+data/delta_encoding_required_column.parquet	pass	
+data/delta_length_byte_array.parquet	pass	
+data/dict-page-offset-zero.parquet	peer-reject	footer omits the required total_byte_size; zarrow reads the chunk from its offsets, parquet-rs rejects the file
+data/empty_data_pages_v1.parquet	differ	the corpus README requires skipping pages with num_values = 0 and reading three rows; zarrow reads 1, 2, 3, while parquet-rs 57.3.1 and PyArrow 25.0.1 read none
+data/empty_data_pages_v2.parquet	differ	the corpus README requires skipping pages with num_values = 0 and reading three rows; zarrow reads 1, 2, 3, while parquet-rs 57.3.1 and PyArrow 25.0.1 read none
+data/fixed_length_byte_array.parquet	pass	
+data/fixed_length_decimal.parquet	pass	
+data/fixed_length_decimal_legacy.parquet	pass	
+data/flba12_timestamp.parquet	peer-reject	TIMESTAMP on FIXED_LEN_BYTE_ARRAY(12); zarrow returns the physical bytes, parquet-rs rejects the annotation
+data/float16_nonzeros_and_nans.parquet	pass	
+data/float16_zeros_and_nans.parquet	pass	
+data/floating_orders_nan_count.parquet	pass	
+data/geospatial/crs-arbitrary-value.parquet	pass	
+data/geospatial/crs-default.parquet	pass	
+data/geospatial/crs-geography.parquet	pass	
+data/geospatial/crs-projjson.parquet	pass	
+data/geospatial/crs-srid.parquet	pass	
+data/geospatial/geography-lines.parquet	pass	
+data/geospatial/geography-points.parquet	pass	
+data/geospatial/geography-polygons.parquet	pass	
+data/geospatial/geospatial-with-nan.parquet	pass	
+data/geospatial/geospatial.parquet	pass	
+data/hadoop_lz4_compressed.parquet	unsupported:UnsupportedCompression	LZ4 codecs are not supported yet; zarrow returns a named error
+data/hadoop_lz4_compressed_larger.parquet	unsupported:UnsupportedCompression	LZ4 codecs are not supported yet; zarrow returns a named error
+data/incorrect_map_schema.parquet	pass	
+data/int32_decimal.parquet	pass	
+data/int32_with_null_pages.parquet	pass	
+data/int32_with_uuid_logical_type.parquet	peer-reject	UUID on INT32; the corpus README asks readers to tolerate it, parquet-rs rejects the annotation
+data/int64_decimal.parquet	pass	
+data/int96_from_spark.parquet	pass	
+data/int96_timestamp_order.parquet	pass	
+data/json.parquet	pass	
+data/large_string_map.brotli.parquet	peer-reject,unsupported:PageTooLarge,unsupported:UnsupportedCompression	a 2 GB Brotli string page; zarrow refuses it with named errors (64 MiB page limit, Brotli unsupported), parquet-rs aborts allocating 2 GiB
+data/list_columns.parquet	pass	
+data/lz4_raw_compressed.parquet	unsupported:UnsupportedCompression	LZ4 codecs are not supported yet; zarrow returns a named error
+data/lz4_raw_compressed_larger.parquet	unsupported:UnsupportedCompression	LZ4 codecs are not supported yet; zarrow returns a named error
+data/map_no_value.parquet	pass	
+data/nan_in_stats.parquet	pass	
+data/nation.dict-malformed.parquet	peer-column-error	PyArrow reads every column with the values zarrow reads; parquet-rs fails on a page header
+data/nested_lists.snappy.parquet	pass	
+data/nested_maps.snappy.parquet	pass	
+data/nested_structs.rust.parquet	pass	
+data/non_hadoop_lz4_compressed.parquet	unsupported:UnsupportedCompression	LZ4 codecs are not supported yet; zarrow returns a named error
+data/nonnullable.impala.parquet	pass	
+data/null_list.parquet	pass	
+data/nullable.impala.parquet	pass	
+data/nulls.snappy.parquet	pass	
+data/old_list_structure.parquet	pass	
+data/overflow_i16_page_cnt.parquet	pass	
+data/page_v2_empty_compressed.parquet	pass	
+data/plain-dict-uncompressed-checksum.parquet	pass	
+data/repeated_no_annotation.parquet	pass	
+data/repeated_primitive_no_list.parquet	pass	
+data/rle-dict-snappy-checksum.parquet	pass	
+data/rle-dict-uncompressed-corrupt-checksum.parquet	unsupported:PageChecksumMismatch	page CRC is wrong by design; zarrow verifies page checksums by default, parquet-rs does not
+data/rle_boolean_encoding.parquet	pass	
+data/single_nan.parquet	pass	
+data/sort_columns.parquet	pass	
+data/unknown-logical-type.parquet	pass	
+shredded_variant/case-001.parquet	pass	
+shredded_variant/case-002.parquet	pass	
+shredded_variant/case-004.parquet	pass	
+shredded_variant/case-005.parquet	pass	
+shredded_variant/case-006.parquet	pass	
+shredded_variant/case-007.parquet	pass	
+shredded_variant/case-008.parquet	pass	
+shredded_variant/case-009.parquet	pass	
+shredded_variant/case-010.parquet	pass	
+shredded_variant/case-011.parquet	pass	
+shredded_variant/case-012.parquet	pass	
+shredded_variant/case-013.parquet	pass	
+shredded_variant/case-014.parquet	pass	
+shredded_variant/case-015.parquet	pass	
+shredded_variant/case-016.parquet	pass	
+shredded_variant/case-017.parquet	pass	
+shredded_variant/case-018.parquet	pass	
+shredded_variant/case-019.parquet	pass	
+shredded_variant/case-020.parquet	pass	
+shredded_variant/case-021.parquet	pass	
+shredded_variant/case-022.parquet	pass	
+shredded_variant/case-023.parquet	pass	
+shredded_variant/case-024.parquet	pass	
+shredded_variant/case-025.parquet	pass	
+shredded_variant/case-026.parquet	pass	
+shredded_variant/case-027.parquet	pass	
+shredded_variant/case-028.parquet	pass	
+shredded_variant/case-029.parquet	pass	
+shredded_variant/case-030.parquet	pass	
+shredded_variant/case-031.parquet	pass	
+shredded_variant/case-032.parquet	pass	
+shredded_variant/case-033.parquet	pass	
+shredded_variant/case-034.parquet	pass	
+shredded_variant/case-035.parquet	pass	
+shredded_variant/case-036.parquet	pass	
+shredded_variant/case-037.parquet	pass	
+shredded_variant/case-038.parquet	pass	
+shredded_variant/case-039.parquet	pass	
+shredded_variant/case-040.parquet	pass	
+shredded_variant/case-041-INVALID.parquet	pass	
+shredded_variant/case-042.parquet	pass	
+shredded_variant/case-043-INVALID.parquet	pass	
+shredded_variant/case-044.parquet	pass	
+shredded_variant/case-045.parquet	pass	
+shredded_variant/case-046.parquet	pass	
+shredded_variant/case-047.parquet	pass	
+shredded_variant/case-048.parquet	pass	
+shredded_variant/case-049.parquet	pass	
+shredded_variant/case-050.parquet	pass	
+shredded_variant/case-051.parquet	pass	
+shredded_variant/case-052.parquet	pass	
+shredded_variant/case-053.parquet	pass	
+shredded_variant/case-054.parquet	pass	
+shredded_variant/case-055.parquet	pass	
+shredded_variant/case-056.parquet	pass	
+shredded_variant/case-057.parquet	pass	
+shredded_variant/case-058.parquet	pass	
+shredded_variant/case-059.parquet	pass	
+shredded_variant/case-060.parquet	pass	
+shredded_variant/case-061.parquet	pass	
+shredded_variant/case-062.parquet	pass	
+shredded_variant/case-063.parquet	pass	
+shredded_variant/case-064.parquet	pass	
+shredded_variant/case-065.parquet	pass	
+shredded_variant/case-066.parquet	pass	
+shredded_variant/case-067.parquet	pass	
+shredded_variant/case-068.parquet	pass	
+shredded_variant/case-069.parquet	pass	
+shredded_variant/case-070.parquet	pass	
+shredded_variant/case-071.parquet	pass	
+shredded_variant/case-072.parquet	pass	
+shredded_variant/case-073.parquet	pass	
+shredded_variant/case-074.parquet	pass	
+shredded_variant/case-075.parquet	pass	
+shredded_variant/case-076.parquet	pass	
+shredded_variant/case-077.parquet	pass	
+shredded_variant/case-078.parquet	pass	
+shredded_variant/case-079.parquet	pass	
+shredded_variant/case-080.parquet	pass	
+shredded_variant/case-081.parquet	pass	
+shredded_variant/case-082.parquet	pass	
+shredded_variant/case-083.parquet	pass	
+shredded_variant/case-084-INVALID.parquet	pass	
+shredded_variant/case-085.parquet	pass	
+shredded_variant/case-086.parquet	pass	
+shredded_variant/case-087.parquet	pass	
+shredded_variant/case-088.parquet	pass	
+shredded_variant/case-089.parquet	pass	
+shredded_variant/case-090.parquet	pass	
+shredded_variant/case-091.parquet	pass	
+shredded_variant/case-092.parquet	pass	
+shredded_variant/case-093.parquet	pass	
+shredded_variant/case-094.parquet	pass	
+shredded_variant/case-095.parquet	pass	
+shredded_variant/case-096.parquet	pass	
+shredded_variant/case-097.parquet	pass	
+shredded_variant/case-098.parquet	pass	
+shredded_variant/case-099.parquet	pass	
+shredded_variant/case-100.parquet	pass	
+shredded_variant/case-101.parquet	pass	
+shredded_variant/case-102.parquet	pass	
+shredded_variant/case-103.parquet	pass	
+shredded_variant/case-104.parquet	pass	
+shredded_variant/case-105.parquet	pass	
+shredded_variant/case-106.parquet	pass	
+shredded_variant/case-107.parquet	pass	
+shredded_variant/case-108.parquet	pass	
+shredded_variant/case-109.parquet	pass	
+shredded_variant/case-110.parquet	pass	
+shredded_variant/case-111.parquet	pass	
+shredded_variant/case-112.parquet	pass	
+shredded_variant/case-113.parquet	pass	
+shredded_variant/case-114.parquet	pass	
+shredded_variant/case-115.parquet	pass	
+shredded_variant/case-116.parquet	pass	
+shredded_variant/case-117.parquet	pass	
+shredded_variant/case-118.parquet	pass	
+shredded_variant/case-119.parquet	pass	
+shredded_variant/case-120.parquet	pass	
+shredded_variant/case-121.parquet	pass	
+shredded_variant/case-122.parquet	pass	
+shredded_variant/case-123.parquet	pass	
+shredded_variant/case-124.parquet	pass	
+shredded_variant/case-125-INVALID.parquet	pass	
+shredded_variant/case-126.parquet	pass	
+shredded_variant/case-127.parquet	pass	
+shredded_variant/case-128.parquet	pass	
+shredded_variant/case-129.parquet	pass	
+shredded_variant/case-130.parquet	pass	
+shredded_variant/case-131-INVALID.parquet	pass	
+shredded_variant/case-132-INVALID.parquet	pass	
+shredded_variant/case-133.parquet	pass	
+shredded_variant/case-134.parquet	pass	
+shredded_variant/case-135.parquet	pass	
+shredded_variant/case-136.parquet	pass	
+shredded_variant/case-137.parquet	pass	
+shredded_variant/case-138-INVALID.parquet	pass	

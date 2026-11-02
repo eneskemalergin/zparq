@@ -1,0 +1,45 @@
+# Every feature zarrow claims, with the checks that back it. checks/features.py
+# fails when a feature has no reference or a reference does not resolve:
+#   unit:TEXT        TEXT occurs in exactly one test name in src/ or tests/
+#   fixture:FILE     a file in tests/data/, which the two-decoder comparison reads
+#   conf:FILE        a corpus file whose recorded outcome (expected.tsv) is pass
+#   validation:NAME  a stage of validation/run.sh
+# A feature not supported yet is listed with the named error it returns.
+# feature	references
+read: PLAIN, every physical type	unit:[plain]: decodes fixed-width values	fixture:flat_plain.parquet	conf:data/alltypes_plain.parquet	validation:values
+read: dictionary pages (PLAIN_DICTIONARY, RLE_DICTIONARY)	unit:gathers values through RLE and bit-packed indices	fixture:dictionary_v2.parquet	conf:data/alltypes_dictionary.parquet
+read: RLE and bit-packed levels	unit:decodes the spec's bit-packed example	unit:[bit packed msb]	conf:data/nested_lists.snappy.parquet
+read: RLE Booleans	conf:data/rle_boolean_encoding.parquet
+read: BYTE_STREAM_SPLIT	unit:Gzip and byte-stream-split values	fixture:byte_stream_split.parquet	conf:data/byte_stream_split_extended.gzip.parquet	conf:data/byte_stream_split.zstd.parquet
+read: DELTA_BINARY_PACKED	unit:[delta integers]	conf:data/delta_binary_packed.parquet	conf:data/delta_encoding_required_column.parquet
+read: DELTA_LENGTH_BYTE_ARRAY	fixture:delta_length_byte_array.parquet	conf:data/delta_length_byte_array.parquet
+read: DELTA_BYTE_ARRAY, including fixed width	fixture:delta_byte_array.parquet	fixture:delta_fixed.parquet	conf:data/delta_byte_array.parquet
+read: data pages v1 and v2	fixture:snappy_v1.parquet	fixture:snappy_v2.parquet	conf:data/datapage_v2.snappy.parquet	conf:data/datapage_v2_empty_datapage.snappy.parquet
+read: pages with no values are skipped	conf:data/int32_with_null_pages.parquet	conf:data/page_v2_empty_compressed.parquet
+read: page CRC32 checksums verified	unit:verifies page checksums	conf:data/datapage_v1-uncompressed-checksum.parquet	conf:data/datapage_v1-snappy-compressed-checksum.parquet
+read: Snappy	unit:[snappy]: decodes literals and every copy tag	fixture:snappy_v1.parquet	conf:data/alltypes_plain.snappy.parquet
+read: Gzip, including concatenated members	unit:[gzip]: validates independent members	fixture:gzip_v1.parquet	conf:data/concatenated_gzip_members.parquet
+read: Zstd	unit:[zstd]: validates frame sizes	fixture:zstd_v1.parquet	conf:data/byte_stream_split.zstd.parquet
+read: LZ4, LZ4_RAW, Brotli (not supported yet: UnsupportedCompression)	conf:data/lz4_raw_compressed.parquet	unit:rejects unavailable codecs before allocating
+read: footer and schema	unit:reads the schema and chunk metadata PyArrow wrote	unit:accepts row groups before the schema	conf:data/nonnullable.impala.parquet
+read: nested structs, lists, and maps with levels	unit:lists get one slot per element	unit:struct fields keep definition levels	fixture:nested.parquet	conf:data/nested_structs.rust.parquet	conf:data/nested_maps.snappy.parquet
+read: legacy list and repeated shapes	conf:data/old_list_structure.parquet	conf:data/repeated_no_annotation.parquet	conf:data/repeated_primitive_no_list.parquet
+read: INT96 timestamps	unit:[int96]: converts Spark timestamps	fixture:int96.parquet	conf:data/int96_from_spark.parquet
+read: decimals in INT32, INT64, and byte arrays	unit:[decimal]: sign-extends	conf:data/int32_decimal.parquet	conf:data/int64_decimal.parquet	conf:data/fixed_length_decimal.parquet	conf:data/byte_array_decimal.parquet
+read: FLOAT16	unit:[float16]	conf:data/float16_nonzeros_and_nans.parquet
+read: buffer and positional file input agree	unit:openFile reads the same metadata	validation:sources
+read: byte budgets on chunks, pages, and decoding	unit:enforces byte budgets	unit:honors page and decode limits
+read: column cursor (page slices, bounded output)	unit:page slices preserve values and null positions	unit:limits output, stored pages, and decode allocations	validation:stream
+read: row cursor (complete repeated records)	unit:preserves complete repeated records	unit:bounds oversized records
+read: no leak and a clean error at every allocation failure	unit:[columns]: frees partial state on every allocation failure	unit:[footer]: frees partial state on every allocation failure	validation:leaks
+read: malformed input returns a value or an error, never a crash	unit:every truncation of the footer bytes	validation:corrupt	validation:mutate	validation:conformance
+Arrow: primitive C Data export and import	unit:moves output and imports sliced primitive arrays	unit:copies unaligned unsigned values	validation:interop
+Arrow: C Stream export	unit:returned arrays survive stream release	validation:interop
+Arrow: record trees (structs, lists, maps, logical types)	unit:reconstructs lists and nullable structs	unit:maps widths, temporal units, decimals, and INT96	validation:records
+Arrow: projected record trees	unit:projects reordered fields	validation:records
+write: PLAIN V1 pages, uncompressed and Gzip	unit:preserves primitive bits and nulls across pages and groups	validation:writer
+write: nested and logical schemas	unit:preserves levels and records across page boundaries	validation:records
+write: buffered primitive batches	unit:combines small batches	validation:ingestion
+write: required columns and UTF-8 checked before emission	unit:rejects nulls in required columns	unit:rejects invalid UTF-8 before emission
+write: explicit, fallible finalization	unit:finalizes an empty schema-valid file	unit:footer and flush failures prevent further writes
+package: builds as a dependency from its declared paths	validation:consumer

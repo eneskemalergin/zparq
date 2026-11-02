@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "name": "Physical leaf API comparison",
+  "description": "Matching reductions through physical APIs. Native spaced leaves and C++ dense values with levels are separate output groups. Input modes also differ; these are not equal-output decoder timings.",
+  "cases": [
+    {
+      "id": "physical-plain-int64",
+      "file": "pyarrow/v1/benches_1048576.parquet",
+      "column": "int64",
+      "reduction": "sum_i64_mod64",
+      "output": "physical_column",
+      "tier": "physical"
+    },
+    {
+      "id": "physical-plain-float64",
+      "file": "pyarrow/v1/benches_1048576.parquet",
+      "column": "float64",
+      "reduction": "sum_f64_bits",
+      "output": "physical_column",
+      "tier": "physical"
+    },
+    {
+      "id": "physical-plain-string",
+      "file": "pyarrow/v1/benches_1048576.parquet",
+      "column": "string",
+      "reduction": "utf8_bytes",
+      "output": "physical_column",
+      "tier": "physical"
+    },
+    {
+      "id": "physical-plain-bool",
+      "file": "pyarrow/v1/benches_1048576.parquet",
+      "column": "bool",
+      "reduction": "true_count",
+      "output": "physical_column",
+      "tier": "physical"
+    },
+    {
+      "id": "physical-dict-int64",
+      "file": "pyarrow/v1/dict/benches_1048576.parquet",
+      "column": "int64",
+      "reduction": "sum_i64_mod64",
+      "output": "physical_column",
+      "tier": "physical"
+    },
+    {
+      "id": "physical-dict-string",
+      "file": "pyarrow/v1/dict/benches_1048576.parquet",
+      "column": "string",
+      "reduction": "utf8_bytes",
+      "output": "physical_column",
+      "tier": "physical"
+    },
+    {
+      "id": "physical-snappy-int64",
+      "file": "pyarrow/v1/snappy/benches_1048576.parquet",
+      "column": "int64",
+      "reduction": "sum_i64_mod64",
+      "output": "physical_column",
+      "tier": "physical"
+    },
+    {
+      "id": "physical-snappy-string",
+      "file": "pyarrow/v1/snappy/benches_1048576.parquet",
+      "column": "string",
+      "reduction": "utf8_bytes",
+      "output": "physical_column",
+      "tier": "physical"
+    }
+  ]
+}
