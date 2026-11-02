@@ -1,0 +1,10 @@
+//! Public-behavior suites for `zarrow`, one folder per surface: reading,
+//! Arrow exchange, and writing.
+
+test {
+    _ = @import("read/test_footer.zig");
+    _ = @import("read/test_columns.zig");
+    _ = @import("read/test_stream.zig");
+    _ = @import("arrow/test_arrow.zig");
+    _ = @import("write/test_writer.zig");
+}

@@ -1,0 +1,131 @@
+//! LSB-first bitmap operations used for validity bitmaps and boolean values.
+//!
+//! Bit `i` of a bitmap is bit `i % 8` of byte `i / 8`, the order Parquet
+//! bit-packing and Arrow validity bitmaps both use. Callers size the
+//! bitmaps; every function asserts that the bit ranges it touches fit.
+
+const std = @import("std");
+
+pub fn get(bits: []const u8, index: usize) bool {
+    return (bits[index >> 3] >> @intCast(index & 7)) & 1 == 1;
+}
+
+pub fn set(bits: []u8, index: usize, value: bool) void {
+    const mask = @as(u8, 1) << @intCast(index & 7);
+    if (value) bits[index >> 3] |= mask else bits[index >> 3] &= ~mask;
+}
+
+/// Sets `len` bits starting at `start` to `value`.
+pub fn fill(bits: []u8, start: usize, len: usize, value: bool) void {
+    std.debug.assert(start + len <= bits.len * 8);
+    var i = start;
+    const end = start + len;
+    while (i < end and i & 7 != 0) : (i += 1) set(bits, i, value);
+    const whole = (end - i) / 8;
+    @memset(bits[i / 8 ..][0..whole], if (value) 0xff else 0);
+    i += whole * 8;
+    while (i < end) : (i += 1) set(bits, i, value);
+}
+
+/// Returns up to 64 bits of `bits` starting at bit `start`, as the low bits
+/// of the result. Bits past `bits.len * 8` read as 0.
+pub fn load64(bits: []const u8, start: usize) u64 {
+    const byte = start >> 3;
+    const shift: u6 = @intCast(start & 7);
+    if (bits.len >= 9 and byte <= bits.len - 9) {
+        const low = std.mem.readInt(u64, bits[byte..][0..8], .little);
+        if (shift == 0) return low;
+        return (low >> shift) | (@as(u64, bits[byte + 8]) << @intCast(@as(u7, 64) - shift));
+    }
+    var buffer = [_]u8{0} ** 16;
+    const n = @min(9, bits.len -| byte);
+    @memcpy(buffer[0..n], bits[byte..][0..n]);
+    const low = std.mem.readInt(u64, buffer[0..8], .little);
+    if (shift == 0) return low;
+    const high: u64 = buffer[8];
+    return (low >> shift) | (high << @intCast(@as(u7, 64) - shift));
+}
+
+/// Copies `len` bits from `src` at bit `src_start` to `dst` at bit
+/// `dst_start`. The ranges must not overlap.
+pub fn copy(dst: []u8, dst_start: usize, src: []const u8, src_start: usize, len: usize) void {
+    std.debug.assert(dst_start + len <= dst.len * 8);
+    std.debug.assert(src_start + len <= src.len * 8);
+    if (dst_start & 7 == 0 and src_start & 7 == 0) {
+        const whole = len / 8;
+        @memcpy(dst[dst_start / 8 ..][0..whole], src[src_start / 8 ..][0..whole]);
+        const done = whole * 8;
+        for (done..len) |k| set(dst, dst_start + k, get(src, src_start + k));
+        return;
+    }
+    var k: usize = 0;
+    while (k < len) {
+        const take = @min(64, len - k);
+        const word = load64(src, src_start + k);
+        store(dst, dst_start + k, word, take);
+        k += take;
+    }
+}
+
+/// Writes the low `len` bits of `word` (at most 64) at bit `start`.
+pub fn store(bits: []u8, start: usize, word: u64, len: usize) void {
+    std.debug.assert(len <= 64 and start + len <= bits.len * 8);
+    var k: usize = 0;
+    var w = word;
+    // Head bits up to a byte boundary, then whole bytes, then the tail.
+    while (k < len and (start + k) & 7 != 0) : (k += 1) {
+        set(bits, start + k, w & 1 == 1);
+        w >>= 1;
+    }
+    while (len - k >= 8) : (k += 8) {
+        bits[(start + k) >> 3] = @truncate(w);
+        w >>= 8;
+    }
+    while (k < len) : (k += 1) {
+        set(bits, start + k, w & 1 == 1);
+        w >>= 1;
+    }
+}
+
+/// Counts set bits in `len` bits starting at `start`.
+pub fn count(bits: []const u8, start: usize, len: usize) usize {
+    std.debug.assert(start + len <= bits.len * 8);
+    var total: usize = 0;
+    var k: usize = 0;
+    while (k < len) {
+        const take = @min(64, len - k);
+        var word = load64(bits, start + k);
+        if (take < 64) word &= (@as(u64, 1) << @intCast(take)) - 1;
+        total += @popCount(word);
+        k += take;
+    }
+    return total;
+}
+
+test "[property] - [bitmap]: copy, fill, and count match a bit-by-bit reference" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    var src: [40]u8 = undefined;
+    var dst: [40]u8 = undefined;
+    var want: [40]u8 = undefined;
+    for (0..2000) |_| {
+        random.bytes(&src);
+        random.bytes(&dst);
+        want = dst;
+        const len = random.uintAtMost(usize, 200);
+        const src_start = random.uintAtMost(usize, 320 - len);
+        const dst_start = random.uintAtMost(usize, 320 - len);
+        for (0..len) |k| set(&want, dst_start + k, get(&src, src_start + k));
+        copy(&dst, dst_start, &src, src_start, len);
+        try std.testing.expectEqualSlices(u8, &want, &dst);
+
+        var expected: usize = 0;
+        for (0..len) |k| expected += @intFromBool(get(&src, src_start + k));
+        try std.testing.expectEqual(expected, count(&src, src_start, len));
+
+        const value = random.boolean();
+        for (0..len) |k| set(&want, dst_start + k, value);
+        fill(&dst, dst_start, len, value);
+        try std.testing.expectEqualSlices(u8, &want, &dst);
+    }
+}

@@ -1,0 +1,28 @@
+# Zig build output and fetched packages
+.zig-cache/
+zig-out/
+zig-pkg/
+
+# Rust build output
+target/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Installed peers, local datasets, and run output
+tools/.local/
+tools/bin/
+/data/
+/tmp/
+
+# Profiles and editor files
+perf.data
+perf.data.old
+*.swp
+.vscode/
+.idea/
+
+# Private development material
+/plan/
+/AGENTS.md

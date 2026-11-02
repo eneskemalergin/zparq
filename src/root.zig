@@ -1,0 +1,59 @@
+//! Native Parquet leaf and record reading, writing, and Arrow C Data exchange.
+
+const std = @import("std");
+
+const batch = @import("batch.zig");
+const bits = @import("bits.zig");
+const codec = @import("codec.zig");
+const decode = @import("decode.zig");
+const dictionary = @import("encoding/dictionary.zig");
+const page = @import("page.zig");
+const plain = @import("encoding/plain.zig");
+const reader = @import("reader.zig");
+const rle = @import("rle.zig");
+const thrift = @import("thrift.zig");
+
+pub const metadata = @import("metadata.zig");
+pub const arrow = @import("arrow.zig");
+pub const writer = @import("writer.zig");
+pub const readRowGroup = @import("record.zig").readRowGroup;
+pub const readRowGroupColumns = @import("record.zig").readRowGroupColumns;
+
+pub const Reader = reader.Reader;
+pub const Options = reader.Options;
+pub const OpenError = reader.OpenError;
+pub const FileOpenError = reader.FileOpenError;
+pub const openBuffer = reader.openBuffer;
+pub const openFile = reader.openFile;
+pub const ReadOptions = reader.ReadOptions;
+pub const ReadError = reader.ReadError;
+pub const Batch = batch.Batch;
+pub const Layout = batch.Layout;
+pub const ColumnCursor = @import("stream.zig").ColumnCursor;
+pub const RowCursor = @import("stream.zig").RowCursor;
+pub const StreamOptions = @import("stream.zig").Options;
+pub const BatchView = @import("stream.zig").View;
+
+pub const PhysicalType = metadata.PhysicalType;
+pub const LogicalType = metadata.LogicalType;
+pub const ConvertedType = metadata.ConvertedType;
+pub const Repetition = metadata.Repetition;
+pub const Encoding = metadata.Encoding;
+pub const Codec = metadata.Codec;
+
+test {
+    _ = @import("encoding/delta.zig");
+    _ = @import("logical.zig");
+    std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(batch);
+    std.testing.refAllDecls(bits);
+    std.testing.refAllDecls(codec);
+    std.testing.refAllDecls(decode);
+    std.testing.refAllDecls(dictionary);
+    std.testing.refAllDecls(metadata);
+    std.testing.refAllDecls(plain);
+    std.testing.refAllDecls(page);
+    std.testing.refAllDecls(reader);
+    std.testing.refAllDecls(rle);
+    std.testing.refAllDecls(thrift);
+}

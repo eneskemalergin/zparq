@@ -1,0 +1,259 @@
+//! The decoded values of one leaf column chunk.
+//!
+//! A `Batch` owns its buffers and keeps their capacity when it is decoded
+//! into again, so a caller that reads many chunks into one batch allocates
+//! only when a chunk is larger than any before it.
+
+const std = @import("std");
+
+const bits = @import("bits.zig");
+const metadata = @import("metadata.zig");
+
+const PhysicalType = metadata.PhysicalType;
+
+pub const Layout = enum {
+    /// One value slot per row of a flat column, or per list element of a
+    /// repeated column. A null slot holds zero, an empty byte array, or zero
+    /// bytes. This is the Arrow layout.
+    spaced,
+    /// One value slot per present value, in entry order.
+    dense,
+};
+
+/// Decoded values of one leaf column for one row group.
+///
+/// A flat column has one level entry per row. With `.spaced`, value slot
+/// `i` is row `i` and `isNull(i)` tells whether it holds a value. A repeated
+/// column has one level entry per list element, empty list, or null list;
+/// with `.spaced` it has one slot per element, null elements included, and
+/// `listView` gives each row's range of slots. `definitionLevels` and
+/// `repetitionLevels` return the levels for callers that rebuild deeper
+/// nesting themselves. Booleans are stored as an LSB-first bitmap. Byte
+/// arrays are stored as `valueCount() + 1` offsets into one byte buffer.
+pub const Batch = struct {
+    physical_type: PhysicalType = .boolean,
+    /// Byte width of FIXED_LEN_BYTE_ARRAY values, otherwise 0.
+    type_length: u32 = 0,
+    max_definition_level: u16 = 0,
+    max_repetition_level: u16 = 0,
+    element_definition_level: u16 = 0,
+    layout: Layout = .spaced,
+    /// Level entries decoded. Equals the row count of a flat column.
+    len: usize = 0,
+    /// Level entries without a value: null rows of a flat column; null
+    /// elements, empty lists, and null lists of a repeated column.
+    null_count: usize = 0,
+    value_count: usize = 0,
+    null_slots: usize = 0,
+    row_count: usize = 0,
+
+    validity_bits: std.ArrayList(u8) = .empty,
+    value_bytes: std.array_list.Aligned(u8, .@"16") = .empty,
+    offsets: std.ArrayList(u32) = .empty,
+    bytes: std.ArrayList(u8) = .empty,
+    def_levels: std.ArrayList(u16) = .empty,
+    rep_levels: std.ArrayList(u16) = .empty,
+
+    pub fn deinit(batch: *Batch, allocator: std.mem.Allocator) void {
+        batch.validity_bits.deinit(allocator);
+        batch.value_bytes.deinit(allocator);
+        batch.offsets.deinit(allocator);
+        batch.bytes.deinit(allocator);
+        batch.def_levels.deinit(allocator);
+        batch.rep_levels.deinit(allocator);
+        batch.* = undefined;
+    }
+
+    /// Number of value slots.
+    pub fn valueCount(batch: *const Batch) usize {
+        return batch.value_count;
+    }
+
+    /// Number of rows: level entries that start a new record.
+    pub fn rowCount(batch: *const Batch) usize {
+        return batch.row_count;
+    }
+
+    /// Returns the fixed-width values as `T`. `T` may be the column's own
+    /// type or an integer of the same width and opposite signedness:
+    /// `i32` or `u32` for INT32, `i64` or `u64` for INT64, `f32` for FLOAT,
+    /// `f64` for DOUBLE, and `[12]u8` for INT96.
+    pub fn values(batch: *const Batch, comptime T: type) error{TypeMismatch}![]const T {
+        const expected: PhysicalType = switch (T) {
+            i32, u32 => .int32,
+            i64, u64 => .int64,
+            f32 => .float,
+            f64 => .double,
+            [12]u8 => .int96,
+            else => @compileError("values() takes i32, u32, i64, u64, f32, f64, or [12]u8"),
+        };
+        if (batch.physical_type != expected) return error.TypeMismatch;
+        const count = batch.value_count;
+        const bytes = batch.value_bytes.items[0 .. count * @sizeOf(T)];
+        return @as([*]const T, @ptrCast(@alignCast(bytes.ptr)))[0..count];
+    }
+
+    /// Returns whether value slot `i` is null. Always false for `.dense`.
+    pub fn isNull(batch: *const Batch, i: usize) bool {
+        std.debug.assert(i < batch.value_count);
+        if (batch.null_slots == 0) return false;
+        return !bits.get(batch.validity_bits.items, i);
+    }
+
+    /// LSB-first bitmap with bit `i` set when slot `i` holds a value, or
+    /// null when no slot is null.
+    pub fn validity(batch: *const Batch) ?[]const u8 {
+        if (batch.null_slots == 0) return null;
+        return batch.validity_bits.items;
+    }
+
+    /// Returns value slot `i` of a BOOLEAN batch.
+    pub fn boolean(batch: *const Batch, i: usize) bool {
+        std.debug.assert(batch.physical_type == .boolean and i < batch.value_count);
+        return bits.get(batch.value_bytes.items, i);
+    }
+
+    /// Returns the LSB-first Boolean bitmap. Bit `i` corresponds to value slot
+    /// `i`, including null slots in a `.spaced` batch, whose bits are zero.
+    pub fn booleanBitmap(batch: *const Batch) []const u8 {
+        std.debug.assert(batch.physical_type == .boolean);
+        return batch.value_bytes.items;
+    }
+
+    /// Counts true bits in a BOOLEAN batch without visiting each slot. Null
+    /// slots are zero, so they do not contribute. Bits outside `valueCount()`
+    /// in the final byte are ignored.
+    pub fn countTrue(batch: *const Batch) usize {
+        const bytes = batch.booleanBitmap();
+        std.debug.assert(bytes.len >= (batch.value_count + 7) / 8);
+        const full = batch.value_count / 8;
+        var total: usize = 0;
+        for (bytes[0..full]) |byte| total += @popCount(byte);
+        const remainder = batch.value_count % 8;
+        if (remainder != 0) {
+            const mask: u8 = (@as(u8, 1) << @intCast(remainder)) - 1;
+            total += @popCount(bytes[full] & mask);
+        }
+        return total;
+    }
+
+    /// Returns value slot `i` of a BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY batch.
+    /// The slice borrows from the batch.
+    pub fn byteArray(batch: *const Batch, i: usize) []const u8 {
+        std.debug.assert(i < batch.value_count);
+        switch (batch.physical_type) {
+            .byte_array => return batch.bytes.items[batch.offsets.items[i]..batch.offsets.items[i + 1]],
+            .fixed_len_byte_array => {
+                const width = batch.type_length;
+                return batch.value_bytes.items[i * width ..][0..width];
+            },
+            else => unreachable,
+        }
+    }
+
+    /// Byte-array offsets, `valueCount() + 1` entries starting at 0.
+    pub fn byteArrayOffsets(batch: *const Batch) []const u32 {
+        return batch.offsets.items;
+    }
+
+    /// The bytes of every byte-array value, back to back.
+    pub fn byteArrayData(batch: *const Batch) []const u8 {
+        return batch.bytes.items;
+    }
+
+    /// Definition level of each entry, or null for a flat column whose
+    /// maximum definition level is 0 or 1, where `isNull` carries the same
+    /// facts.
+    pub fn definitionLevels(batch: *const Batch) ?[]const u16 {
+        if (batch.max_definition_level <= 1 and batch.max_repetition_level == 0) return null;
+        return batch.def_levels.items;
+    }
+
+    /// Repetition level of each entry, or null for a flat column.
+    pub fn repetitionLevels(batch: *const Batch) ?[]const u16 {
+        if (batch.max_repetition_level == 0) return null;
+        return batch.rep_levels.items;
+    }
+
+    /// Builds row offsets into this batch's value slots for a column with
+    /// one level of repetition, such as `list<int32>`. Row `r` owns slots
+    /// `offsets[r]..offsets[r + 1]`. The caller owns the result and frees it
+    /// with `ListView.deinit`; the batch must outlive it.
+    pub fn listView(batch: *const Batch, allocator: std.mem.Allocator) error{ NotRepeated, UnsupportedNesting, OutOfMemory }!ListView {
+        if (batch.max_repetition_level == 0) return error.NotRepeated;
+        if (batch.max_repetition_level > 1) return error.UnsupportedNesting;
+        const rows = batch.row_count;
+        const offsets = try allocator.alloc(u32, rows + 1);
+        errdefer allocator.free(offsets);
+        const row_bits = try allocator.alloc(u8, rows / 8 + 1);
+        errdefer allocator.free(row_bits);
+        @memset(row_bits, 0);
+
+        // A list is null when the entry stops above its repeated node; an
+        // entry at the repeated node's level or deeper is an element slot.
+        const element_def = batch.element_definition_level;
+        const slot_def = if (batch.layout == .spaced) element_def else batch.max_definition_level;
+        var row: usize = 0;
+        var slot: u32 = 0;
+        var null_rows: usize = 0;
+        for (batch.rep_levels.items, batch.def_levels.items) |rep, def| {
+            if (rep == 0) {
+                offsets[row] = slot;
+                const valid = def + 1 >= element_def;
+                bits.set(row_bits, row, valid);
+                null_rows += @intFromBool(!valid);
+                row += 1;
+            }
+            if (def >= slot_def) slot += 1;
+        }
+        std.debug.assert(row == rows and slot == batch.value_count);
+        offsets[rows] = slot;
+        if (null_rows == 0) {
+            allocator.free(row_bits);
+            return .{ .offsets = offsets, .validity_bits = null };
+        }
+        return .{ .offsets = offsets, .validity_bits = row_bits };
+    }
+};
+
+/// Row offsets of a repeated column, built by `Batch.listView`.
+pub const ListView = struct {
+    /// `rows + 1` offsets into the batch's value slots.
+    offsets: []u32,
+    /// Bit `r` set when row `r` holds a list (possibly empty); null when no
+    /// row's list is null.
+    validity_bits: ?[]u8,
+
+    pub fn deinit(view: *ListView, allocator: std.mem.Allocator) void {
+        allocator.free(view.offsets);
+        if (view.validity_bits) |row_bits| allocator.free(row_bits);
+        view.* = undefined;
+    }
+
+    pub fn len(view: *const ListView) usize {
+        return view.offsets.len - 1;
+    }
+
+    /// Returns whether row `row`'s list is null, as opposed to empty.
+    pub fn isNull(view: *const ListView, row: usize) bool {
+        const row_bits = view.validity_bits orelse return false;
+        return !bits.get(row_bits, row);
+    }
+
+    /// Returns the range of value slots that row `row` owns.
+    pub fn slots(view: *const ListView, row: usize) struct { start: usize, end: usize } {
+        return .{ .start = view.offsets[row], .end = view.offsets[row + 1] };
+    }
+};
+
+test "[unit] - [batch]: counts packed Boolean values with a tail" {
+    var batch: Batch = .{ .physical_type = .boolean };
+    defer batch.value_bytes.deinit(std.testing.allocator);
+    try batch.value_bytes.appendSlice(std.testing.allocator, &.{ 0b0000_0101, 0b1111_1111 });
+    batch.value_count = 10;
+    try std.testing.expectEqual(@as(usize, 4), batch.countTrue());
+    batch.value_count = 8;
+    try std.testing.expectEqual(@as(usize, 2), batch.countTrue());
+    batch.value_count = 0;
+    try std.testing.expectEqual(@as(usize, 0), batch.countTrue());
+}

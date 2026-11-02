@@ -1,0 +1,352 @@
+//! Column decoding through `Reader.readColumn`. Expected values are the
+//! values `data/generate.py` gave PyArrow 25.0.1 to write.
+
+const std = @import("std");
+
+const zarrow = @import("zarrow");
+const support = @import("../support.zig");
+
+const flat_plain = support.fixtures.flat_plain;
+const nested = support.fixtures.nested;
+const dictionary_v2 = support.fixtures.dictionary_v2;
+const plain_crc = support.fixtures.plain_crc;
+const snappy_v1 = support.fixtures.snappy_v1;
+const snappy_v2 = support.fixtures.snappy_v2;
+
+const gpa = std.testing.allocator;
+
+fn expectValidity(batch: *const zarrow.Batch, expected: []const bool) !void {
+    try std.testing.expectEqual(expected.len, batch.len);
+    var nulls: usize = 0;
+    for (expected, 0..) |present, i| {
+        try std.testing.expectEqual(!present, batch.isNull(i));
+        nulls += @intFromBool(!present);
+    }
+    try std.testing.expectEqual(nulls, batch.null_count);
+}
+
+fn expectFlatColumns(bytes: []const u8) !void {
+    var reader = try zarrow.openBuffer(gpa, bytes, .{});
+    defer reader.deinit();
+
+    {
+        var batch = try reader.readColumn(gpa, 0, 0, .{});
+        defer batch.deinit(gpa);
+        try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
+        const want = [_]bool{ true, false, false, true, false, false, true, true };
+        for (want, 0..) |value, i| try std.testing.expectEqual(value, batch.boolean(i));
+    }
+    {
+        var batch = try reader.readColumn(gpa, 0, 1, .{});
+        defer batch.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), batch.null_count);
+        try std.testing.expectEqualSlices(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try batch.values(i32));
+        try std.testing.expectError(error.TypeMismatch, batch.values(i64));
+    }
+    {
+        var batch = try reader.readColumn(gpa, 0, 2, .{});
+        defer batch.deinit(gpa);
+        try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
+        try std.testing.expectEqualSlices(i64, &.{ 10, 0, -30, 40, 0, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
+    }
+    {
+        var batch = try reader.readColumn(gpa, 0, 3, .{});
+        defer batch.deinit(gpa);
+        try expectValidity(&batch, &.{ true, true, true, false, true, true, true, true });
+        const values = try batch.values(f32);
+        try std.testing.expectEqualSlices(f32, &.{ 0.5, 1.5, -2.25, 0, 4.0, 5.5 }, values[0..6]);
+        try std.testing.expect(std.math.isPositiveInf(values[6]));
+        try std.testing.expect(std.math.signbit(values[7]) and values[7] == 0);
+    }
+    {
+        var batch = try reader.readColumn(gpa, 0, 4, .{});
+        defer batch.deinit(gpa);
+        try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
+        const values = try batch.values(f64);
+        try std.testing.expectEqualSlices(f64, &.{ 1.0, 0, 3.25, -4.5, 0, 6.0, 7.75 }, values[0..7]);
+        try std.testing.expect(std.math.isNan(values[7]));
+    }
+    {
+        var batch = try reader.readColumn(gpa, 0, 5, .{});
+        defer batch.deinit(gpa);
+        try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
+        const want = [_][]const u8{ "a", "", "", "hello", "", "zz", "été", "x" ** 40 };
+        for (want, 0..) |value, i| try std.testing.expectEqualStrings(value, batch.byteArray(i));
+        try std.testing.expectEqual(@as(usize, 9), batch.byteArrayOffsets().len);
+    }
+    {
+        var batch = try reader.readColumn(gpa, 0, 6, .{});
+        defer batch.deinit(gpa);
+        try expectValidity(&batch, &.{ true, true, false, true, true, false, true, true });
+        const want = [_][]const u8{ "abcd", "efgh", "\x00\x00\x00\x00", "ijkl", "mnop", "\x00\x00\x00\x00", "qrst", "uvwx" };
+        for (want, 0..) |value, i| try std.testing.expectEqualStrings(value, batch.byteArray(i));
+    }
+}
+
+test "[integration] - [plain columns]: preserves physical values and nulls in uncompressed and Snappy pages" {
+    for ([_][]const u8{ flat_plain, snappy_v1, snappy_v2 }) |bytes| try expectFlatColumns(bytes);
+}
+
+test "[integration] - [encoded columns]: preserves independently written Gzip and byte-stream-split values" {
+    try expectFlatColumns(support.fixtures.gzip_v1);
+    try expectFlatColumns(support.fixtures.gzip_v2);
+    try expectFlatColumns(support.fixtures.byte_stream_split);
+    try expectFlatColumns(support.fixtures.zstd_v1);
+    try expectFlatColumns(support.fixtures.zstd_v2);
+    try expectFlatColumns(support.fixtures.delta_length_byte_array);
+    try expectFlatColumns(support.fixtures.delta_byte_array);
+    try expectFlatColumns(support.fixtures.delta_fixed);
+}
+
+test "[integration] - [plain columns]: dense layout keeps only present values" {
+    var reader = try zarrow.openBuffer(gpa, flat_plain, .{});
+    defer reader.deinit();
+
+    var batch = try reader.readColumn(gpa, 0, 2, .{ .layout = .dense });
+    defer batch.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 8), batch.len);
+    try std.testing.expectEqual(@as(usize, 2), batch.null_count);
+    try std.testing.expectEqualSlices(i64, &.{ 10, -30, 40, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
+
+    try reader.readColumnInto(gpa, 0, 5, .{ .layout = .dense }, &batch);
+    try std.testing.expectEqual(@as(usize, 6), batch.valueCount());
+    const want = [_][]const u8{ "a", "", "hello", "zz", "été", "x" ** 40 };
+    for (want, 0..) |value, i| try std.testing.expectEqualStrings(value, batch.byteArray(i));
+}
+
+test "[integration] - [nested columns]: lists get one slot per element and row offsets" {
+    var reader = try zarrow.openBuffer(gpa, nested, .{});
+    defer reader.deinit();
+
+    // [[1, 2], null, [], [3, null, 4]]
+    var batch = try reader.readColumn(gpa, 0, 0, .{});
+    defer batch.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 7), batch.len);
+    try std.testing.expectEqual(@as(usize, 4), batch.rowCount());
+    try std.testing.expectEqual(@as(usize, 3), batch.null_count);
+    try std.testing.expectEqualSlices(u16, &.{ 3, 3, 0, 1, 3, 2, 3 }, batch.definitionLevels().?);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1, 0, 0, 0, 1, 1 }, batch.repetitionLevels().?);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 0, 4 }, try batch.values(i32));
+    for ([_]bool{ false, false, false, true, false }, 0..) |is_null, slot| {
+        try std.testing.expectEqual(is_null, batch.isNull(slot));
+    }
+
+    var lists = try batch.listView(gpa);
+    defer lists.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 4), lists.len());
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 2, 2, 5 }, lists.offsets);
+    for ([_]bool{ false, true, false, false }, 0..) |is_null, row| {
+        try std.testing.expectEqual(is_null, lists.isNull(row));
+    }
+}
+
+test "[integration] - [nested columns]: dense lists keep only present elements" {
+    var reader = try zarrow.openBuffer(gpa, nested, .{});
+    defer reader.deinit();
+
+    var batch = try reader.readColumn(gpa, 0, 0, .{ .layout = .dense });
+    defer batch.deinit(gpa);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4 }, try batch.values(i32));
+    var lists = try batch.listView(gpa);
+    defer lists.deinit(gpa);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 2, 2, 4 }, lists.offsets);
+
+    var flat = try reader.readColumn(gpa, 0, 1, .{});
+    defer flat.deinit(gpa);
+    try std.testing.expectError(error.NotRepeated, flat.listView(gpa));
+}
+
+test "[integration] - [nested columns]: struct fields keep definition levels with spaced values" {
+    var reader = try zarrow.openBuffer(gpa, nested, .{});
+    defer reader.deinit();
+
+    // point: [{x: 1, y: null}, null, {x: 3, y: 4}, {x: null, y: 6}]
+    var x = try reader.readColumn(gpa, 0, 1, .{});
+    defer x.deinit(gpa);
+    try expectValidity(&x, &.{ true, false, true, false });
+    try std.testing.expectEqualSlices(u16, &.{ 2, 0, 2, 1 }, x.definitionLevels().?);
+    try std.testing.expectEqualSlices(f64, &.{ 1.0, 0, 3.0, 0 }, try x.values(f64));
+    try std.testing.expectEqual(@as(?[]const u16, null), x.repetitionLevels());
+
+    var y = try reader.readColumn(gpa, 0, 2, .{});
+    defer y.deinit(gpa);
+    try std.testing.expectEqualSlices(u16, &.{ 1, 0, 2, 2 }, y.definitionLevels().?);
+    try std.testing.expectEqualSlices(f64, &.{ 0, 0, 4.0, 6.0 }, try y.values(f64));
+}
+
+test "[failure] - [columns]: rejects out-of-range row groups and columns" {
+    var reader = try zarrow.openBuffer(gpa, flat_plain, .{});
+    defer reader.deinit();
+    try std.testing.expectError(error.RowGroupOutOfRange, reader.readColumn(gpa, 1, 0, .{}));
+    try std.testing.expectError(error.ColumnOutOfRange, reader.readColumn(gpa, 0, 7, .{}));
+}
+
+test "[failure] - [columns]: rejects inconsistent row counts before reserving flat values" {
+    var reader = try zarrow.openBuffer(gpa, flat_plain, .{});
+    defer reader.deinit();
+    for ([_]i64{ 0, 7, 9, 1_000_000_000 }) |count| {
+        reader.metadata.row_groups[0].columns[2].num_values = count;
+        try std.testing.expectError(error.InvalidMetadata, reader.readColumn(std.testing.failing_allocator, 0, 2, .{}));
+    }
+    reader.metadata.row_groups[0].columns[2].num_values = 8;
+    var batch = try reader.readColumn(gpa, 0, 2, .{});
+    defer batch.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 8), batch.rowCount());
+
+    var lists = try zarrow.openBuffer(gpa, nested, .{});
+    defer lists.deinit();
+    lists.metadata.row_groups[0].num_rows = 5;
+    try std.testing.expectError(error.InvalidMetadata, lists.readColumnInto(gpa, 0, 0, .{}, &batch));
+    lists.metadata.row_groups[0].num_rows = 4;
+    try lists.readColumnInto(gpa, 0, 0, .{}, &batch);
+    try std.testing.expectEqual(@as(usize, 4), batch.rowCount());
+}
+
+test "[failure] - [columns]: enforces byte budgets and permits reuse after failure" {
+    var reader = try zarrow.openBuffer(gpa, flat_plain, .{ .max_chunk_bytes = 84 });
+    defer reader.deinit();
+    try std.testing.expectError(error.ChunkTooLarge, reader.readColumn(std.testing.failing_allocator, 0, 1, .{}));
+    reader.options.max_chunk_bytes = 85;
+    var batch = try reader.readColumn(gpa, 0, 1, .{});
+    defer batch.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 8), batch.rowCount());
+
+    reader.options.max_chunk_bytes = std.math.maxInt(usize);
+    reader.options.max_decode_bytes = 0;
+    try std.testing.expectError(error.DecodeTooLarge, reader.readColumn(std.testing.failing_allocator, 0, 1, .{}));
+    try std.testing.expectError(error.DecodeTooLarge, reader.readColumnInto(gpa, 0, 1, .{}, &batch));
+    reader.options.max_decode_bytes = 256;
+    try std.testing.expectError(error.DecodeTooLarge, reader.readColumn(gpa, 0, 5, .{}));
+    reader.options.max_decode_bytes = 4096;
+    reader.metadata.row_groups[0].num_rows = 1_000_000_000;
+    reader.metadata.row_groups[0].columns[2].num_values = 1_000_000_000;
+    try std.testing.expectError(error.DecodeTooLarge, reader.readColumn(std.testing.failing_allocator, 0, 2, .{ .layout = .dense }));
+    reader.metadata.row_groups[0].num_rows = 8;
+    reader.metadata.row_groups[0].columns[2].num_values = 8;
+    try reader.readColumnInto(gpa, 0, 5, .{}, &batch);
+    try std.testing.expectEqualStrings("hello", batch.byteArray(3));
+    try std.testing.expectError(error.OutOfMemory, reader.readColumn(std.testing.failing_allocator, 0, 1, .{}));
+}
+
+test "[integration] - [columns]: file reads obey chunk limits without padding allocations" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "flat.parquet", .data = flat_plain });
+    const file = try tmp.dir.openFile(io, "flat.parquet", .{});
+    defer file.close(io);
+    var reader = try zarrow.openFile(gpa, io, file, .{ .max_chunk_bytes = 85, .max_decode_bytes = 4096 });
+    defer reader.deinit();
+    var batch = try reader.readColumn(gpa, 0, 1, .{});
+    defer batch.deinit(gpa);
+    try std.testing.expectEqualSlices(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try batch.values(i32));
+    try std.testing.expect(reader.chunk_buffer.capacity <= 85);
+    reader.options.max_chunk_bytes = 84;
+    try std.testing.expectError(error.ChunkTooLarge, reader.readColumnInto(gpa, 0, 1, .{}, &batch));
+}
+
+fn readWithBudget(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var reader = try zarrow.openBuffer(allocator, bytes, .{ .max_decode_bytes = 16 * 1024 });
+    defer reader.deinit();
+    var batch: zarrow.Batch = .{};
+    defer batch.deinit(allocator);
+    for (0..reader.metadata.row_groups.len) |group| {
+        for (0..reader.metadata.columns.len) |column| {
+            try reader.readColumnInto(allocator, group, column, .{}, &batch);
+        }
+    }
+}
+
+test "[failure] - [columns]: budgeted decoding preserves allocation errors and cleanup" {
+    try std.testing.checkAllAllocationFailures(gpa, readWithBudget, .{@as([]const u8, flat_plain)});
+    try std.testing.checkAllAllocationFailures(gpa, readWithBudget, .{@as([]const u8, dictionary_v2)});
+    try std.testing.checkAllAllocationFailures(gpa, readWithBudget, .{@as([]const u8, snappy_v1)});
+    try std.testing.checkAllAllocationFailures(gpa, readWithBudget, .{@as([]const u8, snappy_v2)});
+}
+
+test "[failure] - [Snappy columns]: honors page and decode limits" {
+    // Six INT64 values occupy 48 bytes; the prefixed definition levels occupy six.
+    var reader = try zarrow.openBuffer(gpa, snappy_v1, .{ .max_page_bytes = 53 });
+    defer reader.deinit();
+    try std.testing.expectError(error.PageTooLarge, reader.readColumn(gpa, 0, 2, .{}));
+    reader.options.max_page_bytes = 54;
+    reader.options.max_decode_bytes = 256;
+    try std.testing.expectError(error.DecodeTooLarge, reader.readColumn(gpa, 0, 2, .{}));
+    reader.options.max_decode_bytes = 4096;
+    var batch = try reader.readColumn(gpa, 0, 2, .{});
+    defer batch.deinit(gpa);
+    try std.testing.expectEqualSlices(i64, &.{ 10, 0, -30, 40, 0, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
+}
+
+test "[integration] - [columns]: dictionary v2 pages preserve nulls across row groups" {
+    var reader = try zarrow.openBuffer(gpa, dictionary_v2, .{ .max_decode_bytes = 16 * 1024 });
+    defer reader.deinit();
+    var batch: zarrow.Batch = .{};
+    defer batch.deinit(gpa);
+    const expected = [_][]const i64{ &.{ 1, 0, 2, 1 }, &.{ 2, 0, 1, 2 }, &.{1} };
+    const dense = [_][]const i64{ &.{ 1, 2, 1 }, &.{ 2, 1, 2 }, &.{1} };
+    const strings = [_][]const ?[]const u8{
+        &.{ "a" ** 100, null, "b" ** 200, "a" ** 100 },
+        &.{ "c" ** 1024, null, "d" ** 2048, "c" ** 1024 },
+        &.{"z"},
+    };
+    try std.testing.expectEqual(expected.len, reader.metadata.row_groups.len);
+    for (expected, dense, 0..) |spaced_values, dense_values, group| {
+        try reader.readColumnInto(gpa, group, 0, .{}, &batch);
+        try std.testing.expectEqualSlices(i64, spaced_values, try batch.values(i64));
+        try std.testing.expectEqual(spaced_values.len - dense_values.len, batch.null_count);
+        if (group < 2) try std.testing.expect(batch.isNull(1));
+        try reader.readColumnInto(gpa, group, 0, .{ .layout = .dense }, &batch);
+        try std.testing.expectEqualSlices(i64, dense_values, try batch.values(i64));
+        try reader.readColumnInto(gpa, group, 1, .{}, &batch);
+        for (strings[group], 0..) |value, index| {
+            if (value) |present| {
+                try std.testing.expectEqualStrings(present, batch.byteArray(index));
+            } else try std.testing.expect(batch.isNull(index));
+        }
+    }
+}
+
+test "[integration] - [columns]: preserves PLAIN bits and verifies page checksums" {
+    var bytes = plain_crc.*;
+    var batch: zarrow.Batch = .{};
+    defer batch.deinit(gpa);
+    const last: usize = blk: {
+        var reader = try zarrow.openBuffer(gpa, &bytes, .{});
+        defer reader.deinit();
+        const chunk = reader.metadata.row_groups[0].columns[0];
+        try reader.readColumnInto(gpa, 0, 0, .{}, &batch);
+        try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, try batch.values(i32));
+        try reader.readColumnInto(gpa, 0, 1, .{}, &batch);
+        const values = try batch.values(f32);
+        try std.testing.expectEqual(@as(usize, 3), values.len);
+        // Signaling NaNs and negative zero must survive a physical read unchanged.
+        for (values, [_]u32{ 0x7f800001, 0xff800001, 0x80000000 }) |value, expected| {
+            try std.testing.expectEqual(expected, @as(u32, @bitCast(value)));
+        }
+        break :blk @intCast(chunk.data_page_offset + chunk.total_compressed_size - 1);
+    };
+
+    bytes[last] ^= 0xff;
+    var corrupt = try zarrow.openBuffer(gpa, &bytes, .{});
+    defer corrupt.deinit();
+    try std.testing.expectError(error.PageChecksumMismatch, corrupt.readColumnInto(gpa, 0, 0, .{}, &batch));
+    corrupt.options.verify_checksums = false;
+    try corrupt.readColumnInto(gpa, 0, 0, .{}, &batch);
+    try std.testing.expectEqual(@as(usize, 3), batch.rowCount());
+    try std.testing.expect((try batch.values(i32))[2] != 3);
+}
+
+fn readAllColumns(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var reader = try zarrow.openBuffer(allocator, bytes, .{});
+    defer reader.deinit();
+    for (0..reader.metadata.columns.len) |column| {
+        var batch = try reader.readColumn(allocator, 0, column, .{});
+        batch.deinit(allocator);
+    }
+}
+
+test "[failure] - [columns]: frees partial state on every allocation failure" {
+    try std.testing.checkAllAllocationFailures(gpa, readAllColumns, .{@as([]const u8, flat_plain)});
+    try std.testing.checkAllAllocationFailures(gpa, readAllColumns, .{@as([]const u8, nested)});
+}
