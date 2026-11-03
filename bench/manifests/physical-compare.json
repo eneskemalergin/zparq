@@ -15,7 +15,7 @@
       "id": "physical-plain-float64",
       "file": "pyarrow/v1/benches_1048576.parquet",
       "column": "float64",
-      "reduction": "sum_f64_bits",
+      "reduction": "sum_f64_bit_patterns",
       "output": "physical_column",
       "tier": "physical"
     },

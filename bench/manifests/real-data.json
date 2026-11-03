@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "name": "Public real-world files",
+  "description": "NYC TLC yellow taxi trips for January 2024 (ZSTD), ClickBench hits_1 (SNAPPY, 105 columns, binary Title), and hits_1 rewritten six times by PyArrow 25.0.1 (18 row groups, 20,000-row pages). The files are installed by tools/install.sh real-data. A wide case reads every column of a file as record batches; the bytes case reads the Title column's bytes.",
+  "data_dir": "../../tools/.local/installs/real-data/current",
+  "cases": [
+    {
+      "id": "taxi-fare-amount-zstd",
+      "file": "yellow_tripdata_2024-01.parquet",
+      "column": "fare_amount",
+      "reduction": "sum_f64_bit_patterns",
+      "tier": "zstd",
+      "notes": "DOUBLE column in a ZSTD file, three row groups."
+    },
+    {
+      "id": "taxi-passenger-count-zstd",
+      "file": "yellow_tripdata_2024-01.parquet",
+      "column": "passenger_count",
+      "reduction": "sum_i64_mod64",
+      "tier": "zstd",
+      "notes": "INT64 column in a ZSTD file, three row groups."
+    },
+    {
+      "id": "hits-1-records-105",
+      "file": "hits_1.parquet",
+      "column": "WatchID,JavaEnable,Title,GoodEvent,EventTime,EventDate,CounterID,ClientIP,RegionID,UserID,CounterClass,OS,UserAgent,URL,Referer,IsRefresh,RefererCategoryID,RefererRegionID,URLCategoryID,URLRegionID,ResolutionWidth,ResolutionHeight,ResolutionDepth,FlashMajor,FlashMinor,FlashMinor2,NetMajor,NetMinor,UserAgentMajor,UserAgentMinor,CookieEnable,JavascriptEnable,IsMobile,MobilePhone,MobilePhoneModel,Params,IPNetworkID,TraficSourceID,SearchEngineID,SearchPhrase,AdvEngineID,IsArtifical,WindowClientWidth,WindowClientHeight,ClientTimeZone,ClientEventTime,SilverlightVersion1,SilverlightVersion2,SilverlightVersion3,SilverlightVersion4,PageCharset,CodeVersion,IsLink,IsDownload,IsNotBounce,FUniqID,OriginalURL,HID,IsOldCounter,IsEvent,IsParameter,DontCountHits,WithHash,HitColor,LocalEventTime,Age,Sex,Income,Interests,Robotness,RemoteIP,WindowName,OpenerName,HistoryLength,BrowserLanguage,BrowserCountry,SocialNetwork,SocialAction,HTTPError,SendTiming,DNSTiming,ConnectTiming,ResponseStartTiming,ResponseEndTiming,FetchTiming,SocialSourceNetworkID,SocialSourcePage,ParamPrice,ParamOrderID,ParamCurrency,ParamCurrencyID,OpenstatServiceName,OpenstatCampaignID,OpenstatAdID,OpenstatSourceID,UTMSource,UTMMedium,UTMCampaign,UTMContent,UTMTerm,FromTag,HasGCLID,RefererHash,URLHash,CLID",
+      "reduction": "record_fields",
+      "output": "record_batch",
+      "tier": "wide",
+      "notes": "All 105 fields of hits_1 as record batches, one per row group."
+    },
+    {
+      "id": "hits-1x6-records-105",
+      "file": "hits_1x6.parquet",
+      "column": "WatchID,JavaEnable,Title,GoodEvent,EventTime,EventDate,CounterID,ClientIP,RegionID,UserID,CounterClass,OS,UserAgent,URL,Referer,IsRefresh,RefererCategoryID,RefererRegionID,URLCategoryID,URLRegionID,ResolutionWidth,ResolutionHeight,ResolutionDepth,FlashMajor,FlashMinor,FlashMinor2,NetMajor,NetMinor,UserAgentMajor,UserAgentMinor,CookieEnable,JavascriptEnable,IsMobile,MobilePhone,MobilePhoneModel,Params,IPNetworkID,TraficSourceID,SearchEngineID,SearchPhrase,AdvEngineID,IsArtifical,WindowClientWidth,WindowClientHeight,ClientTimeZone,ClientEventTime,SilverlightVersion1,SilverlightVersion2,SilverlightVersion3,SilverlightVersion4,PageCharset,CodeVersion,IsLink,IsDownload,IsNotBounce,FUniqID,OriginalURL,HID,IsOldCounter,IsEvent,IsParameter,DontCountHits,WithHash,HitColor,LocalEventTime,Age,Sex,Income,Interests,Robotness,RemoteIP,WindowName,OpenerName,HistoryLength,BrowserLanguage,BrowserCountry,SocialNetwork,SocialAction,HTTPError,SendTiming,DNSTiming,ConnectTiming,ResponseStartTiming,ResponseEndTiming,FetchTiming,SocialSourceNetworkID,SocialSourcePage,ParamPrice,ParamOrderID,ParamCurrency,ParamCurrencyID,OpenstatServiceName,OpenstatCampaignID,OpenstatAdID,OpenstatSourceID,UTMSource,UTMMedium,UTMCampaign,UTMContent,UTMTerm,FromTag,HasGCLID,RefererHash,URLHash,CLID",
+      "reduction": "record_fields",
+      "output": "record_batch",
+      "tier": "wide",
+      "notes": "All 105 fields of the six-times rewrite: 6,000,000 rows in 18 row groups."
+    },
+    {
+      "id": "hits-1-title-bytes",
+      "file": "hits_1.parquet",
+      "column": "Title",
+      "reduction": "bytes_sum_mod64",
+      "tier": "bytes",
+      "notes": "Every byte of the Title values, a binary column with long strings."
+    },
+    {
+      "id": "hits-1-title-lengths",
+      "file": "hits_1.parquet",
+      "column": "Title",
+      "reduction": "utf8_bytes",
+      "tier": "bytes",
+      "notes": "The lengths of the same Title values, for comparison with the bytes reduction."
+    }
+  ]
+}

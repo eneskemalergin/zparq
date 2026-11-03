@@ -56,10 +56,26 @@ def run_command(
         raise HarnessError(f"command failed ({result.returncode}): {shlex.join(argv)}\n{detail[-2000:]}")
     return result
 
-def command_first_line(command: Sequence[str | Path], *, cwd: Path = ROOT, env: dict[str, str] | None = None) -> str:
+_VERSION_MEMO: dict[tuple[str, ...], str] = {}
+
+
+def command_first_line(
+    command: Sequence[str | Path],
+    *,
+    cwd: Path = ROOT,
+    env: dict[str, str] | None = None,
+    memo: bool = False,
+) -> str:
+    """The first output line of a command. With memo, a version query runs once per process; its answer does not depend on cwd."""
+    key = tuple(str(part) for part in command)
+    if memo and key in _VERSION_MEMO:
+        return _VERSION_MEMO[key]
     try:
         result = run_command(command, cwd=cwd, env=env, timeout=30, check=True)
     except HarnessError:
         return ""
     text = (result.stdout or result.stderr or "").strip()
-    return text.splitlines()[0] if text else ""
+    line = text.splitlines()[0] if text else ""
+    if memo:
+        _VERSION_MEMO[key] = line
+    return line

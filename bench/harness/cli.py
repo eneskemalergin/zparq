@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 import traceback
 from collections.abc import Sequence
 from pathlib import Path
 
-from .commands import cmd_build, cmd_clean, cmd_gc, cmd_history, cmd_status
+from .commands import cmd_clean, cmd_gc, cmd_history, cmd_status
 from .constants import (
     DEFAULT_CACHE_DIR,
     DEFAULT_DATA_DIR,
@@ -21,17 +22,20 @@ from .model import HarnessError
 from .run import cmd_run
 
 
-def add_common(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
-    parser.add_argument("--manifest", type=Path, action="append", default=[], help="case manifest; repeatable")
+def add_paths(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
     parser.add_argument("--report-dir", type=Path, default=DEFAULT_REPORT_DIR)
-    parser.add_argument("--python", type=Path, default=DEFAULT_PYTHON)
-    parser.add_argument("--zebrac", default=DEFAULT_ZEBRAC)
+
+def add_selection(parser: argparse.ArgumentParser) -> None:
+    """Which inputs and tools a command works on."""
+    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
+    parser.add_argument("--manifest", type=Path, action="append", default=[], help="case manifest; repeatable")
+    parser.add_argument("--python", type=Path, default=DEFAULT_PYTHON, help="the pinned peer Python")
     parser.add_argument("--tool", action="append", default=[], help="tool id; repeatable")
     parser.add_argument("--case", action="append", default=[], help="case id; repeatable")
     parser.add_argument("--tier", action="append", default=[], help="case tier filter; repeatable")
-    parser.add_argument("--no-lock", action="store_true")
+
+def add_output(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--verbose", "-v", action="count", default=0)
     parser.add_argument("--quiet", "-q", action="store_true")
 
@@ -61,9 +65,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     run = sub.add_parser("run", help="build, check, time, and report")
-    add_common(run)
+    add_paths(run)
+    add_selection(run)
+    add_output(run)
     add_measurement(run, from_environment=True)
     add_build_options(run)
+    run.add_argument("--zebrac", default=DEFAULT_ZEBRAC)
     run.add_argument("--timeout", type=float, default=float(os.environ.get("TIMEOUT", "900")))
     run.add_argument("--check-timeout", type=float, default=float(os.environ.get("CHECK_TIMEOUT", "180")))
     run.add_argument("--helper-timeout", type=float, default=float(os.environ.get("HELPER_TIMEOUT", "120")))
@@ -72,17 +79,16 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--force-case", action="append", default=[], help="ignore result cache for a case")
     run.add_argument("--check-only", action="store_true", help="check outputs without timing")
     run.add_argument("--dry-run", action="store_true", help="show build and case plan without running")
+    run.add_argument("--build-only", action="store_true", help="build the selected tools and report their state; run nothing")
     run.add_argument("--no-cache", action="store_true", help="do not read or write result, check, or reference caches")
     run.add_argument("--ignore-host", action="store_true", help="omit host identity from result cache")
     run.add_argument("--max-load", type=float, default=None, help="refuse to run above this load1")
     run.add_argument("--require-all", action="store_true", help="exit nonzero if any selected result fails")
 
-    build = sub.add_parser("build", help="build selected tools only")
-    add_common(build)
-    add_build_options(build)
-
     status = sub.add_parser("status", help="show tools, cases, and capabilities without running")
-    add_common(status)
+    add_paths(status)
+    add_selection(status)
+    add_output(status)
     add_measurement(status, from_environment=False)
 
     history = sub.add_parser("history", help="show recent per-run reports")
@@ -90,11 +96,12 @@ def build_parser() -> argparse.ArgumentParser:
     history.add_argument("--limit", type=int, default=20)
 
     clean = sub.add_parser("clean", help="remove the benchmark cache")
-    add_common(clean)
+    clean.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
     clean.add_argument("--yes", action="store_true")
 
     gc = sub.add_parser("gc", help="remove old report directories and history lines")
-    add_common(gc)
+    add_paths(gc)
+    gc.add_argument("--python", type=Path, default=DEFAULT_PYTHON, help=argparse.SUPPRESS)
     gc.add_argument("--keep-runs", type=int, default=20)
     gc.add_argument("--yes", action="store_true")
     return parser
@@ -104,11 +111,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if hasattr(args, "python"):
         args.python = Path(args.python).absolute()
+    if hasattr(args, "zebrac"):
+        # The measured PATH is fixed, so a bare command name is resolved here, with the caller's PATH.
+        args.zebrac = shutil.which(args.zebrac) or args.zebrac
     try:
         if args.command == "run":
             return cmd_run(args)
-        if args.command == "build":
-            return cmd_build(args)
         if args.command == "status":
             return cmd_status(args)
         if args.command == "history":

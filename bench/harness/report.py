@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .constants import SCHEMA_VERSION
+from .constants import ROOT, SCHEMA_VERSION
 from .environment import vcs_info
 from .model import Case, HostInfo, Measurement, Tool
 from .storage import crc32_of, write_json
+
+# The output name of every baseline row. Baselines are reported apart and never ranked.
+BASELINE_OUTPUT = "startup"
 
 
 def fmt_ms(nanoseconds: float | None) -> str:
@@ -49,17 +53,70 @@ def previous_lookup(previous: dict[str, Any] | None) -> dict[tuple[str, str], di
         return {}
     return result_map(previous.get("results", []))
 
-def result_mean_ns(result: dict[str, Any]) -> float | None:
+def wall_time(result: dict[str, Any]) -> dict[str, Any]:
     metrics = result.get("metrics") or {}
-    wall = metrics.get("wall_time") or (result.get("raw") or {}).get("wall_time") or {}
-    mean = wall.get("mean")
+    return metrics.get("wall_time") or (result.get("raw") or {}).get("wall_time") or {}
+
+def result_mean_ns(result: dict[str, Any]) -> float | None:
+    mean = wall_time(result).get("mean")
     return float(mean) if isinstance(mean, (int, float)) else None
+
+# The per-scan figure of every row subtracts this baseline: the exec of a
+# program that does nothing, timed in the same batch.
+PER_SCAN_BASELINE = "startup-native"
+
+
+def startup_baseline_id(tool: Tool | None) -> str:
+    """The baseline of a row's own runtime: the interpreter and import of a Python reader."""
+    if tool is not None and tool.peer == "python":
+        return f"startup-{tool.id}"
+    return PER_SCAN_BASELINE
+
+
+def both_fresh(result: dict[str, Any], baseline: dict[str, Any]) -> bool:
+    return result.get("state") == "fresh" and baseline.get("state") == "fresh"
+
+
+def per_scan_ns(result: dict[str, Any], baseline: dict[str, Any] | None, repeats: int) -> float | None:
+    """(row mean - baseline mean) / repeats, for two rows timed fresh in one batch."""
+    mean = result_mean_ns(result)
+    base = result_mean_ns(baseline) if baseline else None
+    if mean is None or base is None or repeats < 1 or not both_fresh(result, baseline or {}):
+        return None
+    return (mean - base) / repeats
+
+
+def startup_share_pct(result: dict[str, Any], baseline: dict[str, Any] | None) -> float | None:
+    """The baseline's share of the row's mean, for two rows timed fresh in one batch."""
+    mean = result_mean_ns(result)
+    base = result_mean_ns(baseline) if baseline else None
+    if mean is None or base is None or not mean or not both_fresh(result, baseline or {}):
+        return None
+    return 100 * base / mean
+
+
+def fmt_ms_precise(nanoseconds: float | None) -> str:
+    if nanoseconds is None:
+        return "-"
+    return f"{float(nanoseconds) / 1e6:.2f}"
+
+
+def dispersion_cells(result: dict[str, Any]) -> list[str]:
+    """Median, minimum, and coefficient of variation (stddev over mean), from zebrac's per-metric summary."""
+    wall = wall_time(result)
+    mean = wall.get("mean")
+    std = wall.get("std_dev")
+    cv = "-"
+    if isinstance(mean, (int, float)) and mean and isinstance(std, (int, float)):
+        cv = f"{100 * std / mean:.1f}"
+    return [fmt_ms(wall.get("median")), fmt_ms(wall.get("min")), cv]
 
 def render_case_section(
     case: Case,
     tools_by_id: dict[str, Tool],
     results: list[dict[str, Any]],
     previous: dict[tuple[str, str], dict[str, Any]],
+    repeats: int = 1,
 ) -> list[str]:
     lines: list[str] = [f"### `{case.id}`", ""]
     lines.append(
@@ -80,17 +137,31 @@ def render_case_section(
         lines.append("Reference: unavailable; results are checked against other tools when possible.")
 
     case_results = [result for result in results if result["case"] == case.id]
-    ok_results = [result for result in case_results if result["status"] == "ok" and result_mean_ns(result) is not None]
+    scanner_results = [result for result in case_results if result.get("output") != BASELINE_OUTPUT]
+    baseline_results = [result for result in case_results if result.get("output") == BASELINE_OUTPUT]
+    baselines = {result["tool"]: result for result in baseline_results}
+    # Ratios compare only the rows timed in this run's zebrac batch for this
+    # case. Cached rows come from other batches and load, so they get no ratio.
+    ok_results = [
+        result
+        for result in scanner_results
+        if result["status"] == "ok" and result.get("state") == "fresh" and result_mean_ns(result) is not None
+    ]
     group_fastest: dict[str, float] = {}
     for result in ok_results:
         output = result.get("output", "unknown")
         mean = result_mean_ns(result)
         if mean is not None:
             group_fastest[output] = min(group_fastest.get(output, float("inf")), mean)
-    if case_results:
+    batch = next((result for result in case_results if "load1_before" in result), None)
+    if batch is not None:
+        lines.append(
+            f"Timed batch load1: {batch['load1_before']:.2f} before, {batch['load1_after']:.2f} after."
+        )
+    if scanner_results:
         rows: list[list[Any]] = []
         for result in sorted(
-            case_results,
+            scanner_results,
             key=lambda item: (
                 item.get("output", ""),
                 result_mean_ns(item) if result_mean_ns(item) is not None else float("inf"),
@@ -100,7 +171,7 @@ def render_case_section(
             tool = tools_by_id.get(result["tool"])
             mean = result_mean_ns(result)
             output = result.get("output", tool.output if tool else "unknown")
-            if mean is None or not group_fastest.get(output):
+            if mean is None or result.get("state") != "fresh" or not group_fastest.get(output):
                 vs_group = "-"
             else:
                 pct = (mean - group_fastest[output]) / group_fastest[output] * 100
@@ -119,12 +190,15 @@ def render_case_section(
             state = result.get("state", "?")
             if state == "cached" and result.get("created_at"):
                 state = f"cached {result['created_at'][:10]}"
+            share = startup_share_pct(result, baselines.get(startup_baseline_id(tool)))
             rows.append(
                 [
                     tool.label if tool else result["tool"],
-                    tool.family if tool else "-",
                     output,
                     fmt_ms(mean),
+                    *dispersion_cells(result),
+                    fmt_ms_precise(per_scan_ns(result, baselines.get(PER_SCAN_BASELINE), repeats)),
+                    "-" if share is None else f"{share:.0f}",
                     fmt_mb(result.get("rss_mean")),
                     result.get("sample_count") or "-",
                     vs_group,
@@ -135,7 +209,7 @@ def render_case_section(
             )
         lines.append(
             md_table(
-                ["Tool", "Family", "Output", "ms", "RSS MB", "n", "vs group", "prev ms", "delta", "state"],
+                ["Tool", "Output", "ms", "median", "min", "cv %", "per scan ms", "startup %", "RSS MB", "n", "vs group", "earlier ms", "vs earlier run", "state"],
                 rows,
             )
         )
@@ -146,6 +220,27 @@ def render_case_section(
             lines.append(f"Fastest per output group: {group_bits}.")
     else:
         lines.append("No eligible tool produced a result.")
+
+    if baseline_results:
+        lines.append("")
+        lines.append("Startup baselines (not ranked; the startup share of a row is its baseline over the row):")
+        lines.append("")
+        rows = []
+        for result in sorted(baseline_results, key=lambda item: item["tool"]):
+            tool = tools_by_id.get(result["tool"])
+            state = result.get("state", "?")
+            if state == "cached" and result.get("created_at"):
+                state = f"cached {result['created_at'][:10]}"
+            rows.append(
+                [
+                    tool.label if tool else result["tool"],
+                    fmt_ms(result_mean_ns(result)),
+                    *dispersion_cells(result),
+                    result.get("sample_count") or "-",
+                    state,
+                ]
+            )
+        lines.append(md_table(["Baseline", "ms", "median", "min", "cv %", "n", "state"], rows))
 
     if case.excluded:
         lines.append("")
@@ -236,15 +331,9 @@ def write_report(
         },
         "summary": result_counts,
     }
+    # report.json holds everything the report needs; a separate copy of its
+    # host, tools, or cases would only drift from it.
     write_json(report_dir / "report.json", payload)
-    write_json(report_dir / "environment.json", {
-        "host": host.as_dict(),
-        "vcs": payload["vcs"],
-        "measurement": measurement.identity(),
-        "tools": payload["tools"],
-        "warnings": warnings,
-    })
-    write_json(report_dir / "cases.json", payload["cases"])
 
     lines: list[str] = [
         "# Parquet reader benchmark report",
@@ -347,7 +436,7 @@ def write_report(
     )
     lines.extend(["", "## Results", ""])
     for case in cases:
-        lines.extend(render_case_section(case, tools_by_id, results, previous_results))
+        lines.extend(render_case_section(case, tools_by_id, results, previous_results, measurement.repeats))
 
     failures = [result for result in results if result["status"] == "failed"]
     if failures:
@@ -371,16 +460,14 @@ def write_report(
         )
         lines.append("")
 
+    readme = os.path.relpath(ROOT / "bench" / "README.md", report_dir)
     lines.extend(["## Fairness notes", ""])
     lines.extend(
         [
-            "- Times are whole-process wall time from zebrac, including startup, input load, metadata parsing, decode, and the reduction. They are not decoder-only timings.",
-            "- Output groups distinguish dense batches, spaced leaf values, dense leaf values with definition levels, Arrow arrays/tables, and SQL. The physical_column manifest filter selects both physical representations; it does not establish equal output work. Input modes and lifecycle must also match before attributing decoder costs.",
-            "- All selected tools are built in release mode and run single-threaded. Python tools include interpreter startup; DuckDB includes Python startup and SQL planning.",
-            "- Measured runs use a controlled environment; inherited PYTHONPATH, PYTHONHOME, LD_PRELOAD, and compiler flags are not passed to the measured process. Build identities record build-relevant environment separately.",
-            "- Input modes differ. DuckDB and the native file/reuse variants read the path or selected chunks positionally; the other tools preload the file before decoding. RSS includes retained input. Compare buffer/preload variants for decoder work and file variants for application I/O.",
-            "- Native verifies available page checksums by default. Peer defaults are not silently changed.",
-            "- No CPU pinning, cache dropping, or machine setting changes were performed. Host load and governor are recorded above.",
+            f"- The fairness rules, the measured environment, and the input modes are in [bench/README.md]({readme}#fairness).",
+            "- Times are whole-process wall time from zebrac. Startup baselines in each case show the process startup share.",
+            "- Per scan is (row mean minus the startup-native mean of the same batch) divided by the repeats of a process. For Python rows it still holds the interpreter start; their startup % column is the share of their own baseline.",
+            "- Output groups are not interchangeable: a dense aggregate is not an Arrow array or a spaced leaf. Compare within a group.",
             "- Cached rows were measured in an earlier run with the same host, tool, data, and measurement identity. The state column shows the cache date.",
             "- These are reduction checks, not full physical-value equality checks. Use `validation/run.sh` and `tools/peers/smoke.py` for broader correctness.",
         ]

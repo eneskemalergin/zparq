@@ -10,18 +10,29 @@ from pathlib import Path
 from typing import Any
 
 from .cache import Cache
-from .constants import CHECKER_VERSION, DEFAULT_COLUMNS, DEFAULT_REDUCTIONS
+from .constants import BENCH, CHECKER_VERSION, DEFAULT_COLUMNS, DEFAULT_REDUCTIONS
 from .environment import bench_env
-from .model import Case, HarnessError, HostInfo, Tool
+from .model import Case, DataStamp, HarnessError, HostInfo, Tool
 from .process import run_command
-from .storage import file_stamp, read_json, safe_name
+from .storage import crc32_of, parquet_footer_crc32, read_json, safe_name
 
-PYARROW_METADATA_SCRIPT = r"""
+GENERATOR = BENCH / "generate.py"
+
+# Reports the peers' versions from package metadata, which does not import
+# them, and reads the Parquet metadata of each payload file with PyArrow.
+PYTHON_PROBE_SCRIPT = r"""
 import json, sys
-import pyarrow.parquet as pq
+from importlib import metadata as importlib_metadata
 
+out = {"versions": {"python": sys.version.split()[0]}, "metadata": []}
+for name in ("pyarrow", "duckdb"):
+    try:
+        out["versions"][name] = importlib_metadata.version(name)
+    except importlib_metadata.PackageNotFoundError:
+        out["versions"][name] = None
 payload = json.loads(sys.argv[1])
-out = []
+if payload:
+    import pyarrow.parquet as pq
 for item in payload:
     path = item["file"]
     try:
@@ -36,7 +47,7 @@ for item in payload:
                     index = i
                     break
             if index is None:
-                out.append({"file": path, "column": column, "error": "column not found"})
+                out["metadata"].append({"file": path, "column": column, "error": "column not found"})
                 continue
             leaf = schema.column(index)
             codecs = set()
@@ -45,40 +56,96 @@ for item in payload:
                 chunk = metadata.row_group(group).column(index)
                 codecs.add(str(chunk.compression).upper())
                 encodings.update(str(value).upper() for value in chunk.encodings)
-            out.append({
+            out["metadata"].append({
                 "file": path,
                 "column": column,
                 "rows": metadata.num_rows,
                 "row_groups": metadata.num_row_groups,
                 "physical_type": str(leaf.physical_type).upper(),
                 "max_repetition_level": int(leaf.max_repetition_level),
-                "max_definition_level": int(leaf.max_definition_level),
                 "codecs": sorted(codecs),
                 "encodings": sorted(encodings),
             })
     except Exception as error:
-        out.append({"file": path, "column": None, "error": str(error)})
+        out["metadata"].append({"file": path, "column": None, "error": str(error)})
 print(json.dumps(out))
 """
 
 PYARROW_EXPECTED_SCRIPT = r"""
 import json, struct, sys
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
+
+MASK = (1 << 64) - 1
+
+
+def bit_pattern(value):
+    return struct.unpack("<Q", struct.pack("<d", float(value)))[0]
+
+
+def as_bytes(value):
+    return value.encode("utf-8") if isinstance(value, str) else value
+
+
+def field_reduction(path, name):
+    # One field at a time keeps the memory of a wide file to one column.
+    # Integers of 64 bits sum their Python values; narrower integers widen to
+    # int64 exactly, and their sum stays far below 2**63 for these files.
+    # Byte arrays sum their byte lengths, which pc computes without
+    # materialising the values. Floats add their bit patterns.
+    array = pq.read_table(path, columns=[name], use_threads=False).column(name)
+    if pa.types.is_dictionary(array.type):
+        array = array.dictionary_decode()
+    nulls = array.null_count
+    type_ = array.type
+    if pa.types.is_int64(type_) or pa.types.is_uint64(type_):
+        total = sum(int(value) for value in array.to_pylist() if value is not None)
+    elif pa.types.is_integer(type_):
+        total = int(pc.sum(array.cast(pa.int64())).as_py() or 0)
+    elif pa.types.is_float64(type_):
+        total = sum(bit_pattern(value) for value in array.to_pylist() if value is not None)
+    elif pa.types.is_string(type_) or pa.types.is_large_string(type_) or pa.types.is_binary(type_) or pa.types.is_large_binary(type_):
+        total = int(pc.sum(pc.binary_length(array)).as_py() or 0)
+    elif pa.types.is_boolean(type_):
+        total = sum(1 for value in array.to_pylist() if value is True)
+    else:
+        raise ValueError(f"record_fields cannot reduce {name}: {type_}")
+    return nulls, total
+
+
+def record_reduction(path, fields):
+    # A record batch reduces each field as its scalar reduction would, and the
+    # nulls of all fields add up. Every reduction is a sum modulo 2**64, so the
+    # float fields add their bit patterns into the same total.
+    nulls = 0
+    total = 0
+    for name in fields:
+        field_nulls, field_total = field_reduction(path, name)
+        nulls += field_nulls
+        total += field_total
+    rows = pq.ParquetFile(path).metadata.num_rows
+    return {"rows": rows, "nulls": nulls, "acc": total & MASK, "method": "pyarrow-record-reduction"}
+
 
 payload = json.loads(sys.argv[1])
 out = []
 for group in payload.get("files", []):
     path = group["file"]
     cases = group["cases"]
-    columns = sorted({case["column"] for case in cases})
-    try:
-        table = pq.read_table(path, columns=columns, use_threads=False)
-    except Exception as error:
-        for case in cases:
-            out.append({"id": case["id"], "error": str(error)})
-        continue
-    for case in cases:
+    scalar = [case for case in cases if case["reduction"] != "record_fields"]
+    records = [case for case in cases if case["reduction"] == "record_fields"]
+    table = None
+    if scalar:
+        columns = sorted({case["column"] for case in scalar})
+        try:
+            table = pq.read_table(path, columns=columns, use_threads=False)
+        except Exception as error:
+            for case in scalar:
+                out.append({"id": case["id"], "error": str(error)})
+    for case in scalar:
+        if table is None:
+            continue
         try:
             column = case["column"]
             reduction = case["reduction"]
@@ -90,12 +157,9 @@ for group in payload.get("files", []):
             values = array.to_pylist()
             if reduction == "sum_i64_mod64":
                 acc = sum(int(value) for value in values if value is not None) & ((1 << 64) - 1)
-            elif reduction == "sum_f64_bits":
-                total = 0.0
-                for value in values:
-                    if value is not None:
-                        total += float(value)
-                acc = struct.unpack("<Q", struct.pack("<d", total))[0]
+            elif reduction == "sum_f64_bit_patterns":
+                # The IEEE-754 bit patterns, summed modulo 2**64: exact in any order.
+                acc = sum(bit_pattern(value) for value in values if value is not None) & MASK
             elif reduction == "utf8_bytes":
                 total = 0
                 for value in values:
@@ -103,6 +167,9 @@ for group in payload.get("files", []):
                         continue
                     total += len(value.encode("utf-8")) if isinstance(value, str) else len(value)
                 acc = total
+            elif reduction == "bytes_sum_mod64":
+                # Every byte of every non-null value, modulo 2**64.
+                acc = sum(sum(as_bytes(value)) for value in values if value is not None) & MASK
             elif reduction == "true_count":
                 acc = sum(1 for value in values if value is True)
             else:
@@ -118,8 +185,14 @@ for group in payload.get("files", []):
             })
         except Exception as error:
             out.append({"id": case["id"], "error": str(error)})
+    for case in records:
+        try:
+            out.append({"id": case["id"], "expected": record_reduction(path, case["column"].split(","))})
+        except Exception as error:
+            out.append({"id": case["id"], "error": str(error)})
 print(json.dumps({"results": out}))
 """
+
 
 def run_python_json(
     python: Path,
@@ -183,22 +256,91 @@ def _manifest_cases(path: Path, fallback_data_dir: Path) -> list[dict[str, Any]]
     return result
 
 
-def discover_cases(args: argparse.Namespace) -> list[Case]:
-    data_dir = args.data_dir.resolve()
-    if not data_dir.exists():
-        raise HarnessError(f"data directory does not exist: {data_dir}")
+UNUSABLE_VERSIONS = {"python": None, "pyarrow": None, "duckdb": None}
 
+
+def probe_python(args: argparse.Namespace, payload: list[dict[str, Any]]) -> dict[str, Any]:
+    """Run PYTHON_PROBE_SCRIPT once and leave the peers' versions in args.python_versions."""
+    try:
+        probe = run_python_json(args.python, PYTHON_PROBE_SCRIPT, [json.dumps(payload)], env=bench_env())
+    except HarnessError:
+        args.python_versions = dict(UNUSABLE_VERSIONS)
+        raise
+    args.python_versions = probe["versions"]
+    return probe
+
+
+def runtime_versions(args: argparse.Namespace) -> dict[str, Any]:
+    """The peers' versions alone, for commands that need no case."""
+    try:
+        return probe_python(args, [])["versions"]
+    except HarnessError:
+        return dict(UNUSABLE_VERSIONS)
+
+
+def default_inputs(data_dir: Path) -> list[Path]:
+    if not data_dir.exists():
+        return []
+    return sorted(data_dir.rglob("benches_*.parquet"))
+
+
+def generate_inputs(args: argparse.Namespace) -> None:
+    """Write the column-scan inputs with the pinned PyArrow, when the data directory has none."""
+    print(
+        f"bench: no benches_*.parquet under {args.data_dir.resolve()}; writing them with {args.python}",
+        file=sys.stderr,
+    )
+    run_command(
+        [str(args.python), str(GENERATOR), "--data-dir", str(args.data_dir)],
+        timeout=getattr(args, "helper_timeout", 120),
+        env=bench_env(),
+    )
+
+
+def data_stamp(file: Path) -> DataStamp:
+    return DataStamp(path=str(file), size=file.stat().st_size, footer_crc32=parquet_footer_crc32(file))
+
+
+def case_info(metadata_by_key: dict[tuple[str, str], dict[str, Any]], file: str, column: str) -> dict[str, Any] | None:
+    """The metadata of a case. A record case joins its fields: physical types in field order, codecs and encodings as unions."""
+    fields = column.split(",")
+    infos = [metadata_by_key.get((file, field)) for field in fields]
+    if any(info is None for info in infos):
+        return None
+    if len(infos) == 1:
+        return infos[0]
+    return {
+        "rows": infos[0]["rows"],
+        "row_groups": infos[0]["row_groups"],
+        "physical_type": ",".join(info["physical_type"] for info in infos),
+        "max_repetition_level": max(int(info["max_repetition_level"]) for info in infos),
+        "codecs": sorted({codec for info in infos for codec in info["codecs"]}),
+        "encodings": sorted({encoding for info in infos for encoding in info["encodings"]}),
+    }
+
+
+def discover_cases(args: argparse.Namespace) -> list[Case]:
+    """The cases the selection names, with their Parquet metadata.
+
+    One interpreter start reads the peers' versions and the metadata. The
+    versions are left in args.python_versions. Missing default inputs are
+    generated first.
+    """
+    data_dir = args.data_dir.resolve()
     manifests = list(getattr(args, "manifest", []) or [])
     requested: list[dict[str, Any]] = []
     if manifests:
+        if not data_dir.exists():
+            raise HarnessError(f"data directory does not exist: {data_dir}")
         for manifest in manifests:
             requested.extend(_manifest_cases(Path(manifest), data_dir))
     else:
-        files = sorted(data_dir.rglob("benches_*.parquet"))
+        files = default_inputs(data_dir)
         if not files:
-            raise HarnessError(
-                f"no benches_*.parquet files under {data_dir}; run tools/.local/venv/bin/python bench/generate.py"
-            )
+            generate_inputs(args)
+            files = default_inputs(data_dir)
+        if not files:
+            raise HarnessError(f"no benches_*.parquet files under {data_dir} after generation")
         for file in files:
             for column in DEFAULT_COLUMNS:
                 requested.append(
@@ -213,8 +355,9 @@ def discover_cases(args: argparse.Namespace) -> list[Case]:
     if not requested:
         raise HarnessError("no cases were selected")
 
+    # A record case names several fields; each one is read for its metadata.
     unique_pairs = sorted(
-        {(str(item["file"]), str(item["column"])) for item in requested},
+        {(str(item["file"]), field) for item in requested for field in str(item["column"]).split(",")},
     )
     file_to_columns: dict[str, set[str]] = {}
     for file, column in unique_pairs:
@@ -223,14 +366,9 @@ def discover_cases(args: argparse.Namespace) -> list[Case]:
         {"file": file, "columns": sorted(columns)}
         for file, columns in sorted(file_to_columns.items())
     ]
-    metadata = run_python_json(
-        args.python,
-        PYARROW_METADATA_SCRIPT,
-        [json.dumps(payload)],
-        env=bench_env(args),
-    )
+    probe = probe_python(args, payload)
     metadata_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    for entry in metadata:
+    for entry in probe["metadata"]:
         if entry.get("error"):
             continue
         metadata_by_key[(entry["file"], entry["column"])] = entry
@@ -253,10 +391,17 @@ def discover_cases(args: argparse.Namespace) -> list[Case]:
 
     cases: list[Case] = []
     seen_ids: set[str] = set()
+    stamps: dict[str, DataStamp] = {}
+
+    def stamp_for(file: Path) -> DataStamp:
+        if str(file) not in stamps:
+            stamps[str(file)] = data_stamp(file)
+        return stamps[str(file)]
+
     for item in requested:
         file = Path(item["file"])
         column = str(item["column"])
-        info = metadata_by_key.get((str(file), column))
+        info = case_info(metadata_by_key, str(file), column)
         if info is None:
             continue
         entry = item
@@ -268,6 +413,7 @@ def discover_cases(args: argparse.Namespace) -> list[Case]:
             requested_output = str(requested_output)
         tier = str(entry.get("tier", "default"))
         notes = str(entry.get("notes", ""))
+        exclude = {str(k): str(v) for k, v in dict(entry.get("exclude", {})).items()}
         case_id = entry.get("id")
         if case_id:
             case_id = str(case_id)
@@ -293,9 +439,10 @@ def discover_cases(args: argparse.Namespace) -> list[Case]:
                 max_repetition_level=int(info["max_repetition_level"]),
                 rows=int(info["rows"]),
                 row_groups=int(info["row_groups"]),
-                file_stamp=file_stamp(file),
+                file_stamp=stamp_for(file),
                 requested_output=requested_output,
                 notes=notes,
+                exclude=exclude,
                 tier=tier,
             )
         )
@@ -353,7 +500,7 @@ def load_expected_batch(
             PYARROW_EXPECTED_SCRIPT,
             [json.dumps(payload)],
             timeout=max(args.helper_timeout, 60 * len(pending)),
-            env=bench_env(args),
+            env=bench_env(),
         )
     except HarnessError as error:
         for file_cases in pending.values():
@@ -384,17 +531,21 @@ def load_expected_batch(
                 cache.write_expected(case, expected_identity(case, reference_version), expected)
 
 def expected_identity(case: Case, reference_version: str | None) -> dict[str, Any]:
+    # The reductions live in PYARROW_EXPECTED_SCRIPT, so its text is part of the identity.
     return {
         "checker_version": CHECKER_VERSION,
         "pyarrow": reference_version,
+        "script": crc32_of(PYARROW_EXPECTED_SCRIPT),
         "case": case.identity(),
     }
 
-def check_identity(case: Case, tool: Tool, host: HostInfo) -> dict[str, Any]:
+def check_identity(case: Case, tool: Tool, host: HostInfo, repeats: int) -> dict[str, Any]:
+    # The check runs the same command as timing does, so its repeat count is part of the identity.
     return {
         "checker_version": CHECKER_VERSION,
         "case": case.identity(),
         "expected": case.expected,
         "tool": tool.identity(),
         "host": host.identity(),
+        "repeats": repeats,
     }

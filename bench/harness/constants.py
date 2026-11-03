@@ -7,9 +7,7 @@ from pathlib import Path
 
 SCHEMA_VERSION = 1
 
-CHECKER_VERSION = 2
-
-MASK64 = (1 << 64) - 1
+CHECKER_VERSION = 4
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -29,15 +27,26 @@ DEFAULT_REPORT_DIR = ROOT / "tmp" / "bench" / "reports"
 
 DEFAULT_PYTHON = TOOLS_BIN / "peer-python"
 
+# The only PATH a measured process sees; see environment.bench_env.
+MEASURED_PATH = "/usr/local/bin:/usr/bin:/bin"
+
 DEFAULT_ZEBRAC = shutil.which("zebrac") or "zebrac"
 
 REDUCTION_INT64 = "sum_i64_mod64"
 
-REDUCTION_FLOAT64 = "sum_f64_bits"
+REDUCTION_FLOAT64 = "sum_f64_bit_patterns"
 
 REDUCTION_STRING = "utf8_bytes"
 
 REDUCTION_BOOL = "true_count"
+
+# The sum of every byte of the non-null values of a binary or string column,
+# modulo 2**64. Unlike utf8_bytes, which sums the lengths, it reads the bytes.
+REDUCTION_BYTES = "bytes_sum_mod64"
+
+# A record case reads several top-level fields as one record batch. Its column
+# is the comma-separated field list.
+REDUCTION_RECORDS = "record_fields"
 
 DEFAULT_COLUMNS = ("int64", "float64", "string", "bool")
 
@@ -48,7 +57,15 @@ DEFAULT_REDUCTIONS = {
     "bool": REDUCTION_BOOL,
 }
 
-ALL_REDUCTIONS = frozenset(DEFAULT_REDUCTIONS.values())
+# The column-name key of a reader that takes its reading from the column's
+# physical type and Arrow type, so any column name works.
+ANY_COLUMN = "*"
+
+# Reductions a reader infers from the column's type. The bytes reduction is the
+# one a type does not imply, so the harness passes it as a flag.
+SCALAR_REDUCTIONS = frozenset(DEFAULT_REDUCTIONS.values())
+
+ALL_REDUCTIONS = SCALAR_REDUCTIONS | {REDUCTION_BYTES}
 
 PINNED_ZIG = "0.16.0"
 
@@ -97,22 +114,6 @@ PHYSICAL_TYPES = frozenset(
 BUILD_ENV_KEYS = (
     "PATH",
     "HOME",
-    "USER",
-    "LOGNAME",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "RUSTFLAGS",
-    "CARGO_HOME",
-    "RUSTUP_HOME",
-    "CFLAGS",
-    "CXXFLAGS",
-    "CPPFLAGS",
-    "LDFLAGS",
-    "CC",
-    "CXX",
-    "AR",
-    "PKG_CONFIG_PATH",
     "ZIG_GLOBAL_CACHE_DIR",
     "ZIG_LOCAL_CACHE_DIR",
 )

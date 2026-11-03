@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .constants import EXCLUDED_DIR_NAMES, ROOT
-from .model import FileStamp
+from .model import FileStamp, HarnessError
 
 
 def utc_now() -> str:
@@ -46,9 +46,47 @@ def read_json(path: Path) -> Any | None:
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
 
+def read_history(report_dir: Path) -> list[dict[str, Any]]:
+    """The JSON objects in history.jsonl, oldest first. Unreadable lines are skipped."""
+    try:
+        lines = (report_dir / "history.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    entries: list[dict[str, Any]] = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
 def file_stamp(path: Path) -> FileStamp:
+    """Size and mtime of a file whose identity may be rebuilt by its own tool, such as a scanner binary."""
     stat = path.stat()
     return FileStamp(path=str(path), size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+
+def parquet_footer_crc32(path: Path) -> str:
+    """CRC32 of a Parquet file's footer, the thrift metadata, read with two small reads.
+
+    The footer holds the schema, row-group and page offsets, sizes, and
+    statistics. It does not cover page bytes: a data-only change that keeps
+    the footer is not seen. Writers that rewrite a file change the footer too.
+    """
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        if size < 12:
+            raise HarnessError(f"not a Parquet file: {path}")
+        handle.seek(size - 8)
+        tail = handle.read(8)
+        footer_length = int.from_bytes(tail[:4], "little")
+        if tail[4:] != b"PAR1" or footer_length > size - 12:
+            raise HarnessError(f"not a Parquet file: {path}")
+        handle.seek(size - 8 - footer_length)
+        footer = handle.read(footer_length)
+    return f"{zlib.crc32(footer) & 0xFFFFFFFF:08x}"
 
 def iter_source_files(path: Path) -> Iterable[Path]:
     if path.is_file():

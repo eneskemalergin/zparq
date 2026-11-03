@@ -2,49 +2,17 @@
 
 from __future__ import annotations
 
-import argparse
-import json
 import os
 import platform
 import socket
 from pathlib import Path
 from typing import Any
 
-from .constants import BENCH, BUILD_ENV_KEYS, ROOT
-from .model import HarnessError, HostInfo
-from .process import command_first_line, run_command
+from .constants import BUILD_ENV_KEYS, MEASURED_PATH, ROOT
+from .model import HostInfo
+from .process import command_first_line
 from .storage import utc_now
 
-
-def python_versions(python: Path, env: dict[str, str] | None = None) -> dict[str, Any]:
-    code = (
-        "import json, sys\n"
-        "out = {'python': sys.version.split()[0]}\n"
-        "for name in ('pyarrow', 'duckdb'):\n"
-        "    try:\n"
-        "        module = __import__(name)\n"
-        "        out[name] = getattr(module, '__version__', 'unknown')\n"
-        "    except Exception:\n"
-        "        out[name] = None\n"
-        "print(json.dumps(out))\n"
-    )
-    try:
-        result = run_command([str(python), "-c", code], timeout=60, check=True, env=env)
-    except HarnessError:
-        return {"python": None, "pyarrow": None, "duckdb": None}
-    try:
-        return json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return {"python": None, "pyarrow": None, "duckdb": None}
-
-def python_package_dir(python: Path, module: str, env: dict[str, str] | None = None) -> Path | None:
-    code = f"import pathlib, {module}; print(pathlib.Path({module}.__file__).resolve().parent)"
-    try:
-        result = run_command([str(python), "-c", code], timeout=30, check=True, env=env)
-    except HarnessError:
-        return None
-    text = result.stdout.strip()
-    return Path(text) if text else None
 
 def read_first_cpu_model() -> str:
     try:
@@ -101,30 +69,31 @@ def vcs_info() -> dict[str, Any]:
         return {"kind": "none", "reason": "Git metadata exists but HEAD is not readable"}
     return {"kind": "git", "commit": commit, "dirty": bool(status)}
 
-def bench_env(args: argparse.Namespace) -> dict[str, str]:
-    # Keep the measured environment explicit and stable. Inherited compiler
-    # flags, PYTHONPATH, LD_PRELOAD, and similar variables would make runs
-    # silently different without appearing in the result identity.
-    env: dict[str, str] = {}
-    for key in ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP", "SHELL"):
-        if key in os.environ:
-            env[key] = os.environ[key]
-    env["LC_ALL"] = "C"
-    env["LANG"] = "C"
-    env["OMP_NUM_THREADS"] = "1"
-    env["OPENBLAS_NUM_THREADS"] = "1"
-    env["MKL_NUM_THREADS"] = "1"
-    env["ARROW_NUM_THREADS"] = "1"
-    env["PYTHONNOUSERSITE"] = "1"
-    env["PYTHONHASHSEED"] = "0"
-    return env
+def bench_env() -> dict[str, str]:
+    """The environment of every measured process, and of the helpers that answer for it.
 
-def build_env(args: argparse.Namespace) -> dict[str, str]:
-    env = os.environ.copy()
-    for key in ("PYTHONPATH", "PYTHONHOME", "LD_PRELOAD"):
-        env.pop(key, None)
-    env.update(bench_env(args))
-    return env
+    It is fixed. Inherited variables (the shell's PATH, HOME, TMPDIR, user
+    names, compiler flags, PYTHONPATH, LD_PRELOAD) would change a run without
+    changing its identity, so none of them is passed on. Measured commands use
+    absolute program paths, so the fixed PATH only needs the system directories.
+    """
+    return {
+        "PATH": MEASURED_PATH,
+        "LC_ALL": "C",
+        "LANG": "C",
+        "OMP_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONHASHSEED": "0",
+    }
 
-def build_env_subset(env: dict[str, str]) -> dict[str, str]:
-    return {key: env[key] for key in BUILD_ENV_KEYS if key in env}
+def build_env() -> dict[str, str]:
+    """The variables `zig build` reads from the caller, plus the measured settings.
+
+    PATH comes from the caller here, because `zig` may live outside the fixed
+    measured PATH.
+    """
+    env = {key: os.environ[key] for key in BUILD_ENV_KEYS if key in os.environ}
+    env.update({key: value for key, value in bench_env().items() if key != "PATH"})
+    return env

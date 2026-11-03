@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "name": "Record batch comparison",
+  "description": "Top-level fields read as one record batch per row group, by zarrow and by Arrow C++. A case lists its fields in its column. The reference sums each field as its scalar reduction does, adds the nulls of all fields, and joins the float fields' sum to the integer sum.",
+  "cases": [
+    {
+      "id": "records-benches_1048576-int64-float64-string",
+      "file": "pyarrow/v1/benches_1048576.parquet",
+      "column": "int64,float64,string",
+      "reduction": "record_fields",
+      "output": "record_batch",
+      "tier": "records"
+    },
+    {
+      "id": "records-benches_1048576-int64-bool",
+      "file": "pyarrow/v1/benches_1048576.parquet",
+      "column": "int64,bool",
+      "reduction": "record_fields",
+      "output": "record_batch",
+      "tier": "records"
+    }
+  ]
+}

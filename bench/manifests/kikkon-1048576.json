@@ -14,7 +14,7 @@
       "id": "benches_1048576-float64",
       "file": "pyarrow/v1/benches_1048576.parquet",
       "column": "float64",
-      "reduction": "sum_f64_bits",
+      "reduction": "sum_f64_bit_patterns",
       "tier": "medium"
     },
     {
@@ -42,7 +42,7 @@
       "id": "dict-benches_1048576-float64",
       "file": "pyarrow/v1/dict/benches_1048576.parquet",
       "column": "float64",
-      "reduction": "sum_f64_bits",
+      "reduction": "sum_f64_bit_patterns",
       "tier": "medium"
     },
     {
@@ -70,7 +70,7 @@
       "id": "multi-benches_1048576-float64",
       "file": "pyarrow/v1/multi/benches_1048576.parquet",
       "column": "float64",
-      "reduction": "sum_f64_bits",
+      "reduction": "sum_f64_bit_patterns",
       "tier": "medium"
     },
     {
@@ -98,7 +98,7 @@
       "id": "multi-snappy-benches_1048576-float64",
       "file": "pyarrow/v1/multi/snappy/benches_1048576.parquet",
       "column": "float64",
-      "reduction": "sum_f64_bits",
+      "reduction": "sum_f64_bit_patterns",
       "tier": "medium"
     },
     {
@@ -126,7 +126,7 @@
       "id": "snappy-benches_1048576-float64",
       "file": "pyarrow/v1/snappy/benches_1048576.parquet",
       "column": "float64",
-      "reduction": "sum_f64_bits",
+      "reduction": "sum_f64_bit_patterns",
       "tier": "medium"
     },
     {

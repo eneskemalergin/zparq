@@ -32,7 +32,7 @@ def pinned_version_warnings(
     python_versions_value: dict[str, Any], host: HostInfo, python_path: Path
 ) -> list[str]:
     warnings: list[str] = []
-    zig_version = command_first_line(["zig", "version"])
+    zig_version = command_first_line(["zig", "version"], memo=True)
     if zig_version and zig_version != PINNED_ZIG:
         warnings.append(f"Zig {zig_version} differs from pinned {PINNED_ZIG}")
     if python_versions_value.get("python") is None:

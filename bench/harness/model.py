@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .constants import BENCH
+from .constants import BENCH, REDUCTION_BYTES
 
 
 class HarnessError(RuntimeError):
@@ -18,6 +18,14 @@ class FileStamp:
     path: str
     size: int
     mtime_ns: int
+
+@dataclass(frozen=True)
+class DataStamp:
+    """A Parquet input's identity: its size and the CRC32 of its footer. Its mtime is not part of it."""
+
+    path: str
+    size: int
+    footer_crc32: str
 
 @dataclass(frozen=True)
 class Capabilities:
@@ -48,13 +56,13 @@ class Tool:
     command_prefix: list[str]
     binary: Path | None
     source_paths: list[Path]
-    external_paths: list[Path] = field(default_factory=list)
     build_cmd: list[str] | None = None
     build_key: str | None = None
     build_cwd: Path = BENCH
-    build_env: dict[str, str] = field(default_factory=dict)
     compiler_cmd: list[str] | None = None
     peer: str | None = None
+    # A baseline measures process startup. It has no output to check and no rank.
+    baseline: bool = False
     version: str = ""
     compiler: str = ""
     source_summary: dict[str, Any] = field(default_factory=dict)
@@ -65,9 +73,13 @@ class Tool:
     notes: str = ""
 
     def command_for(self, case: Case, repeats: int) -> list[str]:
-        return [*self.command_prefix, str(case.file), case.column, str(repeats)]
+        # Readers infer every other reduction from the column's type. The bytes
+        # reduction is not implied by a byte-array column, so it is passed here.
+        flags = ["--reduction", REDUCTION_BYTES] if case.reduction == REDUCTION_BYTES else []
+        return [*self.command_prefix, *flags, str(case.file), case.column, str(repeats)]
 
     def identity(self) -> dict[str, Any]:
+        build = {"build": self.build_cmd, "build_cwd": str(self.build_cwd)} if self.build_cmd else {}
         return {
             "id": self.id,
             "family": self.family,
@@ -77,9 +89,7 @@ class Tool:
             "source": self.source_summary,
             "binary": self.binary_stamp,
             "command": self.command_prefix,
-            "build": self.build_cmd,
-            "build_cwd": str(self.build_cwd),
-            "build_env": self.build_env,
+            **build,
             "peer": self.peer,
             "capabilities": self.capabilities.as_dict(),
         }
@@ -96,13 +106,15 @@ class Case:
     max_repetition_level: int
     rows: int
     row_groups: int
-    file_stamp: FileStamp
+    file_stamp: DataStamp
     requested_output: str | None = None
     notes: str = ""
     tier: str = "default"
     expected: dict[str, Any] | None = None
     eligible: list[str] = field(default_factory=list)
     excluded: list[dict[str, Any]] = field(default_factory=list)
+    # Tool id to the reason the manifest gives for leaving that tool out of this case.
+    exclude: dict[str, str] = field(default_factory=dict)
 
     def identity(self) -> dict[str, Any]:
         return {

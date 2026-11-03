@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import json
 import re
 import shlex
 import time
@@ -13,7 +12,6 @@ from typing import Any
 
 from .cache import Cache
 from .constants import CHECKER_VERSION, ROOT, SCHEMA_VERSION
-from .environment import build_env_subset
 from .model import Case, HarnessError, HostInfo, Measurement, Tool
 from .process import command_first_line, run_command
 from .storage import (
@@ -21,6 +19,7 @@ from .storage import (
     file_stamp,
     fingerprint_paths,
     fingerprint_summary,
+    read_history,
     read_json,
 )
 from .versions import compose_version, receipt
@@ -29,7 +28,7 @@ from .versions import compose_version, receipt
 def compiler_version(tool: Tool, env: dict[str, str]) -> str:
     if not tool.compiler_cmd:
         return ""
-    return command_first_line(tool.compiler_cmd, cwd=tool.build_cwd, env=env)
+    return command_first_line(tool.compiler_cmd, cwd=tool.build_cwd, env=env, memo=True)
 
 def prepare_tools(
     tools: list[Tool],
@@ -43,10 +42,25 @@ def prepare_tools(
     rebuild = getattr(args, "rebuild", False)
     no_build = getattr(args, "no_build", False)
     build_timeout = getattr(args, "build_timeout", 1800)
+    # Tools that share source paths (the zarrow modes) share one walk of them.
+    fingerprints: dict[tuple[str, ...], dict[str, Any]] = {}
     for tool in tools:
-        tool.source_summary = fingerprint_summary(
-            fingerprint_paths([*tool.source_paths, *tool.external_paths])
-        )
+        key = tuple(str(path) for path in tool.source_paths)
+        if key not in fingerprints:
+            fingerprints[key] = fingerprint_summary(fingerprint_paths(tool.source_paths))
+        tool.source_summary = fingerprints[key]
+        if tool.baseline:
+            tool.binary_stamp = dataclasses.asdict(file_stamp(tool.binary)) if tool.binary and tool.binary.exists() else None
+            if tool.binary_stamp is None:
+                tool.build_status = "unavailable"
+                tool.build_error = f"binary is missing: {tool.binary}"
+            else:
+                tool.build_status = "ready"
+            # A baseline's id ends in its runtime: startup-native, startup-pyarrow, startup-duckdb.
+            runtime = tool.id.removeprefix("startup-")
+            runtime_version = python_versions_value.get(runtime) if runtime != "native" else None
+            tool.version = f"{runtime} {runtime_version}" if runtime_version else runtime
+            continue
         tool.compiler = compiler_version(tool, env)
         if tool.peer is not None:
             fields = receipt(tool.peer)
@@ -64,26 +78,6 @@ def prepare_tools(
             if missing:
                 tool.build_error = f"not installed; run: bash tools/install.sh build {tool.peer}"
             continue
-        if tool.build_cmd is None:
-            script = Path(tool.command_prefix[-1]) if tool.command_prefix else None
-            if script is not None and not script.exists():
-                tool.build_status = "unavailable"
-                tool.build_error = f"missing script: {script}"
-            elif tool.id == "pyarrow" and python_versions_value.get("pyarrow") is None:
-                tool.build_status = "unavailable"
-                tool.build_error = "pyarrow is not importable"
-            elif tool.id == "duckdb" and python_versions_value.get("duckdb") is None:
-                tool.build_status = "unavailable"
-                tool.build_error = "duckdb is not importable"
-            else:
-                tool.build_status = "ready"
-                tool.version = (
-                    f"pyarrow {python_versions_value.get('pyarrow')}"
-                    if tool.id == "pyarrow"
-                    else f"duckdb {python_versions_value.get('duckdb')}"
-                )
-            tool.binary_stamp = None
-            continue
 
         binary = tool.binary
         build_key = tool.build_key or tool.id
@@ -94,7 +88,7 @@ def prepare_tools(
             "compiler": tool.compiler,
             "command": tool.build_cmd,
             "cwd": str(tool.build_cwd),
-            "env": {**build_env_subset(build_environment), **tool.build_env},
+            "env": build_environment,
         }
         cached = cache.read_build(build_key)
         cached_matches = bool(cached and cached.get("identity") == build_identity and tool.binary_stamp and cached.get("binary") == tool.binary_stamp)
@@ -104,7 +98,7 @@ def prepare_tools(
             continue
 
         if dry_run:
-            if binary is None or tool.binary_stamp is None:
+            if no_build and tool.binary_stamp is None:
                 tool.build_status = "unavailable"
                 tool.build_error = f"binary is missing: {binary}"
             elif rebuild:
@@ -134,7 +128,7 @@ def prepare_tools(
             run_command(
                 tool.build_cmd,
                 cwd=tool.build_cwd,
-                env={**build_environment, **tool.build_env},
+                env=build_environment,
                 timeout=build_timeout,
             )
         except HarnessError as error:
@@ -239,6 +233,9 @@ def run_zebrac(
         str(measurement.max_samples),
         "--warmup",
         str(measurement.warmup),
+        # A failing tool keeps its samples marked as failed instead of
+        # stopping the batch; the failure then rejects only that tool's row.
+        "--allow-failures",
         "--json",
         str(raw_path),
         "--",
@@ -269,6 +266,28 @@ def run_zebrac(
             "error": f"zebrac returned {len(raw['results'])} results for {len(tools)} tools",
             "command": command,
         }
+    # Pair each result with its tool by the command string and check the argv
+    # zebrac ran, so a reordered or foreign result is never credited to a tool.
+    by_command = {
+        result_entry.get("command"): result_entry
+        for result_entry in raw["results"]
+        if isinstance(result_entry, dict)
+    }
+    if len(by_command) != len(tools):
+        return None, {"error": "zebrac returned duplicate or unexpected results", "command": command}
+    ordered = []
+    for tool, command_text in zip(tools, commands, strict=True):
+        entry = by_command.get(command_text)
+        expected_argv = tool.command_for(case, measurement.repeats)
+        if entry is None:
+            return None, {"error": f"zebrac returned no result for {tool.id}", "command": command}
+        if entry.get("argv") != expected_argv:
+            return None, {
+                "error": f"zebrac ran argv {entry.get('argv')!r} for {tool.id}; expected {expected_argv!r}",
+                "command": command,
+            }
+        ordered.append(entry)
+    raw["results"] = ordered
     return raw, None
 
 def measurement_from_args(args: argparse.Namespace, env: dict[str, str]) -> Measurement:
@@ -308,7 +327,7 @@ def result_identity(
         "tool": tool.identity(),
         "measurement": measurement.identity(),
         "host": None if args.ignore_host else host.identity(),
-        "bench_env": {key: env[key] for key in ("LD_LIBRARY_PATH", "LC_ALL", "OMP_NUM_THREADS") if key in env},
+        "bench_env": {key: env[key] for key in ("LC_ALL", "OMP_NUM_THREADS") if key in env},
     }
 
 def find_previous_report(
@@ -317,15 +336,7 @@ def find_previous_report(
     measurement: Measurement,
     case_ids: set[str],
 ) -> dict[str, Any] | None:
-    history = report_dir / "history.jsonl"
-    if not history.exists():
-        return None
-    lines = history.read_text(encoding="utf-8", errors="replace").splitlines()
-    for line in reversed(lines):
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    for entry in reversed(read_history(report_dir)):
         if entry.get("host_fingerprint") != crc32_of(host.identity()):
             continue
         if entry.get("measurement_fingerprint") != crc32_of(measurement.identity()):
@@ -349,11 +360,7 @@ def log(args: argparse.Namespace, message: str) -> None:
     if not getattr(args, "quiet", False):
         print(message, flush=True)
 
-def acceptance_error(
-    case: Case,
-    case_outputs: list[tuple[str, dict[str, int]]],
-    parsed: dict[str, int],
-) -> str | None:
+def acceptance_error(case: Case, parsed: dict[str, int]) -> str | None:
     if case.expected is None:
         return "independent reference unavailable; refusing to time unchecked output"
     expected = case.expected
@@ -363,3 +370,12 @@ def acceptance_error(
             f"rows={expected['rows']} nulls={expected['nulls']} acc={expected['acc']}"
         )
     return None
+
+
+def cached_result_error(case: Case, cached: dict[str, Any]) -> str | None:
+    """Check a cached timing row against the reference of this run before reuse."""
+    parsed = cached.get("parsed")
+    if not isinstance(parsed, dict):
+        return "cached result has no checked output"
+    error = acceptance_error(case, parsed)
+    return None if error is None else f"cached result: {error}"
