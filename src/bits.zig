@@ -103,7 +103,19 @@ pub fn count(bits: []const u8, start: usize, len: usize) usize {
 }
 
 test "[property] - [bitmap]: copy, fill, and count match a bit-by-bit reference" {
+    // The oracle reads and writes bits on its own, so a defect in get or set
+    // cannot appear in both the reference and the result.
+    const Oracle = struct {
+        fn get(bytes: []const u8, i: usize) bool {
+            return (bytes[i / 8] >> @intCast(i % 8)) & 1 == 1;
+        }
+        fn set(bytes: []u8, i: usize, value: bool) void {
+            const mask = @as(u8, 1) << @intCast(i % 8);
+            bytes[i / 8] = if (value) bytes[i / 8] | mask else bytes[i / 8] & ~mask;
+        }
+    };
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     var src: [40]u8 = undefined;
     var dst: [40]u8 = undefined;
@@ -115,16 +127,16 @@ test "[property] - [bitmap]: copy, fill, and count match a bit-by-bit reference"
         const len = random.uintAtMost(usize, 200);
         const src_start = random.uintAtMost(usize, 320 - len);
         const dst_start = random.uintAtMost(usize, 320 - len);
-        for (0..len) |k| set(&want, dst_start + k, get(&src, src_start + k));
+        for (0..len) |k| Oracle.set(&want, dst_start + k, Oracle.get(&src, src_start + k));
         copy(&dst, dst_start, &src, src_start, len);
         try std.testing.expectEqualSlices(u8, &want, &dst);
 
         var expected: usize = 0;
-        for (0..len) |k| expected += @intFromBool(get(&src, src_start + k));
+        for (0..len) |k| expected += @intFromBool(Oracle.get(&src, src_start + k));
         try std.testing.expectEqual(expected, count(&src, src_start, len));
 
         const value = random.boolean();
-        for (0..len) |k| set(&want, dst_start + k, value);
+        for (0..len) |k| Oracle.set(&want, dst_start + k, value);
         fill(&dst, dst_start, len, value);
         try std.testing.expectEqualSlices(u8, &want, &dst);
     }

@@ -14,6 +14,9 @@ pub const Error = error{CorruptPage};
 
 pub const MAX_BIT_WIDTH = 32;
 
+/// A run of one repeated value, as returned by `Decoder.takeRepeated`.
+pub const Repeated = struct { value: u32, count: usize };
+
 pub const Decoder = struct {
     bytes: []const u8,
     pos: usize = 0,
@@ -49,6 +52,18 @@ pub const Decoder = struct {
             d.run_left -= n;
             filled += n;
         }
+    }
+
+    /// Consumes the leading run of repeated values among the next `max`
+    /// values: the value and how many of them it covers. Returns null when
+    /// the next value is bit-packed, or when `max` is zero.
+    pub fn takeRepeated(d: *Decoder, max: usize) Error!?Repeated {
+        if (max == 0) return null;
+        while (d.run_left == 0) try d.nextRun();
+        if (d.bit_packed) return null;
+        const n: usize = @intCast(@min(d.run_left, max));
+        d.run_left -= n;
+        return .{ .value = d.rle_value, .count = n };
     }
 
     /// Skips `count` values.
@@ -265,6 +280,21 @@ test "[unit] - [rle hybrid]: decodes the spec's bit-packed example and RLE runs"
     try std.testing.expectEqualSlices(u16, &.{ 0x102, 0x102, 0x102, 0x102, 0x102, 1, 2, 0 }, &levels);
 }
 
+test "[unit] - [rle hybrid]: takeRepeated stops at the run and at bit-packed values" {
+    // Bit width 2: an RLE run of five 2s, then one bit-packed group 0,1,2,0,1,2,0,1.
+    var d = try Decoder.init(&.{ 0x0a, 0x02, 0x03, 0x24, 0x49 }, 2);
+    try std.testing.expect((try d.takeRepeated(0)) == null);
+    const first = (try d.takeRepeated(3)).?;
+    try std.testing.expectEqual(@as(u32, 2), first.value);
+    try std.testing.expectEqual(@as(usize, 3), first.count);
+    const rest = (try d.takeRepeated(10)).?;
+    try std.testing.expectEqual(@as(usize, 2), rest.count);
+    try std.testing.expect((try d.takeRepeated(10)) == null);
+    var out: [8]u32 = undefined;
+    try d.decode(u32, &out);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 0, 1, 2, 0, 1 }, &out);
+}
+
 test "[edge] - [rle hybrid]: bit width 0 decodes zeros from both run kinds" {
     var d = try Decoder.init(&.{ 0x08, 0x03 }, 0);
     var out: [12]u32 = undefined;
@@ -287,6 +317,7 @@ test "[failure] - [rle hybrid]: rejects data that ends before the requested coun
 
 test "[property] - [rle hybrid]: decodeBitmap matches the value decoder" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     var encoded: [64]u8 = undefined;
     var want: [200]u8 = undefined;
@@ -316,7 +347,7 @@ test "[property] - [rle hybrid]: decodeBitmap matches the value decoder" {
         const ones = try decodeBitmap(encoded[0..len], values, &got, start);
         var expected_ones: usize = 0;
         for (want[0..values], 0..) |value, i| {
-            try std.testing.expectEqual(value == 1, bits.get(&got, start + i));
+            try std.testing.expectEqual(value == 1, (got[(start + i) / 8] >> @intCast((start + i) % 8)) & 1 == 1);
             expected_ones += value;
         }
         try std.testing.expectEqual(expected_ones, ones);
@@ -325,13 +356,13 @@ test "[property] - [rle hybrid]: decodeBitmap matches the value decoder" {
 
 test "[property] - [rle hybrid]: grouped unpacking matches one-at-a-time decoding" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     var encoded: [1 + 40 * 32 + 16]u8 = undefined;
     var fast: [320]u32 = undefined;
     for (1..MAX_BIT_WIDTH + 1) |width| {
         for (0..20) |_| {
             const groups = random.intRangeAtMost(usize, 1, 40);
-            if (groups << 1 | 1 > 0x7f) continue;
             random.bytes(&encoded);
             encoded[0] = @intCast((groups << 1) | 1);
             // Some inputs end right after the packed bytes, and others carry
@@ -364,4 +395,19 @@ test "[unit] - [bit packed msb]: decodes the deprecated level encoding" {
     try std.testing.expectEqual(@as(usize, 3), used);
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, &out);
     try std.testing.expectError(error.CorruptPage, decodeBitPackedMsb(u8, &.{ 0x05, 0x39 }, 3, &out));
+}
+
+fn fuzzHybridDecoder(_: void, smith: *std.testing.Smith) !void {
+    var encoded: [96]u8 = undefined;
+    const len: usize = smith.valueRangeAtMost(u32, 0, encoded.len);
+    smith.bytes(encoded[0..len]);
+    const width = smith.valueRangeAtMost(u8, 0, MAX_BIT_WIDTH);
+    var decoder = Decoder.init(encoded[0..len], width) catch return;
+    var out: [256]u32 = undefined;
+    const count: usize = smith.valueRangeAtMost(u32, 0, out.len);
+    decoder.decode(u32, out[0..count]) catch {};
+}
+
+test "[fuzz] - [rle hybrid]: arbitrary input decodes or returns CorruptPage within the output" {
+    try std.testing.fuzz({}, fuzzHybridDecoder, .{ .corpus = &.{ "", "\x03\x00\x01", "\x05\x10\xff\x00" } });
 }

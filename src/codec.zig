@@ -236,6 +236,7 @@ test "[unit] - [gzip]: round-trips pages through the level-1 encoder" {
     var encoder: GzipEncoder = .{};
     defer encoder.deinit();
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     var raw: [70_000]u8 = undefined;
     for (&raw, 0..) |*byte, i| byte.* = if (i % 7 == 0) random.int(u8) else @intCast(i % 13);
@@ -334,6 +335,7 @@ test "[edge] - [snappy]: accepts copy offsets beyond 64 KiB" {
 
 test "[property] - [snappy]: bounded arbitrary input never writes outside output" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     var input: [40]u8 = undefined;
     var guarded: [66]u8 = undefined;
@@ -366,6 +368,15 @@ test "[property] - [zstd]: validates frame sizes, concatenation, checksums, and 
     try std.testing.expectError(error.CorruptCompressedData, decodeZstd(&scratch, &checked, output[0..3]));
     try std.testing.expectError(error.DecompressedSizeMismatch, decodeZstd(&scratch, &raw, output[0..2]));
     try std.testing.expectError(error.DecompressedSizeMismatch, decodeZstd(&scratch, &raw, &output));
+}
+
+test "[failure] - [zstd]: refuses a frame that names a dictionary" {
+    // Frame header with a one-byte dictionary ID (7) and a single raw block "abc".
+    const named = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd, 0x21, 3, 7, 0x19, 0, 0, 'a', 'b', 'c' };
+    var scratch: Scratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+    var output: [3]u8 = undefined;
+    try std.testing.expectError(error.UnsupportedCompression, decodeZstd(&scratch, &named, &output));
 }
 
 test "[unit] - [lz4]: decodes literal runs and length extensions" {
@@ -421,6 +432,7 @@ test "[failure] - [lz4]: rejects a block that ends with a match or too few liter
 
 test "[property] - [lz4]: blocks compressed by liblz4 decode to their input" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     var input: [4096]u8 = undefined;
     var block: [4096 + 4096 / 255 + 16]u8 = undefined;
@@ -459,6 +471,7 @@ test "[property] - [lz4]: every offset and match length copies the periodic patt
 
 test "[property] - [lz4]: generated sequences decode to their expansion" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     var block: [8192]u8 = undefined;
     var expected: [8192]u8 = undefined;
@@ -526,6 +539,7 @@ test "[failure] - [lz4]: rejects output past the declared size and short output"
 
 test "[property] - [lz4]: bounded arbitrary input never writes outside output" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     var input: [64]u8 = undefined;
     var guarded: [80]u8 = undefined;
@@ -616,4 +630,17 @@ fn appendLz4Sequence(buf: []u8, pos: *usize, literals: []const u8, offset: usize
         match_nibble = putLz4Length(buf, pos, match_len - 4);
     }
     buf[token_at] = (literal_nibble << 4) | match_nibble;
+}
+
+fn fuzzSnappy(_: void, smith: *std.testing.Smith) !void {
+    var src: [128]u8 = undefined;
+    const src_len: usize = smith.valueRangeAtMost(u32, 0, src.len);
+    smith.bytes(src[0..src_len]);
+    var dst: [256]u8 = undefined;
+    const dst_len: usize = smith.valueRangeAtMost(u32, 0, dst.len);
+    decodeSnappy(src[0..src_len], dst[0..dst_len]) catch {};
+}
+
+test "[fuzz] - [snappy]: arbitrary input decodes or fails within the output" {
+    try std.testing.fuzz({}, fuzzSnappy, .{ .corpus = &.{ "", "\x03\x08abc", "\x05\xf0\x01\x00" } });
 }

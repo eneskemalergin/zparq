@@ -197,3 +197,35 @@ test "[failure] - [footer]: rejects a column chunk with values and a zero declar
     bytes[729] = 0;
     try std.testing.expectError(error.InvalidMetadata, zarrow.openBuffer(std.testing.allocator, &bytes, .{}));
 }
+
+test "[failure] - [schema]: refuses a nesting depth past the limit" {
+    // A chain of one-child groups above one leaf. The leaf sits at depth 63 in the
+    // first schema and at depth 64 in the second, and the limit is 64 levels.
+    const root: zarrow.metadata.SchemaNode = .{ .name = "schema", .num_children = 1 };
+    const group: zarrow.metadata.SchemaNode = .{ .name = "g", .num_children = 1, .repetition = .required };
+    const leaf: zarrow.metadata.SchemaNode = .{ .name = "x", .physical_type = .int32, .repetition = .required };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var shallow = [_]zarrow.metadata.SchemaNode{root} ++ [_]zarrow.metadata.SchemaNode{group} ** 63 ++ [_]zarrow.metadata.SchemaNode{leaf};
+    _ = try zarrow.metadata.buildColumns(arena.allocator(), &shallow, .{});
+    var deep = [_]zarrow.metadata.SchemaNode{root} ++ [_]zarrow.metadata.SchemaNode{group} ** 64 ++ [_]zarrow.metadata.SchemaNode{leaf};
+    try std.testing.expectError(error.SchemaTooDeep, zarrow.metadata.buildColumns(arena.allocator(), &deep, .{}));
+}
+
+fn fuzzFooter(_: void, smith: *std.testing.Smith) !void {
+    // Mutates a few bytes of a fixture. Opening and reading must succeed or
+    // return an error, without faults; the allocator checks for leaks.
+    var bytes: [flat_plain.len]u8 = flat_plain.*;
+    const edits = smith.valueRangeAtMost(u8, 0, 4);
+    for (0..edits) |_| bytes[smith.index(bytes.len)] = smith.value(u8);
+    var reader = zarrow.openBuffer(std.testing.allocator, &bytes, .{}) catch return;
+    defer reader.deinit();
+    for (0..reader.metadata.columns.len) |column| {
+        var batch = reader.readColumn(std.testing.allocator, 0, column, .{}) catch continue;
+        batch.deinit(std.testing.allocator);
+    }
+}
+
+test "[fuzz] - [footer]: mutated fixture bytes open and read or return an error" {
+    try std.testing.fuzz({}, fuzzFooter, .{ .corpus = &.{ "", "\x00\x01\x02\x03", "\xff\x10\x00\x7f\x80" } });
+}

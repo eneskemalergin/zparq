@@ -1204,9 +1204,9 @@ fn gatherDictionary(step: Step, region: []u8, width: usize, present: usize, vali
     const dict = ctx.scratch.dict_values.items;
     const count = ctx.scratch.dict_count;
     switch (width) {
-        4 => try gatherChunks(4, region, dict, count, try indexDecoder(step), present, validity),
-        8 => try gatherChunks(8, region, dict, count, try indexDecoder(step), present, validity),
-        12 => try gatherChunks(12, region, dict, count, try indexDecoder(step), present, validity),
+        4 => try gatherFixed(4, step, region, dict, count, present, validity),
+        8 => try gatherFixed(8, step, region, dict, count, present, validity),
+        12 => try gatherFixed(12, step, region, dict, count, present, validity),
         else => {
             const indices = try dictionaryIndices(step, present);
             if (maxIndex(indices) >= count) return error.CorruptPage;
@@ -1224,6 +1224,14 @@ fn gatherDictionary(step: Step, region: []u8, width: usize, present: usize, vali
             }
         },
     }
+}
+
+/// Gathers fixed-width dictionary entries, dispatching a column without
+/// nulls to `gatherDense`.
+fn gatherFixed(comptime width: usize, step: Step, region: []u8, dict: []const u8, count: usize, present: usize, validity: ?BitRange) Error!void {
+    const decoder = try indexDecoder(step);
+    if (validity == null) return gatherDense(width, region, dict, count, decoder, present);
+    return gatherChunks(width, region, dict, count, decoder, present, validity);
 }
 
 /// Indices decoded per call of the index decoder. The gather reads them from a
@@ -1286,6 +1294,49 @@ fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_coun
         }
         pos += n;
         i += take;
+    }
+}
+
+/// Writes `entry` to every slot. Widths of 4 and 8 bytes store eight slots at
+/// a time; the slots are not aligned to their width.
+fn fillSlots(comptime width: usize, slots: [][width]u8, entry: [width]u8) void {
+    const count = slots.len;
+    var i: usize = 0;
+    if (width == 4 or width == 8) {
+        const Word = @Int(.unsigned, width * 8);
+        const Lanes = @Vector(8, Word);
+        const splat: Lanes = @splat(@bitCast(entry));
+        const base: [*]u8 = @ptrCast(slots.ptr);
+        while (i + 8 <= count) : (i += 8) {
+            const lanes: *align(1) Lanes = @ptrCast(base + i * width);
+            lanes.* = splat;
+        }
+    }
+    while (i < count) : (i += 1) slots[i] = entry;
+}
+
+/// Gathers the dictionary entries of `width` bytes for the next `present`
+/// indices into the slots of `region`, for a column without nulls. A run of
+/// one repeated index checks its index once and fills its slots with one
+/// entry; the other indices decode in blocks.
+fn gatherDense(comptime width: usize, region: []u8, dict: []const u8, dict_count: usize, decoder: *rle.Decoder, present: usize) Error!void {
+    const Slot = [width]u8;
+    const out: []Slot = @as([*]Slot, @ptrCast(region.ptr))[0..present];
+    const entries: [*]const Slot = @ptrCast(dict.ptr);
+    var buf: [BLOCK]u32 = undefined;
+    var i: usize = 0;
+    while (i < present) {
+        if (try decoder.takeRepeated(present - i)) |run| {
+            if (run.value >= dict_count) return error.CorruptPage;
+            fillSlots(width, out[i..][0..run.count], entries[run.value]);
+            i += run.count;
+        } else {
+            const take = @min(BLOCK, present - i);
+            try decoder.decode(u32, buf[0..take]);
+            if (maxIndex(buf[0..take]) >= dict_count) return error.CorruptPage;
+            for (out[i..][0..take], buf[0..take]) |*slot, index| slot.* = entries[index];
+            i += take;
+        }
     }
 }
 
@@ -1488,7 +1539,19 @@ test "[unit] - [compression]: a Snappy page body keeps capacity for the page alo
 }
 
 test "[property] - [Boolean expansion]: preserves nullable values, tails, and surrounding bits" {
+    // The oracle reads and writes bits on its own, so a defect in the bits
+    // helpers cannot appear in both the reference and the result.
+    const Oracle = struct {
+        fn get(bytes: []const u8, i: usize) bool {
+            return (bytes[i / 8] >> @intCast(i % 8)) & 1 == 1;
+        }
+        fn set(bytes: []u8, i: usize, value: bool) void {
+            const mask = @as(u8, 1) << @intCast(i % 8);
+            bytes[i / 8] = if (value) bytes[i / 8] | mask else bytes[i / 8] & ~mask;
+        }
+    };
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     var output: [80]u8 = undefined;
     var validity: [80]u8 = undefined;
@@ -1501,11 +1564,11 @@ test "[property] - [Boolean expansion]: preserves nullable values, tails, and su
         const slots = random.uintAtMost(usize, 512);
         var present: usize = 0;
         for (0..slots) |i| {
-            const valid = bits.get(&validity, start + i);
+            const valid = Oracle.get(&validity, start + i);
             const value = valid and random.boolean();
-            bits.set(&expected, base + i, value);
+            Oracle.set(&expected, base + i, value);
             if (valid) {
-                bits.set(&output, base + present, value);
+                Oracle.set(&output, base + present, value);
                 present += 1;
             }
         }
@@ -1579,6 +1642,7 @@ fn packGroupsForTest(gpa: std.mem.Allocator, out: *std.ArrayList(u8), values: []
 test "[property] - [dictionary gather]: block gather matches a per-slot reference" {
     const gpa = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     var dict: [2048 * 12]u8 = undefined;
     random.bytes(&dict);
@@ -1652,6 +1716,7 @@ test "[property] - [dictionary gather]: block gather matches a per-slot referenc
 test "[property] - [BYTE_STREAM_SPLIT]: lane expansion matches the per-slot reference" {
     const gpa = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     for (0..300) |_| {
         const width: usize = if (random.boolean()) 4 else 8;
@@ -1693,6 +1758,29 @@ test "[property] - [BYTE_STREAM_SPLIT]: lane expansion matches the per-slot refe
 // its values use. The pages below are a dictionary "ab", "", "cde"; an
 // RLE_DICTIONARY page of four rows with a null in the third; and a PLAIN page
 // of "x" and "yz" that falls back in the same chunk.
+
+test "[unit] - [decode]: dense dictionary gather fills runs and decodes packed blocks" {
+    // Bit width 2: an RLE run of ten 2s, then one bit-packed group
+    // 0,1,2,0,1,2,0,1 of which the first two values are taken.
+    const body = [_]u8{ 20, 2, 3, 0x24, 0x49 };
+    const dict = [_]u32{ 10, 20, 30 };
+    const expected = [_]u32{30} ** 10 ++ [_]u32{ 10, 20 };
+    var region: [48]u8 align(4) = undefined;
+    var decoder = try rle.Decoder.init(&body, 2);
+    try gatherDense(4, &region, std.mem.sliceAsBytes(&dict), dict.len, &decoder, expected.len);
+    try std.testing.expectEqualSlices(u32, &expected, std.mem.bytesAsSlice(u32, &region));
+
+    const wide = [_]u64{ 7, 8, 9 };
+    const wide_expected = [_]u64{9} ** 10 ++ [_]u64{ 7, 8 };
+    var wide_region: [96]u8 align(8) = undefined;
+    var wide_decoder = try rle.Decoder.init(&body, 2);
+    try gatherDense(8, &wide_region, std.mem.sliceAsBytes(&wide), wide.len, &wide_decoder, wide_expected.len);
+    try std.testing.expectEqualSlices(u64, &wide_expected, std.mem.bytesAsSlice(u64, &wide_region));
+
+    // The run's index 2 is past a two-entry dictionary.
+    var short = try rle.Decoder.init(&body, 2);
+    try std.testing.expectError(error.CorruptPage, gatherDense(4, &region, std.mem.sliceAsBytes(dict[0..2]), 2, &short, expected.len));
+}
 
 const dictionary_test_column: metadata.Column = .{ .node = 0, .path = &.{"s"}, .physical_type = .byte_array, .type_length = 0, .max_definition_level = 1, .max_repetition_level = 0, .element_definition_level = 0 };
 const dictionary_test_required: metadata.Column = .{ .node = 0, .path = &.{"s"}, .physical_type = .byte_array, .type_length = 0, .max_definition_level = 0, .max_repetition_level = 0, .element_definition_level = 0 };

@@ -1482,6 +1482,7 @@ test "[unit] - [level encoder]: a level section starts with its byte length" {
 
 test "[property] - [level encoder]: levels decode to the input through the reader's decoder" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     const maxima = [_]u16{ 1, 2, 3, 7, 255, 256, 65535 };
     var levels: [200]u16 = undefined;

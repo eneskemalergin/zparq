@@ -182,6 +182,7 @@ test "[edge] - [delta integers]: wraps physical values and rejects truncated min
 
 test "[property] - [delta stepping]: steps and skips agree with one-shot decoding" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     for (0..300) |_| {
         const width: u8 = random.uintAtMost(u8, 16);
