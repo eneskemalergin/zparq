@@ -6,7 +6,8 @@
 # Modes (default: integration):
 #   dev          the development check: the builds, the conformance outcomes, and the
 #                quick real-world tier (its selftest, values, memory, and time against
-#                PyArrow), then a table of each file's time and peak against PyArrow's
+#                PyArrow; the time ratios are reported, not enforced, since the machine
+#                is shared), then a table of each file's time and peak against PyArrow's
 #   integration  comparator self-tests, unit-test time budget, values against
 #                PyArrow and parquet-rs in the spaced layout and through the
 #                default reader (RecordBatchReader, at the default and at one
@@ -230,6 +231,8 @@ parallel_stage() { declare_stage parallel "$@"; }
 
 # The ReleaseFast build: the timed stages measure it, so it is declared once.
 fast_declared=0
+# The extra options of the real-time stage: dev reports its ratios, and real enforces them.
+time_flags=()
 fast_build_stage() {
   (( fast_declared )) && return
   fast_declared=1
@@ -283,7 +286,8 @@ consumer() {
   diff "$work/expected-paths.txt" "$work/fetched-paths.txt" || { echo "the fetched files differ from the .paths of build.zig.zon"; return 1; }
   for mode in $consumer_modes; do
     (cd "$work/project" && zig build run -Doptimize="$mode" --cache-dir "$validation/.zig-cache" -p "$work/out-$mode" -- "$root/tests/data/nested.parquet") >"$work/$mode.txt" || return 1
-    grep -qx 'list_i32.list.element rows=4 nulls=3' "$work/$mode.txt" || { echo "unexpected output in $mode:"; cat "$work/$mode.txt"; return 1; }
+    # The whole output, one line per leaf of the file, against the recorded lines.
+    cmp -s "$work/$mode.txt" "$validation/consumer/expected.txt" || { echo "unexpected output in $mode:"; diff "$validation/consumer/expected.txt" "$work/$mode.txt"; return 1; }
   done
   echo "the fetched package ($(wc -l <"$work/fetched-paths.txt") files) builds and reads in: $consumer_modes"
 }
@@ -296,11 +300,13 @@ corpus_passing() {
 coverage() {
   (cd "$validation" && zig build unit-coverage -j"$jobs" -p "$validation/zig-out/coverage" --cache-dir "$validation/.zig-cache") || return 1
   local suite
-  mkdir -p "$output/coverage"
+  # The per-suite data is only the input of the merge: it lives in the build output,
+  # reset by each run, so the run record keeps the merged report alone.
+  mkdir -p "$output/coverage" "$validation/zig-out/kcov"
   for suite in internal public; do
-    "$bin/kcov" --include-path="$root/src" "$output/coverage/$suite" "$validation/zig-out/coverage/coverage/$suite" >/dev/null || return 1
+    "$bin/kcov" --clean --include-path="$root/src" "$validation/zig-out/kcov/$suite" "$validation/zig-out/coverage/coverage/$suite" >/dev/null || return 1
   done
-  "$bin/kcov" --merge "$output/coverage/merged" "$output/coverage/internal" "$output/coverage/public" >/dev/null || return 1
+  "$bin/kcov" --merge "$output/coverage/merged" "$validation/zig-out/kcov/internal" "$validation/zig-out/kcov/public" >/dev/null || return 1
   "$python" -B - "$output/coverage/merged" "$root" >"$output/coverage.tsv" <<'EOF' || return 1
 import json, pathlib, sys
 merged, root = pathlib.Path(sys.argv[1]), sys.argv[2]
@@ -334,7 +340,7 @@ real_checks() {
 # Timing runs from every checkout on this machine take one lock, so two runs never
 # load the machine at once and skew each other's ratios. The stage runs alone.
 real_time() {
-  stage real-time "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- flock /var/tmp/zarrow-real-time.lock "${real_check[@]}" time "${real_timed[@]}" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds"
+  stage real-time "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- flock /var/tmp/zarrow-real-time.lock "${real_check[@]}" time "${real_timed[@]}" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds" "${time_flags[@]}"
 }
 
 # Dictionary output: byte-array fields as dictionaries, their values against PyArrow's
@@ -374,7 +380,7 @@ dev_summary() {
       rows[++count] = name
       memory[name] = after("peak") "\t" after("PyArrow") "\t" after("ratio")
     }
-    /^PASS / && FILENAME ~ /real-time/ && /median/ {
+    /^(PASS|OVER) / && FILENAME ~ /real-time/ && /median/ {
       name = $2; sub(/:$/, "", name)
       timing[name] = after("median") "\t" after("PyArrow") "\t" after("ratio")
     }
@@ -402,6 +408,7 @@ for mode in "${modes[@]}"; do
       fast_build_stage
       conformance_outcomes parallel_stage
       real_checks parallel_stage
+      time_flags=(--report-only)
       real_time
       ;;
     tools)
@@ -421,9 +428,9 @@ for mode in "${modes[@]}"; do
       parallel_stage record-oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/oracles.py" compare --zarrow "$safe/bin/zarrow-dump" --zarrow-layout record --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage record-oracles-tiny "$python" "$bin/parquet-rs-dump" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/oracles.py" compare --zarrow "$safe/bin/zarrow-dump" --zarrow-layout record:1 --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage leak-control "$safe/bin/validate" -- bash -c 'out=$("$1" leaks --forced-leak "$2" 2>&1); status=$?; sed "s/^/control: /" <<<"$out"; [ "$status" -eq 1 ] && grep -q "^FAIL.*leak reading" <<<"$out"' _ "$safe/bin/validate" "$root/tests/data/flat_plain.parquet"
-      parallel_stage interop "$python" "$safe/lib/libzarrow_interop.so" -- "$python" -B "$checks/interop_test.py" "$safe/lib/libzarrow_interop.so"
+      parallel_stage interop "$python" "$safe/lib/libzarrow_interop.so" -- "$python" -B "$checks/interop_check.py" "$safe/lib/libzarrow_interop.so"
       parallel_stage writer "$python" "$safe/bin/zarrow-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zarrow-rewrite" --directory "$output/writer"
-      parallel_stage records "$python" "$safe/lib/libzarrow_interop.so" -- "$python" -B "$checks/record_test.py" --library "$safe/lib/libzarrow_interop.so" --rewrite "$safe/bin/zarrow-rewrite" --directory "$output/records"
+      parallel_stage records "$python" "$safe/lib/libzarrow_interop.so" -- "$python" -B "$checks/record_check.py" --library "$safe/lib/libzarrow_interop.so" --rewrite "$safe/bin/zarrow-rewrite" --directory "$output/records"
       parallel_stage ingestion "$python" "$safe/bin/zarrow-ingest" "$bin/arrow-cpp-rewrite" -- "$python" -B "$checks/check_ingestion.py" --ingest "$safe/bin/zarrow-ingest" --rewrite "$safe/bin/zarrow-rewrite" --cpp "$bin/arrow-cpp-rewrite" --directory "$output/ingestion" "${flat_fixtures[@]}"
       parallel_stage leaks "$safe/bin/validate" -- "$safe/bin/validate" leaks --max-failures 2000 "${fixtures[@]}" "${inputs[@]}"
       parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${inputs[@]}"
@@ -435,7 +442,8 @@ for mode in "${modes[@]}"; do
       conformance_outcomes parallel_stage
       parallel_stage corpus-single-stream "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' single-stream"
       parallel_stage corpus-leaks "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' leaks --max-failures 40"
-      parallel_stage corpus-corrupt "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' corrupt --max-offsets 40"
+      mapfile -t corpus_pass < <(corpus_passing)
+      parallel_stage corpus-corrupt "${corpus:-parquet-testing}" -- "$safe/bin/validate" corrupt --max-offsets 40 "${corpus_pass[@]}"
       parallel_stage corpus-sources "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' sources"
       ;;
     mutate)
@@ -450,6 +458,7 @@ for mode in "${modes[@]}"; do
       real_setup
       fast_build_stage
       real_checks parallel_stage
+      time_flags=()
       real_time
       real_dictionary
       if [[ $real_tier == full ]]; then
@@ -477,9 +486,20 @@ if [[ $state == pass ]] && grep -qP '\tunavailable\t' "$stages"; then
   state=incomplete
   (( strict )) && state=fail
 fi
-python3 -B - "$output" "$root" "$state" "${modes[*]}" <<'EOF'
-import json, pathlib, subprocess, sys
+# A passing run keeps its logs, stages.tsv, and report.json. The Parquet files that the
+# writer, ingestion, and record checks wrote, and the consumer's archive, are kept only
+# so that a failed run can be diagnosed.
+if [[ $state == pass ]]; then
+  for file in "$output"/writer/*.parquet "$output"/ingestion/*.parquet "$output"/records/*.parquet; do
+    [[ -f $file ]] && rm -f -- "$file"
+  done
+  rm -f -- "$output/consumer/zarrow.tar.gz"
+fi
+python3 -B - "$output" "$root" "$state" "${modes[*]}" "$seed" "$duration" "$jobs" "$memory" "$strict" "$bless" "$tier" "${inputs[@]}" <<'EOF'
+import json, pathlib, re, subprocess, sys
 output, root, state, modes = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+seed, duration, jobs, memory, strict, bless, tier = sys.argv[5:12]
+inputs = sys.argv[12:]
 def run(*argv):
     try:
         return subprocess.run(argv, cwd=root, capture_output=True, text=True, timeout=30).stdout.strip()
@@ -492,17 +512,40 @@ for receipt in pathlib.Path(root, "tools/.local/installs").glob("*/current/recei
 stages = []
 for line in (output / "stages.tsv").read_text().splitlines():
     name, stage_state, seconds, summary = (line.split("\t") + [""] * 4)[:4]
-    stages.append({"name": name, "state": stage_state, "seconds": float(seconds or 0), "summary": summary, "log": f"{name}.log"})
+    # A stage's last line ends in its counts, such as "checks=220 skipped=4 failures=0";
+    # only whole words of that form count, not outcome names with colons or hyphens.
+    log = output / f"{name}.log"
+    last = next((text for text in reversed(log.read_text(errors="replace").splitlines() if log.exists() else []) if text.strip()), "")
+    counts = {key: int(value) for key, value in re.findall(r"(?:^|\s)([a-z_]+)=(\d+)(?=\s|$)", last)}
+    stages.append({"name": name, "state": stage_state, "seconds": float(seconds or 0), "summary": summary, "counts": counts, "log": f"{name}.log"})
+# A mutation campaign's own summary: its seed, cases, unexplained cases, and inputs.
+mutation = {}
+for name in ("mutate", "mutate-record"):
+    path = output / name / "summary.json"
+    if path.exists():
+        found = json.loads(path.read_text())
+        mutation[name] = {"seed": found["seed"], "cases": found["cases"], "unexplained": found["unexplained"], "inputs": len(found["inputs"])}
 report = {
-    "schema": 1,
+    "schema": 2,
     "state": state,
     "modes": modes.split(),
+    "options": {
+        "seed": int(seed),
+        "duration": float(duration),
+        "jobs": int(jobs),
+        "memory_gib": int(memory),
+        "strict": strict == "1",
+        "bless": bless == "1",
+        "tier": tier or None,
+        "inputs": inputs,
+    },
     "identity": {
         "revision": run("git", "rev-parse", "--verify", "-q", "HEAD") or None,
         "changed": [line[3:] for line in run("git", "status", "--porcelain").splitlines()],
         "zig": run("zig", "version"),
         "peers": peers,
     },
+    "mutation": mutation,
     "stages": stages,
 }
 (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")

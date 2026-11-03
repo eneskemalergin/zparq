@@ -13,8 +13,8 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from equality import equal_values
-from interop_test import Array, Schema, release
+from equality import equal_values, row_difference
+from interop_check import Array, Schema, release
 
 
 def tables():
@@ -114,12 +114,7 @@ def main():
                 actual = pq.read_table(target, page_checksum_verification=True)
                 if not equal_values(expected, actual):
                     raise AssertionError((target.name, actual, expected))
-                difference = connection.execute(
-                    "SELECT count(*) FROM ((SELECT * FROM read_parquet(?) EXCEPT ALL SELECT * FROM read_parquet(?)) "
-                    "UNION ALL (SELECT * FROM read_parquet(?) EXCEPT ALL SELECT * FROM read_parquet(?)))",
-                    [str(source), str(target), str(target), str(source)],
-                ).fetchone()[0]
-                if difference:
+                if row_difference(connection, source, target):
                     raise AssertionError(f"DuckDB readback differs: {target.name}")
                 checked += 1
             print(f"PASS {source.name}: retained Arrow records and both rewrite codecs", flush=True)

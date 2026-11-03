@@ -1,9 +1,8 @@
 # shellcheck shell=bash
 # Shared by tools/install.sh: paths, work directories, downloads, receipts,
-# recipe identities, and published links.
+# and published links.
 
 TOOLS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-ROOT_DIR=$(cd -- "$TOOLS_DIR/.." && pwd -P)
 PEERS_DIR="$TOOLS_DIR/peers"
 # Resolved, so a link published from a checkout whose .local or bin is a symlink
 # names the real directory and keeps working when that checkout goes away.
@@ -69,6 +68,12 @@ finish_work() {
     note "work directory left in place: $directory"
   fi
 }
+
+# Downloads use https only, redirects included, on TLS 1.2 or later. The policy
+# wraps curl instead of sitting in fetch: fetch is part of every identity that
+# downloads, and a transport setting does not change what a build gets, because
+# each download is checked against its digest.
+curl() { command curl --proto '=https' --proto-redir '=https' --tlsv1.2 "$@"; }
 
 # Downloads are kept in tools/.local/sources and checked on every use.
 fetch() {

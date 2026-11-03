@@ -4,10 +4,11 @@
 
 const std = @import("std");
 const zarrow = @import("zarrow");
+const annotation = @import("annotation.zig");
 const Buffering = enum { immediate, buffered };
 
-pub fn main(init: std.process.Init) !void {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+/// `args[0]` is the command name; the operands follow it.
+pub fn run(init: std.process.Init, args: []const []const u8) !void {
     if (args.len < 3) return error.InvalidArgument;
     const compression = if (args.len >= 4) std.meta.stringToEnum(zarrow.Codec, args[3]) orelse return error.InvalidArgument else .uncompressed;
     if (compression != .uncompressed and compression != .gzip) return error.UnsupportedCompression;
@@ -29,14 +30,9 @@ pub fn main(init: std.process.Init) !void {
     for (fields, indices) |*field, index| {
         const column = reader.metadata.columns[index];
         if (column.path.len != 1 or column.max_repetition_level != 0) schema_mode = true;
-        const node = reader.metadata.schema[column.node];
-        var utf8 = false;
-        if (node.logical_type) |logical| {
-            if (logical != .string) schema_mode = true else utf8 = true;
-        } else if (node.converted_type) |converted| {
-            if (converted != .utf8) schema_mode = true else utf8 = true;
-        }
-        field.* = .{ .name = column.path[0], .physical_type = column.physical_type, .type_length = @intCast(column.type_length), .nullable = column.max_definition_level != 0, .utf8 = utf8 };
+        const text = annotation.annotation(reader.metadata.schema[column.node]);
+        if (text == .other) schema_mode = true;
+        field.* = .{ .name = column.path[0], .physical_type = column.physical_type, .type_length = @intCast(column.type_length), .nullable = column.max_definition_level != 0, .utf8 = text == .text };
     }
     if (projected and schema_mode) return error.UnsupportedProjection;
     const discard = std.mem.eql(u8, args[2], "--discard");

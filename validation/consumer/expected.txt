@@ -1,0 +1,3 @@
+list_i32.list.element rows=4 nulls=3
+point.x rows=4 nulls=2
+point.y rows=4 nulls=2

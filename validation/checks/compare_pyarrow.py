@@ -8,13 +8,13 @@ import argparse
 import json
 from pathlib import Path
 import struct
-import subprocess
-import threading
 import uuid
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+
+from dumps import capture, read_record, streamed
 
 PHYSICAL_TYPES = ["BOOLEAN", "INT32", "INT64", "INT96", "FLOAT", "DOUBLE", "BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY"]
 
@@ -106,6 +106,13 @@ def wire_value(column, value):
     return str(int.from_bytes(bytes.fromhex(value), "big", signed=True))
 
 
+def wire_values(column, values):
+    """wire_value for each dumped value of a column, deciding the column's type once."""
+    if not byte_array_decimal(column):
+        return values
+    return [wire_value(column, value) for value in values]
+
+
 def expected_leaves(table, parquet_schema):
     """Derive leaf levels from Arrow parent validity and container offsets."""
     output = []
@@ -150,7 +157,11 @@ def expected_leaves(table, parquet_schema):
         if entry is not None:
             entry["definitions"].append(definition)
             entry["repetitions"].append(repetition)
-            entry["values"].extend(physical_values(array.slice(index, 1), entry["column"]))
+            # Every visit of a leaf indexes the same array, so the leaf's values are
+            # converted once, as a whole array, and each visit reads its position.
+            if entry.get("converted") is None:
+                entry["converted"] = list(physical_values(array, entry["column"], spaced=True))
+            entry["values"].append(entry["converted"][index])
         elif pa.types.is_struct(field.type):
             for child_index, child in enumerate(children):
                 visit(child, array.field(child_index), index, repetition)
@@ -198,7 +209,7 @@ def validate_column(record, leaf, rows, dense=False):
     if record.get("physical") != PHYSICAL_TYPES.index(leaf["column"].physical_type):
         raise ValueError("physical type differs")
     values = [value for value in leaf["values"] if value is not None] if dense else leaf["values"]
-    if record["rows"] != rows or [wire_value(leaf["column"], value) for value in record["values"]] != values:
+    if record["rows"] != rows or wire_values(leaf["column"], record["values"]) != values:
         raise ValueError("values, null positions, or row count differ")
     definitions = leaf["definitions"] if leaf["max_def"] > 1 or leaf["max_rep"] else None
     repetitions = leaf["repetitions"] if leaf["max_rep"] else None
@@ -211,20 +222,14 @@ def validate_column(record, leaf, rows, dense=False):
 def compare_stream(path, args, reference):
     checks = skipped = 0
     for source in ("buffer", "file"):
-        process = subprocess.Popen([str(args.dump), str(path), source, "stream"], stdout=subprocess.PIPE, text=True)
-        timer = threading.Timer(args.timeout, process.kill)
-        timer.start()
-        try:
+        with streamed([args.dump, path, source, "stream"], args.timeout) as process:
             for group in range(reference.num_row_groups):
                 for index in range(reference.metadata.num_columns):
                     column = reference.schema.column(index)
                     expected = None
                     offset = 0
                     while True:
-                        line = process.stdout.readline(8 * 1024 * 1024)
-                        if not line.endswith("\n"):
-                            raise ValueError("missing or oversized dump record")
-                        record = json.loads(line)
+                        record = read_record(process)
                         if (record.get("group"), record.get("column")) != (group, index):
                             raise ValueError("missing, duplicate, or reordered column")
                         if "error" in record:
@@ -254,12 +259,6 @@ def compare_stream(path, args, reference):
                 raise ValueError("unexpected trailing dump output")
             if process.wait() != 0:
                 raise ValueError("dump failed or timed out")
-        finally:
-            timer.cancel()
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-            process.stdout.close()
     return checks, skipped
 
 
@@ -270,8 +269,6 @@ def record_mode(args):
 
 def compare(path, args):
     reference = pq.ParquetFile(path, page_checksum_verification=True)
-    if args.max_rows is not None and reference.metadata.num_rows > args.max_rows:
-        return 0, 1
     if args.stream:
         return compare_stream(path, args, reference)
     if args.rows:
@@ -288,12 +285,9 @@ def compare(path, args):
     layouts = (("spaced", "dense") if not args.record else (record_mode(args),))
     for source in ("buffer", "file"):
         for layout in layouts:
-            result = subprocess.run(
-                [str(args.dump), str(path), source, layout],
-                check=True, text=True, capture_output=True, timeout=args.timeout,
-            )
+            result = capture([args.dump, path, source, layout], args.timeout, check=True)
             seen = set()
-            for line in result.stdout.splitlines():
+            for line in result.stdout.decode().splitlines():
                 column = json.loads(line)
                 key = column["group"], column["column"]
                 if key in seen or key not in levels:
@@ -315,22 +309,13 @@ def compare(path, args):
 def compare_rows(path, args, reference):
     checks = 0
     for source in ("buffer", "file"):
-        process = subprocess.Popen([str(args.dump), str(path), source, "rows"], stdout=subprocess.PIPE, text=True)
-        timer = threading.Timer(args.timeout, process.kill)
-        timer.start()
-        try:
-            def read_record():
-                line = process.stdout.readline(8 * 1024 * 1024)
-                if not line.endswith("\n"):
-                    raise ValueError("missing or oversized record")
-                return json.loads(line)
-
+        with streamed([args.dump, path, source, "rows"], args.timeout) as process:
             for group in range(reference.num_row_groups):
                 table = reference.read_row_group(group)
                 for column, leaf in enumerate(expected_leaves(table, reference.schema)):
                     entry = slot = 0
                     for row in range(table.num_rows):
-                        record = read_record()
+                        record = read_record(process)
                         if (record.get("group"), record.get("column"), record.get("row")) != (group, column, row):
                             raise ValueError("missing, duplicate, or reordered root record")
                         end = entry + 1
@@ -345,19 +330,13 @@ def compare_rows(path, args, reference):
                             raise ValueError("column path differs")
                         entry, slot = end, slot + count
                         checks += 1
-                    last = read_record()
+                    last = read_record(process)
                     if last != {"group": group, "column": column, "end": table.num_rows}:
                         raise ValueError("missing or incorrect record end")
                     if entry != len(leaf["definitions"]) or slot != len(leaf["values"]):
                         raise ValueError("reference entries remain")
             if process.stdout.read(1) or process.wait() != 0:
                 raise ValueError("unexpected output or dump failure")
-        finally:
-            timer.cancel()
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-            process.stdout.close()
     return checks, 0
 
 
@@ -369,8 +348,6 @@ def main():
     parser.add_argument("--rows", action="store_true", help="compare complete root records and nested levels through RowCursor")
     parser.add_argument("--record", action="store_true", help="compare whole columns read through RecordBatchReader, the default reader")
     parser.add_argument("--record-rows", type=int, help="with --record, at most this many root records per batch")
-    parser.add_argument("--max-rows", type=int)
-    parser.add_argument("--max-file-bytes", type=int)
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("paths", nargs="+", type=Path)
     args = parser.parse_args()
@@ -386,10 +363,6 @@ def main():
         parser.error("no Parquet files selected")
     checks = skipped = failures = 0
     for path in paths:
-        if args.max_file_bytes is not None and path.stat().st_size > args.max_file_bytes:
-            print(f"SKIP {path}: file size")
-            skipped += 1
-            continue
         try:
             count, skip = compare(path, args)
             checks += count

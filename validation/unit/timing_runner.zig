@@ -51,6 +51,20 @@ pub fn main(init: std.process.Init.Minimal) void {
     if (failed != 0) std.process.exit(1);
 }
 
+/// The hook that `std.testing.fuzz` calls. This runner never builds in fuzz mode,
+/// so each target runs over its seed corpus once, inside the test that calls it,
+/// and the test's time includes that run. Fuzzing itself is the default runner's.
+pub fn fuzz(
+    context: anytype,
+    comptime testOne: fn (context: @TypeOf(context), smith: *testing.Smith) anyerror!void,
+    options: testing.FuzzInputOptions,
+) anyerror!void {
+    for (options.corpus) |input| {
+        var smith: testing.Smith = .{ .in = input };
+        try testOne(context, &smith);
+    }
+}
+
 pub fn log(
     comptime level: std.log.Level,
     comptime scope: @EnumLiteral(),

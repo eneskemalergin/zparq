@@ -360,10 +360,10 @@ fn footerReport(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, wri
     try writer.print("footer_bytes={d} parsed_bytes={d}\n", .{ footer_len, bump.end_index });
 }
 
-pub fn main(init: std.process.Init) !void {
+/// `args[0]` is the command name; the options and operands follow it.
+pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const allocator = init.gpa;
     const io = init.io;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
     var digest = false;
     var footer_only = false;
     var decode_budget: ?usize = null;

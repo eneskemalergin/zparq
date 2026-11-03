@@ -7,17 +7,19 @@
 // buffer and reduces one column.
 
 #include <cstdint>
-#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <arrow/buffer.h>
 #include <arrow/io/memory.h>
 #include <parquet/api/reader.h>
+
+#include "reduction.h"
 
 namespace {
 
@@ -35,36 +37,15 @@ int column_index(const parquet::FileMetaData& meta, const std::string& name) {
   throw std::runtime_error("missing column " + name);
 }
 
+// Reads one column in batches of values and definition levels. Each non-null
+// value goes to reduce; nulls and rows are counted. Every physical type reads
+// through this template, booleans included.
 template <typename T, typename Reduce>
 void read_batch(parquet::TypedColumnReader<T>* reader, int16_t max_def, Reduce reduce,
                 Reduced& out) {
   constexpr int64_t k_batch = 64 * 1024;
   std::vector<int16_t> defs(static_cast<size_t>(k_batch));
-  std::vector<typename T::c_type> values(static_cast<size_t>(k_batch));
-  while (true) {
-    int64_t values_read = 0;
-    const int64_t levels =
-        reader->ReadBatch(k_batch, defs.data(), nullptr, values.data(), &values_read);
-    if (levels <= 0) break;
-    int64_t value_index = 0;
-    for (int64_t i = 0; i < levels; ++i) {
-      if (defs[static_cast<size_t>(i)] != max_def) {
-        out.nulls += 1;
-        continue;
-      }
-      reduce(values[static_cast<size_t>(value_index)], out);
-      value_index += 1;
-    }
-    if (value_index != values_read) throw std::runtime_error("value count mismatch");
-    out.rows += levels;
-  }
-}
-
-void read_bool(parquet::TypedColumnReader<parquet::BooleanType>* reader, int16_t max_def,
-               Reduced& out) {
-  constexpr int64_t k_batch = 64 * 1024;
-  std::vector<int16_t> defs(static_cast<size_t>(k_batch));
-  std::unique_ptr<bool[]> values(new bool[static_cast<size_t>(k_batch)]);
+  auto values = std::make_unique<typename T::c_type[]>(static_cast<size_t>(k_batch));
   while (true) {
     int64_t values_read = 0;
     const int64_t levels =
@@ -76,7 +57,7 @@ void read_bool(parquet::TypedColumnReader<parquet::BooleanType>* reader, int16_t
         out.nulls += 1;
         continue;
       }
-      if (values[static_cast<size_t>(value_index)]) out.acc += 1;
+      reduce(values[static_cast<size_t>(value_index)], out);
       value_index += 1;
     }
     if (value_index != values_read) throw std::runtime_error("value count mismatch");
@@ -104,26 +85,20 @@ Reduced scan(const uint8_t* data, size_t len, const std::string& column, bool by
         read_batch<parquet::Int64Type>(
             static_cast<parquet::TypedColumnReader<parquet::Int64Type>*>(column_reader.get()),
             max_def,
-            [](int64_t value, Reduced& reduced) {
-              reduced.acc += static_cast<uint64_t>(value);
-            },
+            [](int64_t value, Reduced& reduced) { reduced.acc += reduction::of_int(value); },
             out);
         break;
       case parquet::Type::DOUBLE:
         read_batch<parquet::DoubleType>(
             static_cast<parquet::TypedColumnReader<parquet::DoubleType>*>(column_reader.get()),
             max_def,
-            [](double value, Reduced& reduced) {
-              uint64_t bits;
-              std::memcpy(&bits, &value, sizeof bits);
-              reduced.acc += bits;
-            },
+            [](double value, Reduced& reduced) { reduced.acc += reduction::of_double(value); },
             out);
         break;
       case parquet::Type::BOOLEAN:
-        read_bool(
+        read_batch<parquet::BooleanType>(
             static_cast<parquet::TypedColumnReader<parquet::BooleanType>*>(column_reader.get()),
-            max_def, out);
+            max_def, [](bool value, Reduced& reduced) { reduced.acc += value; }, out);
         break;
       case parquet::Type::BYTE_ARRAY:
         read_batch<parquet::ByteArrayType>(
@@ -131,11 +106,8 @@ Reduced scan(const uint8_t* data, size_t len, const std::string& column, bool by
                 column_reader.get()),
             max_def,
             [bytes_sum](const parquet::ByteArray& value, Reduced& reduced) {
-              if (!bytes_sum) {
-                reduced.acc += value.len;
-                return;
-              }
-              for (uint32_t i = 0; i < value.len; ++i) reduced.acc += value.ptr[i];
+              const std::string_view bytes(reinterpret_cast<const char*>(value.ptr), value.len);
+              reduced.acc += reduction::of_bytes(bytes, bytes_sum);
             },
             out);
         break;

@@ -33,6 +33,8 @@ import sys
 import threading
 import time
 
+from dumps import capture
+
 # Both readers run with 1 GiB of address space and no core files. A reader
 # that needs more fails fast (zarrow with OutOfMemory, parquet-rs with an
 # abort), and a failure costs no core-dump processing, which takes seconds per
@@ -56,7 +58,7 @@ class Run:
         self.columns = {}
         self.error = ""
         try:
-            result = subprocess.run(limited(argv), capture_output=True, timeout=timeout)
+            result = capture(limited(argv), timeout)
         except subprocess.TimeoutExpired:
             self.status = "timeout"
             return
@@ -70,9 +72,16 @@ class Run:
             line = stderr.splitlines()[-1] if stderr else f"exit {result.returncode}"
             self.error = line.removeprefix("error: ").strip()
             return
-        for line in result.stdout.decode("utf-8", "replace").splitlines():
-            entry = json.loads(line)
-            self.columns[(entry["group"], entry["column"])] = entry
+        # A dump that exits cleanly but prints something other than its JSON lines
+        # is a crash of that reader, so one damaged case cannot end a campaign.
+        try:
+            for line in result.stdout.decode("utf-8", "replace").splitlines():
+                entry = json.loads(line)
+                self.columns[(entry["group"], entry["column"])] = entry
+        except (ValueError, KeyError, TypeError) as error:
+            self.status = "crash"
+            self.error = f"malformed dump output: {error}"
+            self.columns = {}
 
 
 def dump_zarrow(binary, path, timeout, layout="spaced"):
@@ -251,19 +260,29 @@ def cmd_conformance(args):
 
 
 MUTATIONS = ("flip-bit", "set-byte", "zero-run", "truncate", "delete-run", "duplicate-run")
+# The share of cases aimed at the footer. Most cases change page bytes, where
+# pages are decoded; the footer cases exercise the footer parser.
+FOOTER_SHARE = 0.2
 
 
 def mutate_bytes(data, rng):
+    """Returns the damaged bytes, the changes made, and the region the case aims
+    at: "footer" or "page". A page case changes bytes from the leading magic to the
+    footer; a file with no page region is changed anywhere."""
     data = bytearray(data)
     footer_length = int.from_bytes(data[-8:-4], "little") if len(data) >= 12 else 0
     footer_start = max(0, len(data) - 8 - min(footer_length, len(data)))
+    footer_aim = footer_start < len(data) and rng.random() < FOOTER_SHARE
+    if footer_aim:
+        low, high, region = footer_start, len(data), "footer"
+    elif footer_start > 4:
+        low, high, region = 4, footer_start, "page"
+    else:
+        low, high, region = 0, len(data), "page"
     changes = []
     for _ in range(rng.randint(1, 3)):
         kind = rng.choice(MUTATIONS)
-        if rng.random() < 0.5 and footer_start < len(data):
-            offset = rng.randrange(footer_start, len(data))
-        else:
-            offset = rng.randrange(0, max(1, len(data)))
+        offset = rng.randrange(low, high) if high > low else 0
         offset = min(offset, max(0, len(data) - 1))
         length = rng.randint(1, 16)
         if kind == "flip-bit" and data:
@@ -279,7 +298,7 @@ def mutate_bytes(data, rng):
         elif kind == "duplicate-run":
             data[offset:offset] = data[offset:offset + length]
         changes.append(f"{kind}@{offset}")
-    return bytes(data), changes
+    return bytes(data), changes, region
 
 
 AGREEMENT = {"pass", "both-reject", "both-column-error"}
@@ -460,20 +479,22 @@ def mutation_case(args, inputs, index, work):
     The case file stays in place until the main thread has kept it or not."""
     rng = random.Random(f"{args.seed}:{index}")
     source, data = inputs[rng.randrange(len(inputs))]
-    mutated, changes = mutate_bytes(data, rng)
+    mutated, changes, region = mutate_bytes(data, rng)
     case = work / f"case-{index}.parquet"
     case.write_bytes(mutated)
-    return source, changes, case, check_file(args, case)
+    return source, changes, region, case, check_file(args, case)
 
 
 def cmd_mutate(args):
     rules = load_rules(args.rules)
-    inputs = [(path, path.read_bytes()) for path in args.files]
+    # Sorted by path, so a case depends on the seed and the set of files, not on
+    # the order in which the shell expanded them.
+    inputs = [(path, path.read_bytes()) for path in sorted(args.files, key=str)]
     args.output.mkdir(parents=True, exist_ok=False)
     work = args.output / "cases"
     work.mkdir()
     originals = {path: dump_zarrow(args.zarrow, path, args.timeout, args.zarrow_layout) for path, _ in inputs}
-    counts, unexplained, kept = {}, 0, {}
+    counts, regions, unexplained, kept = {}, {}, 0, {}
     pyarrow = PyArrowChild(args.timeout)
     deadline = time.monotonic() + args.duration if args.duration else None
     indices = iter([args.case] if args.case is not None else range(args.cases if args.cases else 1 << 62))
@@ -493,11 +514,14 @@ def cmd_mutate(args):
         submit(pool)
         while pending:
             index, future = pending.popleft()
-            source, changes, case, result = future.result()
+            source, changes, region, case, result = future.result()
             submit(pool)
             total += 1
             outcome = result.outcome
             counts[outcome] = counts.get(outcome, 0) + 1
+            tally = regions.setdefault(region, {"cases": 0, "outcomes": {}})
+            tally["cases"] += 1
+            tally["outcomes"][outcome] = tally["outcomes"].get(outcome, 0) + 1
             bad = not explained(result, rules, originals[source], peer=lambda found: pyarrow.verdicts(case, found.zarrow.columns))
             if bad:
                 unexplained += 1
@@ -515,7 +539,14 @@ def cmd_mutate(args):
             case.unlink()
     pyarrow.close()
     work.rmdir()
-    summary = {"seed": args.seed, "cases": total, "unexplained": unexplained, "outcomes": counts}
+    summary = {
+        "seed": args.seed,
+        "cases": total,
+        "unexplained": unexplained,
+        "outcomes": counts,
+        "regions": regions,
+        "inputs": [{"path": str(path), "bytes": len(data)} for path, data in inputs],
+    }
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     print(f"cases={total} unexplained={unexplained} " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     if total == 0:

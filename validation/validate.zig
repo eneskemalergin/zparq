@@ -16,7 +16,8 @@
 //!     spread evenly), with checksums verified and with them ignored under
 //!     small page and decode limits, and reads every column through each
 //!     public read path that leaks reads: each read must end in a value or an
-//!     error, with no leak and no crash.
+//!     error, with no leak and no crash. A file with no page region, or whose
+//!     footer length does not fit the file, is skipped: nothing was checked.
 //!
 //!   validate sources FILE...
 //!     Requires buffer input and positional file input to give identical
@@ -29,8 +30,9 @@
 //!     limits, must read every row group of a file that every column reads on
 //!     its own. A file the stream refuses while every column reads is a FAIL.
 //!
-//! One line per file goes to stdout: "pass" or "FAIL", then the file and the
-//! counts. The exit status is 1 when any file fails, 2 on a usage error.
+//! One line per file goes to stdout: "pass", "skip", or "FAIL", then the file and
+//! the counts. The exit status is 1 when any file fails, 3 when a file was
+//! skipped and none failed, and 2 on a usage error.
 //! Errors a column returns (an unsupported encoding, a corrupt page) are part of
 //! the read, not failures: the check is about memory, not coverage.
 
@@ -40,13 +42,13 @@ const zarrow = @import("zarrow");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-pub fn main(init: std.process.Init) !u8 {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len < 3) return usage();
+/// `args[0]` is the command name; the flags, then the files, follow it.
+pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
+    if (args.len < 2) return usage();
     const io = init.io;
     var max_failures: usize = 2000;
     var forced_leak = false;
-    var first: usize = 2;
+    var first: usize = 1;
     while (first < args.len and std.mem.startsWith(u8, args[first], "--")) : (first += 1) {
         if (std.mem.eql(u8, args[first], "--forced-leak")) {
             forced_leak = true;
@@ -62,6 +64,7 @@ pub fn main(init: std.process.Init) !u8 {
     var out = Io.File.stdout().writerStreaming(io, &out_buffer);
     const w = &out.interface;
     var failed = false;
+    var skipped = false;
     for (args[first..]) |path| {
         const bytes = Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .unlimited) catch |err| {
             try w.print("FAIL\t{s}\tcannot read: {t}\n", .{ path, err });
@@ -69,24 +72,36 @@ pub fn main(init: std.process.Init) !u8 {
             continue;
         };
         defer init.gpa.free(bytes);
-        const ok = if (std.mem.eql(u8, args[1], "leaks"))
-            try leaks(w, io, path, bytes, max_failures, forced_leak)
-        else if (std.mem.eql(u8, args[1], "corrupt"))
+        const outcome: Outcome = if (std.mem.eql(u8, args[0], "leaks"))
+            verdict(try leaks(w, io, path, bytes, max_failures, forced_leak))
+        else if (std.mem.eql(u8, args[0], "corrupt"))
             try corrupt(w, init.gpa, io, path, bytes, max_failures)
-        else if (std.mem.eql(u8, args[1], "sources"))
-            try sources(w, init.gpa, io, path, bytes)
-        else if (std.mem.eql(u8, args[1], "single-stream"))
-            try singleStream(w, init.gpa, path, bytes)
+        else if (std.mem.eql(u8, args[0], "sources"))
+            verdict(try sources(w, init.gpa, io, path, bytes))
+        else if (std.mem.eql(u8, args[0], "single-stream"))
+            verdict(try singleStream(w, init.gpa, path, bytes))
         else
             return usage();
-        if (!ok) failed = true;
+        switch (outcome) {
+            .pass => {},
+            .fail => failed = true,
+            .skip => skipped = true,
+        }
         try w.flush();
     }
     try w.flush();
-    return if (failed) 1 else 0;
+    return if (failed) 1 else if (skipped) 3 else 0;
 }
 
-fn usage() u8 {
+/// What a check made of one file. A skip checked nothing on the file, so it is
+/// reported as incomplete, never as a pass.
+const Outcome = enum { pass, fail, skip };
+
+fn verdict(ok: bool) Outcome {
+    return if (ok) .pass else .fail;
+}
+
+pub fn usage() u8 {
     std.debug.print("usage: validate leaks [--max-failures N] [--forced-leak] FILE... | validate corrupt [--max-offsets N] FILE... | validate sources FILE... | validate single-stream FILE...\n", .{});
     return 2;
 }
@@ -110,7 +125,7 @@ fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: 
     var file: ?Io.File = null;
     defer if (file) |f| f.close(input.io);
     var reader = if (from_file) blk: {
-        file = Io.Dir.cwd().openFile(input.io, input.path, .{}) catch return decoded;
+        file = try Io.Dir.cwd().openFile(input.io, input.path, .{});
         break :blk zarrow.openFile(allocator, input.io, file.?, options) catch |err| {
             try passOom(err);
             return decoded;
@@ -162,6 +177,23 @@ fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: 
             try passOom(err);
             break :blk null;
         }) |_| {}
+    }
+    // Each top-level field that can be a dictionary is exported as one, through the
+    // stream's Arrow arrays. A field that cannot be one is refused by the reader.
+    const top_level = if (reader.metadata.schema.len > 0) reader.metadata.schema[0].num_children else 0;
+    for (0..top_level) |field| {
+        var stream = zarrow.RecordBatchReader.init(allocator, &reader, .{ .dictionary_fields = &.{field} }) catch |err| {
+            try passOom(err);
+            continue;
+        };
+        defer stream.deinit();
+        while (stream.nextArray() catch |err| blk: {
+            try passOom(err);
+            break :blk null;
+        }) |array| {
+            var owned = array;
+            if (owned.release) |release| release(&owned);
+        }
     }
     return decoded;
 }
@@ -226,14 +258,14 @@ fn leaks(w: *Io.Writer, io: Io, path: []const u8, bytes: []const u8, max_failure
     return true;
 }
 
-fn corrupt(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []const u8, max_offsets: usize) !bool {
-    if (bytes.len < 12) {
-        try w.print("pass\t{s}\ttoo short to have pages\n", .{path});
-        return true;
-    }
-    const footer_length = std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
-    const data_end = if (footer_length + 8 > bytes.len - 4) 4 else bytes.len - 8 - footer_length;
-    const span = data_end - 4;
+fn corrupt(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []const u8, max_offsets: usize) !Outcome {
+    if (bytes.len < 12) return skipFile(w, path, "too short to have pages");
+    // The footer length is read as a usize: a length that does not fit in front
+    // of the trailer is a skip, not an overflow.
+    const footer_length: usize = std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
+    if (footer_length > bytes.len - 12) return skipFile(w, path, "footer length does not fit the file");
+    const span = bytes.len - 8 - footer_length - 4;
+    if (span == 0) return skipFile(w, path, "no page region");
     const offsets = @min(span, max_offsets);
     const copy = try gpa.dupe(u8, bytes);
     defer gpa.free(copy);
@@ -251,13 +283,18 @@ fn corrupt(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []con
             const count = readEverything(debug.allocator(), .{ .bytes = copy, .io = io, .path = path }, false, options);
             if (debug.deinit() == .leak) {
                 try w.print("FAIL\t{s}\tleak after flipping byte {d}\n", .{ path, offset });
-                return false;
+                return .fail;
             }
             decoded += try count;
         }
     }
     try w.print("pass\t{s}\toffsets={d} decoded_columns={d}\n", .{ path, offsets, decoded });
-    return true;
+    return .pass;
+}
+
+fn skipFile(w: *Io.Writer, path: []const u8, reason: []const u8) !Outcome {
+    try w.print("skip\t{s}\t{s}\n", .{ path, reason });
+    return .skip;
 }
 
 /// Whether the file input refuses a file the buffer input refused, with the same

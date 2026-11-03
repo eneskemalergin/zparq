@@ -53,11 +53,18 @@ reached_helpers() {
   return 0
 }
 
-identity() {
+# IDENTITIES holds the identity of each peer hashed by this shell. A dependency is
+# hashed before the peers that need it, outside any $(...), so each identity is
+# computed once per run even when several peers share it.
+declare -A IDENTITIES=()
+
+identity_of() {
   local peer=$1 adapter dep file part
   local -a functions=()
+  [[ -v IDENTITIES[$peer] ]] && return 0
+  for dep in $(recipe "$peer" depends); do identity_of "$dep"; done
   for part in version depends programs adapter pins build smoke; do functions+=("$(recipe_fn "$peer" "$part")"); done
-  {
+  IDENTITIES[$peer]=$({
     printf 'schema\t1\npeer\t%s\n' "$peer"
     reached_helpers "${functions[@]}"
     declare -f "${functions[@]}"
@@ -69,10 +76,12 @@ identity() {
       done < <(adapter_files "$adapter")
     fi
     for dep in $(recipe "$peer" depends); do
-      printf 'depends\t%s\t%s\n' "$dep" "$(identity "$dep")"
+      printf 'depends\t%s\t%s\n' "$dep" "${IDENTITIES[$dep]}"
     done
-  } | sha256sum | cut -d' ' -f1
+  } | sha256sum | cut -d' ' -f1)
 }
+
+identity() { identity_of "$1" && printf '%s\n' "${IDENTITIES[$1]}"; }
 
 prefix_for() {
   local slug
@@ -80,10 +89,13 @@ prefix_for() {
   printf '%s/%s/%s-%s' "$INSTALLS_DIR" "$1" "${slug%-}" "${2:0:12}"
 }
 
+# A recipe's smoke check runs in a new shell with errexit. Bash turns errexit off
+# inside a function that is tested with || or if, and smoke is always called
+# that way, so a failing step inside a recipe would not stop its check.
 smoke() {
   local peer=$1 prefix=$2 work status=0
   work_create "smoke-$peer" work
-  recipe "$peer" smoke "$prefix" "$work" || status=1
+  bash -e -c 'source "$1"; recipe "$2" smoke "$3" "$4"' _ "$TOOLS_DIR/install.sh" "$peer" "$prefix" "$work" || status=1
   if (( status )); then
     KEEP_WORK=1 finish_work "$work"
   else
@@ -122,7 +134,8 @@ write_receipt() {
 build_peer() {
   local peer=$1 dep id prefix current work failed interrupted
   for dep in $(recipe "$peer" depends) $(check_depends_of "$peer"); do build_peer "$dep"; done
-  id=$(identity "$peer")
+  identity_of "$peer"
+  id=${IDENTITIES[$peer]}
   prefix=$(prefix_for "$peer" "$id")
   current=$(installed_prefix "$peer" || true)
   if [[ $current == "$prefix" && $(receipt_get "$prefix/receipt.tsv" identity) == "$id" ]] && links_ok "$peer" "$prefix"; then
@@ -169,7 +182,8 @@ build_peer() {
 check_peer() {
   local peer=$1 id prefix dep
   prefix=$(installed_prefix "$peer") || { printf '%-16s missing\n' "$peer"; return 1; }
-  id=$(identity "$peer")
+  identity_of "$peer"
+  id=${IDENTITIES[$peer]}
   [[ $(receipt_get "$prefix/receipt.tsv" identity) == "$id" ]] || { printf '%-16s stale (pins, recipe, adapter, or compiler changed)\n' "$peer"; return 1; }
   links_ok "$peer" "$prefix" || { printf '%-16s links in %s do not point at %s\n' "$peer" "$BIN_DIR" "$prefix"; return 1; }
   for dep in $(check_depends_of "$peer"); do
@@ -181,8 +195,9 @@ check_peer() {
 
 status_peer() {
   local peer=$1 prefix state others
+  identity_of "$peer"
   if prefix=$(installed_prefix "$peer"); then
-    if [[ $(receipt_get "$prefix/receipt.tsv" identity) == "$(identity "$peer")" ]]; then state=current; else state=stale; fi
+    if [[ $(receipt_get "$prefix/receipt.tsv" identity) == "${IDENTITIES[$peer]}" ]]; then state=current; else state=stale; fi
   else
     state=missing
   fi

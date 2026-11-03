@@ -1,6 +1,7 @@
 """Check that every feature in conformance/features.tsv is backed by checks
-that exist: a unit-test phrase that names exactly one test, a fixture, a
-corpus file recorded as passing, or a validation stage.
+that exist: the full name of exactly one unit test, a fixture, a corpus file
+recorded as passing, or a validation stage. A unit reference must equal a test
+name exactly, so a renamed test fails the check instead of matching another.
 
   features.py ROOT
 """
@@ -37,9 +38,9 @@ def main(root):
         for reference in references:
             kind, _, value = reference.partition(":")
             if kind == "unit":
-                matches = [name for name in names if value in name]
+                matches = [name for name in names if name == value]
                 if len(matches) != 1:
-                    problems.append(f"line {number}: {reference}: matches {len(matches)} tests")
+                    problems.append(f"line {number}: {reference}: names {len(matches)} tests")
             elif kind == "fixture":
                 if not (root / "tests/data" / value).is_file():
                     problems.append(f"line {number}: {reference}: no such fixture")

@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from oracles import AGREEMENT, FileResult, Run, cmd_conformance, compare_column, explained, mutate_bytes, zarrow_output
+from oracles import AGREEMENT, FOOTER_SHARE, FileResult, Run, cmd_conformance, compare_column, explained, mutate_bytes, zarrow_output
 
 import random
 import sys
@@ -163,6 +163,16 @@ class Mutate(unittest.TestCase):
     def test_cases_are_reproducible(self):
         data = bytes(range(256)) * 4
         self.assertEqual(mutate_bytes(data, random.Random("1:5")), mutate_bytes(data, random.Random("1:5")))
+
+    def test_most_cases_aim_at_the_page_region(self):
+        data = (Path(__file__).resolve().parents[2] / "tests/data/flat_plain.parquet").read_bytes()
+        regions = [mutate_bytes(data, random.Random(f"1:{index}"))[2] for index in range(1000)]
+        self.assertAlmostEqual(regions.count("footer") / len(regions), FOOTER_SHARE, delta=0.05)
+
+    def test_malformed_dump_output_is_a_crash_of_that_reader(self):
+        self.assertEqual(Run([sys.executable, "-c", "print('not json')"], timeout=60).status, "crash")
+        self.assertEqual(Run([sys.executable, "-c", "print('{\"group\": 0}')"], timeout=60).status, "crash")
+        self.assertEqual(Run([sys.executable, "-c", "print('[1]')"], timeout=60).status, "crash")
 
     def test_rules_never_excuse_crash_or_differ(self):
         rules = [("*", "-", "everything")]

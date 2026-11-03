@@ -9,6 +9,10 @@ worked out by hand, not read from another scanner. Files are written to
 A float column reduces to the sum of its IEEE-754 bit patterns as unsigned
 64-bit integers, modulo 2**64. The sum does not depend on the order of the
 values, so the expected values below are sums of the hex patterns.
+
+These expected values are the specification of the reductions. Each scanner
+under tools/peers implements them, and a scanner that disagrees is the one in
+error.
 """
 
 import argparse

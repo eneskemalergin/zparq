@@ -112,7 +112,13 @@ recipe_parquet_rs_smoke() {
   local prefix=$1 work=$2 out
   smoke_scanner "$work" parquet-rs "$prefix/bin/parquet-rs-scan" || return 1
   stream_smoke_run "$(peer_python)" "$work" parquet-rs --stream parquet-rs "$prefix/bin/parquet-rs-stream" || return 1
-  out=$("$prefix/bin/parquet-rs-dump" "$ROOT_DIR/tests/data/flat_plain.parquet") || return 1
+  # The fixture is written here, so the check reads nothing from the source tree: eight plain-encoded INT32 values.
+  "$(peer_python)" -B -c '
+import sys
+import pyarrow as pa, pyarrow.parquet as pq
+pq.write_table(pa.table({"i32": pa.array([1, -2, 3, -4, 5, -6, 7, -8], pa.int32())}), sys.argv[1], compression="NONE", use_dictionary=False)
+' "$work/i32_plain.parquet" || return 1
+  out=$("$prefix/bin/parquet-rs-dump" "$work/i32_plain.parquet") || return 1
   "$(peer_python)" -B -c '
 import json, sys
 columns = {tuple(c["path"]): c for c in map(json.loads, sys.stdin.read().splitlines())}
@@ -190,13 +196,15 @@ recipe_zig_parquet_depends() { :; }
 recipe_zig_parquet_check_depends() { printf 'python\n'; }
 recipe_zig_parquet_programs() { printf 'zig-parquet-scan\nzig-parquet-c-scan\n'; }
 recipe_zig_parquet_adapter() { printf 'zig-parquet'; }
-recipe_zig_parquet_pins() { printf '%s\n' "$ZIG_PARQUET_SOURCE" "$ZIG_PARQUET_SHA256"; zig version; }
+recipe_zig_parquet_pins() { printf '%s\n' "$ZIG_PARQUET_SOURCE" "$ZIG_PARQUET_SHA256" "zig $ZIG_VERSION"; zig version; }
 recipe_zig_parquet_build() {
   local prefix=$1 work=$2 archive codecs
   require zig tar
+  [[ $(zig version) == "$ZIG_VERSION" ]] || fail "zig-parquet builds with zig $ZIG_VERSION; found $(zig version)"
   archive=$(fetch "$ZIG_PARQUET_SOURCE" "$ZIG_PARQUET_SHA256" "zig-parquet-$ZIG_PARQUET_COMMIT.tar.gz")
   mkdir -p -- "$work/zig-parquet-src"
-  tar -xzf "$archive" -C "$work/zig-parquet-src" --strip-components=1
+  # The build reads only the package's zig-parquet directory; the test corpora and the CLI stay in the archive.
+  tar -xzf "$archive" -C "$work/zig-parquet-src" --strip-components=1 --wildcards 'zig-parquet-*/zig-parquet/*'
   copy_adapter zig-parquet "$work/adapter"
   mkdir -p -- "$prefix/bin"
   for codecs in zig-only c-only; do
@@ -207,7 +215,9 @@ recipe_zig_parquet_build() {
 }
 recipe_zig_parquet_smoke() {
   local prefix=$1 work=$2
-  smoke_scanner "$work" zig-parquet "$prefix/bin/zig-parquet-scan" && smoke_scanner "$work" zig-parquet-c "$prefix/bin/zig-parquet-c-scan"
+  smoke_run "$(peer_python)" "$work" zig-parquet \
+    --scanner zig-parquet "$prefix/bin/zig-parquet-scan" \
+    --scanner zig-parquet-c "$prefix/bin/zig-parquet-c-scan"
 }
 
 # --- clickhouse: clickhouse-local, from the pinned release binary. The binary
@@ -267,7 +277,7 @@ recipe_kcov_version() { printf '%s' "$KCOV_VERSION"; }
 recipe_kcov_depends() { :; }
 recipe_kcov_programs() { printf 'kcov\n'; }
 recipe_kcov_adapter() { :; }
-recipe_kcov_pins() { printf '%s\n' "$KCOV_SOURCE" "$KCOV_SHA256" "${KCOV_ELFUTILS_RPMS[@]}"; g++ --version | head -1; cmake --version | head -1; }
+recipe_kcov_pins() { printf '%s\n' "$KCOV_SOURCE" "$KCOV_SHA256" "${KCOV_ELFUTILS_RPMS[@]}"; rpm -q --qf '%{NEVRA}\n' elfutils-libs; g++ --version | head -1; cmake --version | head -1; }
 recipe_kcov_build() {
   local prefix=$1 work=$2 archive
   local -a rpms

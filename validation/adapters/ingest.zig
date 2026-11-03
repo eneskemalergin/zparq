@@ -4,9 +4,10 @@
 
 const std = @import("std");
 const zarrow = @import("zarrow");
+const annotation = @import("annotation.zig");
 
-pub fn main(init: std.process.Init) !void {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+/// `args[0]` is the command name; the operands follow it.
+pub fn run(init: std.process.Init, args: []const []const u8) !void {
     if (args.len != 6) return error.InvalidArgument;
     const compression = std.meta.stringToEnum(zarrow.Codec, args[3]) orelse return error.InvalidArgument;
     if (compression != .uncompressed and compression != .gzip) return error.UnsupportedCompression;
@@ -29,16 +30,9 @@ pub fn main(init: std.process.Init) !void {
     defer init.gpa.free(views);
     for (fields, reader.metadata.columns) |*field, column| {
         if (column.path.len != 1 or column.max_repetition_level != 0) return error.UnsupportedNesting;
-        const node = reader.metadata.schema[column.node];
-        var utf8 = false;
-        if (node.logical_type) |logical| {
-            if (logical != .string) return error.UnsupportedLogicalType;
-            utf8 = true;
-        } else if (node.converted_type) |converted| {
-            if (converted != .utf8) return error.UnsupportedLogicalType;
-            utf8 = true;
-        }
-        field.* = .{ .name = column.path[0], .physical_type = column.physical_type, .type_length = if (column.physical_type == .fixed_len_byte_array) @intCast(column.type_length) else 0, .nullable = column.max_definition_level != 0, .utf8 = utf8 };
+        const text = annotation.annotation(reader.metadata.schema[column.node]);
+        if (text == .other) return error.UnsupportedLogicalType;
+        field.* = .{ .name = column.path[0], .physical_type = column.physical_type, .type_length = if (column.physical_type == .fixed_len_byte_array) @intCast(column.type_length) else 0, .nullable = column.max_definition_level != 0, .utf8 = text == .text };
     }
     const discard = std.mem.eql(u8, args[2], "--discard");
     const destination = if (discard) null else try std.Io.Dir.cwd().createFile(init.io, args[2], .{ .exclusive = true });

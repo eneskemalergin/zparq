@@ -12,7 +12,7 @@ import subprocess
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from equality import equal_values
+from equality import equal_values, row_difference
 
 
 def main():
@@ -47,12 +47,7 @@ def main():
         if groups != actual_groups:
             raise AssertionError((target, groups, actual_groups))
         projection = ",".join('"' + column.replace('"', '""') + '"' for column in columns)
-        difference = connection.execute(
-            f"SELECT count(*) FROM ((SELECT {projection} FROM read_parquet(?) EXCEPT ALL SELECT * FROM read_parquet(?)) "
-            f"UNION ALL (SELECT * FROM read_parquet(?) EXCEPT ALL SELECT {projection} FROM read_parquet(?)))",
-            [str(source), str(target), str(target), str(source)],
-        ).fetchone()[0]
-        if difference:
+        if row_difference(connection, source, target, projection):
             raise AssertionError(f"DuckDB rows differ: {target}")
         results.append({"kind": kind, "source": str(source), "output": str(target), "command": list(map(str, command)), "rows": actual.num_rows, "groups": actual_groups, "bytes": target.stat().st_size, "status": "pass"})
 

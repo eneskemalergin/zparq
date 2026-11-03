@@ -7,54 +7,54 @@
 #include <parquet/arrow/reader.h>
 #include <parquet/properties.h>
 #include <algorithm>
-#include <cstring>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
-// Integers sum their values, floats their bit patterns, booleans count the
-// true values, and byte arrays sum their lengths or, with bytes_sum, their bytes.
+#include "reduction.h"
+
+// Reduces the non-null values of one typed array in a loop of its own.
+template <typename ArrayType, typename Reduce>
+static void reduce_typed(const arrow::Array& array, Reduce reduce, uint64_t& acc) {
+  const auto& typed = static_cast<const ArrayType&>(array);
+  for (int64_t i = 0; i < typed.length(); ++i) {
+    if (!typed.IsNull(i)) acc += reduce(typed.Value(i));
+  }
+}
+
+// Each type reduces as reduction.h defines: integers, bit patterns of doubles,
+// true booleans, and byte-array lengths or, with bytes_sum, bytes.
 static void reduce_array(const arrow::Array& array, bool bytes_sum, uint64_t& nulls, uint64_t& acc) {
   nulls += array.null_count();
-  for (int64_t i = 0; i < array.length(); ++i) {
-    if (array.IsNull(i)) continue;
-    switch (array.type_id()) {
-      case arrow::Type::INT16:
-        acc += static_cast<uint64_t>(static_cast<int64_t>(static_cast<const arrow::Int16Array&>(array).Value(i)));
-        break;
-      case arrow::Type::UINT16:
-        acc += static_cast<const arrow::UInt16Array&>(array).Value(i);
-        break;
-      case arrow::Type::INT32:
-        acc += static_cast<uint64_t>(static_cast<int64_t>(static_cast<const arrow::Int32Array&>(array).Value(i)));
-        break;
-      case arrow::Type::INT64:
-        acc += static_cast<uint64_t>(static_cast<const arrow::Int64Array&>(array).Value(i));
-        break;
-      case arrow::Type::DOUBLE: {
-        const double value = static_cast<const arrow::DoubleArray&>(array).Value(i);
-        uint64_t bits;
-        std::memcpy(&bits, &value, sizeof bits);
-        acc += bits;
-        break;
-      }
-      case arrow::Type::BOOL:
-        acc += static_cast<const arrow::BooleanArray&>(array).Value(i);
-        break;
-      case arrow::Type::STRING:
-      case arrow::Type::BINARY: {
-        const std::string_view view = static_cast<const arrow::BinaryArray&>(array).GetView(i);
-        if (!bytes_sum) {
-          acc += view.size();
-          break;
-        }
-        for (const char c : view) acc += static_cast<unsigned char>(c);
-        break;
-      }
-      default: throw std::runtime_error("unsupported type");
-    }
+  switch (array.type_id()) {
+    case arrow::Type::INT16:
+      reduce_typed<arrow::Int16Array>(array, [](int16_t v) { return reduction::of_int(v); }, acc);
+      break;
+    case arrow::Type::UINT16:
+      reduce_typed<arrow::UInt16Array>(array, [](uint16_t v) { return static_cast<uint64_t>(v); }, acc);
+      break;
+    case arrow::Type::INT32:
+      reduce_typed<arrow::Int32Array>(array, [](int32_t v) { return reduction::of_int(v); }, acc);
+      break;
+    case arrow::Type::INT64:
+      reduce_typed<arrow::Int64Array>(array, [](int64_t v) { return reduction::of_int(v); }, acc);
+      break;
+    case arrow::Type::DOUBLE:
+      reduce_typed<arrow::DoubleArray>(array, [](double v) { return reduction::of_double(v); }, acc);
+      break;
+    case arrow::Type::BOOL:
+      reduce_typed<arrow::BooleanArray>(array, [](bool v) { return static_cast<uint64_t>(v); }, acc);
+      break;
+    case arrow::Type::STRING:
+    case arrow::Type::BINARY:
+      reduce_typed<arrow::BinaryArray>(
+          array, [bytes_sum](std::string_view v) { return reduction::of_bytes(v, bytes_sum); }, acc);
+      break;
+    default:
+      // Only a non-null value of an unsupported type is an error.
+      if (array.null_count() < array.length()) throw std::runtime_error("unsupported type");
   }
 }
 

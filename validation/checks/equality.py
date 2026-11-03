@@ -34,3 +34,14 @@ def equal_values(expected, actual):
 def equal_array(expected, actual):
     """equal_values for one array."""
     return equal_values(pa.table({"value": expected}), pa.table({"value": actual}))
+
+
+def row_difference(connection, source, target, columns="*"):
+    """How many rows differ between two Parquet files, counted in both directions
+    by DuckDB. EXCEPT ALL keeps duplicates, so a repeated row counts. `columns`
+    selects the source's columns for the comparison, as a SQL list."""
+    return connection.execute(
+        f"SELECT count(*) FROM ((SELECT {columns} FROM read_parquet(?) EXCEPT ALL SELECT * FROM read_parquet(?)) "
+        f"UNION ALL (SELECT * FROM read_parquet(?) EXCEPT ALL SELECT {columns} FROM read_parquet(?)))",
+        [str(source), str(target), str(target), str(source)],
+    ).fetchone()[0]

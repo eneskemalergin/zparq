@@ -606,8 +606,17 @@ def stage_time(args):
                             raise Failure(f"pyarrow-stream failed in round {round_}")
                         theirs.append((wall - python_startup) / repeats)
             ratio = statistics.median(ours) / statistics.median(theirs)
-            if ratio > seconds_ratio:
+            if ratio > seconds_ratio and not args.report_only:
                 raise Failure(f"time ratio {ratio:.2f} over the recorded {seconds_ratio:.2f}")
+            if ratio > seconds_ratio:
+                # A report-only run shows the ratio and leaves the bound to the timed
+                # stage that enforces it; the run still passes.
+                print(
+                    f"OVER {name}: median {statistics.median(ours):.4f} s against PyArrow {statistics.median(theirs):.4f} s "
+                    f"per stream, ratio {ratio:.3f} over the bound {seconds_ratio:.2f} (report only)"
+                )
+                checks += 1
+                continue
             print(
                 f"PASS {name}: median {statistics.median(ours):.4f} s against PyArrow {statistics.median(theirs):.4f} s "
                 f"per stream (startup removed, {repeats} per sample), ratio {ratio:.3f} "
@@ -957,6 +966,8 @@ def main():
         if name in ("time", "dictionary-cost"):
             sub.add_argument("--fixture", type=Path, required=True, help="a small file, for the startup of each reader")
             sub.add_argument("--rounds", type=int, default=3)
+        if name == "time":
+            sub.add_argument("--report-only", action="store_true", help="report a ratio over its bound instead of failing")
         if name == "cold":
             sub.add_argument("--rounds", type=int, default=2)
     stream = commands.add_parser("pyarrow-stream")

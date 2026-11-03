@@ -4,16 +4,18 @@ import unittest
 import io
 import json
 import struct
+import tempfile
 import uuid
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 from compare_pyarrow import compare_rows, expected_leaves, physical_values, unscaled_decimal, validate_block, validate_column
-from equality import equal_array, equal_values
+from equality import equal_array, equal_values, row_difference
 from record_identity import first_difference
 
 
@@ -53,7 +55,7 @@ class ComparisonTests(unittest.TestCase):
                 result.wait.return_value = 0
                 result.poll.return_value = 0
                 return result
-            with patch("compare_pyarrow.subprocess.Popen", side_effect=process):
+            with patch("dumps.subprocess.Popen", side_effect=process):
                 return compare_rows(Path("unused"), args, reference)
 
         self.assertEqual(run([*records, end]), (4, 0))
@@ -62,6 +64,17 @@ class ComparisonTests(unittest.TestCase):
                          [records[0], records[0], end], [*records, {**end, "end": 1}]):
             with self.assertRaises(ValueError):
                 run(sequence)
+
+    def test_row_difference_counts_a_changed_row_in_both_directions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = Path(directory, "a.parquet"), Path(directory, "b.parquet")
+            pq.write_table(pa.table({"x": pa.array([1, 2, 2], pa.int32())}), first)
+            pq.write_table(pa.table({"x": pa.array([1, 2, 2], pa.int32())}), second)
+            connection = duckdb.connect()
+            self.assertEqual(row_difference(connection, first, second), 0)
+            pq.write_table(pa.table({"x": pa.array([1, 2, 3], pa.int32())}), second)
+            self.assertEqual(row_difference(connection, first, second), 2)
+            self.assertEqual(row_difference(connection, first, second, '"x"'), 2)
 
     def test_decimal_conversion_preserves_more_than_context_precision(self):
         self.assertEqual(unscaled_decimal(Decimal("123456789012345678901234567890123456.78"), 2), 12345678901234567890123456789012345678)

@@ -11,24 +11,22 @@ pub fn build(b: *std.Build) void {
     const zarrow = dependency.module("zarrow");
     const imports: []const std.Build.Module.Import = &.{.{ .name = "zarrow", .module = zarrow }};
 
-    const programs = [_]struct { name: []const u8, source: []const u8 }{
-        .{ .name = "zarrow-dump", .source = "adapters/dump.zig" },
-        .{ .name = "zarrow-rewrite", .source = "adapters/rewrite.zig" },
-        .{ .name = "zarrow-ingest", .source = "adapters/ingest.zig" },
-        .{ .name = "zarrow-stream", .source = "adapters/stream.zig" },
-        .{ .name = "validate", .source = "validate.zig" },
-    };
-    for (programs) |program| {
-        b.installArtifact(b.addExecutable(.{
-            .name = program.name,
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(program.source),
-                .target = target,
-                .optimize = optimize,
-                .strip = optimize == .ReleaseFast,
-                .imports = imports,
-            }),
-        }));
+    // One program, compiled once (zarrow is compiled once per program otherwise), and
+    // installed under each name it runs as: the adapters and the validator. See
+    // zarrow-validate.zig.
+    const program = b.addExecutable(.{
+        .name = "zarrow-validate",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("zarrow-validate.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = optimize == .ReleaseFast,
+            .imports = imports,
+        }),
+    });
+    b.installArtifact(program);
+    for ([_][]const u8{ "zarrow-dump", "zarrow-rewrite", "zarrow-ingest", "zarrow-stream", "validate" }) |name| {
+        b.getInstallStep().dependOn(&b.addInstallBinFile(program.getEmittedBin(), name).step);
     }
     b.installArtifact(b.addLibrary(.{
         .name = "zarrow_interop",
@@ -47,7 +45,8 @@ pub fn build(b: *std.Build) void {
     b.step("validate-test", "Run the validator's own tests").dependOn(&b.addRunArtifact(validator_tests).step);
 
     // The unit tests, once with the timing runner and once with the LLVM
-    // backend, whose line tables kcov reads.
+    // backend, whose line tables kcov reads. The root build.zig defines the same
+    // test roots for `zig build test`; a change to either is made in both.
     const timing = b.step("unit-timing", "Install the unit tests built with the timing runner");
     const coverage = b.step("unit-coverage", "Install the unit tests built for kcov");
     const runner: std.Build.Step.Compile.TestRunner = .{ .path = b.path("unit/timing_runner.zig"), .mode = .simple };

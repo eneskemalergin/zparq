@@ -14,8 +14,8 @@ const std = @import("std");
 
 const zarrow = @import("zarrow");
 
-pub fn main(init: std.process.Init) !void {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+/// `args[0]` is the command name; the operands follow it.
+pub fn run(init: std.process.Init, args: []const []const u8) !void {
     if (args.len < 2 or args.len > 4) return error.InvalidArgument;
     const source = if (args.len > 2) args[2] else "file";
     if (!std.mem.eql(u8, source, "file") and !std.mem.eql(u8, source, "buffer")) return error.InvalidArgument;
