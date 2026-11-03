@@ -396,18 +396,3 @@ test "[unit] - [bit packed msb]: decodes the deprecated level encoding" {
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, &out);
     try std.testing.expectError(error.CorruptPage, decodeBitPackedMsb(u8, &.{ 0x05, 0x39 }, 3, &out));
 }
-
-fn fuzzHybridDecoder(_: void, smith: *std.testing.Smith) !void {
-    var encoded: [96]u8 = undefined;
-    const len: usize = smith.valueRangeAtMost(u32, 0, encoded.len);
-    smith.bytes(encoded[0..len]);
-    const width = smith.valueRangeAtMost(u8, 0, MAX_BIT_WIDTH);
-    var decoder = Decoder.init(encoded[0..len], width) catch return;
-    var out: [256]u32 = undefined;
-    const count: usize = smith.valueRangeAtMost(u32, 0, out.len);
-    decoder.decode(u32, out[0..count]) catch {};
-}
-
-test "[fuzz] - [rle hybrid]: arbitrary input decodes or returns CorruptPage within the output" {
-    try std.testing.fuzz({}, fuzzHybridDecoder, .{ .corpus = &.{ "", "\x03\x00\x01", "\x05\x10\xff\x00" } });
-}

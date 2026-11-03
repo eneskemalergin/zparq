@@ -222,7 +222,7 @@ fn unzigzag(comptime T: type, raw: @Int(.unsigned, @bitSizeOf(T))) T {
     return @bitCast((raw >> 1) ^ (@as(U, 0) -% (raw & 1)));
 }
 
-test "[unit] - [thrift]: decodes zigzag varints at the i32 and i64 limits" {
+test "[edge] - [thrift]: decodes zigzag varints at the i32 and i64 limits" {
     // Compact protocol zigzag: 0 -> 0, -1 -> 1, 1 -> 2, maxInt(i32) -> 0xfffffffe.
     var r = Reader.init(&.{ 0x00, 0x01, 0x02, 0xfe, 0xff, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0xff, 0x0f });
     try std.testing.expectEqual(@as(i32, 0), try r.readI32());

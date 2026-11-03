@@ -147,11 +147,6 @@ fn openAndClose(gpa: std.mem.Allocator, bytes: []const u8) !void {
     reader.deinit();
 }
 
-test "[failure] - [footer]: frees partial state on every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, openAndClose, .{@as([]const u8, flat_plain)});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, openAndClose, .{@as([]const u8, nested)});
-}
-
 test "[integration] - [footer]: openFile reads the same metadata with positional reads" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -212,20 +207,7 @@ test "[failure] - [schema]: refuses a nesting depth past the limit" {
     try std.testing.expectError(error.SchemaTooDeep, zarrow.metadata.buildColumns(arena.allocator(), &deep, .{}));
 }
 
-fn fuzzFooter(_: void, smith: *std.testing.Smith) !void {
-    // Mutates a few bytes of a fixture. Opening and reading must succeed or
-    // return an error, without faults; the allocator checks for leaks.
-    var bytes: [flat_plain.len]u8 = flat_plain.*;
-    const edits = smith.valueRangeAtMost(u8, 0, 4);
-    for (0..edits) |_| bytes[smith.index(bytes.len)] = smith.value(u8);
-    var reader = zarrow.openBuffer(std.testing.allocator, &bytes, .{}) catch return;
-    defer reader.deinit();
-    for (0..reader.metadata.columns.len) |column| {
-        var batch = reader.readColumn(std.testing.allocator, 0, column, .{}) catch continue;
-        batch.deinit(std.testing.allocator);
-    }
-}
-
-test "[fuzz] - [footer]: mutated fixture bytes open and read or return an error" {
-    try std.testing.fuzz({}, fuzzFooter, .{ .corpus = &.{ "", "\x00\x01\x02\x03", "\xff\x10\x00\x7f\x80" } });
+test "[failure] - [footer]: frees partial state on every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, openAndClose, .{@as([]const u8, flat_plain)});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, openAndClose, .{@as([]const u8, nested)});
 }

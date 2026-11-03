@@ -365,3 +365,31 @@ pub const RowCursor = struct {
         cursor.entry += 1;
     }
 };
+
+test "[failure] - [column cursor]: a page window cut short fails in the header or the payload" {
+    // The window end is private state, so the cut is set on the cursor. Through
+    // the public path a chunk can shorten the window only by its padding.
+    const gpa = std.testing.allocator;
+    const writer = @import("writer.zig");
+    const values = [_]i64{ 1, 2, 3 };
+    var batch: batch_mod.Batch = .{ .physical_type = .int64, .len = values.len, .value_count = values.len, .row_count = values.len };
+    defer batch.deinit(gpa);
+    try batch.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&values));
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var file = try writer.Writer.init(gpa, &output.writer, &.{.{ .name = "x", .physical_type = .int64, .nullable = false }}, .{});
+    defer file.deinit();
+    try file.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = values.len }});
+    try file.finish();
+
+    var reader = try reader_mod.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const total: u64 = @intCast(reader.metadata.row_groups[0].columns[0].total_compressed_size);
+    var cursor = try ColumnCursor.init(&reader, 0, 0, .{});
+    defer cursor.deinit();
+    cursor.pages.end = cursor.pages.start + 1;
+    try std.testing.expectError(error.InvalidThrift, cursor.next());
+    try cursor.select(0, 0);
+    cursor.pages.end = cursor.pages.start + total - 1;
+    try std.testing.expectError(error.Truncated, cursor.next());
+}

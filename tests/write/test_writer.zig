@@ -7,7 +7,7 @@ const gpa = std.testing.allocator;
 
 /// Only the writer takes `allocator`, so an allocation sweep over this round
 /// trip fails writer allocations; the source and verification reads use `gpa`.
-fn roundtrip(allocator: std.mem.Allocator, compression: zarrow.Codec, groups: usize) !void {
+fn roundtrip(allocator: std.mem.Allocator, compression: zarrow.Codec, coalesce_pages: bool, groups: usize) !void {
     var source = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer source.deinit();
     var output: std.Io.Writer.Allocating = .init(gpa);
@@ -16,7 +16,7 @@ fn roundtrip(allocator: std.mem.Allocator, compression: zarrow.Codec, groups: us
     for (&fields, source.metadata.columns) |*field, column| {
         field.* = .{ .name = column.path[0], .physical_type = column.physical_type, .type_length = @intCast(column.type_length) };
     }
-    var writer = try zarrow.writer.Writer.init(allocator, &output.writer, &fields, .{ .max_page_rows = 3, .compression = compression, .coalesce_pages = compression == .gzip });
+    var writer = try zarrow.writer.Writer.init(allocator, &output.writer, &fields, .{ .max_page_rows = 3, .compression = compression, .coalesce_pages = coalesce_pages });
     defer writer.deinit();
     for (0..groups) |_| {
         try writer.beginRowGroup(8);
@@ -39,10 +39,7 @@ fn roundtrip(allocator: std.mem.Allocator, compression: zarrow.Codec, groups: us
             defer expected.deinit(gpa);
             var actual = try reader.readColumn(gpa, group, column, .{});
             defer actual.deinit(gpa);
-            try std.testing.expectEqualSlices(u8, expected.value_bytes.items, actual.value_bytes.items);
-            try std.testing.expectEqualSlices(u8, expected.validity_bits.items, actual.validity_bits.items);
-            try std.testing.expectEqualSlices(u32, expected.offsets.items, actual.offsets.items);
-            try std.testing.expectEqualSlices(u8, expected.bytes.items, actual.bytes.items);
+            try support.expectSameBatch(&expected, &actual);
         }
     }
 }
@@ -69,9 +66,14 @@ fn nestedRoundtrip(allocator: std.mem.Allocator) !void {
         defer expected.deinit(allocator);
         var actual = try reader.readColumn(allocator, 0, column, .{});
         defer actual.deinit(allocator);
-        try std.testing.expectEqualSlices(u8, expected.value_bytes.items, actual.value_bytes.items);
-        try std.testing.expectEqualSlices(u16, expected.def_levels.items, actual.def_levels.items);
-        try std.testing.expectEqualSlices(u16, expected.rep_levels.items, actual.rep_levels.items);
+        try std.testing.expectEqual(expected.len, actual.len);
+        try std.testing.expectEqualDeep(expected.definitionLevels(), actual.definitionLevels());
+        try std.testing.expectEqualDeep(expected.repetitionLevels(), actual.repetitionLevels());
+        switch (expected.physical_type) {
+            .int32 => try std.testing.expectEqualSlices(i32, try expected.values(i32), try actual.values(i32)),
+            .double => try std.testing.expectEqualSlices(f64, try expected.values(f64), try actual.values(f64)),
+            else => return error.TestUnexpectedResult,
+        }
     }
     var cursor = try zarrow.RowCursor.init(&reader, 0, 0, .{});
     defer cursor.deinit();
@@ -119,10 +121,11 @@ fn bufferedRoundtrip(allocator: std.mem.Allocator) !void {
                 switch (actual.physical_type) {
                     .boolean => try std.testing.expectEqual(expected.boolean(offset + i), actual.boolean(i)),
                     .byte_array, .fixed_len_byte_array => try std.testing.expectEqualSlices(u8, expected.byteArray(offset + i), actual.byteArray(i)),
-                    else => {
-                        const width: usize = if (actual.physical_type == .int32 or actual.physical_type == .float) 4 else 8;
-                        try std.testing.expectEqualSlices(u8, expected.value_bytes.items[(offset + i) * width ..][0..width], actual.value_bytes.items[i * width ..][0..width]);
-                    },
+                    .int32 => try std.testing.expectEqual((try expected.values(i32))[offset + i], (try actual.values(i32))[i]),
+                    .int64 => try std.testing.expectEqual((try expected.values(i64))[offset + i], (try actual.values(i64))[i]),
+                    .float => try std.testing.expectEqual(@as(u32, @bitCast((try expected.values(f32))[offset + i])), @as(u32, @bitCast((try actual.values(f32))[i]))),
+                    .double => try std.testing.expectEqual(@as(u64, @bitCast((try expected.values(f64))[offset + i])), @as(u64, @bitCast((try actual.values(f64))[i]))),
+                    else => return error.TestUnexpectedResult,
                 }
             }
         }
@@ -213,13 +216,15 @@ test "[integration] - [buffered writer]: copies borrowed input and preserves row
 }
 
 test "[integration] - [writer]: preserves primitive bits and nulls across pages and groups" {
-    try roundtrip(gpa, .uncompressed, 2);
-    try roundtrip(gpa, .gzip, 2);
+    try roundtrip(gpa, .uncompressed, false, 2);
+    try roundtrip(gpa, .uncompressed, true, 2);
+    try roundtrip(gpa, .gzip, false, 2);
+    try roundtrip(gpa, .gzip, true, 2);
 }
 
 test "[failure] - [writer]: frees partial state on allocation failure" {
-    try std.testing.checkAllAllocationFailures(gpa, roundtrip, .{ zarrow.Codec.uncompressed, @as(usize, 1) });
-    try std.testing.checkAllAllocationFailures(gpa, roundtrip, .{ zarrow.Codec.gzip, @as(usize, 1) });
+    try std.testing.checkAllAllocationFailures(gpa, roundtrip, .{ zarrow.Codec.uncompressed, false, @as(usize, 1) });
+    try std.testing.checkAllAllocationFailures(gpa, roundtrip, .{ zarrow.Codec.gzip, true, @as(usize, 1) });
 }
 
 test "[failure] - [writer]: rejects incomplete columns and prevents finalization after sink failure" {
@@ -250,23 +255,17 @@ test "[edge] - [writer]: finalizes an empty schema-valid file" {
 }
 
 test "[integration] - [writer]: rejects nulls in required columns without emitting a page" {
-    var source = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
-    defer source.deinit();
-    var batch = try source.readColumn(gpa, 0, 1, .{});
+    var with_null = try nullableInt32(gpa, &.{ 1, 0, 3, -4, 5, -6, 7, -8 }, &.{ true, false, true, true, true, true, true, true });
+    defer with_null.deinit(gpa);
+    var batch = try nullableInt32(gpa, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, &.{ true, true, true, true, true, true, true, true });
     defer batch.deinit(gpa);
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
     var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "x", .physical_type = .int32, .nullable = false }}, .{});
     defer writer.deinit();
     try writer.beginRowGroup(8);
-    batch.null_slots = 1;
-    batch.null_count = 1;
-    batch.validity_bits.items[0] &= 0xfe;
-    try std.testing.expectError(error.InvalidBatch, writer.appendColumn(.{ .batch = &batch, .offset = 0, .len = 8 }));
+    try std.testing.expectError(error.InvalidBatch, writer.appendColumn(.{ .batch = &with_null, .offset = 0, .len = 8 }));
     try std.testing.expectEqual(@as(usize, 4), output.written().len);
-    batch.null_slots = 0;
-    batch.null_count = 0;
-    batch.validity_bits.items[0] = 0xff;
     try writer.appendColumn(.{ .batch = &batch, .offset = 0, .len = 8 });
     try writer.endColumn();
     try writer.finish();
@@ -300,20 +299,18 @@ test "[failure] - [writer]: footer and flush failures prevent further writes" {
 }
 
 test "[failure] - [writer]: rejects invalid UTF-8 before emission and bounds metadata" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
-    defer reader.deinit();
-    var batch = try reader.readColumn(gpa, 0, 5, .{});
-    defer batch.deinit(gpa);
+    var invalid = try stringBatch(gpa, &.{ "\xff", "b", "c", "d", "e", "f", "g", "h" });
+    defer invalid.deinit(gpa);
+    var valid = try stringBatch(gpa, &.{ "a", "b", "c", "d", "e", "f", "g", "h" });
+    defer valid.deinit(gpa);
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
     var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .utf8 = true }}, .{ .max_row_groups = 1 });
     defer writer.deinit();
     try writer.beginRowGroup(8);
-    batch.bytes.items[0] = 0xff;
-    try std.testing.expectError(error.InvalidBatch, writer.appendColumn(.{ .batch = &batch, .offset = 0, .len = 8 }));
+    try std.testing.expectError(error.InvalidBatch, writer.appendColumn(.{ .batch = &invalid, .offset = 0, .len = 8 }));
     try std.testing.expectEqual(@as(usize, 4), output.written().len);
-    batch.bytes.items[0] = 'a';
-    try writer.appendColumn(.{ .batch = &batch, .offset = 0, .len = 8 });
+    try writer.appendColumn(.{ .batch = &valid, .offset = 0, .len = 8 });
     try writer.endColumn();
     try std.testing.expectError(error.MetadataTooLarge, writer.beginRowGroup(1));
     try writer.finish();

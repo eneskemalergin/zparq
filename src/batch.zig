@@ -306,7 +306,7 @@ pub const ListView = struct {
     }
 };
 
-test "[unit] - [batch]: counts packed Boolean values with a tail" {
+test "[edge] - [batch]: counts packed Boolean values with a tail" {
     var batch: Batch = .{ .physical_type = .boolean };
     defer batch.value_bytes.deinit(std.testing.allocator);
     try batch.value_bytes.appendSlice(std.testing.allocator, &.{ 0b0000_0101, 0b1111_1111 });

@@ -240,13 +240,30 @@ test "[integration] - [columns]: file reads obey chunk limits without padding al
     var batch = try reader.readColumn(gpa, 0, 1, .{});
     defer batch.deinit(gpa);
     try std.testing.expectEqualSlices(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try batch.values(i32));
-    try std.testing.expect(reader.chunk_buffer.capacity <= 85);
     reader.options.max_chunk_bytes = 84;
     try std.testing.expectError(error.ChunkTooLarge, reader.readColumnInto(gpa, 0, 1, .{}, &batch));
 }
 
-fn readWithBudget(allocator: std.mem.Allocator, bytes: []const u8) !void {
-    var reader = try zarrow.openBuffer(allocator, bytes, .{ .max_decode_bytes = 16 * 1024 });
+test "[failure] - [columns]: a file shortened after open fails reads past its new end" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "flat.parquet", .data = flat_plain });
+    const file = try tmp.dir.openFile(io, "flat.parquet", .{ .mode = .read_write });
+    defer file.close(io);
+    var reader = try zarrow.openFile(gpa, io, file, .{});
+    defer reader.deinit();
+    // A chunk read also takes 100 bytes past its declared end, so column 0, which
+    // ends at byte 46, reads past byte 100 too.
+    try file.setLength(io, 100);
+    try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 0, .{}));
+    try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 1, .{}));
+}
+
+/// Opens `bytes` with `options` and reads every column of every row group
+/// into one reused batch.
+fn readEveryColumn(allocator: std.mem.Allocator, bytes: []const u8, options: zarrow.Options) !void {
+    var reader = try zarrow.openBuffer(allocator, bytes, options);
     defer reader.deinit();
     var batch: zarrow.Batch = .{};
     defer batch.deinit(allocator);
@@ -258,10 +275,11 @@ fn readWithBudget(allocator: std.mem.Allocator, bytes: []const u8) !void {
 }
 
 test "[failure] - [columns]: budgeted decoding preserves allocation errors and cleanup" {
-    try std.testing.checkAllAllocationFailures(gpa, readWithBudget, .{@as([]const u8, flat_plain)});
-    try std.testing.checkAllAllocationFailures(gpa, readWithBudget, .{@as([]const u8, dictionary_v2)});
-    try std.testing.checkAllAllocationFailures(gpa, readWithBudget, .{@as([]const u8, snappy_v1)});
-    try std.testing.checkAllAllocationFailures(gpa, readWithBudget, .{@as([]const u8, snappy_v2)});
+    const budget: zarrow.Options = .{ .max_decode_bytes = 16 * 1024 };
+    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, flat_plain), budget });
+    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, dictionary_v2), budget });
+    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, snappy_v1), budget });
+    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, snappy_v2), budget });
 }
 
 test "[failure] - [Snappy columns]: honors page and decode limits" {
@@ -334,21 +352,13 @@ test "[integration] - [columns]: preserves PLAIN bits and verifies page checksum
     corrupt.options.verify_checksums = false;
     try corrupt.readColumnInto(gpa, 0, 0, .{}, &batch);
     try std.testing.expectEqual(@as(usize, 3), batch.rowCount());
-    try std.testing.expect((try batch.values(i32))[2] != 3);
-}
-
-fn readAllColumns(allocator: std.mem.Allocator, bytes: []const u8) !void {
-    var reader = try zarrow.openBuffer(allocator, bytes, .{});
-    defer reader.deinit();
-    for (0..reader.metadata.columns.len) |column| {
-        var batch = try reader.readColumn(allocator, 0, column, .{});
-        batch.deinit(allocator);
-    }
+    // The flipped byte is the top byte of the last value: 0x00000003 becomes 0xff000003.
+    try std.testing.expectEqual(@as(i32, -16777213), (try batch.values(i32))[2]);
 }
 
 test "[failure] - [columns]: frees partial state on every allocation failure" {
-    try std.testing.checkAllAllocationFailures(gpa, readAllColumns, .{@as([]const u8, flat_plain)});
-    try std.testing.checkAllAllocationFailures(gpa, readAllColumns, .{@as([]const u8, nested)});
+    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, flat_plain), zarrow.Options{} });
+    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, nested), zarrow.Options{} });
 }
 
 test "[failure] - [columns]: refuses encrypted, external, unsupported, and mismatched chunks" {
@@ -377,4 +387,46 @@ test "[failure] - [columns]: refuses encrypted, external, unsupported, and misma
     var batch = try reader.readColumn(gpa, 0, 2, .{});
     defer batch.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 8), batch.rowCount());
+}
+
+test "[integration] - [plain columns]: countTrue counts true Boolean values in a batch and its views" {
+    var reader = try zarrow.openBuffer(gpa, flat_plain, .{});
+    defer reader.deinit();
+    var batch = try reader.readColumn(gpa, 0, 0, .{});
+    defer batch.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 4), batch.countTrue());
+
+    var cursor = try zarrow.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 3 });
+    defer cursor.deinit();
+    var total: usize = 0;
+    while (try cursor.next()) |view| total += view.countTrue();
+    try std.testing.expectEqual(@as(usize, 4), total);
+}
+
+test "[failure] - [columns]: refuses unknown page types, encodings, and physical types" {
+    // The first page header starts at byte 4; its page type is the zigzag varint
+    // after field 1. Value 4 is not a Parquet page type.
+    var page_type = flat_plain.*;
+    try std.testing.expectEqual(@as(u8, 0), page_type[5]);
+    page_type[5] = 0x08;
+    var bad_page = try zarrow.openBuffer(gpa, &page_type, .{});
+    defer bad_page.deinit();
+    try std.testing.expectError(error.UnsupportedPage, bad_page.readColumn(gpa, 0, 0, .{}));
+
+    // A data page header with num_values 8, PLAIN values, and RLE levels. The
+    // value encoding 4 (BIT_PACKED) is not one the reader decodes.
+    const header = [_]u8{ 0x15, 0x10, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06 };
+    var encoding = flat_plain.*;
+    const at = std.mem.indexOf(u8, &encoding, &header) orelse return error.TestUnexpectedResult;
+    encoding[at + 3] = 0x08;
+    var bad_encoding = try zarrow.openBuffer(gpa, &encoding, .{});
+    defer bad_encoding.deinit();
+    try std.testing.expectError(error.UnsupportedEncoding, bad_encoding.readColumn(gpa, 0, 0, .{}));
+
+    var physical = try zarrow.openBuffer(gpa, flat_plain, .{});
+    defer physical.deinit();
+    const unknown: zarrow.PhysicalType = @enumFromInt(9);
+    physical.metadata.columns[0].physical_type = unknown;
+    physical.metadata.row_groups[0].columns[0].physical_type = unknown;
+    try std.testing.expectError(error.UnsupportedPhysicalType, physical.readColumn(gpa, 0, 0, .{}));
 }

@@ -1,5 +1,9 @@
-//! Fixtures shared by the public suites: small files written by PyArrow with
-//! the recipes in `tools/fixtures.py`, embedded once.
+//! Fixtures and comparison helpers shared by the public suites. The fixtures
+//! are small files written by PyArrow with the recipes in `tools/fixtures.py`,
+//! embedded once.
+
+const std = @import("std");
+const zarrow = @import("zarrow");
 
 pub const fixtures = struct {
     pub const byte_stream_split = @embedFile("data/byte_stream_split.parquet");
@@ -21,3 +25,26 @@ pub const fixtures = struct {
     pub const zstd_v1 = @embedFile("data/zstd_v1.parquet");
     pub const zstd_v2 = @embedFile("data/zstd_v2.parquet");
 };
+
+/// Checks that `actual` holds the rows of `expected` for a flat column: the
+/// length, each row's null flag, and each present value through the accessor
+/// of its physical type. Byte layouts are checked by the suites that own them.
+pub fn expectSameBatch(expected: *const zarrow.Batch, actual: *const zarrow.Batch) !void {
+    try std.testing.expectEqual(expected.physical_type, actual.physical_type);
+    try std.testing.expectEqual(expected.len, actual.len);
+    try std.testing.expectEqual(expected.null_count, actual.null_count);
+    for (0..expected.len) |i| {
+        const null_row = expected.isNull(i);
+        try std.testing.expectEqual(null_row, actual.isNull(i));
+        if (null_row) continue;
+        switch (expected.physical_type) {
+            .boolean => try std.testing.expectEqual(expected.boolean(i), actual.boolean(i)),
+            .int32 => try std.testing.expectEqual((try expected.values(i32))[i], (try actual.values(i32))[i]),
+            .int64 => try std.testing.expectEqual((try expected.values(i64))[i], (try actual.values(i64))[i]),
+            .float => try std.testing.expectEqual(@as(u32, @bitCast((try expected.values(f32))[i])), @as(u32, @bitCast((try actual.values(f32))[i]))),
+            .double => try std.testing.expectEqual(@as(u64, @bitCast((try expected.values(f64))[i])), @as(u64, @bitCast((try actual.values(f64))[i]))),
+            .byte_array, .fixed_len_byte_array => try std.testing.expectEqualSlices(u8, expected.byteArray(i), actual.byteArray(i)),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}

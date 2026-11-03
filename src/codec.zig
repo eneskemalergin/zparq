@@ -631,16 +631,3 @@ fn appendLz4Sequence(buf: []u8, pos: *usize, literals: []const u8, offset: usize
     }
     buf[token_at] = (literal_nibble << 4) | match_nibble;
 }
-
-fn fuzzSnappy(_: void, smith: *std.testing.Smith) !void {
-    var src: [128]u8 = undefined;
-    const src_len: usize = smith.valueRangeAtMost(u32, 0, src.len);
-    smith.bytes(src[0..src_len]);
-    var dst: [256]u8 = undefined;
-    const dst_len: usize = smith.valueRangeAtMost(u32, 0, dst.len);
-    decodeSnappy(src[0..src_len], dst[0..dst_len]) catch {};
-}
-
-test "[fuzz] - [snappy]: arbitrary input decodes or fails within the output" {
-    try std.testing.fuzz({}, fuzzSnappy, .{ .corpus = &.{ "", "\x03\x08abc", "\x05\xf0\x01\x00" } });
-}

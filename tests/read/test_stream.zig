@@ -19,9 +19,15 @@ const fixtures = .{
     support.fixtures.snappy_v2,
 };
 
-fn compare(reader: *zarrow.Reader, group: usize, column: usize, rows: usize) !void {
+/// Streams one column in every row size of `row_sizes` and compares each
+/// stream with the column read whole, which is read once for all sizes.
+fn compare(reader: *zarrow.Reader, group: usize, column: usize, row_sizes: []const usize) !void {
     var expected = try reader.readColumn(gpa, group, column, .{});
     defer expected.deinit(gpa);
+    for (row_sizes) |rows| try compareRows(reader, &expected, group, column, rows);
+}
+
+fn compareRows(reader: *zarrow.Reader, expected: *const zarrow.Batch, group: usize, column: usize, rows: usize) !void {
     var cursor = try zarrow.ColumnCursor.init(reader, group, column, .{ .max_rows = rows });
     defer cursor.deinit();
     var offset: usize = 0;
@@ -68,8 +74,10 @@ fn readRows(allocator: std.mem.Allocator) !void {
         try std.testing.expectEqual(error.OutputTooLarge, err);
     }
     try std.testing.expectError(error.CursorFailed, cursor.next());
-    cursor.pages.options.max_output_bytes = 1024;
     cursor.rewind();
+    try std.testing.expectError(error.OutputTooLarge, cursor.next());
+    cursor.deinit();
+    cursor = try zarrow.RowCursor.init(&reader, 0, 0, .{ .max_output_bytes = 1024 });
     var rows: usize = 0;
     while (try cursor.next()) |_| rows += 1;
     try std.testing.expectEqual(@as(usize, 4), rows);
@@ -102,9 +110,7 @@ test "[integration] - [column cursor]: page slices preserve values and null posi
         var reader = try zarrow.openBuffer(gpa, bytes, .{});
         defer reader.deinit();
         for (0..reader.metadata.row_groups.len) |group| {
-            for (0..reader.metadata.columns.len) |column| {
-                for ([_]usize{ 1, 3, 8, 65_536 }) |rows| try compare(&reader, group, column, rows);
-            }
+            for (0..reader.metadata.columns.len) |column| try compare(&reader, group, column, &.{ 1, 3, 8, 65_536 });
         }
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -113,7 +119,7 @@ test "[integration] - [column cursor]: page slices preserve values and null posi
         defer file.close(std.testing.io);
         var file_reader = try zarrow.openFile(gpa, std.testing.io, file, .{});
         defer file_reader.deinit();
-        for (0..file_reader.metadata.columns.len) |column| try compare(&file_reader, 0, column, 3);
+        for (0..file_reader.metadata.columns.len) |column| try compare(&file_reader, 0, column, &.{3});
     }
 }
 
@@ -202,7 +208,7 @@ test "[failure] - [column cursor]: failed selection preserves views and rewind c
     try std.testing.expectError(error.DecodeTooLarge, cursor.next());
 }
 
-test "[edge] - [column cursor]: exact string output budget and stored-page truncation" {
+test "[edge] - [column cursor]: exact string output budget and declared-size truncation" {
     var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
     var cursor = try zarrow.ColumnCursor.init(&reader, 0, 5, .{ .max_rows = 1, .max_output_bytes = 10 });
@@ -214,11 +220,9 @@ test "[edge] - [column cursor]: exact string output budget and stored-page trunc
     try std.testing.expectError(error.OutputTooLarge, cursor.next());
     cursor.options.max_output_bytes = 1024;
     cursor.rewind();
-    cursor.pages.end = cursor.pages.start + 1;
-    try std.testing.expectError(error.InvalidThrift, cursor.next());
+    // A declared size too small for the first page header stops the chunk.
+    reader.metadata.row_groups[0].columns[5].total_compressed_size = 1;
     try cursor.select(0, 5);
-    // Selection includes compatibility padding, so truncate inside the actual payload.
-    cursor.pages.end = cursor.pages.start + @as(u64, @intCast(reader.metadata.row_groups[0].columns[5].total_compressed_size)) - 1;
     try std.testing.expectError(error.Truncated, cursor.next());
 }
 

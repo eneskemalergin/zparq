@@ -187,33 +187,43 @@ test "[failure] - [Arrow exchange]: releases partial allocations without consumi
 
 test "[integration] - [Arrow release]: array and schema survive reader destruction and descriptor movement" {
     var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    var reader_open = true;
+    defer if (reader_open) reader.deinit();
     var batch = try reader.readColumn(gpa, 0, 1, .{});
     defer batch.deinit(gpa);
     var exported = try zarrow.arrow.exportBatch(gpa, &batch, "integers");
     reader.deinit();
+    reader_open = false;
     var array = exported.array;
+    defer if (array.release) |release| release(&array);
     exported.array.release = null;
     exported.schema.release.?(&exported.schema);
     const values: [*]align(1) const i32 = @ptrCast(array.buffers.?[1].?);
-    try std.testing.expectEqual(@as(i32, -8), values[7]);
+    for ([_]i32{ 1, -2, 3, -4, 5, -6, 7, -8 }, 0..) |expected, i| try std.testing.expectEqual(expected, values[i]);
     array.release.?(&array);
     try std.testing.expect(array.release == null);
 }
 
 test "[integration] - [Arrow stream]: returned arrays survive stream release and early termination" {
     var reader = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    var reader_open = true;
+    defer if (reader_open) reader.deinit();
     const records = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .max_rows = 3 });
     var stream = try zarrow.arrow.exportRecordStream(records);
+    defer if (stream.release) |release| release(&stream);
     var schema: zarrow.arrow.Schema = .{};
     try std.testing.expectEqual(@as(c_int, 0), stream.get_schema.?(&stream, &schema));
     defer schema.release.?(&schema);
     var first: zarrow.arrow.Array = .{};
+    defer if (first.release) |release| release(&first);
     try std.testing.expectEqual(@as(c_int, 0), stream.get_next.?(&stream, &first));
     var second: zarrow.arrow.Array = .{};
+    defer if (second.release) |release| release(&second);
     try std.testing.expectEqual(@as(c_int, 0), stream.get_next.?(&stream, &second));
     try std.testing.expect(first.length >= 1 and first.length <= 3);
     stream.release.?(&stream);
     reader.deinit();
+    reader_open = false;
     second.release.?(&second);
     const offsets: [*]align(1) const i32 = @ptrCast(first.children.?[0].buffers.?[1].?);
     try std.testing.expectEqual(@as(i32, 2), offsets[1]);

@@ -149,7 +149,7 @@ test "[unit] - [plain]: copies byte runs of every short length exactly" {
     }
 }
 
-test "[unit] - [plain]: copies booleans to an unaligned bit offset" {
+test "[edge] - [plain]: copies booleans to an unaligned bit offset" {
     var out = [_]u8{ 0, 0 };
     // 0b0000_0101: true, false, true.
     try std.testing.expectEqual(@as(usize, 1), try decodeBooleans(&.{0x05}, 3, &out, 6));

@@ -4,9 +4,9 @@ The public API of the `zarrow` module (`src/root.zig`): reading, Arrow exchange,
 
 ## Reading
 
-`openBuffer` borrows immutable file bytes. `openFile` reads metadata and borrows an open `std.Io.File`. Keep either source alive until the reader and its cursors are destroyed.
+`openBuffer` borrows immutable file bytes. `openFile` reads metadata and borrows an open `std.Io.File`. Keep either source alive until the reader and its cursors are destroyed. If the file is shortened after open, a read that runs past its new end returns `Truncated`. The reader does not detect content replaced at the same length.
 
-`Reader.readColumn` returns an owned `Batch`; `readColumnInto` reuses a caller-owned batch. Both read a complete leaf column chunk. Spaced output preserves null slots; dense output contains only present values. Definition and repetition levels remain available for nested reconstruction.
+`Reader.readColumn` returns an owned `Batch`; `readColumnInto` reuses a caller-owned batch. Both read a complete leaf column chunk. Spaced output preserves null slots; dense output contains only present values. Definition and repetition levels remain available for nested reconstruction. `countTrue()` on a Boolean `Batch` or on a cursor view counts the true values; null slots count as false.
 
 For incremental nonrepeated leaf reads:
 
