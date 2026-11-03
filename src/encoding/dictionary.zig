@@ -58,26 +58,31 @@ pub fn gatherByteArrays(
         const n = @min(BLOCK, ends.len - done);
         const block = indices[0..n];
         try decoder.decode(u32, block);
-        var total: u64 = 0;
-        for (block) |index| {
-            if (index >= dictionary_ends.len) return error.CorruptPage;
-            total += entryLength(dictionary_ends, index);
-        }
-        if (bytes.items.len + total > std.math.maxInt(u32)) return error.CorruptPage;
-        try bytes.ensureUnusedCapacity(allocator, @intCast(total));
+        // One comparison of the block's largest index replaces a check per value.
+        var largest: u32 = 0;
+        for (block) |index| largest = @max(largest, index);
+        if (largest >= dictionary_ends.len) return error.CorruptPage;
+        var total: usize = 0;
+        for (block) |index| total += entryLength(dictionary_ends, index);
+        const start = bytes.items.len;
+        if (total > std.math.maxInt(u32) - start) return error.CorruptPage;
+        try bytes.ensureUnusedCapacity(allocator, total);
+        const region = bytes.addManyAsSliceAssumeCapacity(total);
+        var written: usize = 0;
         for (block, ends[done..][0..n]) |index, *end| {
-            const start = if (index == 0) 0 else dictionary_ends[index - 1];
-            const value = dictionary_bytes[start..dictionary_ends[index]];
-            plain.copyBytes(bytes.addManyAsSliceAssumeCapacity(value.len), value);
-            end.* = @intCast(bytes.items.len);
+            const from = if (index == 0) 0 else dictionary_ends[index - 1];
+            const value = dictionary_bytes[from..dictionary_ends[index]];
+            plain.copyBytes(region[written..][0..value.len], value);
+            written += value.len;
+            end.* = @intCast(start + written);
         }
         done += n;
     }
 }
 
-fn entryLength(ends: []const u32, index: u32) u32 {
-    const start = if (index == 0) 0 else ends[index - 1];
-    return ends[index] - start;
+fn entryLength(ends: []const u32, index: u32) usize {
+    const from = if (index == 0) 0 else ends[index - 1];
+    return ends[index] - from;
 }
 
 test "[unit] - [dictionary]: gathers values through RLE and bit-packed indices" {

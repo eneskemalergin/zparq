@@ -36,17 +36,20 @@ pub fn decodeBooleans(src: []const u8, count: usize, out: []u8, out_bit: usize) 
     return len;
 }
 
-/// Copies `src` into `dst`, which has the same length. Short runs move in
-/// overlapping 8-byte words, so a value costs a few loads and stores instead of
-/// a call to the general copy; runs of 128 bytes or more use `@memcpy`.
+/// Copies `src` into `dst`, which has the same length. Runs of up to 128
+/// bytes move in overlapping 16-byte or 8-byte words, so a value costs a few
+/// loads and stores; longer runs use `@memcpy`.
 pub fn copyBytes(dst: []u8, src: []const u8) void {
     std.debug.assert(dst.len == src.len);
     const n = src.len;
     if (n >= 128) return @memcpy(dst, src);
-    if (n >= 8) {
+    if (n >= 16) {
         var i: usize = 0;
-        while (i + 8 < n) : (i += 8) wordCopy(dst, src, i);
-        wordCopy(dst, src, n - 8);
+        while (i + 16 < n) : (i += 16) dst[i..][0..16].* = src[i..][0..16].*;
+        dst[n - 16 ..][0..16].* = src[n - 16 ..][0..16].*;
+    } else if (n >= 8) {
+        dst[0..8].* = src[0..8].*;
+        dst[n - 8 ..][0..8].* = src[n - 8 ..][0..8].*;
     } else if (n >= 4) {
         const head = std.mem.readInt(u32, src[0..4], .little);
         const tail = std.mem.readInt(u32, src[n - 4 ..][0..4], .little);
@@ -59,10 +62,6 @@ pub fn copyBytes(dst: []u8, src: []const u8) void {
     }
 }
 
-fn wordCopy(dst: []u8, src: []const u8, at: usize) void {
-    std.mem.writeInt(u64, dst[at..][0..8], std.mem.readInt(u64, src[at..][0..8], .little), .little);
-}
-
 /// Decodes `count` length-prefixed byte arrays. Appends their bytes to
 /// `bytes` and writes each value's end offset, measured from the start of
 /// `bytes`, to `ends`. Returns the bytes consumed.
@@ -72,8 +71,9 @@ pub fn decodeByteArrays(
     ends: []u32,
     bytes: *std.ArrayList(u8),
 ) Error!usize {
-    // One pass over the length prefixes sizes the reservation to the bytes
-    // these values hold, so a step does not reserve the rest of the page.
+    // One pass over the length prefixes checks every length against the page
+    // and sizes the reservation to the bytes these values hold, so a step
+    // does not reserve the rest of the page. The copy pass relies on it.
     var total: usize = 0;
     var scan: usize = 0;
     for (ends) |_| {
@@ -84,16 +84,19 @@ pub fn decodeByteArrays(
         total += len;
         scan += len;
     }
+    const start = bytes.items.len;
+    if (total > std.math.maxInt(u32) - start) return error.CorruptPage;
     try bytes.ensureUnusedCapacity(allocator, total);
+    const region = bytes.addManyAsSliceAssumeCapacity(total);
     var pos: usize = 0;
+    var written: usize = 0;
     for (ends) |*end| {
-        if (src.len - pos < 4) return error.CorruptPage;
         const len = std.mem.readInt(u32, src[pos..][0..4], .little);
         pos += 4;
-        if (len > src.len - pos) return error.CorruptPage;
-        copyBytes(bytes.addManyAsSliceAssumeCapacity(len), src[pos..][0..len]);
+        copyBytes(region[written..][0..len], src[pos..][0..len]);
         pos += len;
-        end.* = std.math.cast(u32, bytes.items.len) orelse return error.CorruptPage;
+        written += len;
+        end.* = @intCast(start + written);
     }
     return pos;
 }
