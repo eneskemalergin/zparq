@@ -368,6 +368,14 @@ test "[integration] - [nested writer]: preserves levels and records across page 
     try std.testing.checkAllAllocationFailures(gpa, nestedRoundtrip, .{zarrow.writer.Options{ .max_page_rows = 2, .page_version = .v2 }});
 }
 
+test "[integration] - [nested writer]: dictionary pages fall back to PLAIN inside a chunk" {
+    // A 16-byte bound passes on the first few distinct values, so the later
+    // pages of the nested byte-array leaves are PLAIN.
+    const options: zarrow.writer.Options = .{ .max_page_rows = 2, .dictionary = .all, .dictionary_page_bytes = 16 };
+    try nestedRoundtrip(gpa, options);
+    try std.testing.checkAllAllocationFailures(gpa, nestedRoundtrip, .{options});
+}
+
 test "[failure] - [writer init]: rejects invalid schemas and options before writing the magic" {
     const int32: zarrow.writer.Field = .{ .name = "x", .physical_type = .int32 };
     const Case = struct { fields: []const zarrow.writer.Field, options: zarrow.writer.Options, expected: anyerror };
@@ -803,4 +811,160 @@ test "[unit] - [writer statistics]: INT96 chunks carry null counts and no column
     try std.testing.expectEqual(@as(i64, @intCast(batch.null_count)), stats.null_count.?);
     try std.testing.expect(stats.min_value == null and stats.max_value == null);
     try std.testing.expectEqual(@as(usize, 0), reader.metadata.column_orders.len);
+}
+
+/// Checks that each row of a required byte-array batch holds the expected string.
+fn expectStrings(batch: *const zarrow.Batch, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, batch.len);
+    for (expected, 0..) |text, i| {
+        try std.testing.expect(!batch.isNull(i));
+        try std.testing.expectEqualStrings(text, batch.byteArray(i));
+    }
+}
+
+/// Twenty distinct strings of two bytes: each dictionary entry takes six bytes.
+const distinct_strings = blk: {
+    var names: [20][]const u8 = undefined;
+    for (&names, 0..) |*name, i| name.* = std.fmt.comptimePrint("v{d}", .{i});
+    break :blk names;
+};
+
+/// Writes `strings` as one required UTF-8 column and reads it back, checking
+/// every value. `allocator` serves the writer; the reader uses `gpa`.
+fn dictionaryRoundtrip(allocator: std.mem.Allocator, strings: []const []const u8, options: zarrow.writer.Options) !void {
+    var batch = try stringBatch(gpa, strings);
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(allocator, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .nullable = false, .utf8 = true }}, options);
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = strings.len }});
+    try writer.finish();
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    var actual = try reader.readColumn(gpa, 0, 0, .{});
+    defer actual.deinit(gpa);
+    try expectStrings(&actual, strings);
+}
+
+fn fallbackRoundtrip(allocator: std.mem.Allocator) !void {
+    try dictionaryRoundtrip(allocator, &distinct_strings, .{ .max_page_rows = 4, .dictionary_page_bytes = 32 });
+}
+
+test "[integration] - [writer dictionary]: byte arrays round-trip with index runs across pages" {
+    const strings = [_][]const u8{ "alpha", "beta", "alpha", "alpha", "", "beta", "alpha", "gamma", "beta", "alpha" };
+    var batch = try stringBatch(gpa, &strings);
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .nullable = false, .utf8 = true }}, .{ .max_page_rows = 3 });
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = strings.len }});
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const chunk = reader.metadata.row_groups[0].columns[0];
+    try std.testing.expect(chunk.encodings.has(.rle_dictionary));
+    try std.testing.expect(chunk.dictionary_page_offset != null);
+    var actual = try reader.readColumn(gpa, 0, 0, .{});
+    defer actual.deinit(gpa);
+    try expectStrings(&actual, &strings);
+}
+
+test "[integration] - [writer dictionary]: a dictionary past its bound falls back to PLAIN for the rest of the chunk" {
+    var batch = try stringBatch(gpa, &distinct_strings);
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .nullable = false }}, .{ .max_page_rows = 4, .dictionary_page_bytes = 32 });
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = distinct_strings.len }});
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const chunk = reader.metadata.row_groups[0].columns[0];
+    // The first two pages are dictionary encoded; the second one crosses the
+    // bound, so the pages after it are PLAIN.
+    try std.testing.expect(chunk.encodings.has(.rle_dictionary) and chunk.encodings.has(.plain));
+    try std.testing.expect(chunk.dictionary_page_offset != null);
+    const stats = chunk.statistics.?;
+    try std.testing.expectEqualStrings("v0", stats.min_value.?);
+    try std.testing.expectEqualStrings("v9", stats.max_value.?);
+    try std.testing.expectEqual(@as(i64, 0), stats.null_count.?);
+    var actual = try reader.readColumn(gpa, 0, 0, .{});
+    defer actual.deinit(gpa);
+    try expectStrings(&actual, &distinct_strings);
+}
+
+test "[failure] - [writer dictionary]: frees partial state on allocation failure" {
+    try fallbackRoundtrip(gpa);
+    try std.testing.checkAllAllocationFailures(gpa, fallbackRoundtrip, .{});
+}
+
+test "[unit] - [writer dictionary]: the policy picks the fixed-width types and PLAIN is kept when off" {
+    const values = [_]i64{ 7, 7, 3, 7, 3, 9 };
+    for ([_]struct { policy: zarrow.writer.Dictionary, dictionary: bool }{
+        .{ .policy = .byte_arrays, .dictionary = false },
+        .{ .policy = .all, .dictionary = true },
+        .{ .policy = .off, .dictionary = false },
+    }) |case| {
+        var batch = try requiredBatch(gpa, .int64, &values);
+        defer batch.deinit(gpa);
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "x", .physical_type = .int64, .nullable = false }}, .{ .dictionary = case.policy });
+        defer writer.deinit();
+        try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = values.len }});
+        try writer.finish();
+
+        var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+        defer reader.deinit();
+        const chunk = reader.metadata.row_groups[0].columns[0];
+        try std.testing.expectEqual(case.dictionary, chunk.encodings.has(.rle_dictionary));
+        try std.testing.expectEqual(case.dictionary, chunk.dictionary_page_offset != null);
+        var actual = try reader.readColumn(gpa, 0, 0, .{});
+        defer actual.deinit(gpa);
+        try std.testing.expectEqualSlices(i64, &values, try actual.values(i64));
+    }
+}
+
+/// A nullable BYTE_ARRAY batch; `valid[i]` false makes row i null.
+fn nullableStrings(allocator: std.mem.Allocator, strings: []const []const u8, valid: []const bool) !zarrow.Batch {
+    var batch: zarrow.Batch = .{ .physical_type = .byte_array, .max_definition_level = 1, .len = strings.len, .value_count = strings.len, .row_count = strings.len };
+    errdefer batch.deinit(allocator);
+    try batch.validity_bits.appendNTimes(allocator, 0, (strings.len + 7) / 8);
+    try batch.offsets.append(allocator, 0);
+    var nulls: usize = 0;
+    for (strings, valid, 0..) |text, present, i| {
+        if (present) {
+            batch.validity_bits.items[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+            try batch.bytes.appendSlice(allocator, text);
+        } else nulls += 1;
+        try batch.offsets.append(allocator, @intCast(batch.bytes.items.len));
+    }
+    batch.null_slots = nulls;
+    batch.null_count = nulls;
+    return batch;
+}
+
+test "[edge] - [writer dictionary]: an all-null column writes no dictionary page" {
+    var batch = try nullableStrings(gpa, &.{ "", "", "", "" }, &.{ false, false, false, false });
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array }}, .{ .max_page_rows = 2 });
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 4 }});
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const chunk = reader.metadata.row_groups[0].columns[0];
+    try std.testing.expect(chunk.dictionary_page_offset == null and !chunk.encodings.has(.rle_dictionary));
+    try std.testing.expectEqual(@as(i64, 4), chunk.statistics.?.null_count.?);
+    var actual = try reader.readColumn(gpa, 0, 0, .{});
+    defer actual.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 4), actual.null_count);
 }

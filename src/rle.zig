@@ -292,6 +292,114 @@ pub fn bitWidth(max_value: u64) u8 {
     return @intCast(64 - @clz(max_value));
 }
 
+/// Encodes `values` as RLE runs and bit-packed runs at `bit_width`. A
+/// bit-packed run holds whole groups of 8 values, so a literal run that stops
+/// inside a group takes the values it needs from the RLE run after it. Only
+/// the final run of a section is zero-padded. The caller has checked that no
+/// value needs more than `bit_width` bits.
+pub fn encodeHybrid(comptime T: type, out: *std.Io.Writer, values: []const T, bit_width: u8) std.Io.Writer.Error!void {
+    const threshold = minRleRun(bit_width);
+    var i: usize = 0;
+    while (i < values.len) {
+        const run = equalRun(T, values[i..], values.len);
+        if (run >= threshold) {
+            try writeRleRun(out, values[i], run, bit_width);
+            i += run;
+            continue;
+        }
+        var end = i + run;
+        while (end < values.len) {
+            const next = equalRun(T, values[end..], threshold);
+            if (next < threshold) {
+                end += next;
+                continue;
+            }
+            const pad = (8 - (end - i) % 8) % 8;
+            if (pad == 0) break;
+            end += pad;
+        }
+        try writePackedRun(out, values[i..end], bit_width);
+        i = end;
+    }
+}
+
+/// A run shorter than this costs more as bit-packed values than as an RLE
+/// run. An RLE run costs a header, its value, and a split of the bit-packed
+/// run around it, about 3 bytes at width 1; packed values cost `bit_width / 8`
+/// bytes each. So the break-even is 24 / bit_width values, and never below one
+/// group of 8.
+fn minRleRun(bit_width: u8) usize {
+    return @max(8, 24 / @max(1, @as(usize, bit_width)));
+}
+
+/// Returns how many leading values of `values` (not empty) are equal, counting
+/// at most `cap`.
+fn equalRun(comptime T: type, values: []const T, cap: usize) usize {
+    const limit = @min(values.len, cap);
+    var n: usize = 1;
+    while (n < limit and values[n] == values[0]) n += 1;
+    return n;
+}
+
+fn writeUleb(out: *std.Io.Writer, value: u64) std.Io.Writer.Error!void {
+    var rest = value;
+    while (rest >= 128) : (rest >>= 7) try out.writeByte(@as(u8, @truncate(rest)) | 0x80);
+    try out.writeByte(@intCast(rest));
+}
+
+fn writeRleRun(out: *std.Io.Writer, value: anytype, count: usize, bit_width: u8) std.Io.Writer.Error!void {
+    try writeUleb(out, @as(u64, count) << 1);
+    const word: u32 = @intCast(value);
+    for (0..(@as(usize, bit_width) + 7) / 8) |byte| {
+        try out.writeByte(@truncate(word >> @intCast(8 * byte)));
+    }
+}
+
+test "[property] - [rle encoder]: encoded values decode back at every width and run shape" {
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    var out_buffer: [4096]u8 = undefined;
+    var values: [700]u32 = undefined;
+    for (0..40) |round| {
+        const width: u8 = @intCast(1 + round % 32);
+        const limit: u64 = @as(u64, 1) << @intCast(width);
+        for (&values, 0..) |*value, i| {
+            // Alternate long runs of one value with random stretches.
+            value.* = if ((i / 37) % 2 == 0) @intCast((i / 37) % limit) else @intCast(random.uintLessThan(u64, limit));
+        }
+        var out = std.Io.Writer.fixed(&out_buffer);
+        try encodeHybrid(u32, &out, &values, width);
+        var decoder = try Decoder.init(out.buffered(), width);
+        var decoded: [700]u32 = undefined;
+        try decoder.decode(u32, &decoded);
+        try std.testing.expectEqualSlices(u32, &values, &decoded);
+    }
+}
+
+/// Packs `values` least significant bit first, 8 values per group of
+/// `bit_width` bytes. The last group is zero-filled.
+fn writePackedRun(out: *std.Io.Writer, values: anytype, bit_width: u8) std.Io.Writer.Error!void {
+    const width: usize = bit_width;
+    const groups = (values.len + 7) / 8;
+    try writeUleb(out, (@as(u64, groups) << 1) | 1);
+    // Each value is at most 32 bits and at most 7 bits are held over, so the
+    // 64-bit accumulator never overflows.
+    var acc: u64 = 0;
+    var held: usize = 0;
+    for (0..groups * 8) |index| {
+        const value: u64 = if (index < values.len) @intCast(values[index]) else 0;
+        std.debug.assert(value >> @intCast(width) == 0);
+        acc |= value << @intCast(held);
+        held += width;
+        while (held >= 8) {
+            try out.writeByte(@truncate(acc));
+            acc >>= 8;
+            held -= 8;
+        }
+    }
+    std.debug.assert(held == 0);
+}
+
 fn readUleb32(bytes: []const u8, pos: *usize) Error!u32 {
     var result: u32 = 0;
     for (0..5) |i| {

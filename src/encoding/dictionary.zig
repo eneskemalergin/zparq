@@ -85,6 +85,180 @@ fn entryLength(ends: []const u32, index: u32) usize {
     return ends[index] - from;
 }
 
+/// Failures of `Builder.index`: memory, or a value or dictionary that the
+/// format cannot describe.
+pub const BuildError = std.mem.Allocator.Error || error{PageTooLarge};
+
+/// Builds a chunk's dictionary while the writer encodes values. Entries are
+/// the distinct values in first-use order, and `plain` holds the dictionary
+/// page's PLAIN bytes. Values are equal when their bytes are equal, so two
+/// floats with different bit patterns (including -0.0 and +0.0) are distinct.
+pub const Builder = struct {
+    /// Dictionary page bytes: a byte-array entry is its 4-byte length and its
+    /// bytes; a fixed-width entry is its bytes.
+    plain: std.ArrayList(u8) = .empty,
+    entries: std.ArrayList(Entry) = .empty,
+    /// Open-addressing table holding entry index plus one; zero is empty. Its
+    /// length is zero or a power of two, and at most half of it is used.
+    slots: []u32 = &.{},
+    byte_array: bool = true,
+    width: usize = 0,
+
+    const Entry = struct { start: usize, len: usize, hash: u64 };
+
+    pub fn deinit(b: *Builder, allocator: std.mem.Allocator) void {
+        b.plain.deinit(allocator);
+        b.entries.deinit(allocator);
+        allocator.free(b.slots);
+        b.* = undefined;
+    }
+
+    /// Empties the dictionary for values of one kind, keeping its capacity.
+    /// A fixed-width kind takes `width` bytes per value.
+    pub fn reset(b: *Builder, byte_array: bool, width: usize) void {
+        b.plain.clearRetainingCapacity();
+        b.entries.clearRetainingCapacity();
+        @memset(b.slots, 0);
+        b.byte_array = byte_array;
+        b.width = width;
+    }
+
+    /// Number of distinct values.
+    pub fn len(b: *const Builder) usize {
+        return b.entries.items.len;
+    }
+
+    /// Bytes of the dictionary page, which the writer bounds.
+    pub fn bytes(b: *const Builder) usize {
+        return b.plain.items.len;
+    }
+
+    /// Returns the index of `value`, adding the value when it is new. A failed
+    /// call leaves the dictionary as it was.
+    pub fn index(b: *Builder, allocator: std.mem.Allocator, value: []const u8) BuildError!u32 {
+        std.debug.assert(b.byte_array or value.len == b.width);
+        if (b.slots.len == 0 or (b.entries.items.len + 1) * 2 > b.slots.len) try b.grow(allocator);
+        const hash = std.hash.Wyhash.hash(0, value);
+        const mask: u64 = b.slots.len - 1;
+        var slot: usize = @intCast(hash & mask);
+        while (b.slots[slot] != 0) : (slot = (slot + 1) & @as(usize, @intCast(mask))) {
+            const entry = b.entries.items[b.slots[slot] - 1];
+            if (entry.hash == hash and std.mem.eql(u8, b.plain.items[entry.start..][0..entry.len], value)) return b.slots[slot] - 1;
+        }
+        const position = b.entries.items.len;
+        if (position >= std.math.maxInt(i32)) return error.PageTooLarge;
+        const prefix: usize = if (b.byte_array) 4 else 0;
+        if (b.byte_array and value.len > std.math.maxInt(i32)) return error.PageTooLarge;
+        try b.plain.ensureUnusedCapacity(allocator, prefix + value.len);
+        try b.entries.ensureUnusedCapacity(allocator, 1);
+        const start = b.plain.items.len;
+        if (b.byte_array) {
+            var length: [4]u8 = undefined;
+            std.mem.writeInt(u32, &length, @intCast(value.len), .little);
+            b.plain.appendSliceAssumeCapacity(&length);
+        }
+        b.plain.appendSliceAssumeCapacity(value);
+        b.entries.appendAssumeCapacity(.{ .start = start + prefix, .len = value.len, .hash = hash });
+        b.slots[slot] = @intCast(position + 1);
+        return @intCast(position);
+    }
+
+    /// Doubles the table, or sizes it for the first entries, and reinserts the
+    /// entries. Allocates before changing anything.
+    fn grow(b: *Builder, allocator: std.mem.Allocator) BuildError!void {
+        const needed = std.math.mul(usize, b.entries.items.len + 1, 2) catch return error.PageTooLarge;
+        const size = @max(16, std.math.ceilPowerOfTwo(usize, needed) catch return error.PageTooLarge);
+        const slots = try allocator.alloc(u32, size);
+        @memset(slots, 0);
+        const mask: u64 = size - 1;
+        for (b.entries.items, 0..) |entry, i| {
+            var slot: usize = @intCast(entry.hash & mask);
+            while (slots[slot] != 0) slot = (slot + 1) & @as(usize, @intCast(mask));
+            slots[slot] = @intCast(i + 1);
+        }
+        allocator.free(b.slots);
+        b.slots = slots;
+    }
+};
+
+/// Writes a dictionary-encoded page's values: one byte of bit width, then the
+/// RLE/bit-packed hybrid of the indices. The width is the one that `entries`
+/// distinct values need, so every index fits. `entries` is at least one.
+pub fn encodeIndices(out: *std.Io.Writer, indices: []const u32, entries: usize) std.Io.Writer.Error!void {
+    std.debug.assert(entries > 0);
+    const width = rle.bitWidth(entries - 1);
+    try out.writeByte(width);
+    try rle.encodeHybrid(u32, out, indices, width);
+}
+
+test "[unit] - [dictionary encoder]: entries follow first use and repeats share an index" {
+    var b: Builder = .{};
+    defer b.deinit(std.testing.allocator);
+    b.reset(true, 0);
+    try std.testing.expectEqual(@as(u32, 0), try b.index(std.testing.allocator, "ab"));
+    try std.testing.expectEqual(@as(u32, 1), try b.index(std.testing.allocator, ""));
+    try std.testing.expectEqual(@as(u32, 0), try b.index(std.testing.allocator, "ab"));
+    try std.testing.expectEqual(@as(u32, 2), try b.index(std.testing.allocator, "cde"));
+    try std.testing.expectEqual(@as(usize, 3), b.len());
+    // Each entry is its length as four little-endian bytes, then its bytes.
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 'a', 'b', 0, 0, 0, 0, 3, 0, 0, 0, 'c', 'd', 'e' }, b.plain.items);
+}
+
+test "[unit] - [dictionary encoder]: the table grows and every value keeps its index" {
+    var b: Builder = .{};
+    defer b.deinit(std.testing.allocator);
+    b.reset(true, 0);
+    for (0..2000) |i| {
+        var text: [16]u8 = undefined;
+        const value = try std.fmt.bufPrint(&text, "value-{d}", .{i});
+        try std.testing.expectEqual(@as(u32, @intCast(i)), try b.index(std.testing.allocator, value));
+    }
+    for (0..2000) |i| {
+        var text: [16]u8 = undefined;
+        const value = try std.fmt.bufPrint(&text, "value-{d}", .{i});
+        try std.testing.expectEqual(@as(u32, @intCast(i)), try b.index(std.testing.allocator, value));
+    }
+    try std.testing.expectEqual(@as(usize, 2000), b.len());
+}
+
+test "[edge] - [dictionary encoder]: fixed-width values compare by bit pattern" {
+    var b: Builder = .{};
+    defer b.deinit(std.testing.allocator);
+    b.reset(false, 8);
+    const zero: [8]u8 = @bitCast(@as(f64, 0.0));
+    const negative_zero: [8]u8 = @bitCast(@as(f64, -0.0));
+    const nan_a: [8]u8 = @bitCast(@as(u64, 0x7ff8_0000_0000_0001));
+    const nan_b: [8]u8 = @bitCast(@as(u64, 0x7ff8_0000_0000_0002));
+    try std.testing.expectEqual(@as(u32, 0), try b.index(std.testing.allocator, &zero));
+    try std.testing.expectEqual(@as(u32, 1), try b.index(std.testing.allocator, &negative_zero));
+    try std.testing.expectEqual(@as(u32, 2), try b.index(std.testing.allocator, &nan_a));
+    try std.testing.expectEqual(@as(u32, 3), try b.index(std.testing.allocator, &nan_b));
+    try std.testing.expectEqual(@as(u32, 1), try b.index(std.testing.allocator, &negative_zero));
+    try std.testing.expectEqual(@as(usize, 32), b.bytes());
+}
+
+test "[unit] - [dictionary encoder]: indices decode back through the reader's decoder" {
+    // One entry needs no index bits: the width byte is 0, and five zero-width
+    // values are one bit-packed group, so the header is (1 << 1) | 1.
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const zeros = [_]u32{0} ** 5;
+    try encodeIndices(&out.writer, &zeros, 1);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 3 }, out.written());
+    var decoded: [5]u32 = undefined;
+    try decodeIndices(out.written(), &decoded);
+    try std.testing.expectEqualSlices(u32, &zeros, &decoded);
+
+    // Long runs, a literal stretch, and 300 entries (9 index bits).
+    var indices: [700]u32 = undefined;
+    for (&indices, 0..) |*index, i| index.* = if (i < 300) 7 else @intCast((i * 37) % 300);
+    out.clearRetainingCapacity();
+    try encodeIndices(&out.writer, &indices, 300);
+    var back: [700]u32 = undefined;
+    try decodeIndices(out.written(), &back);
+    try std.testing.expectEqualSlices(u32, &indices, &back);
+}
+
 test "[unit] - [dictionary]: gathers values through RLE and bit-packed indices" {
     // Bit width 2; RLE run of three 1s; one bit-packed group 0,2,1,0,...
     var indices: [6]u32 = undefined;

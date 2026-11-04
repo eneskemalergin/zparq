@@ -3,18 +3,32 @@
 //! batches. The destination must not exist. Unsupported annotations fail.
 //!
 //! Flags, anywhere after the program name: `--page-v2` writes data page v2,
-//! and `--level N` sets the Zstd level or Brotli quality.
+//! `--level N` sets the Zstd level or Brotli quality, and `--name=value`
+//! options set the dictionary encoding (see `parseOption`).
 
 const std = @import("std");
 const zarrow = @import("zarrow");
 const annotation = @import("annotation.zig");
 const Buffering = enum { immediate, buffered };
 
+/// Applies one `--name=value` option. `dictionary` takes off, byte_arrays, or
+/// all; `dictionary-bytes` takes the dictionary page bound in bytes.
+fn parseOption(options: *zarrow.writer.Options, arg: []const u8) !void {
+    const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return error.InvalidArgument;
+    const name = arg[2..eq];
+    const value = arg[eq + 1 ..];
+    if (std.mem.eql(u8, name, "dictionary")) {
+        options.dictionary = std.meta.stringToEnum(zarrow.writer.Dictionary, value) orelse return error.InvalidArgument;
+    } else if (std.mem.eql(u8, name, "dictionary-bytes")) {
+        options.dictionary_page_bytes = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArgument;
+    } else return error.InvalidArgument;
+}
+
 /// `raw_args[0]` is the command name; the operands follow it.
 pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
     var operands: std.ArrayList([]const u8) = .empty;
     defer operands.deinit(init.gpa);
-    var page_version: zarrow.writer.PageVersion = .v1;
+    var options: zarrow.writer.Options = .{};
     var level: ?i32 = null;
     var expect_level = false;
     try operands.append(init.gpa, raw_args[0]);
@@ -23,9 +37,11 @@ pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
             level = std.fmt.parseInt(i32, arg, 10) catch return error.InvalidArgument;
             expect_level = false;
         } else if (std.mem.eql(u8, arg, "--page-v2")) {
-            page_version = .v2;
+            options.page_version = .v2;
         } else if (std.mem.eql(u8, arg, "--level")) {
             expect_level = true;
+        } else if (std.mem.startsWith(u8, arg, "--") and std.mem.indexOfScalar(u8, arg, '=') != null) {
+            try parseOption(&options, arg);
         } else {
             try operands.append(init.gpa, arg);
         }
@@ -64,7 +80,9 @@ pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
     var sink: std.Io.File.Writer = undefined;
     var counting = std.Io.Writer.Discarding.init(&buffer);
     if (destination) |output| sink = output.writerStreaming(init.io, &buffer);
-    const options: zarrow.writer.Options = .{ .compression = compression, .compression_level = level, .page_version = page_version, .coalesce_pages = buffering == .buffered };
+    options.compression = compression;
+    options.compression_level = level;
+    options.coalesce_pages = buffering == .buffered;
     const destination_writer = if (discard) &counting.writer else &sink.interface;
     var writer = if (schema_mode)
         try zarrow.writer.Writer.initSchema(init.gpa, destination_writer, reader.metadata.schema, options)
