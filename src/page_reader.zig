@@ -25,6 +25,9 @@ pub const Limits = struct {
     max_header_bytes: usize,
     /// Decode budget for this call, including the leaf's retained decode buffers.
     max_decode_bytes: usize,
+    /// Buffer shared by the leaves of a stream that decode in turn. A stored
+    /// page that nothing refers to after its call is read into it; see `payloadBuffer`.
+    payloads: ?*std.ArrayList(u8) = null,
 };
 
 pub const Error = reader_mod.ReadError || error{HeaderTooLarge};
@@ -182,10 +185,11 @@ pub const PageReader = struct {
         const payload: []const u8 = switch (pages.reader.source) {
             .buffer => |bytes| bytes[@intCast(pages.pos)..][0..header.compressed_size],
             .file => blk: {
-                try pages.stored.ensureTotalCapacityPrecise(allocator, header.compressed_size);
-                pages.stored.items.len = header.compressed_size;
-                try pages.readAt(pages.stored.items, pages.pos);
-                break :blk pages.stored.items;
+                const buffer = pages.payloadBuffer(header, limits);
+                try buffer.ensureTotalCapacityPrecise(allocator, header.compressed_size);
+                buffer.items.len = header.compressed_size;
+                try pages.readAt(buffer.items, pages.pos);
+                break :blk buffer.items;
             },
         };
         pages.pos += payload.len;
@@ -214,6 +218,17 @@ pub const PageReader = struct {
             .index_page => {},
             _ => return error.UnsupportedPage,
         }
+    }
+
+    /// The buffer a stored page is read into. A dictionary page is copied out
+    /// of its payload, and a compressed version 1 data page is decompressed
+    /// from it, so once the call returns nothing refers to either payload; those
+    /// pages use the shared buffer when the caller has one. Other pages keep
+    /// their payload for the cursor, across calls, in the leaf's own buffer.
+    fn payloadBuffer(pages: *PageReader, header: page.Header, limits: Limits) *std.ArrayList(u8) {
+        const shared = limits.payloads orelse return &pages.stored;
+        const transient = header.page_type == .dictionary_page or (header.page_type == .data_page and pages.compression != .uncompressed);
+        return if (transient) shared else &pages.stored;
     }
 
     fn readAt(pages: *PageReader, destination: []u8, offset: u64) reader_mod.ReadError!void {

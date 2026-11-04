@@ -143,6 +143,11 @@ pub const RecordBatchReader = struct {
     /// Codec state (the libzstd, libdeflate, and libbrotlidec decoders) shared by every leaf. Each
     /// page is an independent frame, and the stream decodes one page at a time.
     codec_scratch: codec.Scratch = .{},
+    /// Index, level, and bitmap buffers that one decode call fills and drops.
+    /// Leaves decode in turn, so the stream holds one set and swaps it into the leaf being filled.
+    step: decode.Scratch = .{},
+    /// Stored bytes of the pages that a decode call reads and does not keep, shared by the leaves.
+    payloads: std.ArrayList(u8) = .empty,
     views: []stream.View,
     groups: []usize,
     /// Index in `groups` of the next row group to load.
@@ -189,6 +194,8 @@ pub const RecordBatchReader = struct {
         for (stream_reader.taken) |*window| window.deinit(stream_reader.allocator);
         stream_reader.allocator.free(stream_reader.taken);
         stream_reader.codec_scratch.deinit(stream_reader.reader.gpa);
+        stream_reader.step.deinit(stream_reader.reader.gpa);
+        stream_reader.payloads.deinit(stream_reader.reader.gpa);
         stream_reader.allocator.free(stream_reader.leaves);
         stream_reader.allocator.free(stream_reader.views);
         stream_reader.allocator.free(stream_reader.groups);
@@ -432,28 +439,34 @@ pub const RecordBatchReader = struct {
     fn fillLeaf(stream_reader: *RecordBatchReader, index: usize, want: usize) Error!usize {
         const budget = stream_reader.limits.max_decode_bytes;
         const leaf = &stream_reader.leaves[index];
-        const before = footprint(leaf);
+        const before = footprint(leaf) + stream_reader.step.stepBytes();
         // The decode call counts this leaf's window and scratch against its own
-        // budget; every other byte the stream holds comes off the top.
-        const windows = stream_reader.retained - decode.retainedBytes(&leaf.pages.batch, &leaf.pages.scratch);
+        // budget, and the shared step buffers once they are swapped in. Every
+        // other byte the stream holds comes off the top.
+        const own = decode.retainedBytes(&leaf.pages.batch, &leaf.pages.scratch);
+        const windows = stream_reader.retained - own - stream_reader.step.stepBytes();
         // Released storage is a cache: it keeps only the budget that every leaf's
         // storage and one batch of decoding room leave over.
         const room: u128 = @as(u128, budget) -| (stream_reader.retained + stream_reader.limits.max_output_bytes);
         if (stream_reader.pool) |pool| pool.trimTo(room);
         const others = windows + stream_reader.poolBytes();
         if (others > budget) return error.DecodeTooLarge;
-        // The codec state is attached to this leaf for this page only. Every
-        // page is its own frame, so one set of codec decoders serves all
-        // leaves, and no leaf keeps it between pages. The libraries allocate
-        // that state, so it is not counted in the decode budget.
+        // The codec state and the step buffers are attached to this leaf for this
+        // page only. Every page is its own frame, and each leaf finishes its
+        // entries before the next one decodes, so one set of each serves all leaves.
+        // The libraries allocate the codec state, so it is not counted in the decode budget.
         std.mem.swap(codec.Scratch, &leaf.pages.scratch.codec, &stream_reader.codec_scratch);
-        defer std.mem.swap(codec.Scratch, &leaf.pages.scratch.codec, &stream_reader.codec_scratch);
-        const filled = try leaf.pages.fill(.{
+        leaf.pages.scratch.swapStep(&stream_reader.step);
+        const result = leaf.pages.fill(.{
             .max_stored_page_bytes = stream_reader.limits.max_stored_page_bytes,
             .max_header_bytes = stream_reader.limits.max_header_bytes,
             .max_decode_bytes = budget - @as(usize, @intCast(others)),
+            .payloads = &stream_reader.payloads,
         }, want);
-        stream_reader.retained = stream_reader.retained - before + footprint(leaf);
+        leaf.pages.scratch.swapStep(&stream_reader.step);
+        std.mem.swap(codec.Scratch, &leaf.pages.scratch.codec, &stream_reader.codec_scratch);
+        const filled = try result;
+        stream_reader.retained = stream_reader.retained - before + footprint(leaf) + stream_reader.step.stepBytes();
         return filled;
     }
 
@@ -472,7 +485,7 @@ pub const RecordBatchReader = struct {
     /// Recomputes the footprint of every leaf. Called where leaves change in
     /// bulk: when a row group starts and when a batch compacts or returns.
     fn totalFootprint(stream_reader: *RecordBatchReader) void {
-        var total: u128 = @as(u128, stream_reader.remap.capacity) * @sizeOf(u32);
+        var total: u128 = @as(u128, stream_reader.remap.capacity) * @sizeOf(u32) + stream_reader.step.stepBytes();
         for (stream_reader.leaves) |*leaf| total += footprint(leaf);
         stream_reader.retained = total;
     }

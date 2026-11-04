@@ -101,6 +101,26 @@ pub const Scratch = struct {
             scratch.dict_generation = 1;
         }
     }
+
+    /// Swaps the buffers that one decode call fills and drops within the call:
+    /// the index, level, bitmap, and delta temporaries. Decoders that take
+    /// turns swap one shared set in and out, so they share its capacity.
+    pub fn swapStep(scratch: *Scratch, other: *Scratch) void {
+        std.mem.swap(@TypeOf(scratch.indices), &scratch.indices, &other.indices);
+        std.mem.swap(@TypeOf(scratch.levels), &scratch.levels, &other.levels);
+        std.mem.swap(@TypeOf(scratch.bitmap), &scratch.bitmap, &other.bitmap);
+        std.mem.swap(@TypeOf(scratch.temp_bytes), &scratch.temp_bytes, &other.temp_bytes);
+        std.mem.swap(@TypeOf(scratch.temp_ends), &scratch.temp_ends, &other.temp_ends);
+    }
+
+    /// Bytes of capacity of the buffers that `swapStep` moves.
+    pub fn stepBytes(scratch: *const Scratch) u128 {
+        var used: u128 = 0;
+        inline for (.{ scratch.indices, scratch.levels, scratch.bitmap, scratch.temp_bytes, scratch.temp_ends }) |list| {
+            used += @as(u128, list.capacity) * @sizeOf(@TypeOf(list.items[0]));
+        }
+        return used;
+    }
 };
 
 pub const Chunk = struct {
@@ -650,7 +670,7 @@ fn decodeEntriesInner(ctx: Context, batch: *Batch, cursor: *Cursor, n: usize, ch
     if (batch.dictionary and batch.dict_offsets.items.len == 0) try batch.dict_offsets.append(ctx.allocator, 0);
     const max_rep = ctx.column.max_repetition_level;
     if (max_rep > 0) {
-        const out = try batch.rep_levels.addManyAsSlice(ctx.allocator, n);
+        const out = try addSlice(ctx.allocator, &batch.rep_levels, n);
         try cursor.rep.decode(out, max_rep);
         try countRows(batch, out, check_first and batch.len == 0);
     } else {
@@ -781,7 +801,7 @@ fn levelStep(step: Step, n: usize) Error!Counts {
             return record(batch, n, .{ .present = present, .slots = if (spaced) n else present });
         }
     }
-    const out: []u16 = if (keep) try batch.def_levels.addManyAsSlice(ctx.allocator, n) else blk: {
+    const out: []u16 = if (keep) try addSlice(ctx.allocator, &batch.def_levels, n) else blk: {
         try ctx.scratch.levels.resize(ctx.scratch_allocator, n);
         break :blk ctx.scratch.levels.items;
     };
@@ -820,7 +840,8 @@ fn booleanStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRange
     const present = counts.present;
     const bitmap_len = (slot_base + counts.slots + 7) / 8;
     if (bitmap_len > batch.value_bytes.items.len) {
-        try batch.value_bytes.appendNTimes(step.ctx.allocator, 0, bitmap_len - batch.value_bytes.items.len);
+        const grown = try addSlice(step.ctx.allocator, &batch.value_bytes, bitmap_len - batch.value_bytes.items.len);
+        @memset(grown, 0);
     }
     const values_bits = batch.value_bytes.items;
     switch (cursor.encoding) {
@@ -854,7 +875,7 @@ fn dictionaryStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRa
     const slots = counts.slots;
     const present = counts.present;
     // The indices of the present values are written first, then spread over the slots.
-    const index_region = try batch.value_bytes.addManyAsSlice(ctx.allocator, slots * @sizeOf(u32));
+    const index_region = try addSlice(ctx.allocator, &batch.value_bytes, slots * @sizeOf(u32));
     const dense = @as([*]u32, @ptrCast(@alignCast(index_region.ptr)))[0..present];
     const first_entry = batch.dict_offsets.items.len - 1;
     switch (cursor.encoding) {
@@ -865,13 +886,13 @@ fn dictionaryStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRa
             try mapChunkIndices(step, dense);
         },
         .plain => {
-            const ends = try batch.dict_offsets.addManyAsSlice(ctx.allocator, present);
+            const ends = try addSlice(ctx.allocator, &batch.dict_offsets, present);
             const consumed = try plain.decodeByteArrays(ctx.allocator, cursor.body[cursor.pos..], ends, &batch.bytes);
             cursor.pos += consumed;
             for (dense, 0..) |*index, k| index.* = @intCast(first_entry + k);
         },
         .delta_length_byte_array, .delta_byte_array => {
-            const ends = try batch.dict_offsets.addManyAsSlice(ctx.allocator, present);
+            const ends = try addSlice(ctx.allocator, &batch.dict_offsets, present);
             try deltaArrays(step, &batch.bytes, ends, cursor.encoding == .delta_byte_array);
             for (dense, 0..) |*index, k| index.* = @intCast(first_entry + k);
         },
@@ -880,7 +901,7 @@ fn dictionaryStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRa
     // Cumulative output charge of the present values, then of every slot: the
     // plain byte length, and the 4-byte index that every slot holds.
     const previous_end = batch.offsets.items[slot_base];
-    const ends = try batch.offsets.addManyAsSlice(ctx.allocator, slots);
+    const ends = try addSlice(ctx.allocator, &batch.offsets, slots);
     var total: usize = previous_end;
     for (dense, ends[0..present]) |index, *end| {
         const entry = batch.dict_offsets.items[index + 1] - batch.dict_offsets.items[index];
@@ -937,7 +958,7 @@ fn byteArrayStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRan
     const slots = counts.slots;
     const present = counts.present;
     const previous_end = batch.offsets.items[slot_base];
-    const ends = try batch.offsets.addManyAsSlice(ctx.allocator, slots);
+    const ends = try addSlice(ctx.allocator, &batch.offsets, slots);
     const dense_ends = ends[0..present];
     switch (cursor.encoding) {
         .plain => {
@@ -963,7 +984,7 @@ fn fixedStep(step: Step, counts: Counts, validity: ?BitRange) Error!void {
     const slots = counts.slots;
     const present = counts.present;
     const width = valueWidth(batch);
-    const region = try batch.value_bytes.addManyAsSlice(ctx.allocator, slots * width);
+    const region = try addSlice(ctx.allocator, &batch.value_bytes, slots * width);
     switch (cursor.encoding) {
         .plain => {
             const len = std.math.mul(usize, present, width) catch return error.CorruptPage;
@@ -1095,12 +1116,22 @@ fn lowMask(len: usize) u64 {
     return if (len >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(len)) - 1;
 }
 
+/// Appends `count` elements to `list` and returns them. When the list must
+/// grow, it grows to a little over what it needs, an eighth more, where
+/// `addManyAsSlice` adds a half. A window keeps its capacity from batch to
+/// batch, so that slack would stay in memory for the life of the stream.
+fn addSlice(allocator: std.mem.Allocator, list: anytype, count: usize) Error![]std.meta.Elem(@TypeOf(list.items)) {
+    const needed = list.items.len + count;
+    if (needed > list.capacity) try list.ensureTotalCapacityPrecise(allocator, needed + needed / 8);
+    return list.addManyAsSliceAssumeCapacity(count);
+}
+
 /// Grows `bitmap` to cover `len` bits. The new bytes are not zeroed: the
 /// caller writes every bit of the range it adds, and `trim` clears the bits
 /// past the last slot.
 fn growBitmap(allocator: std.mem.Allocator, bitmap: anytype, len: usize) Error!void {
     const bytes = (len + 7) / 8;
-    if (bytes > bitmap.items.len) _ = try bitmap.addManyAsSlice(allocator, bytes - bitmap.items.len);
+    if (bytes > bitmap.items.len) _ = try addSlice(allocator, bitmap, bytes - bitmap.items.len);
 }
 
 /// Writes BYTE_STREAM_SPLIT values into the slots of `region`. Lane `b` of
@@ -1530,6 +1561,18 @@ test "[unit] - [compression]: decodes a Brotli page under a small decode budget"
     defer scratch.deinit(std.testing.allocator);
     try decodeChunk(std.testing.allocator, std.testing.allocator, &scratch, chunk, .dense, .{ .max_decode_bytes = 2048 }, &batch);
     try std.testing.expectEqualSlices(u8, "abab", batch.value_bytes.items);
+}
+
+test "[unit] - [decode]: window growth keeps an eighth of slack" {
+    var list: std.array_list.Aligned(u8, .@"16") = .empty;
+    defer list.deinit(std.testing.allocator);
+    _ = try addSlice(std.testing.allocator, &list, 625);
+    try std.testing.expectEqual(@as(usize, 625 + 625 / 8), list.capacity);
+    // A step that fits the reserved capacity does not reallocate.
+    const before = list.items.ptr;
+    _ = try addSlice(std.testing.allocator, &list, 78);
+    try std.testing.expectEqual(before, list.items.ptr);
+    try std.testing.expectEqual(@as(usize, 703), list.items.len);
 }
 
 test "[unit] - [compression]: a Snappy page body keeps capacity for the page alone" {

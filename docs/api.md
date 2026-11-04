@@ -82,11 +82,12 @@ H   header buffer of the leaf, at most max_header_bytes
 L   the record stream's state for the leaf: its page reader, two batches, and a view;
     about 1.8 KiB per leaf on this build
 D   max_decode_bytes: retained decode state of all leaves, the released storage
-    kept for reuse, plus the shared codec state
+    kept for reuse, plus the shared codec state and the shared decode temporaries
+    (index, level, and bitmap buffers, which the leaves take in turn)
 O   copied rows of one batch, at most max_output_bytes, and their retained capacity
 ```
 
-Adopted flat rows add nothing to `O`: an array that adopts a window keeps that window's buffers, capacity included, until it is released, and that memory is consumer-retained. The stream's next window is counted in `D`. A buffer source has `S_l = 0`. Consumer copies, allocator overhead, stack, and process memory are outside the bound.
+Adopted flat rows add nothing to `O`: an array that adopts a window keeps that window's buffers, capacity included, until it is released, and that memory is consumer-retained. The stream's next window is counted in `D`. The leaves share one stored-page buffer for the compressed version 1 pages and the dictionaries they read and do not keep, so the sum over `S_l` overstates that memory. A buffer source has `S_l = 0`. Consumer copies, allocator overhead, stack, and process memory are outside the bound.
 
 A dictionary field is charged as its plain output plus 4 bytes per row, so `O` bounds it too. Its window keeps the indices and the cumulative byte offsets, 4 bytes per row each, and the window's dictionary, all in `D`. `D` also holds a map of 8 bytes per entry of the chunk dictionary and a table of 4 bytes per entry that a compaction keeps.
 
