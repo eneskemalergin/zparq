@@ -158,7 +158,8 @@ pub const GzipEncoder = struct {
 };
 
 /// Decodes one raw Snappy block into the caller's separate output buffer,
-/// with the system libsnappy. The block's declared length must equal `dst.len`.
+/// with libsnappy (the system library, or the vendored one; see build.zig).
+/// The block's declared length must equal `dst.len`.
 fn decodeSnappy(src: []const u8, dst: []u8) Error!void {
     var declared: usize = 0;
     if (snappy_uncompressed_length(src.ptr, src.len, &declared) != 0) return error.CorruptCompressedData;
@@ -168,8 +169,8 @@ fn decodeSnappy(src: []const u8, dst: []u8) Error!void {
     if (written != dst.len) return error.DecompressedSizeMismatch;
 }
 
-// Snappy blocks and LZ4 blocks are decoded by the system libsnappy and liblz4
-// (linked by build.zig).
+// Snappy blocks are decoded by libsnappy and LZ4 blocks by liblz4 (linked by
+// build.zig).
 extern fn snappy_uncompressed_length(compressed: [*]const u8, length: usize, result: *usize) c_int;
 extern fn snappy_uncompress(compressed: [*]const u8, length: usize, uncompressed: [*]u8, uncompressed_length: *usize) c_int;
 extern fn LZ4_decompress_safe(src: [*]const u8, dst: [*]u8, compressed_size: c_int, dst_capacity: c_int) c_int;

@@ -17,13 +17,48 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     // Zstd pages are decoded by the system libzstd, Brotli pages by
-    // libbrotlidec, Snappy pages by libsnappy, LZ4 pages by liblz4, and gzip
-    // pages are inflated and deflated by libdeflate.
+    // libbrotlidec, LZ4 pages by liblz4, and gzip pages are inflated and
+    // deflated by libdeflate.
     module.linkSystemLibrary("zstd", .{});
     module.linkSystemLibrary("brotlidec", .{});
     module.linkSystemLibrary("deflate", .{});
-    module.linkSystemLibrary("snappy", .{});
     module.linkSystemLibrary("lz4", .{});
+    // Snappy pages are decoded by snappy 1.2.2 compiled into the module by
+    // default, or by the system libsnappy with `-Dsnappy=system`. The default
+    // build fetches the `snappy` dependency of build.zig.zon, the release tarball
+    // (SHA-256 90f74bc1fbf78a6c56b3c4a082a05103b3a56bb17bca1a27e052ea11723292dc);
+    // the system build fetches nothing. A shared library built with default
+    // symbol visibility keeps calls between its own functions out of line,
+    // which slows Snappy decoding; the vendored build avoids that.
+    const snappy = b.option(enum { system, vendored }, "snappy", "Snappy decoder: snappy 1.2.2 fetched from build.zig.zon and compiled in (default), or the system libsnappy") orelse .vendored;
+    switch (snappy) {
+        .system => module.linkSystemLibrary("snappy", .{}),
+        .vendored => if (b.lazyDependency("snappy", .{})) |upstream| {
+            // The public header is the one upstream's CMake build generates.
+            const public_header = b.addConfigHeader(.{
+                .style = .{ .cmake = upstream.path("snappy-stubs-public.h.in") },
+                .include_path = "snappy-stubs-public.h",
+            }, .{
+                .PROJECT_VERSION_MAJOR = 1,
+                .PROJECT_VERSION_MINOR = 2,
+                .PROJECT_VERSION_PATCH = 2,
+                .HAVE_SYS_UIO_H_01 = 1,
+            });
+            const flags: []const []const u8 = if (optimize == .Debug)
+                &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti", "-fno-semantic-interposition", "-DHAVE_BUILTIN_CTZ=1", "-DHAVE_BUILTIN_EXPECT=1", "-DHAVE_BUILTIN_PREFETCH=1", "-DHAVE_ATTRIBUTE_ALWAYS_INLINE=1" }
+            else
+                &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti", "-fno-semantic-interposition", "-DHAVE_BUILTIN_CTZ=1", "-DHAVE_BUILTIN_EXPECT=1", "-DHAVE_BUILTIN_PREFETCH=1", "-DHAVE_ATTRIBUTE_ALWAYS_INLINE=1", "-DNDEBUG" };
+            module.addConfigHeader(public_header);
+            module.addIncludePath(upstream.path("."));
+            module.addCSourceFiles(.{
+                .root = upstream.path("."),
+                .files = &.{ "snappy.cc", "snappy-sinksource.cc", "snappy-stubs-internal.cc", "snappy-c.cc" },
+                .flags = flags,
+                .language = .cpp,
+            });
+            module.link_libcpp = true;
+        },
+    }
 
     const fmt = b.addFmt(.{ .paths = &.{ "src", "tests", "build.zig", "build.zig.zon" }, .check = true });
     b.step("fmt", "Fail when src/, tests/, or the build files are not zig fmt clean").dependOn(&fmt.step);

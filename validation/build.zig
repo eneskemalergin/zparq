@@ -53,7 +53,8 @@ pub fn build(b: *std.Build) void {
     for ([_]bool{ false, true }) |for_coverage| {
         const internal = b.addTest(.{
             .name = "internal",
-            .root_module = internalModule(b, dependency.path("src/root.zig"), target, optimize),
+            // The zarrow module itself, so its tests link what the root build links.
+            .root_module = zarrow,
             .test_runner = if (for_coverage) null else runner,
             .use_llvm = for_coverage,
         });
@@ -68,15 +69,4 @@ pub fn build(b: *std.Build) void {
         step.dependOn(&b.addInstallArtifact(internal, .{ .dest_dir = .{ .override = directory } }).step);
         step.dependOn(&b.addInstallArtifact(public, .{ .dest_dir = .{ .override = directory } }).step);
     }
-}
-
-/// `src/` as its own module, linked as the root build links the zarrow module.
-fn internalModule(b: *std.Build, root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
-    const module = b.createModule(.{ .root_source_file = root, .target = target, .optimize = optimize, .link_libc = true });
-    module.linkSystemLibrary("zstd", .{});
-    module.linkSystemLibrary("brotlidec", .{});
-    module.linkSystemLibrary("deflate", .{});
-    module.linkSystemLibrary("snappy", .{});
-    module.linkSystemLibrary("lz4", .{});
-    return module;
 }
