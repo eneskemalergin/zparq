@@ -144,6 +144,46 @@ def check_dictionary_stream(library):
             release(stream)
             library.zarrow_close_reader(reader)
     print(f"PASS dictionary stream of {len(expected)} rows read by PyArrow and DuckDB, equal to the plain column")
+    check_view_stream(library)
+
+
+def check_view_stream(library):
+    """A stream of utf-8 view arrays read by PyArrow and by DuckDB: every array
+    validates, and the values equal the plain read of the same column."""
+    path = Path(__file__).resolve().parents[2] / "tests/data/dictionary_fallback.parquet"
+    payload = path.read_bytes()
+    expected = pq.read_table(path).column("url").to_pylist()
+    library.zarrow_open_view_stream.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(Stream)]
+    for consumer in ("pyarrow", "duckdb"):
+        buffer = c.create_string_buffer(payload)
+        reader = library.zarrow_open_reader(buffer, len(payload))
+        assert reader
+        stream = Stream()
+        records = None
+        try:
+            assert library.zarrow_open_view_stream(reader, 0, c.byref(stream)) == 0
+            records = pa.RecordBatchReader._import_from_c(c.addressof(stream))
+            if consumer == "pyarrow":
+                table = records.read_all()
+                column = table.column("url")
+                assert column.type == pa.string_view(), column.type
+                for chunk in column.chunks:
+                    chunk.validate(full=True)
+                values = column.to_pylist()
+            else:
+                connection = duckdb.connect()
+                connection.execute("SET threads=1")
+                values = [row[0] for row in connection.from_arrow(records).fetchall()]
+                connection.close()
+            if values != expected:
+                raise AssertionError(f"view stream read by {consumer} differs from the plain column")
+        finally:
+            # The consumer's stream must be released before the reader it borrows.
+            records = None
+            gc.collect()
+            release(stream)
+            library.zarrow_close_reader(reader)
+    print(f"PASS view stream of {len(expected)} rows read by PyArrow and DuckDB, equal to the plain column")
 
 
 if __name__ == "__main__":

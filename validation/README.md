@@ -64,6 +64,7 @@ Each stage writes its own log. Stages that only read zarrow's built binaries and
   - `real-peers-default`: the same runs with each tool's default threads, under a two-core quota. It reports the table and is not gated.
   - `real-dictionary-values`: each byte-array field, exported as a dictionary (`--dictionary`), has the digests of PyArrow's `read_dictionary` values, decoded. The other fields have the plain digests.
   - `real-dictionary-cost`: the dictionary export's peak against PyArrow's `read_dictionary` peak, under the same bound and growth check as `real-memory`, and its time against PyArrow's dictionary read in alternating rounds, under the same lock as `real-time`. Its bounds are in `real/dictionary.tsv`.
+  - `real-view-values`: each byte-array field, exported as a view array (`--views`), has the digests of PyArrow's plain values. The other fields have the plain digests. The interop check (integration mode) reads a view stream through PyArrow and DuckDB.
 
 The adapters and the validator are built ReleaseSafe, so undefined behavior in zarrow becomes a crash a check sees. `real-time` alone uses a ReleaseFast build of the stream adapter (`real-build`), so its ratios measure the build users run. Builds go to `validation/zig-out/`.
 

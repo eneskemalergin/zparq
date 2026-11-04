@@ -49,6 +49,18 @@ export fn zarrow_open_dictionary_stream(reader: *zarrow.Reader, column: usize, s
     return 0;
 }
 
+/// Exports one top-level byte-array field of every row group as a stream of
+/// binary or utf-8 view arrays, at most 700 rows each.
+export fn zarrow_open_view_stream(reader: *zarrow.Reader, column: usize, stream: *zarrow.arrow.Stream) c_int {
+    const fields = [_]usize{column};
+    var records = zarrow.RecordBatchReader.init(std.heap.page_allocator, reader, .{ .fields = &fields, .view_fields = &fields, .max_rows = 700 }) catch return 1;
+    stream.* = zarrow.arrow.exportRecordStream(records) catch {
+        records.deinit();
+        return 1;
+    };
+    return 0;
+}
+
 export fn zarrow_read_group(reader: *zarrow.Reader, group: usize, array: *zarrow.arrow.Array, schema: *zarrow.arrow.Schema) c_int {
     const result = zarrow.readRowGroup(std.heap.page_allocator, reader, group) catch |err| {
         std.debug.print("record export: {s}\n", .{@errorName(err)});

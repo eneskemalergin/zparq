@@ -13,6 +13,7 @@ are in validation/real/expected.tsv.
     peer-python -I -B real_data.py dictionary-values --zarrow BIN --corpus TSV --tier T --expected TSV --real DIR
     peer-python -I -B real_data.py dictionary-cost   --zarrow BIN --corpus TSV --tier T --expected TSV --real DIR --fixture FILE [--rounds N]
     peer-python -I -B real_data.py pyarrow-dictionary-stream [--indices LIST] FILE
+    peer-python -I -B real_data.py view-values --zarrow BIN --corpus TSV --tier T --expected TSV --real DIR
 
 `pyarrow-stream` is the PyArrow side of the memory and time stages: one
 thread, iter_batches at 65,536 rows, every exported buffer read. With
@@ -25,6 +26,11 @@ Dictionary output: the stream's byte-array fields, exported as dictionaries, mus
 have the digests of PyArrow's read_dictionary values, decoded. Their peak and
 time are compared with PyArrow's dictionary read, under the same bound and
 startup removal as the other stages.
+
+View output: the stream's byte-array fields, exported as binary or utf-8 view
+arrays, must have the digests of PyArrow's plain values, the same as the plain
+stream. The view arrays are read through the Arrow C stream by PyArrow and DuckDB
+in the interop check.
 
 Values: the digests of each field (validity, lengths, values; see the header of
 stream.zig) must be equal to PyArrow's. The digests do not depend on batch
@@ -793,10 +799,10 @@ def stage_pyarrow_stream(args):
 DICTIONARY_MIN_SECONDS = 0.05
 
 
-def dictionary_fields(path):
+def byte_array_fields(path):
     """The top-level byte-array fields of PATH, by field index: the fields the
-    dictionary output covers. PyArrow may name a byte array large, which is the
-    same Parquet type."""
+    dictionary and view output cover. PyArrow may name a byte array large, which
+    is the same Parquet type."""
     schema = pq.ParquetFile(path).schema_arrow
     byte_array = (pa.types.is_string, pa.types.is_large_string, pa.types.is_binary, pa.types.is_large_binary)
     return [index for index, field in enumerate(schema) if any(check(field.type) for check in byte_array)]
@@ -840,7 +846,7 @@ def stage_dictionary_values(args):
                 print(f"PASS {name}: {expected} as recorded; values not compared")
                 checks += 1
                 continue
-            indices = dictionary_fields(path)
+            indices = byte_array_fields(path)
             if not indices:
                 print(f"PASS {name}: no byte-array field")
                 checks += 1
@@ -874,7 +880,7 @@ def stage_dictionary_cost(args):
                 print(f"PASS {name}: {expected} as recorded; cost not measured")
                 checks += 1
                 continue
-            indices = dictionary_fields(path)
+            indices = byte_array_fields(path)
             if not indices:
                 print(f"PASS {name}: no byte-array field")
                 checks += 1
@@ -929,6 +935,60 @@ def stage_dictionary_cost(args):
     return 1 if problems else 0
 
 
+# --- view output: the view arrays against PyArrow's plain values ---
+
+
+def zarrow_view_fields(binary, path, indices):
+    """The digests of every field of PATH from zarrow's stream, with the fields
+    INDICES exported as binary or utf-8 view arrays."""
+    argv = [str(binary), "--digest", "--views", ",".join(str(index) for index in indices), str(path)]
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT)
+    lines = proc.stdout.splitlines()
+    if proc.returncode != 0 or not lines or not lines[0].startswith("pass "):
+        raise Failure(f"zarrow-stream with view fields: {(lines[0] if lines else proc.stderr.strip())[:200]!r}")
+    return [parse_field(line) for line in lines[1:]]
+
+
+def pyarrow_plain_fields(path):
+    """The digests of every field of PATH from PyArrow's batches, read as plain values."""
+    reader = pq.ParquetFile(path)
+    columns = [Column(name) for name in reader.schema_arrow.names]
+    for batch in reader.iter_batches(batch_size=BATCH_ROWS, use_threads=False):
+        for column, array in zip(columns, batch.columns):
+            column.add(array)
+    return [column.key(index) for index, column in enumerate(columns)]
+
+
+def stage_view_values(args):
+    problems = checks = 0
+    rows, missing = selected_rows(args)
+    for name in missing:
+        problems += 1
+        print(f"FAIL {name}: no recorded outcome in {args.expected}")
+    for name, (expected, _, _) in rows.items():
+        path = Path(args.real, name)
+        try:
+            if expected != "pass":
+                print(f"PASS {name}: {expected} as recorded; values not compared")
+                checks += 1
+                continue
+            indices = byte_array_fields(path)
+            if not indices:
+                print(f"PASS {name}: no byte-array field")
+                checks += 1
+                continue
+            problem = compare_fields(zarrow_view_fields(args.zarrow, path, indices), pyarrow_plain_fields(path))
+            if problem:
+                raise Failure(problem)
+            print(f"PASS {name}: {len(indices)} view fields, digests equal to PyArrow's plain values")
+            checks += 1
+        except Failure as error:
+            problems += 1
+            print(f"FAIL {name}: {error}")
+    print(f"checks={checks} failures={problems}")
+    return 1 if problems else 0
+
+
 def stage_pyarrow_dictionary_stream(args):
     pa.set_cpu_count(1)
     pa.set_io_thread_count(1)
@@ -953,7 +1013,7 @@ def stage_pyarrow_dictionary_stream(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="stage", required=True)
-    for name in ("values", "memory", "time", "cold", "selftest", "dictionary-values", "dictionary-cost"):
+    for name in ("values", "memory", "time", "cold", "selftest", "dictionary-values", "dictionary-cost", "view-values"):
         sub = commands.add_parser(name)
         sub.add_argument("--zarrow", type=Path, required=True)
         if name == "selftest":
@@ -989,6 +1049,7 @@ def main():
         "selftest": stage_selftest,
         "dictionary-values": stage_dictionary_values,
         "dictionary-cost": stage_dictionary_cost,
+        "view-values": stage_view_values,
     }
     return stages[args.stage](args)
 

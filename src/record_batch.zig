@@ -52,6 +52,10 @@ pub const RecordBatchReaderOptions = struct {
     /// Top-level flat BYTE_ARRAY fields exported as dictionary arrays with int32
     /// indices. Each must be selected. Empty keeps every field as plain values.
     dictionary_fields: []const usize = &.{},
+    /// Top-level flat BYTE_ARRAY fields exported as binary or utf-8 view arrays
+    /// (`vz` and `vu`). Each must be selected and must not be a dictionary field.
+    /// Empty keeps every field as plain values.
+    view_fields: []const usize = &.{},
     /// Row groups in order. Null selects every row group.
     row_groups: ?[]const usize = null,
     /// Root records in one batch.
@@ -75,6 +79,10 @@ pub const default_decode_base_bytes = 64 * 1024 * 1024;
 pub const default_decode_leaf_bytes = 4 * 1024 * 1024;
 
 pub const Error = page_reader.Error || record.Error || error{ InvalidOptions, OutputTooLarge, CursorFailed };
+
+/// Output bytes of one byte-array slot beyond its plain charge: a view is 16
+/// bytes, which replaces the 4-byte offset that a plain slot costs.
+const view_extra_cost = arrow.view_bytes - 4;
 
 /// One batch of whole root records. Every column has `rows` rows.
 pub const RecordBatch = struct {
@@ -103,6 +111,8 @@ const Leaf = struct {
     slot: usize = 0,
     /// The batch returns this leaf's rows as a borrowed range of `pages.batch`.
     borrowed: bool = false,
+    /// The leaf is exported as a view array, whose views cost more than offsets.
+    view: bool = false,
     borrow_slot: usize = 0,
     /// Copied records of the batch being returned.
     out: Batch = .{},
@@ -168,6 +178,8 @@ pub const RecordBatchReader = struct {
     fields: []usize = &.{},
     /// Top-level fields exported in dictionary form, owned.
     dictionary: []usize = &.{},
+    /// Top-level fields exported as view arrays, owned.
+    view_fields: []usize = &.{},
     /// Window dictionary index of each entry that a compaction or a commit keeps,
     /// by its old index, or unmapped. The leaves take turns, so one buffer serves them all.
     remap: std.ArrayList(u32) = .empty,
@@ -201,6 +213,7 @@ pub const RecordBatchReader = struct {
         stream_reader.allocator.free(stream_reader.groups);
         stream_reader.allocator.free(stream_reader.fields);
         stream_reader.allocator.free(stream_reader.dictionary);
+        stream_reader.allocator.free(stream_reader.view_fields);
         stream_reader.remap.deinit(stream_reader.allocator);
         if (stream_reader.plan) |*plan| plan.deinit();
         if (stream_reader.pool) |pool| {
@@ -339,7 +352,7 @@ pub const RecordBatchReader = struct {
 
     fn ensurePlan(stream_reader: *RecordBatchReader) record.Error!*record.Plan {
         if (stream_reader.plan == null) {
-            var plan = try record.Plan.init(stream_reader.allocator, stream_reader.reader.metadata.schema, stream_reader.reader.metadata.columns.len, stream_reader.fields, stream_reader.dictionary);
+            var plan = try record.Plan.init(stream_reader.allocator, stream_reader.reader.metadata.schema, stream_reader.reader.metadata.columns.len, stream_reader.fields, stream_reader.dictionary, stream_reader.view_fields);
             errdefer plan.deinit();
             const taken = try stream_reader.allocator.alloc(Batch, plan.adopt_leaves.len);
             @memset(taken, .{});
@@ -577,6 +590,8 @@ pub const RecordBatchReader = struct {
         }
         const dictionary = try checkDictionaryFields(allocator, reader, options);
         errdefer allocator.free(dictionary);
+        const view_fields = try checkViewFields(allocator, reader, options);
+        errdefer allocator.free(view_fields);
         const group_count = reader.metadata.row_groups.len;
         const groups = try allocator.alloc(usize, if (options.row_groups) |list| list.len else group_count);
         errdefer allocator.free(groups);
@@ -611,6 +626,12 @@ pub const RecordBatchReader = struct {
                 if (leaf.column == first) leaf.pages.dictionary = true;
             }
         }
+        for (view_fields) |field| {
+            const first = (try topLevelLeaves(schema, field)).first;
+            for (leaves) |*leaf| {
+                if (leaf.column == first) leaf.view = true;
+            }
+        }
         var base_cost: usize = 0;
         for (leaves) |leaf| {
             if (reader.metadata.columns[leaf.column].physical_type == .byte_array) base_cost += 4;
@@ -634,6 +655,7 @@ pub const RecordBatchReader = struct {
             .groups = groups,
             .fields = fields,
             .dictionary = dictionary,
+            .view_fields = view_fields,
             .base_cost = base_cost,
         };
     }
@@ -708,6 +730,28 @@ fn checkDictionaryFields(allocator: std.mem.Allocator, reader: *const reader_mod
         if (column.physical_type != .byte_array or column.max_repetition_level != 0) return error.DictionaryUnsupported;
     }
     return dictionary;
+}
+
+/// Copies `options.view_fields` after checking it. Each field must be listed
+/// once, be selected when `fields` selects some, not be a dictionary field, and
+/// be a flat BYTE_ARRAY leaf.
+fn checkViewFields(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error![]usize {
+    const view_fields = try allocator.dupe(usize, options.view_fields);
+    errdefer allocator.free(view_fields);
+    if (view_fields.len == 0) return view_fields;
+    const schema = reader.metadata.schema;
+    if (schema.len == 0) return error.InvalidSchema;
+    for (view_fields, 0..) |field, i| {
+        if (field >= schema[0].num_children) return error.InvalidOptions;
+        for (view_fields[0..i]) |previous| if (previous == field) return error.InvalidOptions;
+        if (options.fields.len > 0 and std.mem.indexOfScalar(usize, options.fields, field) == null) return error.InvalidOptions;
+        if (std.mem.indexOfScalar(usize, options.dictionary_fields, field) != null) return error.InvalidOptions;
+        const span = try topLevelLeaves(schema, field);
+        if (span.count != 1) return error.ViewUnsupported;
+        const column = reader.metadata.columns[span.first];
+        if (column.physical_type != .byte_array or column.max_repetition_level != 0) return error.ViewUnsupported;
+    }
+    return view_fields;
 }
 
 /// Leaves of one top-level field: the first leaf index and their count.
@@ -795,7 +839,8 @@ fn spanCost(leaf: *const Leaf, entries: usize, slots: usize) Error!usize {
             if (slots == 0) return per_entry;
             if (batch.offsets.items.len < leaf.slot + slots + 1) return error.InvalidMetadata;
             const bytes = batch.offsets.items[leaf.slot + slots] - batch.offsets.items[leaf.slot];
-            return per_entry + 5 * slots + bytes;
+            const per_slot: usize = if (leaf.view) 5 + view_extra_cost else 5;
+            return per_entry + per_slot * slots + bytes;
         },
         else => per_entry + (try fixedWidth(batch) + 1) * slots,
     };

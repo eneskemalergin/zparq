@@ -357,6 +357,12 @@ real_time() {
 
 # Dictionary output: byte-array fields as dictionaries, their values against PyArrow's
 # read_dictionary, then their peak and time against the same reader under the lock.
+# View output: byte-array fields as binary and utf-8 view arrays, their digests against
+# PyArrow's plain values. The interop check reads the same streams through PyArrow and DuckDB.
+real_view() {
+  parallel_stage real-view-values "$real_dir/corpus.tsv" -- "${real_check[@]}" view-values --zarrow "$safe/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir"
+}
+
 real_dictionary() {
   parallel_stage real-dictionary-values "$real_dir/corpus.tsv" -- "${real_check[@]}" dictionary-values --zarrow "$safe/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir"
   stage real-dictionary-cost "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- timing_lock "${real_check[@]}" dictionary-cost --zarrow "$fast/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds"
@@ -475,6 +481,7 @@ for mode in "${modes[@]}"; do
       time_flags=()
       real_time
       real_dictionary
+      real_view
       if [[ $real_tier == full ]]; then
         stage real-cold "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- "${real_check[@]}" cold "${real_timed[@]}"
       fi

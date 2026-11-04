@@ -195,6 +195,22 @@ fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: 
             if (owned.release) |release| release(&owned);
         }
     }
+    // Each top-level field is also exported as a view array, which a field that
+    // cannot be one is refused for.
+    for (0..top_level) |field| {
+        var stream = zarrow.RecordBatchReader.init(allocator, &reader, .{ .view_fields = &.{field} }) catch |err| {
+            try passOom(err);
+            continue;
+        };
+        defer stream.deinit();
+        while (stream.nextArray() catch |err| blk: {
+            try passOom(err);
+            break :blk null;
+        }) |array| {
+            var owned = array;
+            if (owned.release) |release| release(&owned);
+        }
+    }
     return decoded;
 }
 

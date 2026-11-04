@@ -1,12 +1,14 @@
 //! Streams every top-level field of a Parquet file through the default
 //! RecordBatchReader and its Arrow C Stream export, as a consumer reads it.
 //!
-//!   zarrow-stream [--digest] [--decode-budget BYTES] [--repeat N] [--dictionary LIST] FILE
+//!   zarrow-stream [--digest] [--decode-budget BYTES] [--repeat N] [--dictionary LIST] [--views LIST] FILE
 //!   zarrow-stream --footer FILE
 //!
 //! With --dictionary, the listed top-level fields are exported in dictionary
 //! form, LIST being comma-separated field indices. Their digests and bytes are
 //! those of the dictionary's values, so they compare with the plain output.
+//! With --views, the listed fields are exported as binary or utf-8 view arrays,
+//! and their digests are those of the bytes their views name.
 //!
 //! With --footer, prints the footer's length and the bytes its parsed metadata
 //! takes, the size the memory formula's F term stands for.
@@ -113,6 +115,37 @@ fn digestDictionary(array: *const arrow.Array, field: *Field) !void {
         const length_bytes = std.mem.toBytes(std.mem.nativeTo(u32, @intCast(end - start), .little));
         field.lengths.put(&length_bytes);
         field.values.put(data[start..end]);
+    }
+}
+
+/// Hashes one view field of one batch: each present row's value is the bytes
+/// its view names, inline or in data buffer 0, so the digest is the one of the
+/// plain field.
+fn digestView(array: *const arrow.Array, field: *Field) !void {
+    const length: usize = @intCast(array.length);
+    const offset: usize = @intCast(array.offset);
+    const buffers = array.buffers.?;
+    const validity: ?[*]const u8 = if (array.n_buffers > 0 and buffers[0] != null) @ptrCast(buffers[0]) else null;
+    const views: [*]const u8 = @ptrCast(buffers[1].?);
+    const data: [*]const u8 = @ptrCast(buffers[2].?);
+    for (0..length) |row| {
+        const index = offset + row;
+        const present = if (validity) |bits| bitAt(bits, index) else true;
+        field.rows += 1;
+        field.validity.put(if (present) "\x01" else "\x00");
+        if (!present) {
+            field.nulls += 1;
+            continue;
+        }
+        const view = views[index * 16 ..][0..16];
+        const size: usize = @intCast(std.mem.readInt(i32, view[0..4], .little));
+        const value = if (size <= 12) view[4..][0..size] else blk: {
+            const at: usize = @intCast(std.mem.readInt(i32, view[12..16], .little));
+            break :blk data[at..][0..size];
+        };
+        const length_bytes = std.mem.toBytes(std.mem.nativeTo(u32, @intCast(size), .little));
+        field.lengths.put(&length_bytes);
+        field.values.put(value);
     }
 }
 
@@ -267,6 +300,13 @@ fn walk(schema: *const arrow.Schema, array: *const arrow.Array, totals: *Totals)
         touch(totals, dictionary.buffers.?[2], @intCast(ends[entries]));
         return;
     }
+    if (std.mem.eql(u8, format, "vu") or std.mem.eql(u8, format, "vz")) {
+        const sizes: [*]align(1) const i64 = @ptrCast(buffers[3].?);
+        touch(totals, buffers[1], n * 16);
+        touch(totals, buffers[2], @intCast(sizes[0]));
+        touch(totals, buffers[3], 8);
+        return;
+    }
     if (std.mem.eql(u8, format, "b")) {
         touch(totals, buffers[1], (n + 7) / 8);
     } else if (width(format)) |w| {
@@ -318,6 +358,8 @@ fn stream(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, options: 
                     try digestNested(child, array.children.?[i], &fields[i]);
                 } else if (child.dictionary != null) {
                     try digestDictionary(array.children.?[i], &fields[i]);
+                } else if (std.mem.eql(u8, std.mem.span(child.format.?), "vu") or std.mem.eql(u8, std.mem.span(child.format.?), "vz")) {
+                    try digestView(array.children.?[i], &fields[i]);
                 } else {
                     try digestArray(std.mem.span(child.format.?), array.children.?[i], &fields[i]);
                 }
@@ -369,6 +411,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     var decode_budget: ?usize = null;
     var repeat: usize = 1;
     var dictionary: []usize = &.{};
+    var views: []usize = &.{};
     var path: ?[]const u8 = null;
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
@@ -392,12 +435,19 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
             var parts = std.mem.splitScalar(u8, args[index], ',');
             while (parts.next()) |part| try fields.append(init.arena.allocator(), try std.fmt.parseInt(usize, part, 10));
             dictionary = fields.items;
+        } else if (std.mem.eql(u8, args[index], "--views")) {
+            index += 1;
+            if (index >= args.len) return error.Usage;
+            var fields: std.ArrayList(usize) = .empty;
+            var parts = std.mem.splitScalar(u8, args[index], ',');
+            while (parts.next()) |part| try fields.append(init.arena.allocator(), try std.fmt.parseInt(usize, part, 10));
+            views = fields.items;
         } else {
             path = args[index];
         }
     }
     const file_path = path orelse return error.Usage;
-    var options: zarrow.RecordBatchReaderOptions = .{ .dictionary_fields = dictionary };
+    var options: zarrow.RecordBatchReaderOptions = .{ .dictionary_fields = dictionary, .view_fields = views };
     if (decode_budget) |budget| options.max_decode_bytes = budget;
 
     const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});

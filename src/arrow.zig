@@ -295,6 +295,36 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
     return batch;
 }
 
+/// Bytes of one view of a binary or utf-8 view array, and the longest value a
+/// view stores inline.
+pub const view_bytes = 16;
+pub const view_inline_max = 12;
+
+/// Writes the views of the values that `offsets` delimit in `data`, the one
+/// data buffer of the array, which is buffer 0. A value of at most 12 bytes is
+/// stored inline after its length. A longer one keeps its first four bytes, then
+/// buffer index 0 and its offset in `data`. `offsets` starts at 0, does not
+/// decrease, and ends within `data`; `views` holds `offsets.len - 1` views.
+/// Null slots are zero-length values, which are written inline.
+pub fn fillViews(views: []u8, offsets: []const i32, data: []const u8) void {
+    std.debug.assert(offsets.len >= 1 and views.len == (offsets.len - 1) * view_bytes);
+    for (0..offsets.len - 1) |i| {
+        const start: usize = @intCast(offsets[i]);
+        const end: usize = @intCast(offsets[i + 1]);
+        const len = end - start;
+        const view = views[i * view_bytes ..][0..view_bytes];
+        std.mem.writeInt(i32, view[0..4], @intCast(len), .little);
+        if (len <= view_inline_max) {
+            @memset(view[4..], 0);
+            @memcpy(view[4..][0..len], data[start..end]);
+        } else {
+            @memcpy(view[4..8], data[start..][0..4]);
+            std.mem.writeInt(i32, view[8..12], 0, .little);
+            std.mem.writeInt(i32, view[12..16], offsets[i], .little);
+        }
+    }
+}
+
 // --- Nested import ---
 
 /// The Parquet shape of an Arrow struct schema, and the shredder that turns

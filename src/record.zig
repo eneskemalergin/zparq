@@ -28,7 +28,7 @@ const logical = @import("logical.zig");
 const metadata = @import("metadata.zig");
 const reader_mod = @import("reader.zig");
 
-pub const Error = reader_mod.ReadError || arrow.Error || error{ InvalidSchema, UnsupportedLogicalType, TimestampOutOfRange, DecimalOutOfRange, DictionaryUnsupported };
+pub const Error = reader_mod.ReadError || arrow.Error || error{ InvalidSchema, UnsupportedLogicalType, TimestampOutOfRange, DecimalOutOfRange, DictionaryUnsupported, ViewUnsupported };
 
 /// Leaf input of `assemble`: entries `[entry, entry_end)` and slots
 /// `[slot, slot_end)` of `batch`. `entry` and `slot` advance as records consume
@@ -111,6 +111,9 @@ const Node = struct {
     /// A flat BYTE_ARRAY leaf exported as a dictionary array: its values are
     /// the int32 indices in the leaf's batch, and the dictionary is `dict_*`.
     dictionary: bool = false,
+    /// A flat BYTE_ARRAY leaf exported as a binary or utf-8 view array: `views`
+    /// holds its 16-byte views and `sizes` the length of its data buffer.
+    view: bool = false,
 
     // State of the current assembly, set by `carve` and `assemble`.
     len: usize = 0,
@@ -127,6 +130,9 @@ const Node = struct {
     dict_offsets: []const i32 = &.{},
     dict_values: []const u8 = &.{},
     dict_len: usize = 0,
+    /// Views of a view node and the variadic buffer sizes, set by `carveViews`.
+    views: []u8 = &.{},
+    sizes: []i64 = &.{},
 };
 
 /// Bytes of a dictionary with no entries: the one empty entry that keeps index 0 in range.
@@ -152,8 +158,9 @@ pub const Plan = struct {
     adopting: bool = false,
 
     /// `fields` lists top-level field indices in output order; null selects every field.
-    /// `dictionary` lists the selected top-level fields exported in dictionary form.
-    pub fn init(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, column_count: usize, fields: ?[]const usize, dictionary: []const usize) Error!Plan {
+    /// `dictionary` lists the selected top-level fields exported in dictionary form,
+    /// and `views` those exported as view arrays.
+    pub fn init(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, column_count: usize, fields: ?[]const usize, dictionary: []const usize, views: []const usize) Error!Plan {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const nodes = arena.allocator();
@@ -179,11 +186,15 @@ pub const Plan = struct {
         root.leaf_end = leaf_count;
         for (root.children) |child| _ = markFlat(child);
         for (dictionary) |field| {
-            const position = if (fields) |selected| (std.mem.indexOfScalar(usize, selected, field) orelse return error.ColumnOutOfRange) else field;
-            if (position >= root.children.len) return error.ColumnOutOfRange;
-            const child = root.children[position];
+            const child = try selectedChild(root, fields, field);
             if (child.kind != .primitive or !child.flat or (child.value != .binary and child.value != .utf8)) return error.DictionaryUnsupported;
             child.dictionary = true;
+        }
+        for (views) |field| {
+            const child = try selectedChild(root, fields, field);
+            if (child.kind != .primitive or !child.flat or (child.value != .binary and child.value != .utf8)) return error.ViewUnsupported;
+            if (child.dictionary) return error.InvalidSchema;
+            child.view = true;
         }
         const leaf_columns = try nodes.alloc(usize, leaf_count);
         const leaves = try nodes.alloc(*const Node, leaf_count);
@@ -209,6 +220,14 @@ pub const Plan = struct {
     }
 };
 
+/// The root child of the top-level field `field`, which `fields` maps to an
+/// output position when it selects some fields.
+fn selectedChild(root: *const Node, fields: ?[]const usize, field: usize) Error!*Node {
+    const position = if (fields) |selected| (std.mem.indexOfScalar(usize, selected, field) orelse return error.ColumnOutOfRange) else field;
+    if (position >= root.children.len) return error.ColumnOutOfRange;
+    return root.children[position];
+}
+
 /// Builds the struct array over `rows` root records from `plan.columns`, which
 /// must hold the leaf ranges of those rows. The array owns one block, taken from
 /// `pool` when it is given and allocated from `allocator` otherwise. The block
@@ -228,7 +247,7 @@ pub fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*
         try checkColumn(column);
         // A dictionary's values are checked in its adopted window (`adoptDictionary`).
         if (leaf.value == .utf8 and !leaf.dictionary) try checkUtf8(column);
-        if (leaf.dictionary and !adopting) return error.InvalidMetadata;
+        if ((leaf.dictionary or leaf.view) and !adopting) return error.InvalidMetadata;
     }
     const root = plan.root;
     var measure: Measure = .{};
@@ -440,6 +459,10 @@ fn measureNode(plan: *const Plan, node: *const Node, is_root: bool, rows: usize,
             try measure.add(1, @sizeOf(arrow.Array));
             try measure.add(3, @sizeOf(?*const anyopaque));
         }
+        if (node.view) {
+            try measure.add(1, try viewBytes(rows));
+            try measure.add(1, @sizeOf(i64));
+        }
         return;
     }
     const entries = entriesOf(plan, node, is_root, rows);
@@ -459,6 +482,11 @@ fn measureNode(plan: *const Plan, node: *const Node, is_root: bool, rows: usize,
     for (node.children) |child| try measureNode(plan, child, false, rows, measure);
 }
 
+/// Bytes of the views of `rows` values.
+fn viewBytes(rows: usize) Error!usize {
+    return std.math.mul(usize, rows, arrow.view_bytes) catch error.OffsetOverflow;
+}
+
 fn offsetBytes(entries: usize) Error!usize {
     const count = std.math.add(usize, entries, 1) catch return error.OffsetOverflow;
     return std.math.mul(usize, count, @sizeOf(i32)) catch return error.OffsetOverflow;
@@ -467,7 +495,11 @@ fn offsetBytes(entries: usize) Error!usize {
 /// Allocates the data buffers of every node and zeroes what is read before
 /// it is written: validity bitmaps and boolean values.
 fn carve(allocator: std.mem.Allocator, plan: *const Plan, node: *Node, is_root: bool, rows: usize) Error!void {
-    if (adopts(plan, node)) return adoptLeaf(node, plan.columns[node.first_leaf], rows);
+    if (adopts(plan, node)) {
+        try adoptLeaf(node, plan.columns[node.first_leaf], rows);
+        if (node.view) try carveViews(allocator, node, rows);
+        return;
+    }
     node.len = 0;
     node.nulls = 0;
     node.used = 0;
@@ -495,6 +527,16 @@ fn carve(allocator: std.mem.Allocator, plan: *const Plan, node: *Node, is_root: 
         },
     }
     for (node.children) |child| try carve(allocator, plan, child, false, rows);
+}
+
+/// Writes the views of an adopted view leaf from its window, which holds `rows`
+/// values. The views point into the window's bytes, which the array adopts, so
+/// the data buffer is the whole window and its length is the variadic size.
+fn carveViews(allocator: std.mem.Allocator, node: *Node, rows: usize) Error!void {
+    node.views = try allocator.alignedAlloc(u8, .@"64", try viewBytes(rows));
+    node.sizes = try allocator.alloc(i64, 1);
+    node.sizes[0] = @intCast(node.values.len);
+    arrow.fillViews(node.views, node.offsets, node.values);
 }
 
 fn carveOffsets(allocator: std.mem.Allocator, entries: usize) Error![]i32 {
@@ -585,8 +627,14 @@ fn describe(allocator: std.mem.Allocator, node: *Node, owner: *BlockOwner) Error
     const count = bufferCount(node);
     const buffers = try allocator.alloc(?*const anyopaque, count);
     buffers[0] = if (node.nulls == 0) null else @ptrCast(node.validity.ptr);
-    if (count > 1) buffers[1] = if (node.kind == .list or node.kind == .map or isByteArray(node)) @ptrCast(node.offsets.ptr) else @ptrCast(node.values.ptr);
-    if (count == 3) buffers[2] = @ptrCast(node.values.ptr);
+    if (node.view) {
+        buffers[1] = @ptrCast(node.views.ptr);
+        buffers[2] = @ptrCast(node.values.ptr);
+        buffers[3] = @ptrCast(node.sizes.ptr);
+    } else {
+        if (count > 1) buffers[1] = if (node.kind == .list or node.kind == .map or isByteArray(node)) @ptrCast(node.offsets.ptr) else @ptrCast(node.values.ptr);
+        if (count == 3) buffers[2] = @ptrCast(node.values.ptr);
+    }
     const children = try allocator.alloc(*arrow.Array, node.children.len);
     for (node.children, children) |child, *slot| slot.* = try describe(allocator, child, owner);
     array.* = .{
@@ -626,7 +674,7 @@ fn bufferCount(node: *const Node) usize {
     return switch (node.kind) {
         .structure => 1,
         .list, .map => 2,
-        .primitive => if (isByteArray(node)) 3 else 2,
+        .primitive => if (node.view) 4 else if (isByteArray(node)) 3 else 2,
     };
 }
 
@@ -1216,7 +1264,7 @@ pub fn readRowGroupColumns(allocator: std.mem.Allocator, reader: *reader_mod.Rea
 
 fn readSelected(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, selection: ?[]const usize) Error!arrow.Export {
     if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
-    var plan = try Plan.init(allocator, reader.metadata.schema, reader.metadata.columns.len, selection, &.{});
+    var plan = try Plan.init(allocator, reader.metadata.schema, reader.metadata.columns.len, selection, &.{}, &.{});
     defer plan.deinit();
     const batches = try allocator.alloc(batch_mod.Batch, plan.leaf_columns.len);
     @memset(batches, .{});
@@ -1421,6 +1469,7 @@ fn exportSchemaNode(owner: *SchemaOwner, node: *const Node) Error!arrow.Schema {
     }
     owner.references += 1;
     var result: arrow.Schema = .{ .format = (try allocator.dupeZ(u8, node.format)).ptr, .name = (try allocator.dupeZ(u8, node.name)).ptr, .flags = if (node.nullable) 2 else 0, .n_children = @intCast(children.len), .children = children.ptr, .release = releaseSchema, .private_data = owner };
+    if (node.view) result.format = if (node.value == .utf8) "vu" else "vz";
     if (node.dictionary) {
         // The indices are int32, and the values are the field's own type, unordered.
         const values = try allocator.create(arrow.Schema);
@@ -1649,7 +1698,7 @@ test "[unit] - [record]: column copies match the per-record path on every flat l
     var batches: [test_leaves]batch_mod.Batch = [_]batch_mod.Batch{.{}} ** test_leaves;
     defer deinitTestLeaves(allocator, &batches);
     try buildTestLeaves(allocator, &batches);
-    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{});
+    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{}, &.{});
     defer plan.deinit();
     var exported = try plan.exportSchema(allocator);
     defer exported.release.?(&exported);
@@ -1671,7 +1720,7 @@ test "[unit] - [record]: a flat struct's children are null where the struct is" 
     var batches: [test_leaves]batch_mod.Batch = [_]batch_mod.Batch{.{}} ** test_leaves;
     defer deinitTestLeaves(allocator, &batches);
     try buildTestLeaves(allocator, &batches);
-    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{});
+    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{}, &.{});
     defer plan.deinit();
     var array = try assembleRange(allocator, &plan, &batches, 0, test_rows);
     defer if (array.release) |release| release(&array);
@@ -1701,7 +1750,7 @@ test "[failure] - [record]: refuses invalid UTF-8 values on both paths" {
         defer batch.deinit(allocator);
         try appendTestStrings(allocator, &batch, &values);
         var batches = [_]batch_mod.Batch{batch};
-        var plan = try Plan.init(allocator, &text_schema, 1, null, &.{});
+        var plan = try Plan.init(allocator, &text_schema, 1, null, &.{}, &.{});
         defer plan.deinit();
         for ([_]bool{ true, false }) |by_column| {
             plan.by_column = by_column;
@@ -1727,7 +1776,7 @@ test "[failure] - [record]: refuses a null struct whose child holds a value on b
     defer b.deinit(allocator);
     try appendTestValues(i32, allocator, &b, &.{ 5, 6, 0 });
     var batches = [_]batch_mod.Batch{ a, b };
-    var plan = try Plan.init(allocator, &group_schema, 2, null, &.{});
+    var plan = try Plan.init(allocator, &group_schema, 2, null, &.{}, &.{});
     defer plan.deinit();
     for ([_]bool{ true, false }) |by_column| {
         plan.by_column = by_column;
@@ -1737,7 +1786,7 @@ test "[failure] - [record]: refuses a null struct whose child holds a value on b
 }
 
 fn assembleFixture(allocator: std.mem.Allocator, batches: *[test_leaves]batch_mod.Batch) !void {
-    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{});
+    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{}, &.{});
     defer plan.deinit();
     var array = try assembleRange(allocator, &plan, batches, 2, 6);
     if (array.release) |release| release(&array);
@@ -1809,7 +1858,7 @@ fn recordColumn(batch: *const batch_mod.Batch, from: usize, to: usize) Column {
 /// Assembles the record ranges of `batches` with the bulk path and with the
 /// per-record reference, and checks that both give the same arrays.
 fn expectBulkMatchesReference(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, batches: []batch_mod.Batch, records: usize) !void {
-    var plan = try Plan.init(allocator, schema, batches.len, null, &.{});
+    var plan = try Plan.init(allocator, schema, batches.len, null, &.{}, &.{});
     defer plan.deinit();
     var exported = try plan.exportSchema(allocator);
     defer exported.release.?(&exported);
@@ -1847,7 +1896,7 @@ test "[unit] - [record]: a list's offsets and elements match the per-record path
     defer batches[0].deinit(allocator);
     try expectBulkMatchesReference(allocator, &schema, &batches, 6);
 
-    var plan = try Plan.init(allocator, &schema, 1, null, &.{});
+    var plan = try Plan.init(allocator, &schema, 1, null, &.{}, &.{});
     defer plan.deinit();
     plan.columns[0] = recordColumn(&batches[0], 0, 6);
     var array = try assemble(allocator, &plan, 6, null, &.{});
@@ -1876,7 +1925,7 @@ test "[unit] - [record]: a list of nullable structs matches the per-record path"
     defer for (&batches) |*batch| batch.deinit(allocator);
     try expectBulkMatchesReference(allocator, &schema, &batches, 4);
 
-    var plan = try Plan.init(allocator, &schema, 2, null, &.{});
+    var plan = try Plan.init(allocator, &schema, 2, null, &.{}, &.{});
     defer plan.deinit();
     for (plan.columns, &batches) |*column, *batch| column.* = recordColumn(batch, 0, 4);
     var array = try assemble(allocator, &plan, 4, null, &.{});
@@ -1906,7 +1955,7 @@ test "[failure] - [record]: a list of nullable structs refuses a null struct who
         try repeatedLeaf(allocator, 4, 1, 2, &.{ 0, 4, 3, 1, 4 }, &.{ 0, 0, 1, 0, 0 }, &.{ 2, 0, 5 }),
     };
     defer for (&batches) |*batch| batch.deinit(allocator);
-    var plan = try Plan.init(allocator, &schema, 2, null, &.{});
+    var plan = try Plan.init(allocator, &schema, 2, null, &.{}, &.{});
     defer plan.deinit();
     for ([_]bool{ true, false }) |by_column| {
         plan.by_column = by_column;
@@ -1930,7 +1979,7 @@ test "[unit] - [record]: a list of lists matches the per-record path" {
     defer batches[0].deinit(allocator);
     try expectBulkMatchesReference(allocator, &schema, &batches, 5);
 
-    var plan = try Plan.init(allocator, &schema, 1, null, &.{});
+    var plan = try Plan.init(allocator, &schema, 1, null, &.{}, &.{});
     defer plan.deinit();
     plan.columns[0] = recordColumn(&batches[0], 0, 5);
     var array = try assemble(allocator, &plan, 5, null, &.{});
