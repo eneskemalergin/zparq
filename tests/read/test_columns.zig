@@ -253,11 +253,40 @@ test "[failure] - [columns]: a file shortened after open fails reads past its ne
     defer file.close(io);
     var reader = try zarrow.openFile(gpa, io, file, .{});
     defer reader.deinit();
-    // A chunk read also takes 100 bytes past its declared end, so column 0, which
-    // ends at byte 46, reads past byte 100 too.
-    try file.setLength(io, 100);
-    try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 0, .{}));
+    // A chunk is read up to its declared end. Column 0 ends at byte 46, so it
+    // still reads from a file cut there; column 1 starts past the new end.
+    try file.setLength(io, 46);
+    var batch = try reader.readColumn(gpa, 0, 0, .{});
+    defer batch.deinit(gpa);
     try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 1, .{}));
+}
+
+test "[failure] - [columns]: a page that ends past its declared chunk end is refused on every path" {
+    // point.x starts at byte 80 with a 63-byte page header and 23 bytes of
+    // payload, so its page ends at byte 166. A declared size of 74 ends the
+    // chunk at 154, inside the payload. This writer's pages never end past
+    // their chunks, so every read path refuses the page.
+    var reader = try zarrow.openBuffer(gpa, nested, .{});
+    defer reader.deinit();
+    reader.metadata.row_groups[0].columns[1].total_compressed_size = 74;
+    try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 1, .{}));
+    try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 1, .{ .layout = .dense }));
+    var cursor = try zarrow.ColumnCursor.init(&reader, 0, 1, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 });
+    defer cursor.deinit();
+    try std.testing.expectError(error.Truncated, cursor.next());
+}
+
+test "[integration] - [columns]: a parquet-mr 1.2.8 file may end a page in its padding" {
+    // The same chunk, declared 74 bytes, read from a file that names a writer
+    // whose chunks can run past the declared end.
+    var reader = try zarrow.openBuffer(gpa, nested, .{});
+    defer reader.deinit();
+    reader.metadata.created_by = "parquet-mr version 1.2.8 (build 0fda28af84b9746396014ad6a415b90592a98b3b)";
+    reader.metadata.row_groups[0].columns[1].total_compressed_size = 74;
+    var batch = try reader.readColumn(gpa, 0, 1, .{});
+    defer batch.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 4), batch.len);
+    try std.testing.expectEqual(@as(usize, 2), batch.null_count);
 }
 
 /// Opens `bytes` with `options` and reads every column of every row group

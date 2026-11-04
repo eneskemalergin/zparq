@@ -114,9 +114,9 @@ pub fn parseHeader(bytes: []const u8) Error!struct { header: Header, len: usize 
 pub const Iterator = struct {
     bytes: []const u8,
     pos: usize = 0,
-    /// A page must start before this offset. Bytes past the chunk's declared
-    /// end are padding: they let a page that starts inside the chunk finish
-    /// past its end, never a page that starts there.
+    /// A page must start before this offset: the chunk's declared end. Bytes
+    /// past it are read only for a legacy file, where a page that starts inside
+    /// the chunk may finish past its end.
     start_limit: usize = std.math.maxInt(usize),
 
     pub fn next(it: *Iterator) Error!?Page {

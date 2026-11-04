@@ -330,6 +330,17 @@ real_setup() {
   real_timed=(--zarrow "$fast/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir")
 }
 
+# timing_lock CMD...: runs CMD holding the machine-wide timing lock, so timing runs
+# from different checkouts never overlap. It waits at most 20 minutes and then fails
+# with the lock named; never run this script itself under the lock, or its timing
+# stages wait on their own parent.
+timing_lock() {
+  flock -w 1200 -E 75 /var/tmp/zarrow-real-time.lock "$@"
+  local status=$?
+  (( status == 75 )) && echo "the timing lock /var/tmp/zarrow-real-time.lock stayed busy for 20 minutes; another timing run holds it (or this run was started under it)" >&2
+  return "$status"
+}
+
 # The checks that read the checked build's outputs; $1 declares each stage.
 real_checks() {
   "$1" real-selftest "$safe/bin/zarrow-stream" -- "${real_check[@]}" selftest --zarrow "$safe/bin/zarrow-stream" --fixtures "$root/tests/data"
@@ -340,14 +351,14 @@ real_checks() {
 # Timing runs from every checkout on this machine take one lock, so two runs never
 # load the machine at once and skew each other's ratios. The stage runs alone.
 real_time() {
-  stage real-time "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- flock /var/tmp/zarrow-real-time.lock "${real_check[@]}" time "${real_timed[@]}" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds" "${time_flags[@]}"
+  stage real-time "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- timing_lock "${real_check[@]}" time "${real_timed[@]}" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds" "${time_flags[@]}"
 }
 
 # Dictionary output: byte-array fields as dictionaries, their values against PyArrow's
 # read_dictionary, then their peak and time against the same reader under the lock.
 real_dictionary() {
   parallel_stage real-dictionary-values "$real_dir/corpus.tsv" -- "${real_check[@]}" dictionary-values --zarrow "$safe/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir"
-  stage real-dictionary-cost "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- flock /var/tmp/zarrow-real-time.lock "${real_check[@]}" dictionary-cost --zarrow "$fast/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds"
+  stage real-dictionary-cost "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- timing_lock "${real_check[@]}" dictionary-cost --zarrow "$fast/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds"
 }
 
 # The peers of tools/peers, each full-file streaming every column, over the files of
@@ -470,8 +481,8 @@ for mode in "${modes[@]}"; do
       fast_build_stage
       peer_setup
       parallel_stage real-peers-values "${peer_requirements[@]}" -- "${real_peers[@]}" values "${real_peer_args[@]}"
-      stage real-peers "${peer_requirements[@]}" -- flock /var/tmp/zarrow-real-time.lock systemd-run --user --scope -q -p CPUQuota=100% -p MemoryMax=4G -- "${real_peers[@]}" time "${real_peer_args[@]}" --rounds 3
-      stage real-peers-default "${peer_requirements[@]}" -- flock /var/tmp/zarrow-real-time.lock systemd-run --user --scope -q -p CPUQuota=200% -p MemoryMax=4G -- "${real_peers[@]}" time "${real_peer_args[@]}" --rounds 3 --default-threads
+      stage real-peers "${peer_requirements[@]}" -- timing_lock systemd-run --user --scope -q -p CPUQuota=100% -p MemoryMax=4G -- "${real_peers[@]}" time "${real_peer_args[@]}" --rounds 3
+      stage real-peers-default "${peer_requirements[@]}" -- timing_lock systemd-run --user --scope -q -p CPUQuota=200% -p MemoryMax=4G -- "${real_peers[@]}" time "${real_peer_args[@]}" --rounds 3 --default-threads
       ;;
   esac
 done

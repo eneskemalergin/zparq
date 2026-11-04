@@ -55,10 +55,44 @@ pub const ReadError = decode.Error || std.Io.File.ReadPositionalError || error{
     ExternalColumnChunk,
 };
 
-/// Bytes read past a chunk's declared end. Some writers leave the dictionary
-/// page header out of `total_compressed_size`; Arrow C++ pads by the same
-/// amount for files from those writers.
-const CHUNK_PADDING = 100;
+/// Bytes a legacy file's chunk may read past its declared end. parquet-mr
+/// before 1.2.9 left the dictionary page header out of `total_compressed_size`
+/// (PARQUET-816), so the last page of such a chunk can end this far past it.
+const LEGACY_CHUNK_PADDING = 100;
+
+/// Where a column chunk lies in the file, validated against its metadata.
+pub const ChunkSpan = struct {
+    chunk: metadata.ColumnChunk,
+    /// The chunk's first page: its dictionary page when it has one.
+    start: u64,
+    /// The chunk's declared end. A page must start before it.
+    declared: u64,
+    /// The last byte the chunk may read: `declared`, or `declared` plus the
+    /// legacy padding for a file that needs it.
+    end: u64,
+};
+
+/// Whether a file written by `created_by` may end a page past its chunk's
+/// declared end. Only parquet-mr before 1.2.9 does, and a parquet-mr file
+/// that names no version is treated as one of them. Other writers' pages end
+/// inside their chunks, so a page that ends past the declared end is damaged.
+pub fn needsLegacyPadding(created_by: ?[]const u8) bool {
+    const text = created_by orelse return false;
+    if (!std.mem.startsWith(u8, text, "parquet-mr")) return false;
+    const marker = "version ";
+    const at = std.mem.indexOf(u8, text, marker) orelse return true;
+    var rest = text[at + marker.len ..];
+    var version = [3]u32{ 0, 0, 0 };
+    for (&version) |*part| {
+        var len: usize = 0;
+        while (len < rest.len and std.ascii.isDigit(rest[len])) len += 1;
+        part.* = std.fmt.parseInt(u32, rest[0..len], 10) catch 0;
+        rest = rest[len..];
+        if (rest.len == 0 or rest[0] != '.') break;
+        rest = rest[1..];
+    }
+    return std.mem.order(u32, &version, &.{ 1, 2, 9 }) == .lt;
+}
 
 pub const Reader = struct {
     gpa: std.mem.Allocator,
@@ -103,6 +137,27 @@ pub const Reader = struct {
         options: ReadOptions,
         batch: *Batch,
     ) ReadError!void {
+        const span = try reader.chunkSpan(row_group, column);
+        const rows = reader.metadata.row_groups[row_group].num_rows;
+        const bytes = try reader.chunkBytes(span.start, span.end);
+
+        try decode.decodeChunk(allocator, reader.gpa, &reader.scratch, .{
+            .bytes = bytes,
+            .column = reader.metadata.columns[column],
+            .codec = span.chunk.codec,
+            .num_values = @intCast(span.chunk.num_values),
+            .declared_bytes = @intCast(span.declared - span.start),
+        }, options.layout, .{
+            .verify_checksums = reader.options.verify_checksums,
+            .max_page_bytes = reader.options.max_page_bytes,
+            .max_decode_bytes = reader.options.max_decode_bytes,
+        }, batch);
+        if (batch.rowCount() != rows) return error.InvalidMetadata;
+    }
+
+    /// Validates the chunk of leaf `column` in `row_group` against the footer,
+    /// and returns where its bytes lie. Every reader of a chunk takes its span here.
+    pub fn chunkSpan(reader: *const Reader, row_group: usize, column: usize) ReadError!ChunkSpan {
         const meta = &reader.metadata;
         if (row_group >= meta.row_groups.len) return error.RowGroupOutOfRange;
         if (column >= meta.columns.len) return error.ColumnOutOfRange;
@@ -129,21 +184,9 @@ pub const Reader = struct {
         if (start > data_end) return error.InvalidMetadata;
         const declared = std.math.add(u64, start, @intCast(chunk.total_compressed_size)) catch return error.InvalidMetadata;
         if (declared > data_end) return error.InvalidMetadata;
-        const end = @min(data_end, declared +| CHUNK_PADDING, start +| reader.options.max_chunk_bytes);
-        const bytes = try reader.chunkBytes(start, end);
-
-        try decode.decodeChunk(allocator, reader.gpa, &reader.scratch, .{
-            .bytes = bytes,
-            .column = leaf,
-            .codec = chunk.codec,
-            .num_values = @intCast(chunk.num_values),
-            .declared_bytes = @intCast(declared - start),
-        }, options.layout, .{
-            .verify_checksums = reader.options.verify_checksums,
-            .max_page_bytes = reader.options.max_page_bytes,
-            .max_decode_bytes = reader.options.max_decode_bytes,
-        }, batch);
-        if (batch.rowCount() != rows) return error.InvalidMetadata;
+        const padding: u64 = if (needsLegacyPadding(meta.created_by)) LEGACY_CHUNK_PADDING else 0;
+        const end = @min(data_end, declared +| padding, start +| reader.options.max_chunk_bytes);
+        return .{ .chunk = chunk, .start = start, .declared = declared, .end = end };
     }
 
     /// Offset where the footer starts: column chunks must end at or before it.
@@ -249,4 +292,15 @@ fn checkTail(size: u64, tail: []const u8, options: Options) OpenError!u32 {
 fn readExact(io: std.Io, file: std.Io.File, buffer: []u8, offset: u64) (std.Io.File.ReadPositionalError || error{Truncated})!void {
     const n = try file.readPositionalAll(io, buffer, offset);
     if (n != buffer.len) return error.Truncated;
+}
+
+test "[unit] - [reader]: legacy chunk padding applies to parquet-mr before 1.2.9" {
+    try std.testing.expect(!needsLegacyPadding(null));
+    try std.testing.expect(!needsLegacyPadding("parquet-cpp-arrow version 25.0.1"));
+    try std.testing.expect(needsLegacyPadding("parquet-mr"));
+    try std.testing.expect(needsLegacyPadding("parquet-mr version 1.2.8 (build 0fda28af)"));
+    try std.testing.expect(needsLegacyPadding("parquet-mr version 1.2.8-SNAPSHOT"));
+    try std.testing.expect(!needsLegacyPadding("parquet-mr version 1.2.9 (build 0fda28af)"));
+    try std.testing.expect(!needsLegacyPadding("parquet-mr version 1.10.0 (build 0fda28af)"));
+    try std.testing.expect(!needsLegacyPadding("parquet-mr version 2.0.0"));
 }

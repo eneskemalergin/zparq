@@ -220,10 +220,12 @@ test "[edge] - [column cursor]: exact string output budget and declared-size tru
     try std.testing.expectError(error.OutputTooLarge, cursor.next());
     cursor.options.max_output_bytes = 1024;
     cursor.rewind();
-    // A declared size too small for the first page header stops the chunk.
+    // A declared size too small for the first page header stops the chunk. The
+    // header is cut at the declared end, so it does not parse, as it does not
+    // in the whole-column read of the same chunk.
     reader.metadata.row_groups[0].columns[5].total_compressed_size = 1;
     try cursor.select(0, 5);
-    try std.testing.expectError(error.Truncated, cursor.next());
+    try std.testing.expectError(error.InvalidThrift, cursor.next());
 }
 
 test "[integration] - [row cursor]: preserves complete repeated records and null containers" {

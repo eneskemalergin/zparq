@@ -75,38 +75,18 @@ pub const PageReader = struct {
     /// Validates the chunk of leaf `column_index` in `row_group`. The reader
     /// must outlive the returned value.
     pub fn init(reader: *const reader_mod.Reader, row_group: usize, column_index: usize) reader_mod.ReadError!PageReader {
-        if (row_group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
-        if (column_index >= reader.metadata.columns.len) return error.ColumnOutOfRange;
-        const group = reader.metadata.row_groups[row_group];
-        const column = reader.metadata.columns[column_index];
-        const chunk = group.columns[column_index];
-        if (chunk.encrypted) return error.Encrypted;
-        if (!chunk.has_metadata or chunk.path_mismatch or chunk.physical_type != column.physical_type) return error.InvalidMetadata;
-        if (chunk.file_path != null) return error.ExternalColumnChunk;
-        if (group.num_rows < 0 or chunk.num_values < 0 or (column.max_repetition_level == 0 and chunk.num_values != group.num_rows) or chunk.total_compressed_size < 0 or chunk.data_page_offset < 0) return error.InvalidMetadata;
-        if (chunk.total_compressed_size > reader.options.max_chunk_bytes) return error.ChunkTooLarge;
-        var start: u64 = @intCast(chunk.data_page_offset);
-        if (chunk.dictionary_page_offset) |dictionary| {
-            if (dictionary > 0 and dictionary < chunk.data_page_offset) start = @intCast(dictionary);
-        }
-        const size: u64 = switch (reader.source) {
-            .buffer => |bytes| bytes.len,
-            .file => |file| file.size,
-        };
-        const data_end = size - 8 - reader.footer_len;
-        const declared = std.math.add(u64, start, @intCast(chunk.total_compressed_size)) catch return error.InvalidMetadata;
-        if (start > data_end or declared > data_end) return error.InvalidMetadata;
+        const span = try reader.chunkSpan(row_group, column_index);
         return .{
             .reader = reader,
             .allocator = reader.gpa,
-            .column = column,
-            .compression = chunk.codec,
-            .pos = start,
-            .start = start,
-            .declared = declared,
-            .end = @min(data_end, declared +| 100, start +| reader.options.max_chunk_bytes),
-            .remaining = @intCast(chunk.num_values),
-            .total = @intCast(chunk.num_values),
+            .column = reader.metadata.columns[column_index],
+            .compression = span.chunk.codec,
+            .pos = span.start,
+            .start = span.start,
+            .declared = span.declared,
+            .end = span.end,
+            .remaining = @intCast(span.chunk.num_values),
+            .total = @intCast(span.chunk.num_values),
         };
     }
 

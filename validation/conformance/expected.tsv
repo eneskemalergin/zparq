@@ -10,7 +10,7 @@ bad_data/ARROW-GH-41321.parquet	both-column-error	malformed by design (bad_data)
 bad_data/ARROW-GH-43605.parquet	pass	
 bad_data/ARROW-GH-45185.parquet	unsupported:CorruptPage	malformed by design (bad_data); zarrow refuses the column with a named error where parquet-rs reads values
 bad_data/ARROW-GH-47662.parquet	both-column-error	malformed by design (bad_data); both readers refuse the column
-bad_data/ARROW-RS-GH-11261-FLBA-DICT.parquet	both-column-error	malformed by design (bad_data); both readers refuse the column
+bad_data/ARROW-RS-GH-11261-FLBA-DICT.parquet	both-column-error,unsupported:CorruptPage	malformed by design (bad_data); the PLAIN pages of row groups 1, 2, 7, and 8 hold 4 to 12 bytes past their present values, so zarrow refuses those columns with CorruptPage where parquet-rs reads the values
 bad_data/ARROW-RS-GH-6229-DICTHEADER.parquet	both-column-error,unsupported:InvalidThrift	malformed by design (bad_data); both refuse one column, zarrow also refuses another with a named error
 bad_data/ARROW-RS-GH-6229-LEVELS.parquet	both-column-error	malformed by design (bad_data); both readers refuse the column
 bad_data/PARQUET-1481.parquet	peer-reject,unsupported:UnsupportedPhysicalType	schema holds an invalid physical type; zarrow refuses that column with a named error, parquet-rs rejects the file

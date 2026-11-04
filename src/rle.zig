@@ -248,6 +248,46 @@ pub fn decodeBitPackedMsb(comptime T: type, bytes: []const u8, bit_width: u8, ou
 }
 
 /// Returns the number of bits needed to store `max_value`.
+/// Checks that the runs of a level section hold exactly `count` values, the
+/// page's `num_values`. Only the final bit-packed group may carry values past
+/// `count`, as padding. A run that begins at or after `count`, a bit-packed run
+/// whose groups other than its last are not all present, and runs that end
+/// short of `count` are corrupt. A writer may stop the last group's bytes
+/// early, and then only the values whose bits are present count.
+pub fn checkCount(bytes: []const u8, bit_width: u8, count: usize) Error!void {
+    const width: u64 = bit_width;
+    const want: u64 = count;
+    var pos: usize = 0;
+    var total: u64 = 0;
+    var last_packed = false;
+    while (pos < bytes.len) {
+        if (total >= want) return error.CorruptPage;
+        const header = try readUleb32(bytes, &pos);
+        const runs: u64 = header >> 1;
+        if (header & 1 == 1) {
+            if (runs > 0) {
+                const avail: u64 = bytes.len - pos;
+                const whole = (runs - 1) * width;
+                if (avail < whole) return error.CorruptPage;
+                const last = @min(width, avail - whole);
+                const present = if (width == 0) 8 else @min(8, last * 8 / width);
+                total += (runs - 1) * 8 + present;
+                pos += @intCast(whole + last);
+            }
+            last_packed = true;
+        } else {
+            const value_bytes = (@as(usize, bit_width) + 7) / 8;
+            if (value_bytes > bytes.len - pos) return error.CorruptPage;
+            pos += value_bytes;
+            total += runs;
+            last_packed = false;
+        }
+    }
+    if (total == want) return;
+    if (last_packed and total > want and total - want < 8) return;
+    return error.CorruptPage;
+}
+
 pub fn bitWidth(max_value: u64) u8 {
     return @intCast(64 - @clz(max_value));
 }
@@ -313,6 +353,31 @@ test "[failure] - [rle hybrid]: rejects data that ends before the requested coun
     try std.testing.expectError(error.CorruptPage, Decoder.init(&.{}, 33));
     var no_header = try Decoder.init(&.{}, 1);
     try std.testing.expectError(error.CorruptPage, no_header.decode(u32, out[0..1]));
+}
+
+test "[failure] - [level runs]: runs must hold exactly the page's value count" {
+    // Width 1: an RLE run of two 1s, then an RLE run of two 0s: four values.
+    const runs = [_]u8{ 4, 1, 4, 0 };
+    try checkCount(&runs, 1, 4);
+    // The second run begins at value 2, and the runs end short of 5.
+    try std.testing.expectError(error.CorruptPage, checkCount(&runs, 1, 2));
+    try std.testing.expectError(error.CorruptPage, checkCount(&runs, 1, 5));
+}
+
+test "[unit] - [level runs]: a bit-packed final group may pad past the count" {
+    // Width 1: one bit-packed group of eight values, 0b00000101.
+    const group = [_]u8{ 3, 0x05 };
+    try checkCount(&group, 1, 8);
+    try checkCount(&group, 1, 6);
+    try std.testing.expectError(error.CorruptPage, checkCount(&group, 1, 0));
+    // Ten groups claimed (80 values) with one byte present: not padding.
+    const short = [_]u8{ 21, 0x05 };
+    try std.testing.expectError(error.CorruptPage, checkCount(&short, 1, 3));
+    // Width 3, two groups: the second has one of its three bytes, so two of
+    // its values are present, and ten values in all.
+    const cut = [_]u8{ 5, 0x01, 0x02, 0x03, 0x04 };
+    try checkCount(&cut, 3, 10);
+    try std.testing.expectError(error.CorruptPage, checkCount(&cut, 3, 11));
 }
 
 test "[property] - [rle hybrid]: decodeBitmap matches the value decoder" {

@@ -178,6 +178,8 @@ pub const Cursor = struct {
     body: []const u8 = &.{},
     /// Byte offset of the next value in `body`; for BOOLEAN PLAIN, a bit offset.
     pos: usize = 0,
+    /// Whether `pos` counts bits: a BOOLEAN PLAIN value section.
+    plain_bits: bool = false,
     /// Present values decoded so far, and the page's present count, which is
     /// the stride of BYTE_STREAM_SPLIT lanes.
     present_done: usize = 0,
@@ -352,6 +354,12 @@ pub fn finishDataPage(cursor: *Cursor) Error!void {
             try cursor.lengths.finish();
         },
         .byte_stream_split => if (cursor.present_done != cursor.present_total) return error.CorruptPage,
+        // A PLAIN value section is exactly the present values: bytes left over
+        // mean the levels or the column's nullability disagree with the page.
+        .plain => {
+            const used = if (cursor.plain_bits) (cursor.pos + 7) / 8 else cursor.pos;
+            if (used != cursor.body.len) return error.CorruptPage;
+        },
         else => {},
     }
 }
@@ -437,8 +445,14 @@ fn startDataPageInner(ctx: Context, cursor: *Cursor, current: page.Page) Error!u
             const rep_len: usize = info.repetition_levels_byte_length;
             const def_len: usize = info.definition_levels_byte_length;
             if (rep_len + def_len > payload.len) return error.CorruptPage;
-            if (column.max_repetition_level > 0) cursor.rep = .{ .rle = try rle.Decoder.init(payload[0..rep_len], rle.bitWidth(column.max_repetition_level)) };
-            if (column.max_definition_level > 0) cursor.def = .{ .rle = try rle.Decoder.init(payload[rep_len..][0..def_len], rle.bitWidth(column.max_definition_level)) };
+            if (column.max_repetition_level > 0) {
+                try rle.checkCount(payload[0..rep_len], rle.bitWidth(column.max_repetition_level), n);
+                cursor.rep = .{ .rle = try rle.Decoder.init(payload[0..rep_len], rle.bitWidth(column.max_repetition_level)) };
+            }
+            if (column.max_definition_level > 0) {
+                try rle.checkCount(payload[rep_len..][0..def_len], rle.bitWidth(column.max_definition_level), n);
+                cursor.def = .{ .rle = try rle.Decoder.init(payload[rep_len..][0..def_len], rle.bitWidth(column.max_definition_level)) };
+            }
             const stored = payload[rep_len + def_len ..];
             const levels_size = rep_len + def_len;
             const values_size = std.math.sub(usize, header.uncompressed_size, levels_size) catch return error.CorruptPage;
@@ -515,6 +529,7 @@ fn levelsSection(body: []const u8, pos: *usize, encoding: metadata.Encoding, max
             const len = std.mem.readInt(u32, body[pos.*..][0..4], .little);
             if (len > body.len - pos.* - 4) return error.CorruptPage;
             const section = body[pos.* + 4 ..][0..len];
+            try rle.checkCount(section, width, n);
             pos.* += 4 + @as(usize, len);
             return .{ .rle = try rle.Decoder.init(section, width) };
         },
@@ -558,6 +573,13 @@ fn beginValues(ctx: Context, cursor: *Cursor, body: []const u8, encoding: metada
             cursor.data_pos = prefix_end + suffix_bytes;
             cursor.prefixes = .init(body);
             cursor.lengths = .init(body[prefix_end..]);
+        },
+        .plain => cursor.plain_bits = column.physical_type == .boolean,
+        .plain_dictionary, .rle_dictionary => {
+            // The index bit width is the section's first byte. It is read here,
+            // not with the first index, so a page whose values are all null
+            // still refuses a width that no decoder can use.
+            if (body.len > 0 and body[0] > rle.MAX_BIT_WIDTH) return error.CorruptPage;
         },
         .byte_stream_split => {
             if (column.max_definition_level == 0) {
@@ -1759,6 +1781,30 @@ test "[property] - [BYTE_STREAM_SPLIT]: lane expansion matches the per-slot refe
 // RLE_DICTIONARY page of four rows with a null in the third; and a PLAIN page
 // of "x" and "yz" that falls back in the same chunk.
 
+test "[failure] - [data page]: a PLAIN value section with bytes past its values is corrupt" {
+    // A required INT32 v1 page of two values with one byte past them: type
+    // DATA_PAGE, sizes 9, num_values 2, PLAIN values, RLE levels.
+    const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x12, 0x15, 0x12, 0x2c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 1, 0, 0, 0, 2, 0, 0, 0, 9 };
+    var batch: Batch = .{};
+    defer batch.deinit(std.testing.allocator);
+    var scratch: Scratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+    try std.testing.expectError(error.CorruptPage, decodeChunk(std.testing.allocator, std.testing.failing_allocator, &scratch, .{
+        .bytes = &bytes,
+        .codec = .uncompressed,
+        .num_values = 2,
+        .column = .{
+            .node = 0,
+            .path = &.{"x"},
+            .physical_type = .int32,
+            .type_length = 0,
+            .max_definition_level = 0,
+            .max_repetition_level = 0,
+            .element_definition_level = 0,
+        },
+    }, .dense, .{}, &batch));
+}
+
 test "[unit] - [decode]: dense dictionary gather fills runs and decodes packed blocks" {
     // Bit width 2: an RLE run of ten 2s, then one bit-packed group
     // 0,1,2,0,1,2,0,1 of which the first two values are taken.
@@ -1867,6 +1913,21 @@ test "[unit] - [dictionary output]: an all-null page references no entry" {
     try std.testing.expectEqual(@as(usize, 0), batch.dictionaryLen(3));
     try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0 }, batch.dictionaryIndices());
     try std.testing.expectEqual(@as(usize, 1), batch.dict_offsets.items.len);
+}
+
+test "[failure] - [dictionary output]: an index bit width past 32 is corrupt even when every value is null" {
+    const gpa = std.testing.allocator;
+    var scratch: Scratch = .{};
+    defer scratch.deinit(gpa);
+    var batch: Batch = .{ .dictionary = true };
+    defer batch.deinit(gpa);
+    setColumn(&batch, dictionary_test_column, .spaced);
+    const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_column, .compression = .uncompressed, .options = .{} };
+    try decodeDictionary(ctx, &batch, dictionary_test_dict_header, &dictionary_test_dict_body);
+    // Definition level 0 for three rows, then the index bit width 204 with no index bits.
+    const body = [_]u8{ 2, 0, 0, 0, 6, 0, 204 };
+    const header: page.Header = .{ .page_type = .data_page, .uncompressed_size = body.len, .compressed_size = body.len, .data = .{ .num_values = 3, .encoding = .rle_dictionary, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
+    try std.testing.expectError(error.CorruptPage, decodeDictionaryTestPage(ctx, &batch, header, &body, 3));
 }
 
 test "[unit] - [dictionary output]: a new chunk dictionary replaces the previous mapping" {
