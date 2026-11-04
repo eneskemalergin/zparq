@@ -2,7 +2,7 @@
 # Checks tools/install.sh itself against a throwaway installation root, with
 # the parquet-testing peer, whose archive is already in the source cache:
 # missing peers, installation, reuse, a tampered receipt, a corrupted download,
-# and usage errors. Nothing outside the throwaway root is touched.
+# a failing smoke step, and usage errors. Nothing outside the throwaway root is touched.
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
@@ -47,6 +47,15 @@ mkdir -p "$scratch/b/local/sources"
 printf 'not the pinned archive' >"$scratch/b/local/sources/$(basename -- "$archive")"
 check 'a corrupted download is refused' bash -c '! install b build parquet-testing 2>"$scratch/out" && grep -q "digest mismatch" "$scratch/out"'
 check 'the corrupted file is left in place' test -s "$scratch/b/local/sources/$(basename -- "$archive")"
+
+# A damaged installation: check runs the smoke step and fails it. A build of an
+# unchanged identity trusts its receipt and reuses it, so check still fails after.
+seed c
+install c build parquet-testing 2>/dev/null
+damaged=$(realpath "$scratch/c/local/installs/parquet-testing/current")
+rm -- "$damaged/LICENSE.txt"
+check 'check fails an installation whose smoke step fails' bash -c '! install c check parquet-testing >"$scratch/out" 2>&1 && grep -q "smoke check failed" "$scratch/out"'
+check 'a reused damaged installation still fails check' bash -c 'install c build parquet-testing 2>"$scratch/out" && grep -q reused "$scratch/out" && ! install c check parquet-testing >/dev/null 2>&1'
 rpm_pins_are_full_names() {
   local name
   for name in "${PARQUET_GLIB_RPMS[@]}" "${KCOV_ELFUTILS_RPMS[@]}"; do

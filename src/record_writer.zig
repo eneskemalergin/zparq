@@ -1,0 +1,150 @@
+//! Writes Arrow struct rows as Parquet row groups with bounded buffering.
+//!
+//! Each root record is shredded into the leaf batches of the file's Parquet
+//! schema. The batches hold rows until a row group is full, by rows or by
+//! logical bytes, and then one group is written through `writer.Writer`. A
+//! group ends on a root record boundary, and the writer's page limits apply to
+//! each group's pages. Input arrays are borrowed for the call only.
+
+const std = @import("std");
+const arrow = @import("arrow.zig");
+const batch_mod = @import("batch.zig");
+const writer_mod = @import("writer.zig");
+
+pub const Options = struct {
+    writer: writer_mod.Options = .{},
+    /// Root records in one row group.
+    max_group_rows: usize = 1 << 20,
+    /// Conservative logical bytes of one row group: level entries, values,
+    /// byte-array offsets, and one validity byte per nullable slot. Encoder
+    /// buffers, retained capacity, and allocator overhead are not counted.
+    max_group_bytes: usize = 64 * 1024 * 1024,
+};
+
+pub const Error = writer_mod.Error || arrow.Error || error{ GroupTooLarge, InvalidOptions, StreamFailed };
+
+pub const RecordWriter = struct {
+    allocator: std.mem.Allocator,
+    records: arrow.Records,
+    writer: writer_mod.Writer,
+    /// The buffered rows of each leaf, in leaf order.
+    leaves: []batch_mod.Batch,
+    marks: []arrow.Records.Mark,
+    options: Options,
+    rows: usize = 0,
+    bytes: usize = 0,
+    state: enum { open, failed, finished } = .open,
+
+    /// Borrows `sink` until deinit. The schema is read here: its names are
+    /// copied and it may be released after this call. The writer writes the
+    /// leading magic at once.
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: Options) Error!RecordWriter {
+        if (options.max_group_rows == 0 or options.max_group_rows > std.math.maxInt(i64) or options.max_group_bytes == 0) return error.InvalidOptions;
+        var records = try arrow.Records.init(allocator, schema);
+        errdefer records.deinit();
+        var writer = try writer_mod.Writer.initSchema(allocator, sink, records.nodes, options.writer);
+        errdefer writer.deinit();
+        const leaves = try allocator.alloc(batch_mod.Batch, records.columns.len);
+        errdefer allocator.free(leaves);
+        @memset(leaves, .{});
+        for (leaves, records.columns) |*leaf, column| {
+            leaf.physical_type = column.physical_type;
+            leaf.type_length = @intCast(column.type_length);
+            leaf.max_definition_level = column.max_definition_level;
+            leaf.max_repetition_level = column.max_repetition_level;
+            leaf.element_definition_level = column.element_definition_level;
+        }
+        const marks = try allocator.alloc(arrow.Records.Mark, leaves.len);
+        return .{ .allocator = allocator, .records = records, .writer = writer, .leaves = leaves, .marks = marks, .options = options };
+    }
+
+    /// Frees the buffers and the writer. Rows not yet flushed are dropped; an
+    /// unfinished file has no footer.
+    pub fn deinit(self: *RecordWriter) void {
+        for (self.leaves) |*leaf| leaf.deinit(self.allocator);
+        self.allocator.free(self.leaves);
+        self.allocator.free(self.marks);
+        self.writer.deinit();
+        self.records.deinit();
+        self.* = undefined;
+    }
+
+    /// Buffers the root records of a struct array whose children are the
+    /// top-level fields, in schema order. Rows are cut into groups at record
+    /// boundaries. Any error fails the writer, and no further call succeeds.
+    pub fn writeArray(self: *RecordWriter, array: *const arrow.Array) Error!void {
+        if (self.state != .open) return error.InvalidState;
+        errdefer self.state = .failed;
+        try self.records.checkArray(array);
+        for (0..@intCast(array.length)) |row| try self.appendRow(array, row);
+    }
+
+    /// Writes every batch of an Arrow C stream whose schema has the shape of
+    /// this writer's schema. Each array is released after it is written. The
+    /// stream itself is not released; the caller finishes or deinitializes
+    /// this writer.
+    pub fn writeStream(self: *RecordWriter, stream: *arrow.Stream) Error!void {
+        if (self.state != .open) return error.InvalidState;
+        errdefer self.state = .failed;
+        const get_schema = stream.get_schema orelse return error.StreamFailed;
+        const get_next = stream.get_next orelse return error.StreamFailed;
+        var schema: arrow.Schema = .{};
+        if (get_schema(stream, &schema) != 0) return error.StreamFailed;
+        defer if (schema.release) |release| release(&schema);
+        var records = try arrow.Records.init(self.allocator, &schema);
+        defer records.deinit();
+        if (!records.sameShape(&self.records)) return error.InvalidSchema;
+        while (true) {
+            var array: arrow.Array = .{};
+            if (get_next(stream, &array) != 0) return error.StreamFailed;
+            if (array.release == null) break;
+            defer if (array.release) |release| release(&array);
+            try self.writeArray(&array);
+        }
+    }
+
+    /// Writes the buffered rows as one row group, ending the group early. The
+    /// buffers keep their capacity for the next group.
+    pub fn flush(self: *RecordWriter) Error!void {
+        if (self.state != .open) return error.InvalidState;
+        if (self.rows == 0) return;
+        errdefer self.state = .failed;
+        try self.writer.beginRowGroup(self.rows);
+        for (self.leaves, self.records.columns) |*leaf, column| {
+            // A flat leaf has one entry per row, and its values are copied as a column.
+            if (column.max_definition_level <= 1 and column.max_repetition_level == 0) {
+                try self.writer.appendColumn(.{ .batch = leaf, .offset = 0, .len = leaf.len });
+            } else {
+                try self.writer.appendLeaf(leaf);
+            }
+            try self.writer.endColumn();
+        }
+        for (self.leaves) |*leaf| leaf.clear();
+        self.rows = 0;
+        self.bytes = 0;
+    }
+
+    /// Writes the last group and the footer, then flushes the sink. The writer
+    /// cannot be used afterwards.
+    pub fn finish(self: *RecordWriter) Error!void {
+        if (self.state != .open) return error.InvalidState;
+        errdefer self.state = .failed;
+        try self.flush();
+        try self.writer.finish();
+        self.state = .finished;
+    }
+
+    fn appendRow(self: *RecordWriter, array: *const arrow.Array, row: usize) Error!void {
+        arrow.Records.mark(self.leaves, self.marks);
+        var cost = try self.records.shredRow(self.allocator, self.leaves, array, row);
+        if (self.rows != 0 and (self.rows == self.options.max_group_rows or cost > self.options.max_group_bytes - self.bytes)) {
+            arrow.Records.rollback(self.leaves, self.marks);
+            try self.flush();
+            arrow.Records.mark(self.leaves, self.marks);
+            cost = try self.records.shredRow(self.allocator, self.leaves, array, row);
+        }
+        if (cost > self.options.max_group_bytes) return error.GroupTooLarge;
+        self.rows += 1;
+        self.bytes += cost;
+    }
+};

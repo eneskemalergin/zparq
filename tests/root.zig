@@ -9,4 +9,5 @@ test {
     _ = @import("read/test_dictionary.zig");
     _ = @import("arrow/test_arrow.zig");
     _ = @import("write/test_writer.zig");
+    _ = @import("write/test_record_writer.zig");
 }

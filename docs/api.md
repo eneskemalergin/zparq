@@ -105,7 +105,7 @@ Not yet provided: selection by field name. `readRowGroup` and `readRowGroupColum
 
 The descriptors of an array and the buffers of its copied fields form one block. The adopted windows of its flat leaves are separate and owned by the array. When an array is released, its block and windows go back to the stream's pool, and the next batch reuses them when they are large enough. The pool keeps one block and at most one window per selected leaf, and only within the decode budget that the stream's own windows leave, so retained memory is that storage until the stream and every array from it are released. Once the stream is destroyed, released storage is freed instead of kept. A consumer that holds several arrays at once allocates storage for each. Consumer-retained arrays are outside the stream's limits.
 
-These primitive interchange functions do not reinterpret logical annotations or reconstruct nesting. Arrow IPC remains unsupported. Dictionary arrays come from `RecordBatchReader` with `dictionary_fields`, and their dictionaries are part of each array.
+These primitive interchange functions do not reinterpret logical annotations or reconstruct nesting. Arrow IPC remains unsupported. Nested struct arrays are imported for writing: `arrow.Records.init(allocator, &schema)` derives the Parquet shape of a struct schema, and `shredRow` writes one root record of a struct array into the leaf batches of `writer.Writer.appendLeaf`. `RecordWriter` is built on them, and its formats are listed under [Record writer](#record-writer). Dictionary arrays come from `RecordBatchReader` with `dictionary_fields`, and their dictionaries are part of each array.
 
 `readRowGroup(allocator, &reader, group)` returns an `arrow.Export` whose root is a struct array with aligned fields. It reconstructs standard structs, three-level lists, and maps, including null parents, empty containers, and nullable elements. It maps signed/unsigned integers, UTF-8, dates, times, timestamps, Decimal128, FLOAT16, and INT96 timestamps to Arrow layouts. INT96 values must fit nanoseconds in `i64`; decimal precision must fit Decimal128. Unsupported annotations and legacy list shapes fail explicitly. Timestamp timezone names and arbitrary Arrow schema metadata are not restored; UTC-adjusted timestamps use `UTC`.
 
@@ -139,4 +139,40 @@ Validation before emission can leave a writer usable. Errors once encoding/emiss
 For small aligned primitive batches, use `writer.BufferedWriter.init(allocator, sink, fields, options)`, call `append(column_views)` repeatedly, then `finish()`. Appends copy the selected rows, so input can be reused immediately. Each view must describe the same logical rows; equal lengths are checked, while callers supply the matching row positions. Nested and dense batches are rejected. The immutable fields, names, and sink remain borrowed until `deinit()`. The wrapper owns its inner writer and buffers; keep stored options unchanged and operate through the wrapper's methods.
 
 `BufferedOptions` defaults to 65,536 rows and 64 MiB of conservative logical storage per group. The byte charge includes fixed values, variable payloads and offsets, and one validity byte per cell. Fixed buffers are reserved on the first nonempty append; capacities remain allocated for reuse. The limit excludes growth slack, allocator overhead, metadata, encoder buffers, and RSS. Appends can cross group boundaries, and several appends can form one group. `flush()` emits a partial group without finalizing the file. `finish()` emits the remaining group and footer; `deinit()` only frees storage. Shape, required-null, and UTF-8 rejection preserve buffered rows. Allocation, oversized-row, or emission errors leave the writer failed. Page and footer limits still apply when the group is emitted. `BufferedError` includes `GroupTooLarge` for a row that cannot fit the group-byte limit.
+
+### Record writer
+
+`RecordWriter.init(allocator, sink, schema, options)` writes Arrow struct rows as row groups. `schema` is an `arrow.Schema` whose root struct lists the top-level fields. Its nesting (structs, lists, maps) and its formats define the Parquet schema, which `init` derives and copies; the schema may be released after the call. The sink is borrowed until `deinit`.
+
+- `writeArray(array)` buffers the root records of a struct array. The array is borrowed for the call. Input may be split at any record: a record never spans two row groups.
+- `writeStream(stream)` consumes an Arrow C stream whose schema has the same shape. It releases each array after writing it and leaves the stream to the caller. `arrow.exportRecordStream` of a `RecordBatchReader` is such a stream.
+- `flush()` ends the current row group early. `finish()` writes the last group and the footer, and cannot be repeated. `deinit()` frees storage only.
+- A row group ends at `max_group_rows` root records or when the next record would take the buffered rows past `max_group_bytes`. A single record larger than `max_group_bytes` fails with `GroupTooLarge`. The defaults are 1,048,576 rows and 64 MiB, the row count of PyArrow's default group. Peak memory grows with the group size, and writing time per row does not change much with it.
+- The `writer` field of `RecordWriterOptions` is the `writer.Options` of the file writer: statistics, page limits, and checksums apply to every group.
+- Any error fails the writer: no later call succeeds, and the file has no footer.
+
+The logical byte charge counts two bytes per present definition or repetition level, the value width of each slot (byte arrays add four bytes of offset and their length), and one byte per nullable slot. The buffered rows never exceed `max_group_bytes` of that charge. Their buffers keep their capacity for the next group, which is memory outside the charge.
+
+Accepted Arrow formats and the Parquet types they become:
+
+| Arrow format | Parquet |
+| --- | --- |
+| `b` | BOOLEAN |
+| `c`, `C`, `s`, `S` | INT32, INT(8 or 16, signed or unsigned) |
+| `i`, `I` | INT32, INT(32) |
+| `l`, `L` | INT64, INT(64) |
+| `e` | FIXED_LEN_BYTE_ARRAY(2), FLOAT16 |
+| `f`, `g` | FLOAT, DOUBLE |
+| `tdD` | INT32, DATE |
+| `ttm`, `ttu`, `ttn` | TIME, millis, micros, nanos |
+| `ts{m,u,n}:ZONE` | INT64, TIMESTAMP; a zone makes it UTC-adjusted |
+| `u`, `U` | BYTE_ARRAY, STRING |
+| `z`, `Z` | BYTE_ARRAY |
+| `w:N` | FIXED_LEN_BYTE_ARRAY(N) |
+| `d:P,S` | FIXED_LEN_BYTE_ARRAY, DECIMAL(P, S) |
+| `+s` | group |
+| `+l`, `+L` | LIST, three levels |
+| `+m` | MAP, with a non-null key |
+
+Arrow nullability flags give the Parquet repetition: a child with the nullable flag is OPTIONAL. A null in a required child fails with `InvalidArray`. A zone name is not stored; the file records only that the instant is UTC. Time values are UTC-adjusted. Dictionary and view arrays (`vu`, `vz`), null arrays, and other formats fail with `UnsupportedFormat` at `init`.
 

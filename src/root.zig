@@ -36,6 +36,8 @@ pub const BatchView = @import("stream.zig").View;
 pub const RecordBatchReader = @import("record_batch.zig").RecordBatchReader;
 pub const RecordBatch = @import("record_batch.zig").RecordBatch;
 pub const RecordBatchReaderOptions = @import("record_batch.zig").RecordBatchReaderOptions;
+pub const RecordWriter = @import("record_writer.zig").RecordWriter;
+pub const RecordWriterOptions = @import("record_writer.zig").Options;
 
 pub const PhysicalType = metadata.PhysicalType;
 pub const LogicalType = metadata.LogicalType;
@@ -57,6 +59,7 @@ test {
     std.testing.refAllDecls(plain);
     std.testing.refAllDecls(page);
     std.testing.refAllDecls(reader);
+    std.testing.refAllDecls(@import("record_writer.zig"));
     std.testing.refAllDecls(rle);
     std.testing.refAllDecls(thrift);
     std.testing.refAllDecls(writer);

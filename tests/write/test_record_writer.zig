@@ -1,0 +1,493 @@
+//! Record writer: Arrow struct rows written as row groups, from raw buffers,
+//! from a reader's Arrow stream, and from an Arrow stream of a fixture.
+
+const std = @import("std");
+const zarrow = @import("zarrow");
+const support = @import("../support.zig");
+const gpa = std.testing.allocator;
+
+const Arrow = zarrow.arrow;
+
+/// The fields of a nested struct in raw Arrow buffers: lists with null and empty
+/// rows, nullable elements, a map with a null value, and a nullable struct with a
+/// required child.
+const Input = struct {
+    id_values: [4]i64 = .{ 1, 2, 3, 4 },
+    tags_validity: [1]u8 = .{0x0E},
+    tags_offsets: [5]i32 = .{ 0, 0, 0, 2, 3 },
+    tags_element_validity: [1]u8 = .{0x05},
+    tags_element_offsets: [4]i32 = .{ 0, 1, 1, 2 },
+    tags_element_data: [2]u8 = .{ 'a', 'b' },
+    pairs_validity: [1]u8 = .{0x0D},
+    pairs_offsets: [5]i32 = .{ 0, 1, 1, 1, 3 },
+    pairs_key_offsets: [4]i32 = .{ 0, 1, 2, 3 },
+    pairs_key_data: [3]u8 = .{ 'x', 'y', 'z' },
+    pairs_value_validity: [1]u8 = .{0x05},
+    pairs_values: [3]i64 = .{ 1, 0, 3 },
+    point_validity: [1]u8 = .{0x0D},
+    point_x_validity: [1]u8 = .{0x0B},
+    point_x: [4]f64 = .{ 1.5, 0, 0, 4.5 },
+    point_y: [4]f64 = .{ 2.5, 0, 3.5, 5.5 },
+};
+
+/// Builds the Arrow schema and array of `Input`: id (required int64), tags
+/// (nullable list of nullable strings), pairs (nullable map of string to
+/// nullable int64), and point (nullable struct of a nullable and a required
+/// double). `Built` holds the schema and the array, which point into it, so
+/// the caller keeps it in place.
+const Built = struct {
+    id: Arrow.Schema = .{},
+    tags_field: Arrow.Schema = .{},
+    tag_element: Arrow.Schema = .{},
+    pairs_field: Arrow.Schema = .{},
+    entries: Arrow.Schema = .{},
+    key: Arrow.Schema = .{},
+    value: Arrow.Schema = .{},
+    point_field: Arrow.Schema = .{},
+    point_x: Arrow.Schema = .{},
+    point_y: Arrow.Schema = .{},
+    root: Arrow.Schema = .{},
+    top_children: [4]*Arrow.Schema = undefined,
+    tags_children: [1]*Arrow.Schema = undefined,
+    pairs_children: [1]*Arrow.Schema = undefined,
+    entries_children: [2]*Arrow.Schema = undefined,
+    point_children: [2]*Arrow.Schema = undefined,
+
+    id_array: Arrow.Array = .{},
+    tag_element_array: Arrow.Array = .{},
+    tags_array: Arrow.Array = .{},
+    key_array: Arrow.Array = .{},
+    value_array: Arrow.Array = .{},
+    entries_array: Arrow.Array = .{},
+    pairs_array: Arrow.Array = .{},
+    point_x_array: Arrow.Array = .{},
+    point_y_array: Arrow.Array = .{},
+    point_array: Arrow.Array = .{},
+    top_children_arrays: [4]*Arrow.Array = undefined,
+    tags_children_arrays: [1]*Arrow.Array = undefined,
+    pairs_children_arrays: [1]*Arrow.Array = undefined,
+    entries_children_arrays: [2]*Arrow.Array = undefined,
+    point_children_arrays: [2]*Arrow.Array = undefined,
+    root_array: Arrow.Array = .{},
+
+    buffers_id: [2]?*const anyopaque = .{ null, undefined },
+    buffers_tags: [2]?*const anyopaque = .{ undefined, undefined },
+    buffers_tag_element: [3]?*const anyopaque = .{ undefined, undefined, undefined },
+    buffers_pairs: [2]?*const anyopaque = .{ undefined, undefined },
+    buffers_key: [3]?*const anyopaque = .{ null, undefined, undefined },
+    buffers_value: [2]?*const anyopaque = .{ undefined, undefined },
+    buffers_entries: [1]?*const anyopaque = .{null},
+    buffers_point: [1]?*const anyopaque = .{undefined},
+    buffers_x: [2]?*const anyopaque = .{ undefined, undefined },
+    buffers_y: [2]?*const anyopaque = .{ null, undefined },
+
+    /// Builds the schema and the struct array of `input` into this value. The
+    /// value must not move afterwards.
+    fn build(built: *Built, input: *const Input) void {
+        built.id = .{ .format = "l", .name = "id", .flags = 0 };
+        built.buffers_id = .{ null, &input.id_values };
+        built.id_array = .{ .length = 4, .null_count = 0, .n_buffers = 2, .buffers = &built.buffers_id };
+
+        built.tag_element = .{ .format = "u", .name = "element", .flags = 2 };
+        built.buffers_tag_element = .{ &input.tags_element_validity, &input.tags_element_offsets, &input.tags_element_data };
+        built.tag_element_array = .{ .length = 3, .null_count = 1, .n_buffers = 3, .buffers = &built.buffers_tag_element };
+        built.tags_field = .{ .format = "+l", .name = "tags", .flags = 2, .n_children = 1 };
+        built.tags_children = .{&built.tag_element};
+        built.tags_field.children = &built.tags_children;
+        built.tags_children_arrays = .{&built.tag_element_array};
+        built.tags_array = .{ .length = 4, .null_count = 1, .n_buffers = 2, .n_children = 1 };
+        built.buffers_tags = .{ &input.tags_validity, &input.tags_offsets };
+        built.tags_array.buffers = &built.buffers_tags;
+        built.tags_array.children = &built.tags_children_arrays;
+
+        built.key = .{ .format = "u", .name = "key", .flags = 0 };
+        built.buffers_key = .{ null, &input.pairs_key_offsets, &input.pairs_key_data };
+        built.key_array = .{ .length = 3, .n_buffers = 3, .buffers = &built.buffers_key };
+        built.value = .{ .format = "l", .name = "value", .flags = 2 };
+        built.buffers_value = .{ &input.pairs_value_validity, &input.pairs_values };
+        built.value_array = .{ .length = 3, .null_count = 1, .n_buffers = 2, .buffers = &built.buffers_value };
+        built.entries = .{ .format = "+s", .name = "entries", .flags = 0, .n_children = 2 };
+        built.entries_children = .{ &built.key, &built.value };
+        built.entries.children = &built.entries_children;
+        built.entries_children_arrays = .{ &built.key_array, &built.value_array };
+        built.entries_array = .{ .length = 3, .n_buffers = 1, .n_children = 2 };
+        built.buffers_entries = .{null};
+        built.entries_array.buffers = &built.buffers_entries;
+        built.entries_array.children = &built.entries_children_arrays;
+        built.pairs_field = .{ .format = "+m", .name = "pairs", .flags = 2, .n_children = 1 };
+        built.pairs_children = .{&built.entries};
+        built.pairs_field.children = &built.pairs_children;
+        built.pairs_children_arrays = .{&built.entries_array};
+        built.pairs_array = .{ .length = 4, .null_count = 1, .n_buffers = 2, .n_children = 1 };
+        built.buffers_pairs = .{ &input.pairs_validity, &input.pairs_offsets };
+        built.pairs_array.buffers = &built.buffers_pairs;
+        built.pairs_array.children = &built.pairs_children_arrays;
+
+        built.point_x = .{ .format = "g", .name = "x", .flags = 2 };
+        built.buffers_x = .{ &input.point_x_validity, &input.point_x };
+        built.point_x_array = .{ .length = 4, .null_count = 1, .n_buffers = 2, .buffers = &built.buffers_x };
+        built.point_y = .{ .format = "g", .name = "y", .flags = 0 };
+        built.buffers_y = .{ null, &input.point_y };
+        built.point_y_array = .{ .length = 4, .n_buffers = 2, .buffers = &built.buffers_y };
+        built.point_field = .{ .format = "+s", .name = "point", .flags = 2, .n_children = 2 };
+        built.point_children = .{ &built.point_x, &built.point_y };
+        built.point_field.children = &built.point_children;
+        built.point_children_arrays = .{ &built.point_x_array, &built.point_y_array };
+        built.point_array = .{ .length = 4, .null_count = 1, .n_buffers = 1, .n_children = 2 };
+        built.buffers_point = .{&input.point_validity};
+        built.point_array.buffers = &built.buffers_point;
+        built.point_array.children = &built.point_children_arrays;
+
+        built.top_children = .{ &built.id, &built.tags_field, &built.pairs_field, &built.point_field };
+        built.root = .{ .format = "+s", .name = "", .flags = 0, .n_children = 4 };
+        built.root.children = &built.top_children;
+        built.top_children_arrays = .{ &built.id_array, &built.tags_array, &built.pairs_array, &built.point_array };
+        built.root_array = .{ .length = 4, .n_buffers = 1, .n_children = 4 };
+        built.root_array.children = &built.top_children_arrays;
+    }
+};
+
+/// Appends the rows of a struct array as text, one line per root record.
+fn dumpRows(schema: *const Arrow.Schema, array: *const Arrow.Array, out: *std.Io.Writer) !void {
+    for (0..@intCast(array.length)) |row| {
+        try dumpValue(schema, array, row, out);
+        try out.writeByte('\n');
+    }
+}
+
+/// Appends one value of `array` at logical index `row`, by its Arrow format.
+fn dumpValue(schema: *const Arrow.Schema, array: *const Arrow.Array, row: usize, out: *std.Io.Writer) !void {
+    const physical = @as(usize, @intCast(array.offset)) + row;
+    const format = std.mem.span(schema.format.?);
+    if (array.buffers) |buffers| if (array.n_buffers > 0) if (buffers[0]) |raw| {
+        const bitmap: [*]const u8 = @ptrCast(raw);
+        if ((bitmap[physical >> 3] >> @intCast(physical & 7)) & 1 == 0) return out.writeByte('~');
+    };
+    if (std.mem.eql(u8, format, "+s")) {
+        try out.writeByte('{');
+        for (0..@intCast(schema.n_children)) |i| {
+            if (i != 0) try out.writeAll(", ");
+            try dumpValue(schema.children.?[i], array.children.?[i], physical, out);
+        }
+        return out.writeByte('}');
+    }
+    if (std.mem.eql(u8, format, "+l") or std.mem.eql(u8, format, "+L") or std.mem.eql(u8, format, "+m")) {
+        const offsets: [*]const u8 = @ptrCast(array.buffers.?[1].?);
+        const wide = std.mem.eql(u8, format, "+L");
+        const begin = offsetAt(offsets, physical, wide);
+        const end = offsetAt(offsets, physical + 1, wide);
+        try out.writeByte('[');
+        for (begin..end) |element| {
+            if (element != begin) try out.writeAll(", ");
+            try dumpValue(schema.children.?[0], array.children.?[0], element, out);
+        }
+        return out.writeByte(']');
+    }
+    if (std.mem.eql(u8, format, "u") or std.mem.eql(u8, format, "z") or std.mem.eql(u8, format, "U") or std.mem.eql(u8, format, "Z")) {
+        const offsets: [*]const u8 = @ptrCast(array.buffers.?[1].?);
+        const data: [*]const u8 = @ptrCast(array.buffers.?[2].?);
+        const wide = format[0] == 'U' or format[0] == 'Z';
+        const begin = offsetAt(offsets, physical, wide);
+        const end = offsetAt(offsets, physical + 1, wide);
+        return out.print("\"{s}\"", .{data[begin..end]});
+    }
+    if (std.mem.eql(u8, format, "b")) {
+        const data: [*]const u8 = @ptrCast(array.buffers.?[1].?);
+        return out.writeAll(if ((data[physical >> 3] >> @intCast(physical & 7)) & 1 == 1) "true" else "false");
+    }
+    const width = fixedWidth(format);
+    const data: [*]const u8 = @ptrCast(array.buffers.?[1].?);
+    try out.print("0x{x}", .{data[physical * width ..][0..width]});
+}
+
+fn offsetAt(offsets: [*]const u8, index: usize, wide: bool) usize {
+    const value: i64 = if (wide) std.mem.readInt(i64, offsets[index * 8 ..][0..8], .little) else std.mem.readInt(i32, offsets[index * 4 ..][0..4], .little);
+    return @intCast(value);
+}
+
+fn fixedWidth(format: []const u8) usize {
+    if (std.mem.startsWith(u8, format, "w:")) return std.fmt.parseInt(usize, format[2..], 10) catch unreachable;
+    if (std.mem.startsWith(u8, format, "d:")) return 16;
+    if (std.mem.startsWith(u8, format, "ts")) return 8;
+    const widths = .{ .{ "c", 1 }, .{ "C", 1 }, .{ "s", 2 }, .{ "S", 2 }, .{ "e", 2 }, .{ "i", 4 }, .{ "I", 4 }, .{ "f", 4 }, .{ "tdD", 4 }, .{ "ttm", 4 }, .{ "l", 8 }, .{ "L", 8 }, .{ "g", 8 }, .{ "ttu", 8 }, .{ "ttn", 8 } };
+    inline for (widths) |entry| {
+        if (std.mem.eql(u8, format, entry[0])) return entry[1];
+    }
+    unreachable;
+}
+
+/// The text of every row of a struct array, read through `dumpRows`.
+fn dumpAll(allocator: std.mem.Allocator, schema: *const Arrow.Schema, array: *const Arrow.Array) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try dumpRows(schema, array, &out.writer);
+    return out.toOwnedSlice();
+}
+
+/// Writes `array` (after the optional row slice in `first`..`first+count`) to a
+/// Parquet file in memory with the given options, and returns the file bytes.
+fn writeRows(allocator: std.mem.Allocator, schema: *const Arrow.Schema, slices: []const Arrow.Array, options: zarrow.RecordWriterOptions) !std.Io.Writer.Allocating {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    errdefer output.deinit();
+    var writer = try zarrow.RecordWriter.init(allocator, &output.writer, schema, options);
+    defer writer.deinit();
+    for (slices) |*slice| try writer.writeArray(slice);
+    try writer.finish();
+    return output;
+}
+
+/// Reads every row group of `bytes` as record arrays, and returns their rows as text.
+fn readBack(allocator: std.mem.Allocator, bytes: []const u8, groups: *std.ArrayList(usize)) ![]u8 {
+    var reader = try zarrow.openBuffer(allocator, bytes, .{});
+    defer reader.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    for (0..reader.metadata.row_groups.len) |group| {
+        var result = try zarrow.readRowGroup(allocator, &reader, group);
+        defer result.deinit();
+        try groups.append(allocator, @intCast(reader.metadata.row_groups[group].num_rows));
+        try dumpRows(&result.schema, &result.array, &out.writer);
+    }
+    return out.toOwnedSlice();
+}
+
+test "[unit] - [record writer]: nested rows round trip to the same values" {
+    var input: Input = .{};
+    var built: Built = .{};
+    built.build(&input);
+    const expected = try dumpAll(gpa, &built.root, &built.root_array);
+    defer gpa.free(expected);
+    var output = try writeRows(gpa, &built.root, &.{built.root_array}, .{});
+    defer output.deinit();
+    var groups: std.ArrayList(usize) = .empty;
+    defer groups.deinit(gpa);
+    const actual = try readBack(gpa, output.written(), &groups);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expectEqualSlices(usize, &.{4}, groups.items);
+}
+
+test "[unit] - [record writer]: slices of one struct array keep their rows and cut groups at records" {
+    var input: Input = .{};
+    var built: Built = .{};
+    built.build(&input);
+    const expected = try dumpAll(gpa, &built.root, &built.root_array);
+    defer gpa.free(expected);
+    // Records 0, 1 and 2, then 3, written as slices: the row limit of three cuts the groups.
+    var slices: [3]Arrow.Array = .{ built.root_array, built.root_array, built.root_array };
+    slices[0].offset = 0;
+    slices[0].length = 1;
+    slices[1].offset = 1;
+    slices[1].length = 2;
+    slices[2].offset = 3;
+    slices[2].length = 1;
+    var output = try writeRows(gpa, &built.root, &slices, .{ .max_group_rows = 3 });
+    defer output.deinit();
+    var groups: std.ArrayList(usize) = .empty;
+    defer groups.deinit(gpa);
+    const actual = try readBack(gpa, output.written(), &groups);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expectEqualSlices(usize, &.{ 3, 1 }, groups.items);
+}
+
+test "[unit] - [record writer]: the byte limit cuts groups between records" {
+    var input: Input = .{};
+    var built: Built = .{};
+    built.build(&input);
+    const expected = try dumpAll(gpa, &built.root, &built.root_array);
+    defer gpa.free(expected);
+    // Records 0 and 1 together fit in 128 logical bytes; records 2 and 3 each
+    // need a group of their own.
+    var output = try writeRows(gpa, &built.root, &.{built.root_array}, .{ .max_group_bytes = 128 });
+    defer output.deinit();
+    var groups: std.ArrayList(usize) = .empty;
+    defer groups.deinit(gpa);
+    const actual = try readBack(gpa, output.written(), &groups);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 1, 1 }, groups.items);
+}
+
+test "[failure] - [record writer]: a record larger than the group limit fails the writer" {
+    var input: Input = .{};
+    var built: Built = .{};
+    built.build(&input);
+    var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer sink_bytes.deinit();
+    var writer = try zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{ .max_group_bytes = 8 });
+    defer writer.deinit();
+    try std.testing.expectError(error.GroupTooLarge, writer.writeArray(&built.root_array));
+    try std.testing.expectError(error.InvalidState, writer.finish());
+}
+
+test "[failure] - [record writer]: a null in a required field is refused" {
+    var input: Input = .{};
+    var built: Built = .{};
+    built.build(&input);
+    // Null out required y of the first record, whose point is valid.
+    var point_y_validity = [1]u8{0x0E};
+    built.buffers_y[0] = &point_y_validity;
+    built.point_y_array.null_count = 1;
+    var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer sink_bytes.deinit();
+    var writer = try zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&built.root_array));
+}
+
+test "[unit] - [record writer]: large strings and large lists with 64-bit offsets round trip" {
+    // A large string column ("U") and a large list ("+L") of int32, both with 64-bit offsets.
+    const words_offsets = [_]i64{ 0, 2, 2, 4 };
+    const words_data = [_]u8{ 'a', 'b', 0xC3, 0xA9 };
+    const list_offsets = [_]i64{ 0, 2, 2, 3 };
+    const items = [_]i32{ 1, 2, 3 };
+    const words_buffers = [_]?*const anyopaque{ null, &words_offsets, &words_data };
+    const items_buffers = [_]?*const anyopaque{ null, &items };
+    const list_buffers = [_]?*const anyopaque{ null, &list_offsets };
+    var words: Arrow.Schema = .{ .format = "U", .name = "words", .flags = 0 };
+    var element: Arrow.Schema = .{ .format = "i", .name = "item", .flags = 0 };
+    var list: Arrow.Schema = .{ .format = "+L", .name = "items", .flags = 0, .n_children = 1 };
+    var list_children = [_]*Arrow.Schema{&element};
+    list.children = &list_children;
+    var children = [_]*Arrow.Schema{ &words, &list };
+    var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 2, .children = &children };
+    var words_array: Arrow.Array = .{ .length = 3, .n_buffers = 3, .buffers = &words_buffers };
+    var items_array: Arrow.Array = .{ .length = 3, .n_buffers = 2, .buffers = &items_buffers };
+    var list_array: Arrow.Array = .{ .length = 3, .n_buffers = 2, .buffers = &list_buffers };
+    var list_children_arrays = [_]*Arrow.Array{&items_array};
+    list_array.n_children = 1;
+    list_array.children = &list_children_arrays;
+    var child_arrays = [_]*Arrow.Array{ &words_array, &list_array };
+    var root_array: Arrow.Array = .{ .length = 3, .n_buffers = 1, .n_children = 2, .children = &child_arrays };
+    const expected = try dumpAll(gpa, &root, &root_array);
+    defer gpa.free(expected);
+    var output = try writeRows(gpa, &root, &.{root_array}, .{});
+    defer output.deinit();
+    var groups: std.ArrayList(usize) = .empty;
+    defer groups.deinit(gpa);
+    const actual = try readBack(gpa, output.written(), &groups);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "[failure] - [record writer]: a string that is not UTF-8 is refused" {
+    const offsets = [_]i32{ 0, 2 };
+    const data = [_]u8{ 0xff, 0xfe };
+    const buffers = [_]?*const anyopaque{ null, &offsets, &data };
+    var text: Arrow.Schema = .{ .format = "u", .name = "text", .flags = 0 };
+    var children = [_]*Arrow.Schema{&text};
+    var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    var text_array: Arrow.Array = .{ .length = 1, .n_buffers = 3, .buffers = &buffers };
+    var child_arrays = [_]*Arrow.Array{&text_array};
+    var root_array: Arrow.Array = .{ .length = 1, .n_buffers = 1, .n_children = 1, .children = &child_arrays };
+    var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer sink_bytes.deinit();
+    var writer = try zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
+}
+
+test "[failure] - [record writer]: a dictionary-encoded field is refused" {
+    var values: Arrow.Schema = .{ .format = "u", .name = "values", .flags = 0 };
+    var child: Arrow.Schema = .{ .format = "i", .name = "code", .flags = 2, .dictionary = &values };
+    var children = [_]*Arrow.Schema{&child};
+    var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer sink_bytes.deinit();
+    try std.testing.expectError(error.UnsupportedFormat, zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{}));
+}
+
+test "[failure] - [record writer]: unsupported Arrow formats are refused by name" {
+    const formats = [_][:0]const u8{ "vu", "vz", "n", "tss:", "tdm", "tts", "d:38,10,256", "+w:4", "+u", "c:" };
+    for (formats) |format| {
+        var child: Arrow.Schema = .{ .format = format.ptr, .name = "value", .flags = 2 };
+        var children = [_]*Arrow.Schema{&child};
+        var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+        var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+        defer sink_bytes.deinit();
+        try std.testing.expectError(error.UnsupportedFormat, zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{}));
+    }
+}
+
+test "[unit] - [record writer]: an allocation failure at every point leaves no leak" {
+    var input: Input = .{};
+    var built: Built = .{};
+    built.build(&input);
+    try std.testing.checkAllAllocationFailures(gpa, writeOnce, .{ &built.root, &built.root_array });
+}
+
+fn writeOnce(allocator: std.mem.Allocator, schema: *const Arrow.Schema, array: *const Arrow.Array) !void {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.RecordWriter.init(allocator, &output.writer, schema, .{ .max_group_rows = 2 });
+    defer writer.deinit();
+    try writer.writeArray(array);
+    try writer.finish();
+}
+
+test "[unit] - [record writer]: a reader's Arrow stream round trips through writeStream" {
+    var source = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    defer source.deinit();
+    const expected = try streamText(gpa, &source);
+    defer gpa.free(expected);
+    var stream = try streamOf(&source);
+    defer if (stream.release) |release| release(&stream);
+    var schema: Arrow.Schema = .{};
+    try std.testing.expectEqual(@as(c_int, 0), stream.get_schema.?(&stream, &schema));
+    defer if (schema.release) |release| release(&schema);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.RecordWriter.init(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.writeStream(&stream);
+    try writer.finish();
+    var groups: std.ArrayList(usize) = .empty;
+    defer groups.deinit(gpa);
+    const actual = try readBack(gpa, output.written(), &groups);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+/// A stream of the reader's batches over every field, as the reader exports them.
+fn streamOf(source: *zarrow.Reader) !Arrow.Stream {
+    const records = try zarrow.RecordBatchReader.init(gpa, source, .{});
+    return Arrow.exportRecordStream(records);
+}
+
+/// The text of every row of every batch of `source`, read through its own stream.
+fn streamText(allocator: std.mem.Allocator, source: *zarrow.Reader) ![]u8 {
+    var stream = try streamOf(source);
+    defer if (stream.release) |release| release(&stream);
+    var schema: Arrow.Schema = .{};
+    _ = stream.get_schema.?(&stream, &schema);
+    defer if (schema.release) |release| release(&schema);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    while (true) {
+        var array: Arrow.Array = .{};
+        if (stream.get_next.?(&stream, &array) != 0) return error.StreamFailed;
+        if (array.release == null) break;
+        defer if (array.release) |release| release(&array);
+        try dumpRows(&schema, &array, &out.writer);
+    }
+    return out.toOwnedSlice();
+}
+
+test "[failure] - [record writer]: a stream of another shape is refused" {
+    var other = try zarrow.openBuffer(gpa, support.fixtures.nested_strings, .{});
+    defer other.deinit();
+    var stream = try streamOf(&other);
+    defer if (stream.release) |release| release(&stream);
+    var source = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    defer source.deinit();
+    var records = try zarrow.RecordBatchReader.init(gpa, &source, .{});
+    defer records.deinit();
+    var schema = try records.arrowSchema();
+    defer if (schema.release) |release| release(&schema);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.RecordWriter.init(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidSchema, writer.writeStream(&stream));
+}
