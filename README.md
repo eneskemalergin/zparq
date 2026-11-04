@@ -1,6 +1,6 @@
 # zarrow
 
-A Zig library that reads and writes Apache Parquet and exchanges Arrow C Data. Its C dependencies are the system libzstd (`libzstd-devel` on Fedora), which decodes Zstd pages, libbrotlidec (`brotli-devel`), which decodes Brotli pages, snappy 1.2.2, which the build fetches and compiles in (or the system libsnappy, `snappy-devel`, with `-Dsnappy=system`), which decodes Snappy pages, liblz4 (`lz4-devel`), which decodes LZ4 blocks, and libdeflate (`libdeflate-devel`), which decodes and encodes Gzip pages. It is in early development: version 0.0.0, no stable API yet, checked on Linux x86_64 only.
+A Zig library that reads and writes Apache Parquet and exchanges Arrow C Data. Its C dependencies are the system libzstd (`libzstd-devel` on Fedora), which decodes and encodes Zstd pages, libbrotlidec and libbrotlienc (`brotli-devel`), which decode and encode Brotli pages, snappy 1.2.2, which the build fetches and compiles in (or the system libsnappy, `snappy-devel`, with `-Dsnappy=system`), which decodes and encodes Snappy pages, liblz4 (`lz4-devel`), which decodes LZ4 blocks and encodes LZ4_RAW pages, and libdeflate (`libdeflate-devel`), which decodes and encodes Gzip pages. It is in early development: version 0.0.0, no stable API yet, checked on Linux x86_64 only.
 
 ## Build
 

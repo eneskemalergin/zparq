@@ -16,11 +16,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    // Zstd pages are decoded by the system libzstd, Brotli pages by
-    // libbrotlidec, LZ4 pages by liblz4, and gzip pages are inflated and
-    // deflated by libdeflate.
+    // Zstd pages are coded by the system libzstd, Brotli pages by
+    // libbrotlidec and libbrotlienc, LZ4 pages by liblz4, and gzip pages are
+    // inflated and deflated by libdeflate.
     module.linkSystemLibrary("zstd", .{});
     module.linkSystemLibrary("brotlidec", .{});
+    module.linkSystemLibrary("brotlienc", .{});
     module.linkSystemLibrary("deflate", .{});
     module.linkSystemLibrary("lz4", .{});
     // Snappy pages are decoded by snappy 1.2.2 compiled into the module by

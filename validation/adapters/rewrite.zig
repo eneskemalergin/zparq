@@ -1,18 +1,40 @@
 //! Rewrites Parquet columns, preserving their schema and nested levels.
 //! Primitive inputs use page cursors; nested/logical inputs use owned leaf
 //! batches. The destination must not exist. Unsupported annotations fail.
+//!
+//! Flags, anywhere after the program name: `--page-v2` writes data page v2,
+//! and `--level N` sets the Zstd level or Brotli quality.
 
 const std = @import("std");
 const zarrow = @import("zarrow");
 const annotation = @import("annotation.zig");
 const Buffering = enum { immediate, buffered };
 
-/// `args[0]` is the command name; the operands follow it.
-pub fn run(init: std.process.Init, args: []const []const u8) !void {
+/// `raw_args[0]` is the command name; the operands follow it.
+pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
+    var operands: std.ArrayList([]const u8) = .empty;
+    defer operands.deinit(init.gpa);
+    var page_version: zarrow.writer.PageVersion = .v1;
+    var level: ?i32 = null;
+    var expect_level = false;
+    try operands.append(init.gpa, raw_args[0]);
+    for (raw_args[1..]) |arg| {
+        if (expect_level) {
+            level = std.fmt.parseInt(i32, arg, 10) catch return error.InvalidArgument;
+            expect_level = false;
+        } else if (std.mem.eql(u8, arg, "--page-v2")) {
+            page_version = .v2;
+        } else if (std.mem.eql(u8, arg, "--level")) {
+            expect_level = true;
+        } else {
+            try operands.append(init.gpa, arg);
+        }
+    }
+    if (expect_level) return error.InvalidArgument;
+    const args = operands.items;
     if (args.len < 3) return error.InvalidArgument;
     const compression = if (args.len >= 4) std.meta.stringToEnum(zarrow.Codec, args[3]) orelse return error.InvalidArgument else .uncompressed;
-    if (compression != .uncompressed and compression != .gzip) return error.UnsupportedCompression;
-    const buffering: Buffering = if (args.len >= 5) std.meta.stringToEnum(Buffering, args[4]) orelse return error.InvalidArgument else if (compression == .gzip) .buffered else .immediate;
+    const buffering: Buffering = if (args.len >= 5) std.meta.stringToEnum(Buffering, args[4]) orelse return error.InvalidArgument else if (compression != .uncompressed) .buffered else .immediate;
     const file = try std.Io.Dir.cwd().openFile(init.io, args[1], .{});
     defer file.close(init.io);
     var reader = try zarrow.openFile(init.gpa, init.io, file, .{});
@@ -42,7 +64,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     var sink: std.Io.File.Writer = undefined;
     var counting = std.Io.Writer.Discarding.init(&buffer);
     if (destination) |output| sink = output.writerStreaming(init.io, &buffer);
-    const options: zarrow.writer.Options = .{ .compression = compression, .coalesce_pages = buffering == .buffered };
+    const options: zarrow.writer.Options = .{ .compression = compression, .compression_level = level, .page_version = page_version, .coalesce_pages = buffering == .buffered };
     const destination_writer = if (discard) &counting.writer else &sink.interface;
     var writer = if (schema_mode)
         try zarrow.writer.Writer.initSchema(init.gpa, destination_writer, reader.metadata.schema, options)

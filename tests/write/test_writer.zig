@@ -7,7 +7,7 @@ const gpa = std.testing.allocator;
 
 /// Only the writer takes `allocator`, so an allocation sweep over this round
 /// trip fails writer allocations; the source and verification reads use `gpa`.
-fn roundtrip(allocator: std.mem.Allocator, compression: zarrow.Codec, coalesce_pages: bool, groups: usize) !void {
+fn roundtrip(allocator: std.mem.Allocator, options: zarrow.writer.Options, groups: usize) !void {
     var source = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer source.deinit();
     var output: std.Io.Writer.Allocating = .init(gpa);
@@ -16,7 +16,7 @@ fn roundtrip(allocator: std.mem.Allocator, compression: zarrow.Codec, coalesce_p
     for (&fields, source.metadata.columns) |*field, column| {
         field.* = .{ .name = column.path[0], .physical_type = column.physical_type, .type_length = @intCast(column.type_length) };
     }
-    var writer = try zarrow.writer.Writer.init(allocator, &output.writer, &fields, .{ .max_page_rows = 3, .compression = compression, .coalesce_pages = coalesce_pages });
+    var writer = try zarrow.writer.Writer.init(allocator, &output.writer, &fields, options);
     defer writer.deinit();
     for (0..groups) |_| {
         try writer.beginRowGroup(8);
@@ -44,12 +44,12 @@ fn roundtrip(allocator: std.mem.Allocator, compression: zarrow.Codec, coalesce_p
     }
 }
 
-fn nestedRoundtrip(allocator: std.mem.Allocator) !void {
+fn nestedRoundtrip(allocator: std.mem.Allocator, options: zarrow.writer.Options) !void {
     var source = try zarrow.openBuffer(allocator, support.fixtures.nested, .{});
     defer source.deinit();
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var writer = try zarrow.writer.Writer.initSchema(allocator, &output.writer, source.metadata.schema, .{ .max_page_rows = 2, .compression = .gzip });
+    var writer = try zarrow.writer.Writer.initSchema(allocator, &output.writer, source.metadata.schema, options);
     defer writer.deinit();
     try writer.beginRowGroup(4);
     for (0..source.metadata.columns.len) |column| {
@@ -216,15 +216,54 @@ test "[integration] - [buffered writer]: copies borrowed input and preserves row
 }
 
 test "[integration] - [writer]: preserves primitive bits and nulls across pages and groups" {
-    try roundtrip(gpa, .uncompressed, false, 2);
-    try roundtrip(gpa, .uncompressed, true, 2);
-    try roundtrip(gpa, .gzip, false, 2);
-    try roundtrip(gpa, .gzip, true, 2);
+    try roundtrip(gpa, .{ .max_page_rows = 3 }, 2);
+    try roundtrip(gpa, .{ .max_page_rows = 3, .coalesce_pages = true }, 2);
+    try roundtrip(gpa, .{ .max_page_rows = 3, .compression = .gzip }, 2);
+    try roundtrip(gpa, .{ .max_page_rows = 3, .compression = .gzip, .coalesce_pages = true }, 2);
+}
+
+test "[integration] - [writer]: round-trips every codec in both page versions" {
+    const codecs = [_]zarrow.Codec{ .uncompressed, .snappy, .gzip, .zstd, .lz4_raw, .brotli };
+    for (codecs) |codec| for ([_]zarrow.writer.PageVersion{ .v1, .v2 }) |version| {
+        try roundtrip(gpa, .{ .max_page_rows = 3, .compression = codec, .page_version = version }, 2);
+        try roundtrip(gpa, .{ .max_page_rows = 3, .compression = codec, .page_version = version, .coalesce_pages = true }, 1);
+    };
+}
+
+test "[integration] - [writer]: round-trips the codec levels at both ends of their range" {
+    try roundtrip(gpa, .{ .max_page_rows = 3, .compression = .zstd, .compression_level = 1 }, 1);
+    try roundtrip(gpa, .{ .max_page_rows = 3, .compression = .zstd, .compression_level = 22, .page_version = .v2 }, 1);
+    try roundtrip(gpa, .{ .max_page_rows = 3, .compression = .brotli, .compression_level = 0 }, 1);
+    try roundtrip(gpa, .{ .max_page_rows = 3, .compression = .brotli, .compression_level = 11, .page_version = .v2 }, 1);
 }
 
 test "[failure] - [writer]: frees partial state on allocation failure" {
-    try std.testing.checkAllAllocationFailures(gpa, roundtrip, .{ zarrow.Codec.uncompressed, false, @as(usize, 1) });
-    try std.testing.checkAllAllocationFailures(gpa, roundtrip, .{ zarrow.Codec.gzip, true, @as(usize, 1) });
+    const options = [_]zarrow.writer.Options{
+        .{ .max_page_rows = 3 },
+        .{ .max_page_rows = 3, .compression = .gzip, .coalesce_pages = true },
+        .{ .max_page_rows = 3, .compression = .zstd, .page_version = .v2 },
+        .{ .max_page_rows = 3, .compression = .snappy },
+        .{ .max_page_rows = 3, .compression = .lz4_raw, .page_version = .v2 },
+        .{ .max_page_rows = 3, .compression = .brotli, .coalesce_pages = true },
+    };
+    for (options) |case| try std.testing.checkAllAllocationFailures(gpa, roundtrip, .{ case, @as(usize, 1) });
+}
+
+test "[unit] - [writer]: keeps one zstd context for every page of a column" {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "x", .physical_type = .int32 }}, .{ .compression = .zstd, .max_page_rows = 2 });
+    defer writer.deinit();
+    var batch = try nullableInt32(gpa, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ true, true, false, true, true, true, true, true });
+    defer batch.deinit(gpa);
+    try writer.beginRowGroup(8);
+    try writer.appendColumn(.{ .batch = &batch, .offset = 0, .len = 4 });
+    const context = writer.encoder.zstd;
+    try std.testing.expect(context != null);
+    try writer.appendColumn(.{ .batch = &batch, .offset = 4, .len = 4 });
+    try std.testing.expectEqual(context, writer.encoder.zstd);
+    try writer.endColumn();
+    try writer.finish();
 }
 
 test "[failure] - [writer]: rejects incomplete columns and prevents finalization after sink failure" {
@@ -323,8 +362,10 @@ test "[failure] - [writer]: rejects invalid UTF-8 before emission and bounds met
 }
 
 test "[integration] - [nested writer]: preserves levels and records across page boundaries" {
-    try nestedRoundtrip(gpa);
-    try std.testing.checkAllAllocationFailures(gpa, nestedRoundtrip, .{});
+    try nestedRoundtrip(gpa, .{ .max_page_rows = 2, .compression = .gzip });
+    try nestedRoundtrip(gpa, .{ .max_page_rows = 2, .compression = .zstd, .page_version = .v2 });
+    try nestedRoundtrip(gpa, .{ .max_page_rows = 2, .compression = .brotli, .page_version = .v2 });
+    try std.testing.checkAllAllocationFailures(gpa, nestedRoundtrip, .{zarrow.writer.Options{ .max_page_rows = 2, .page_version = .v2 }});
 }
 
 test "[failure] - [writer init]: rejects invalid schemas and options before writing the magic" {
@@ -337,7 +378,13 @@ test "[failure] - [writer init]: rejects invalid schemas and options before writ
         .{ .fields = &.{.{ .name = "f", .physical_type = .fixed_len_byte_array }}, .options = .{}, .expected = error.InvalidSchema },
         .{ .fields = &.{.{ .name = "x", .physical_type = .int32, .utf8 = true }}, .options = .{}, .expected = error.InvalidSchema },
         .{ .fields = &.{int32}, .options = .{ .max_page_rows = 0 }, .expected = error.InvalidSchema },
-        .{ .fields = &.{int32}, .options = .{ .compression = .snappy }, .expected = error.UnsupportedCompression },
+        .{ .fields = &.{int32}, .options = .{ .compression = .lz4 }, .expected = error.UnsupportedCompression },
+        .{ .fields = &.{int32}, .options = .{ .compression = .lzo }, .expected = error.UnsupportedCompression },
+        .{ .fields = &.{int32}, .options = .{ .compression = .gzip, .compression_level = 1 }, .expected = error.UnsupportedCompression },
+        .{ .fields = &.{int32}, .options = .{ .compression = .snappy, .compression_level = 1 }, .expected = error.UnsupportedCompression },
+        .{ .fields = &.{int32}, .options = .{ .compression = .zstd, .compression_level = 0 }, .expected = error.InvalidSchema },
+        .{ .fields = &.{int32}, .options = .{ .compression = .zstd, .compression_level = 23 }, .expected = error.InvalidSchema },
+        .{ .fields = &.{int32}, .options = .{ .compression = .brotli, .compression_level = 12 }, .expected = error.InvalidSchema },
     };
     for (cases) |case| {
         var storage: [8]u8 = undefined;

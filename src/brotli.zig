@@ -1,6 +1,7 @@
-//! Decodes Brotli streams (RFC 7932) for the Parquet BROTLI codec with the
-//! system libbrotlidec, which build.zig links. The library holds the static
-//! dictionary and its state is allocated by it, outside the reader's allocator.
+//! Decodes and encodes Brotli streams (RFC 7932) for the Parquet BROTLI codec
+//! with the system libbrotlidec and libbrotlienc, which build.zig links. The
+//! library holds the static dictionary and its state is allocated by it, outside
+//! the reader's allocator.
 //!
 //! Malformed or truncated input, and bytes after the stream, return
 //! `error.CorruptCompressedData`. A stream whose output differs from the
@@ -30,6 +31,29 @@ const result_error = 0;
 const result_success = 1;
 const result_needs_more_input = 2;
 const result_needs_more_output = 3;
+
+// Brotli streams are encoded by libbrotlienc (linked by build.zig).
+extern fn BrotliEncoderCompress(quality: c_int, lgwin: c_int, mode: c_int, input_size: usize, input: [*]const u8, encoded_size: *usize, encoded: [*]u8) c_int;
+extern fn BrotliEncoderMaxCompressedSize(input_size: usize) usize;
+/// The window and mode the writer encodes with: the library default window and
+/// the generic (not text or font) model.
+const encoder_window = 22;
+const encoder_mode_generic = 0;
+
+pub const EncodeError = error{ OutputTooSmall, CompressionFailed };
+
+/// An upper bound on the stream for `len` input bytes, or zero when `len` is too large.
+pub fn maxCompressedSize(len: usize) usize {
+    return BrotliEncoderMaxCompressedSize(len);
+}
+
+/// Writes one Brotli stream of `src` at `quality` into `dst` and returns its
+/// length. `dst` must hold `maxCompressedSize(src.len)` bytes.
+pub fn encode(src: []const u8, dst: []u8, quality: i32) EncodeError!usize {
+    var size = dst.len;
+    if (BrotliEncoderCompress(quality, encoder_window, encoder_mode_generic, src.len, src.ptr, &size, dst.ptr) == 0) return error.CompressionFailed;
+    return size;
+}
 
 /// Decodes one Brotli stream into `dst`, which must hold exactly the page's
 /// uncompressed size.
@@ -101,4 +125,15 @@ test "[failure] - [brotli]: rejects output that differs from the declared size" 
     try std.testing.expectError(error.DecompressedSizeMismatch, decode(&stream, out[0..5]));
     var long: [7]u8 = undefined;
     try std.testing.expectError(error.DecompressedSizeMismatch, decode(&stream, &long));
+}
+
+test "[unit] - [brotli]: encodes streams that decode to their input at every quality" {
+    const text = "abcabcabc" ** 50;
+    var packed_bytes: [text.len + 64]u8 = undefined;
+    var out: [text.len]u8 = undefined;
+    for ([_]i32{ 0, 5, 11 }) |quality| {
+        const len = try encode(text, &packed_bytes, quality);
+        try decode(packed_bytes[0..len], &out);
+        try std.testing.expectEqualStrings(text, &out);
+    }
 }

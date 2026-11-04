@@ -1,4 +1,5 @@
-//! Writes PLAIN Parquet pages to a caller-owned synchronous sink.
+//! Writes PLAIN Parquet pages, as data page v1 or v2, to a caller-owned
+//! synchronous sink. Each page is compressed with the codec of its column chunk.
 //!
 //! Columns arrive in schema order. Each append borrows its input only for the
 //! call and emits bounded pages, optionally combining small appends. Footer metadata grows with row
@@ -33,8 +34,18 @@ pub const Field = struct {
     utf8: bool = false,
 };
 
+/// Data page layout. v2 stores the level sections uncompressed, outside the
+/// compressed values, and records the null and row counts in its header.
+pub const PageVersion = enum { v1, v2 };
+
 pub const Options = struct {
+    /// Codec of every page: uncompressed, Snappy, Gzip, Zstd, LZ4_RAW, or Brotli.
+    /// LZ4 (codec 5) is read-only and is refused.
     compression: metadata.Codec = .uncompressed,
+    /// Zstd level (1 to 22) or Brotli quality (0 to 11). Null selects the codec's
+    /// default. A codec without a level refuses a value.
+    compression_level: ?i32 = null,
+    page_version: PageVersion = .v1,
     /// Combines small appends into bounded pages, trading one extra value copy
     /// and retained page storage for fewer page headers and compressor resets.
     coalesce_pages: bool = false,
@@ -66,6 +77,7 @@ pub const Error = std.Io.Writer.Error || error{
     RowCountMismatch,
     UnsupportedType,
     UnsupportedCompression,
+    CompressionFailed,
     UnsupportedNesting,
     PageTooLarge,
     MetadataTooLarge,
@@ -211,7 +223,7 @@ pub const Writer = struct {
     payload: std.Io.Writer.Allocating,
     header: std.Io.Writer.Allocating,
     compressed: std.Io.Writer.Allocating,
-    gzip: codec.GzipEncoder = .{},
+    encoder: codec.Encoder,
     /// Definition levels of the page being written, when the batch carries none.
     levels: std.ArrayList(u16) = .empty,
     column_raw: u64 = 0,
@@ -240,7 +252,11 @@ pub const Writer = struct {
     /// Borrows fields, their names, and sink until deinit. A successful init
     /// writes the leading magic. Failure may leave a partial destination.
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, options: Options) Error!Writer {
-        if (options.compression != .uncompressed and options.compression != .gzip) return error.UnsupportedCompression;
+        if (!codec.isEncodable(options.compression)) return error.UnsupportedCompression;
+        if (options.compression_level) |level| {
+            const range = codec.levelRange(options.compression) orelse return error.UnsupportedCompression;
+            if (level < range.min or level > range.max) return error.InvalidSchema;
+        }
         if (fields.len == 0 or fields.len > std.math.maxInt(i32) or options.max_page_rows == 0 or options.max_page_rows > std.math.maxInt(i32) or options.max_page_bytes < 8 or options.max_page_bytes > std.math.maxInt(i32)) return error.InvalidSchema;
         if (options.truncate_bounds == 0) return error.InvalidSchema;
         for (fields, 0..) |field, i| {
@@ -257,7 +273,8 @@ pub const Writer = struct {
         errdefer allocator.free(orders);
         for (orders, fields) |*order, field| order.* = fieldOrder(field.physical_type);
         try sink.writeAll("PAR1");
-        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator), .orders = orders };
+        const encoder: codec.Encoder = .{ .codec = options.compression, .level = options.compression_level };
+        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator), .encoder = encoder, .orders = orders };
     }
 
     pub fn deinit(writer: *Writer) void {
@@ -272,7 +289,7 @@ pub const Writer = struct {
         writer.header.deinit();
         writer.compressed.deinit();
         writer.levels.deinit(writer.allocator);
-        writer.gzip.deinit();
+        writer.encoder.deinit();
         writer.pending.deinit(writer.allocator);
         if (writer.schema_arena) |*arena| arena.deinit();
         writer.* = undefined;
@@ -443,10 +460,12 @@ pub const Writer = struct {
             writer.payload.clearRetainingCapacity();
             try writer.header.ensureTotalCapacityPrecise(128);
             const out = &writer.payload.writer;
-            if (leaf.max_repetition_level > 0) try writeLevels(&writer.payload, batch.rep_levels.items[first..entry], leaf.max_repetition_level);
+            const prefixed = writer.options.page_version == .v1;
+            var sections: Levels = .{};
+            if (leaf.max_repetition_level > 0) sections.repetition = try writeLevels(&writer.payload, batch.rep_levels.items[first..entry], leaf.max_repetition_level, prefixed);
             if (leaf.max_definition_level > 0) {
                 const def_levels: []const u16 = if (batch.definitionLevels()) |levels| levels[first..entry] else writer.levels.items;
-                try writeLevels(&writer.payload, def_levels, leaf.max_definition_level);
+                sections.definition = try writeLevels(&writer.payload, def_levels, leaf.max_definition_level, prefixed);
             }
             var current_slot = first_slot;
             var boolean_byte: u8 = 0;
@@ -487,7 +506,7 @@ pub const Writer = struct {
                 current_slot += @intFromBool(definition >= leaf.element_definition_level);
             }
             if (boolean_count != 0) try out.writeByte(boolean_byte);
-            try writer.emitPage(entry - first, page_rows);
+            try writer.emitPage(entry - first, page_rows, sections);
         }
         if (slot != batch.value_count) return error.InvalidBatch;
         writer.column_rows += batch.rowCount();
@@ -721,11 +740,12 @@ pub const Writer = struct {
         try writer.header.ensureTotalCapacityPrecise(128);
         writer.payload.clearRetainingCapacity();
         const out = &writer.payload.writer;
+        var sections: Levels = .{};
         if (field.nullable) {
             writer.levels.clearRetainingCapacity();
             try writer.levels.ensureTotalCapacityPrecise(writer.allocator, view.len);
             for (0..view.len) |i| writer.levels.appendAssumeCapacity(@intFromBool(!view.isNull(i)));
-            try writeLevels(&writer.payload, writer.levels.items, 1);
+            sections.definition = try writeLevels(&writer.payload, writer.levels.items, 1, writer.options.page_version == .v1);
         }
         var boolean_byte: u8 = 0;
         var boolean_bits: u4 = 0;
@@ -796,40 +816,60 @@ pub const Writer = struct {
             }
         }
         if (boolean_bits > 0) try out.writeByte(boolean_byte);
-        try writer.emitPage(view.len, view.len);
+        try writer.emitPage(view.len, view.len, sections);
     }
 
     /// Writes one page whose header counts `entries` level or value slots and
     /// that holds `rows` rows. The page's bounds are recorded before any byte
-    /// reaches the sink.
-    fn emitPage(writer: *Writer, entries: usize, rows: u64) Error!void {
+    /// reaches the sink. A v2 page keeps its level sections uncompressed, in
+    /// front of the compressed values.
+    fn emitPage(writer: *Writer, entries: usize, rows: u64, sections: Levels) Error!void {
         const payload = writer.payload.written();
         if (payload.len > writer.options.max_page_bytes) return error.PageTooLarge;
-        const stored = if (writer.options.compression == .gzip) blk: {
-            const bound = payload.len + payload.len / 8 + 1024;
-            try writer.compressed.ensureTotalCapacityPrecise(bound);
+        const v2 = writer.options.page_version == .v2;
+        const compressed = writer.options.compression != .uncompressed;
+        const prefix = if (v2) sections.repetition + sections.definition else 0;
+        const stored = if (!compressed) payload else blk: {
+            const body = payload[prefix..];
+            const bound = codec.Encoder.maxCompressedSize(writer.options.compression, body.len);
+            try writer.compressed.ensureTotalCapacityPrecise(prefix + bound);
             writer.compressed.clearRetainingCapacity();
+            try writer.compressed.writer.writeAll(payload[0..prefix]);
             const out = try writer.compressed.writer.writableSliceGreedy(bound);
-            const size = writer.gzip.compress(payload, out[0..bound]) catch |err| return switch (err) {
+            const size = writer.encoder.compress(body, out[0..bound]) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.OutputTooSmall => error.PageTooLarge,
+                error.CompressionFailed => error.CompressionFailed,
+                error.UnsupportedCompression => error.UnsupportedCompression,
             };
-            writer.compressed.writer.end = size;
+            writer.compressed.writer.end = prefix + size;
             break :blk writer.compressed.written();
-        } else payload;
+        };
         if (stored.len > std.math.maxInt(i32)) return error.PageTooLarge;
         writer.header.clearRetainingCapacity();
         var compact: Compact = .{ .out = &writer.header.writer };
-        try compact.integer(1, 0);
+        try compact.integer(1, if (v2) 3 else 0);
         try compact.integer(2, @intCast(payload.len));
         try compact.integer(3, @intCast(stored.len));
         if (writer.options.checksums) try compact.integer(4, @as(i32, @bitCast(std.hash.Crc32.hash(stored))));
-        try compact.field(5, 12);
-        try compact.integer(1, @intCast(entries));
-        try compact.integer(2, 0);
-        try compact.integer(3, 3);
-        try compact.integer(4, 3);
-        try compact.stop();
+        if (v2) {
+            try compact.field(8, 12);
+            try compact.integer(1, @intCast(entries));
+            try compact.integer(2, @intCast(writer.page.nulls));
+            try compact.integer(3, @intCast(rows));
+            try compact.integer(4, 0);
+            try compact.integer(5, @intCast(sections.definition));
+            try compact.integer(6, @intCast(sections.repetition));
+            try compact.field(7, if (compressed) 1 else 2);
+            try compact.stop();
+        } else {
+            try compact.field(5, 12);
+            try compact.integer(1, @intCast(entries));
+            try compact.integer(2, 0);
+            try compact.integer(3, 3);
+            try compact.integer(4, 3);
+            try compact.stop();
+        }
         try compact.stop();
         const header = writer.header.written();
         const next = std.math.add(u64, writer.position, header.len + stored.len) catch return error.MetadataTooLarge;
@@ -1224,15 +1264,25 @@ fn minRleRun(bit_width: u8) usize {
     return @max(8, 24 / @max(1, @as(usize, bit_width)));
 }
 
-/// Writes one v1 level section: a 4-byte little-endian length, then the
-/// RLE/bit-packed hybrid of `levels` at the bit width of `maximum`. The caller
-/// has checked that no level exceeds `maximum`.
-fn writeLevels(payload: *std.Io.Writer.Allocating, levels: []const u16, maximum: u16) Error!void {
+/// The byte lengths of the repetition and definition level sections at the
+/// front of a page's payload. v2 headers record them; a v1 page has no use for them.
+const Levels = struct { repetition: usize = 0, definition: usize = 0 };
+
+/// Writes one level section at the end of `payload`: the RLE/bit-packed hybrid
+/// of `levels` at the bit width of `maximum`. A v1 section starts with its
+/// 4-byte little-endian length; a v2 section has none, because its header holds
+/// the length. Returns the section's byte length, including a v1 prefix. The
+/// caller has checked that no level exceeds `maximum`.
+fn writeLevels(payload: *std.Io.Writer.Allocating, levels: []const u16, maximum: u16, prefixed: bool) Error!usize {
     const start = payload.written().len;
-    try payload.writer.writeInt(u32, 0, .little);
+    if (prefixed) try payload.writer.writeInt(u32, 0, .little);
+    const body = payload.written().len;
     try writeHybrid(&payload.writer, levels, rle.bitWidth(maximum));
-    const length = std.math.cast(u32, payload.written().len - start - 4) orelse return error.PageTooLarge;
-    std.mem.writeInt(u32, payload.written()[start..][0..4], length, .little);
+    if (prefixed) {
+        const length = std.math.cast(u32, payload.written().len - body) orelse return error.PageTooLarge;
+        std.mem.writeInt(u32, payload.written()[start..][0..4], length, .little);
+    }
+    return payload.written().len - start;
 }
 
 /// Encodes `levels` as RLE runs and bit-packed runs at `bit_width`. A
@@ -1476,7 +1526,7 @@ test "[unit] - [level encoder]: bit width 9 packs a group into nine bytes" {
 test "[unit] - [level encoder]: a level section starts with its byte length" {
     var payload: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer payload.deinit();
-    try writeLevels(&payload, &([_]u16{1} ** 30), 1);
+    _ = try writeLevels(&payload, &([_]u16{1} ** 30), 1, true);
     try std.testing.expectEqualSlices(u8, &.{ 0x02, 0x00, 0x00, 0x00, 0x3c, 0x01 }, payload.written());
 }
 
