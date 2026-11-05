@@ -76,6 +76,7 @@ pub const RecordWriter = struct {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
         try self.records.checkArray(array);
+        if (self.records.canShredFlat(array)) return self.appendFlat(array);
         for (0..@intCast(array.length)) |row| try self.appendRow(array, row);
     }
 
@@ -132,6 +133,26 @@ pub const RecordWriter = struct {
         try self.flush();
         try self.writer.finish();
         self.state = .finished;
+    }
+
+    /// Buffers the rows of a flat struct array a run at a time: each run is the
+    /// longest that fits the open group, so the groups end where `appendRow`
+    /// would end them.
+    fn appendFlat(self: *RecordWriter, array: *const arrow.Array) Error!void {
+        const total: usize = @intCast(array.length);
+        var row: usize = 0;
+        while (row < total) {
+            const fit = try self.records.flatFit(array, row, total - row, self.options.max_group_rows - self.rows, self.options.max_group_bytes - self.bytes);
+            if (fit.count == 0) {
+                if (self.rows == 0) return error.GroupTooLarge;
+                try self.flush();
+                continue;
+            }
+            const cost = try self.records.shredFlat(self.allocator, self.leaves, array, row, fit.count);
+            self.rows += fit.count;
+            self.bytes += cost;
+            row += fit.count;
+        }
     }
 
     fn appendRow(self: *RecordWriter, array: *const arrow.Array, row: usize) Error!void {

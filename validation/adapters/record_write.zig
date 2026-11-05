@@ -1,8 +1,9 @@
 //! Rewrites a file through the record writer: every field of the source is read
 //! as the reader's Arrow stream, and the stream is written back as Parquet.
 //! The destination must not exist. `--discard` writes to a counting sink and
-//! prints the rows and bytes, for timing. `--bare` turns off statistics and the
-//! page index, the configuration of the Arrow C++ rewrite it is compared with.
+//! prints the rows and bytes, for timing. `--bare` turns off statistics, the
+//! page index, and the dictionary, the configuration of the Arrow C++ rewrite
+//! it is compared with.
 
 const std = @import("std");
 const zarrow = @import("zarrow");
@@ -16,6 +17,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         if (std.mem.eql(u8, args[index], "--bare")) {
             options.writer.statistics = false;
             options.writer.page_index = false;
+            options.writer.dictionary = .off;
         } else if (std.mem.eql(u8, args[index], "--group-rows") and index + 1 < args.len) {
             index += 1;
             options.max_group_rows = try std.fmt.parseInt(usize, args[index], 10);

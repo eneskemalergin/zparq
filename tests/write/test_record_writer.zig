@@ -491,3 +491,129 @@ test "[failure] - [record writer]: a stream of another shape is refused" {
     defer writer.deinit();
     try std.testing.expectError(error.InvalidSchema, writer.writeStream(&stream));
 }
+
+/// Flat records in raw Arrow buffers: a required int64 `id` and a nullable UTF-8
+/// `name` whose second row is null. Row costs: 8 + 3 + 4 + 2 = 17 bytes for
+/// row 0 ("ab"), 8 + 3 + 4 = 15 for row 1 (null), and 8 + 3 + 4 + 3 = 18 for
+/// row 2 ("xyz").
+const FlatInput = struct {
+    id_values: [3]i64 = .{ 10, 20, 30 },
+    id_validity: [1]u8 = .{0x07},
+    name_validity: [1]u8 = .{0x05},
+    name_offsets: [4]i32 = .{ 0, 2, 2, 5 },
+    name_data: [5]u8 = .{ 'a', 'b', 'x', 'y', 'z' },
+};
+
+/// The schema and the struct array of `FlatInput`. The value must not move
+/// after `build`.
+const FlatBuilt = struct {
+    id: Arrow.Schema = .{},
+    name: Arrow.Schema = .{},
+    root: Arrow.Schema = .{},
+    top_children: [2]*Arrow.Schema = undefined,
+    id_array: Arrow.Array = .{},
+    name_array: Arrow.Array = .{},
+    root_array: Arrow.Array = .{},
+    top_children_arrays: [2]*Arrow.Array = undefined,
+    buffers_id: [2]?*const anyopaque = .{ null, undefined },
+    buffers_name: [3]?*const anyopaque = .{ undefined, undefined, undefined },
+
+    fn build(built: *FlatBuilt, input: *const FlatInput) void {
+        built.id = .{ .format = "l", .name = "id", .flags = 0 };
+        built.buffers_id = .{ &input.id_validity, &input.id_values };
+        built.id_array = .{ .length = 3, .n_buffers = 2, .buffers = &built.buffers_id };
+        built.name = .{ .format = "u", .name = "name", .flags = 2 };
+        built.buffers_name = .{ &input.name_validity, &input.name_offsets, &input.name_data };
+        built.name_array = .{ .length = 3, .null_count = 1, .n_buffers = 3, .buffers = &built.buffers_name };
+        built.root = .{ .format = "+s", .name = "", .flags = 0, .n_children = 2 };
+        built.top_children = .{ &built.id, &built.name };
+        built.root.children = &built.top_children;
+        built.top_children_arrays = .{ &built.id_array, &built.name_array };
+        built.root_array = .{ .length = 3, .n_buffers = 0, .n_children = 2 };
+        built.root_array.children = &built.top_children_arrays;
+    }
+};
+
+test "[unit] - [record writer]: flat records round trip to the same values" {
+    var input: FlatInput = .{};
+    var built: FlatBuilt = .{};
+    built.build(&input);
+    const expected = try dumpAll(gpa, &built.root, &built.root_array);
+    defer gpa.free(expected);
+    var output = try writeRows(gpa, &built.root, &.{built.root_array}, .{});
+    defer output.deinit();
+    var groups: std.ArrayList(usize) = .empty;
+    defer groups.deinit(gpa);
+    const actual = try readBack(gpa, output.written(), &groups);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expectEqualSlices(usize, &.{3}, groups.items);
+}
+
+test "[unit] - [record writer]: flat records cut groups at the row and byte limits as records do" {
+    var input: FlatInput = .{};
+    var built: FlatBuilt = .{};
+    built.build(&input);
+    const expected = try dumpAll(gpa, &built.root, &built.root_array);
+    defer gpa.free(expected);
+    var groups: std.ArrayList(usize) = .empty;
+    defer groups.deinit(gpa);
+    // Rows 0 and 1 cost 32 bytes together; row 2 needs a group of its own.
+    var by_bytes = try writeRows(gpa, &built.root, &.{built.root_array}, .{ .max_group_bytes = 32 });
+    defer by_bytes.deinit();
+    const actual = try readBack(gpa, by_bytes.written(), &groups);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 1 }, groups.items);
+    // 18 bytes holds the largest row alone, so every row gets its own group.
+    var single = try writeRows(gpa, &built.root, &.{built.root_array}, .{ .max_group_bytes = 18 });
+    defer single.deinit();
+    groups.clearRetainingCapacity();
+    const single_actual = try readBack(gpa, single.written(), &groups);
+    defer gpa.free(single_actual);
+    try std.testing.expectEqualStrings(expected, single_actual);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 1, 1 }, groups.items);
+    // The row limit cuts the same way.
+    var by_rows = try writeRows(gpa, &built.root, &.{built.root_array}, .{ .max_group_rows = 2 });
+    defer by_rows.deinit();
+    groups.clearRetainingCapacity();
+    const rows_actual = try readBack(gpa, by_rows.written(), &groups);
+    defer gpa.free(rows_actual);
+    try std.testing.expectEqualStrings(expected, rows_actual);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 1 }, groups.items);
+}
+
+test "[failure] - [record writer]: a flat record over the byte limit fails the writer" {
+    var input: FlatInput = .{};
+    var built: FlatBuilt = .{};
+    built.build(&input);
+    var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer sink_bytes.deinit();
+    var writer = try zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{ .max_group_bytes = 16 });
+    defer writer.deinit();
+    try std.testing.expectError(error.GroupTooLarge, writer.writeArray(&built.root_array));
+    try std.testing.expectError(error.InvalidState, writer.finish());
+}
+
+test "[failure] - [record writer]: a null in a required flat field is refused" {
+    var input: FlatInput = .{ .id_validity = .{0x05} };
+    var built: FlatBuilt = .{};
+    built.build(&input);
+    var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer sink_bytes.deinit();
+    var writer = try zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&built.root_array));
+}
+
+test "[failure] - [record writer]: a flat string that is not UTF-8 is refused" {
+    var input: FlatInput = .{};
+    input.name_data[3] = 0xff;
+    var built: FlatBuilt = .{};
+    built.build(&input);
+    var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer sink_bytes.deinit();
+    var writer = try zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&built.root_array));
+}

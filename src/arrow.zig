@@ -348,6 +348,20 @@ pub const Records = struct {
     columns: []metadata.Column,
     /// The primitive node of each leaf.
     leaf_nodes: []*Node,
+    /// Every top-level field is a primitive, so leaf `i` is field `i`, and rows
+    /// can be shredded a range at a time (`shredFlat`).
+    flat: bool = false,
+    /// Logical bytes that every row adds, whatever its values: the level and
+    /// validity bytes, the width of fixed-size values, and the four-byte length
+    /// of each byte-array slot. A byte array adds its bytes on top, see `flatFit`.
+    flat_row_cost: usize = 0,
+    flat_has_bytes: bool = false,
+
+    /// Rows that fit a group, and the logical bytes they add.
+    pub const FlatFit = struct { count: usize = 0, cost: usize = 0 };
+
+    /// Rows that `flatFit` prices together before it looks at them one by one.
+    const fit_chunk_rows: usize = 1024;
 
     /// Lengths of a leaf's buffers, to undo the rows of a record that does not fit.
     pub const Mark = struct {
@@ -381,7 +395,21 @@ pub const Records = struct {
         const schema_nodes = try nodes.toOwnedSlice(gpa);
         const columns = metadata.buildColumns(gpa, schema_nodes, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSchema;
         if (columns.len != builder.leaves.items.len) return error.InvalidSchema;
-        return .{ .arena = arena, .root = root, .nodes = schema_nodes, .columns = columns, .leaf_nodes = try builder.leaves.toOwnedSlice(gpa) };
+        var flat = true;
+        for (root.children) |child| flat = flat and child.kind == .primitive;
+        var row_cost: usize = 0;
+        var has_bytes = false;
+        if (flat) for (builder.leaves.items, columns) |node, column| {
+            if (column.max_definition_level > 0) row_cost += 3;
+            switch (node.store) {
+                .var32, .var64 => {
+                    row_cost += 4;
+                    has_bytes = true;
+                },
+                else => row_cost += node.width,
+            }
+        };
+        return .{ .arena = arena, .root = root, .nodes = schema_nodes, .columns = columns, .leaf_nodes = try builder.leaves.toOwnedSlice(gpa), .flat = flat, .flat_row_cost = row_cost, .flat_has_bytes = has_bytes };
     }
 
     pub fn deinit(records: *Records) void {
@@ -419,6 +447,80 @@ pub const Records = struct {
         var context: Shred = .{ .allocator = allocator, .records = records, .leaves = leaves };
         try shredNode(&context, records.root, array, row, 0, 0);
         return context.cost;
+    }
+
+    /// Whether `shredFlat` may take this checked struct array: flat records, and
+    /// no validity buffer on the struct itself.
+    pub fn canShredFlat(records: *const Records, array: *const Array) bool {
+        return records.flat and validityBitmap(array) == null;
+    }
+
+    /// How many rows from `row` of a flat struct array fit a group with `room`
+    /// logical bytes, at most `max_rows` of them, and their cost. The checks on
+    /// values, such as nulls in required fields, are left to `shredFlat`. The
+    /// search costs no more than the rows it accepts plus one chunk.
+    pub fn flatFit(records: *const Records, array: *const Array, row: usize, available: usize, max_rows: usize, room: usize) Error!FlatFit {
+        const limit = @min(available, max_rows);
+        if (!records.flat_has_bytes) {
+            const count = if (records.flat_row_cost == 0) limit else @min(limit, room / records.flat_row_cost);
+            return .{ .count = count, .cost = count * records.flat_row_cost };
+        }
+        var fit: FlatFit = .{};
+        while (fit.count < limit) {
+            // Usually a whole chunk fits, and its cost is a sum over the offsets.
+            const chunk = @min(limit - fit.count, fit_chunk_rows);
+            const chunk_cost = try records.rangeCost(array, row + fit.count, chunk);
+            if (chunk_cost <= room - fit.cost) {
+                fit = .{ .count = fit.count + chunk, .cost = fit.cost + chunk_cost };
+                continue;
+            }
+            // The first row that does not fit is in this chunk: take rows one at a time.
+            while (fit.count < limit) {
+                const cost = try records.rangeCost(array, row + fit.count, 1);
+                if (cost > room - fit.cost) break;
+                fit = .{ .count = fit.count + 1, .cost = fit.cost + cost };
+            }
+            break;
+        }
+        return fit;
+    }
+
+    /// The logical bytes of `count` rows from physical row `row` of a flat struct
+    /// array, by the cost rule of `shredFlat`.
+    fn rangeCost(records: *const Records, array: *const Array, row: usize, count: usize) Error!usize {
+        var cost = count * records.flat_row_cost;
+        const root_index = (try offsetOf(array)) + row;
+        for (records.leaf_nodes, 0..) |node, leaf| {
+            if (node.store != .var32 and node.store != .var64) continue;
+            const child = (array.children orelse return error.InvalidArray)[leaf];
+            const first = (try offsetOf(child)) + root_index;
+            const offsets = try bufferOf(child, 1);
+            const wide = node.store == .var64;
+            const present = if (validityBitmap(child)) |bitmap| bits.count(bitmap[0 .. (first + count + 7) / 8], first, count) else count;
+            if (present == count) {
+                cost += (try offsetAt(offsets, first + count, wide)) -| (try offsetAt(offsets, first, wide));
+                continue;
+            }
+            for (0..count) |k| {
+                if (!validAt(child, first + k)) continue;
+                cost += (try offsetAt(offsets, first + k + 1, wide)) -| (try offsetAt(offsets, first + k, wide));
+            }
+        }
+        return cost;
+    }
+
+    /// Shreds rows `row..row + count` of a flat struct array into the leaves, one
+    /// entry per row, in one pass per leaf. The caller checked `canShredFlat`
+    /// and `flatFit`. Returns the logical bytes the rows add, by the cost rule of
+    /// `shredRow`. A failed call may leave partial entries; the writer then fails.
+    pub fn shredFlat(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.Batch, array: *const Array, row: usize, count: usize) Error!usize {
+        const root_index = (try offsetOf(array)) + row;
+        var cost: usize = 0;
+        for (leaves, 0..) |*batch, leaf| {
+            const child = (array.children orelse return error.InvalidArray)[leaf];
+            cost += try shredFlatLeaf(records, allocator, batch, leaf, child, (try offsetOf(child)) + root_index, count);
+        }
+        return cost;
     }
 
     /// Records the current lengths of every leaf in `marks`.
@@ -795,7 +897,7 @@ fn appendEntry(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) Er
                 const end = try offsetAt(offsets, value.index + 1, node.store == .var64);
                 if (end < begin) return error.InvalidArray;
                 const data = try bufferOf(value.array, 2);
-                if (node.utf8 and !std.unicode.utf8ValidateSlice(data[begin..end])) return error.InvalidArray;
+                if (node.utf8 and !bits.isAscii(data[begin..end]) and !std.unicode.utf8ValidateSlice(data[begin..end])) return error.InvalidArray;
                 try batch.bytes.appendSlice(allocator, data[begin..end]);
                 ctx.cost += 4 + (end - begin);
             } else ctx.cost += 4;
@@ -884,4 +986,121 @@ fn validAt(array: *const Array, index: usize) bool {
 /// The bit at physical index `index` of a bitmap.
 fn bitAt(bitmap: [*]const u8, index: usize) bool {
     return (bitmap[index >> 3] >> @intCast(index & 7)) & 1 == 1;
+}
+
+/// The validity bitmap of an array, or null when it has none (every element
+/// is valid).
+fn validityBitmap(array: *const Array) ?[*]const u8 {
+    if (array.n_buffers == 0) return null;
+    const buffers = array.buffers orelse return null;
+    const raw = buffers[0] orelse return null;
+    return @ptrCast(raw);
+}
+
+/// Shreds rows `first..first + count` of one flat leaf (see `Records.shredFlat`)
+/// and returns the logical bytes they add. `first` is the physical index of the
+/// first row in `child`.
+fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *batch_mod.Batch, leaf: usize, child: *const Array, first: usize, count: usize) Error!usize {
+    const column = records.columns[leaf];
+    const node = records.leaf_nodes[leaf];
+    if (child.dictionary != null) return error.UnsupportedFormat;
+    const nullable = column.max_definition_level > 0;
+    const bitmap = validityBitmap(child);
+    const first_value = batch.value_count;
+    const nulls: usize = if (bitmap) |present| count - bits.count(present[0 .. (first + count + 7) / 8], first, count) else 0;
+    if (nulls > 0 and !node.nullable) return error.InvalidArray;
+    if (nullable) {
+        const bytes = (first_value + count + 7) / 8;
+        if (bytes > batch.validity_bits.items.len) try batch.validity_bits.appendNTimes(allocator, 0, bytes - batch.validity_bits.items.len);
+        if (nulls == 0) {
+            bits.fill(batch.validity_bits.items, first_value, count, true);
+        } else for (0..count) |k| {
+            bits.set(batch.validity_bits.items, first_value + k, bitmap == null or bitAt(bitmap.?, first + k));
+        }
+    }
+    var cost: usize = if (nullable) 3 * count else 0;
+    switch (node.store) {
+        .boolean => {
+            const data = try bufferOf(child, 1);
+            for (0..count) |k| {
+                const index = first_value + k;
+                if (index % 8 == 0) try batch.value_bytes.append(allocator, 0);
+                const valid = bitmap == null or bitAt(bitmap.?, first + k);
+                bits.set(batch.value_bytes.items, index, valid and bitAt(data, first + k));
+            }
+            cost += count;
+        },
+        .fixed => {
+            const width = node.width;
+            const raw = try bufferOf(child, 1);
+            const dst = try batch.value_bytes.addManyAsSlice(allocator, count * width);
+            if (nulls == 0) {
+                @memcpy(dst, raw[first * width ..][0 .. count * width]);
+            } else for (0..count) |k| {
+                const slot = dst[k * width ..][0..width];
+                if (bitAt(bitmap.?, first + k)) {
+                    @memcpy(slot, raw[(first + k) * width ..][0..width]);
+                } else @memset(slot, 0);
+            }
+            cost += count * width;
+        },
+        .decimal, .widen_i8, .widen_u8, .widen_i16, .widen_u16 => {
+            const width = node.width;
+            const dst = try batch.value_bytes.addManyAsSlice(allocator, count * width);
+            for (0..count) |k| {
+                const slot = dst[k * width ..][0..width];
+                if (bitmap == null or bitAt(bitmap.?, first + k)) {
+                    try copyFixed(node, .{ .node = node, .array = child, .index = first + k }, slot);
+                } else @memset(slot, 0);
+            }
+            cost += count * width;
+        },
+        .var32, .var64 => {
+            const wide = node.store == .var64;
+            if (batch.offsets.items.len == 0) try batch.offsets.append(allocator, 0);
+            const offsets = try bufferOf(child, 1);
+            try batch.offsets.ensureUnusedCapacity(allocator, count);
+            cost += 4 * count;
+            if (nulls == 0) {
+                // Every value is present, so the values are one run of the data buffer.
+                const data = try bufferOf(child, 2);
+                const base = try offsetAt(offsets, first, wide);
+                const last = try offsetAt(offsets, first + count, wide);
+                // ASCII values are valid UTF-8, so one scan of the run usually settles them all.
+                const ascii = !node.utf8 or last < base or bits.isAscii(data[base..last]);
+                const stored = batch.bytes.items.len;
+                var previous = base;
+                for (0..count) |k| {
+                    const end = try offsetAt(offsets, first + k + 1, wide);
+                    if (end < previous) return error.InvalidArray;
+                    if (!ascii and !std.unicode.utf8ValidateSlice(data[previous..end])) return error.InvalidArray;
+                    cost += end - previous;
+                    previous = end;
+                    const total = stored + (end - base);
+                    if (total > std.math.maxInt(u32)) return error.OffsetOverflow;
+                    batch.offsets.appendAssumeCapacity(@intCast(total));
+                }
+                try batch.bytes.appendSlice(allocator, data[base..previous]);
+            } else for (0..count) |k| {
+                const index = first + k;
+                if (bitAt(bitmap.?, index)) {
+                    const begin = try offsetAt(offsets, index, wide);
+                    const end = try offsetAt(offsets, index + 1, wide);
+                    if (end < begin) return error.InvalidArray;
+                    const data = try bufferOf(child, 2);
+                    if (node.utf8 and !std.unicode.utf8ValidateSlice(data[begin..end])) return error.InvalidArray;
+                    try batch.bytes.appendSlice(allocator, data[begin..end]);
+                    cost += end - begin;
+                }
+                if (batch.bytes.items.len > std.math.maxInt(u32)) return error.OffsetOverflow;
+                batch.offsets.appendAssumeCapacity(@intCast(batch.bytes.items.len));
+            }
+        },
+    }
+    batch.len += count;
+    batch.row_count += count;
+    batch.value_count += count;
+    batch.null_slots += nulls;
+    batch.null_count = batch.null_slots;
+    return cost;
 }
