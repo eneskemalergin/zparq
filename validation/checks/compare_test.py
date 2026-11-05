@@ -94,6 +94,28 @@ class ComparisonTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_block({**record, "values": ["ff84", "000001"]}, 0, iter(expected), column)
 
+    def test_int96_is_compared_as_arrow_cpp_nanoseconds(self):
+        column = SimpleNamespace(path="t", physical_type="INT96")
+        def stored(nanos, days):
+            return struct.pack("<QI", nanos, days).hex()
+        # Day 2440588 is the Unix epoch. 2440588 + 200000 lies past 2262, where
+        # Arrow C++'s 64-bit nanosecond count wraps; PyArrow returns the wrapped value.
+        wrapped = (200_000 * 86_400_000_000_000 + 5 + (1 << 63)) % (1 << 64) - (1 << 63)
+        array = pa.array([1, wrapped], pa.timestamp("ns"))
+        expected = list(physical_values(array, column))
+        record = {"offset": 0, "physical": 3, "path": ["t"], "values": [stored(1, 2_440_588), stored(5, 2_640_588)]}
+        self.assertEqual(validate_block(record, 0, iter(expected), column), 2)
+        with self.assertRaises(ValueError):
+            validate_block({**record, "values": [stored(1, 2_440_588), stored(6, 2_640_588)]}, 0, iter(expected), column)
+        # Arrow C++ reads Julian day 0 as the epoch, whatever its nanoseconds.
+        zero = {"offset": 0, "physical": 3, "path": ["t"], "values": [stored(5, 0)]}
+        self.assertEqual(validate_block(zero, 0, iter(list(physical_values(pa.array([0], pa.timestamp("ns")), column))), column), 1)
+
+    def test_a_string_that_is_not_utf8_compares_its_bytes(self):
+        array = pa.Array.from_buffers(pa.string(), 1, [None, pa.py_buffer(struct.pack("<ii", 0, 2)), pa.py_buffer(b"\xb3a")])
+        column = SimpleNamespace(physical_type="BYTE_ARRAY")
+        self.assertEqual(list(physical_values(array, column)), ["b361"])
+
     def test_uuid_is_compared_as_its_sixteen_bytes(self):
         value = uuid.UUID(int=0x0123456789ABCDEF)
         array = pa.ExtensionArray.from_storage(pa.uuid(), pa.array([value.bytes], pa.binary(16)))

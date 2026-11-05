@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from oracles import AGREEMENT, FOOTER_SHARE, FileResult, Run, cmd_conformance, compare_column, explained, mutate_bytes, zarrow_output
+from oracles import AGREEMENT, FOOTER_SHARE, FileResult, Run, cmd_conformance, compare_column, explained, mutate_bytes, pyarrow_verdicts, zarrow_output
 
 import random
 import sys
@@ -144,6 +144,43 @@ class PyArrowTieBreak(unittest.TestCase):
         result = self.result(Fake(columns={(0, 0): changed}), Fake(columns={(0, 0): FLAT_R}))
         rule = [("differ", "-", "not a rule row")]
         self.assertFalse(explained(result, rule, None, peer=lambda found: {(0, 0): "differ"}))
+
+
+class PyArrowVerdicts(unittest.TestCase):
+    def test_a_damaged_field_refuses_only_its_own_columns(self):
+        import compare_pyarrow
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        table = pa.table({"a": pa.array(range(1000), pa.int64()),
+                          "s": pa.array([{"x": i, "y": f"v{i}"} for i in range(1000)]),
+                          "b": pa.array([f"value {i}" for i in range(1000)])})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "damaged.parquet"
+            pq.write_table(table, path, compression="snappy", use_dictionary=False)
+            reference = pq.ParquetFile(path)
+            leaves = compare_pyarrow.expected_leaves(reference.read_row_group(0), reference.schema)
+
+            def record(index):
+                leaf = leaves[index]
+                return {"path": leaf["column"].path.split("."), "physical": compare_pyarrow.PHYSICAL_TYPES.index(leaf["column"].physical_type),
+                        "rows": 1000, "values": leaf["values"], "entries": len(leaf["definitions"]),
+                        "nulls": sum(value != leaf["max_def"] for value in leaf["definitions"]),
+                        "definition_levels": leaf["definitions"] if leaf["max_def"] > 1 or leaf["max_rep"] else None,
+                        "repetition_levels": leaf["repetitions"] if leaf["max_rep"] else None}
+
+            request = {"path": str(path), "columns": [[0, index, record(index)] for index in range(4)]}
+            self.assertEqual(sorted(pyarrow_verdicts(compare_pyarrow, request)), [(0, index, "agree") for index in range(4)])
+            # Overwrites the middle of the last column's compressed page.
+            chunk = reference.metadata.row_group(0).column(3)
+            data = bytearray(path.read_bytes())
+            middle = chunk.data_page_offset + chunk.total_compressed_size // 2
+            data[middle:middle + 64] = bytes(64)
+            path.write_bytes(data)
+            with self.assertRaises(Exception):
+                pq.ParquetFile(path).read_row_group(0)
+            self.assertEqual(sorted(pyarrow_verdicts(compare_pyarrow, request)),
+                             [(0, 0, "agree"), (0, 1, "agree"), (0, 2, "agree"), (0, 3, "refused")])
 
 
 class Limits(unittest.TestCase):

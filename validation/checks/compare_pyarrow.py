@@ -75,8 +75,7 @@ def physical_values(array, column, spaced=False):
             start = (array.offset + index) * width
             yield memoryview(array.buffers()[1])[start:start + width].hex()
         elif physical == "INT96":
-            days, nanos = divmod(scalar.cast(pa.timestamp("ns")).value, 86_400_000_000_000)
-            yield struct.pack("<qi", nanos, days + 2_440_588).hex()
+            yield str(scalar.cast(pa.timestamp("ns")).value % (1 << 64))
         elif pa.types.is_decimal(typ) and physical == "BYTE_ARRAY":
             # The format does not fix the width of a byte-array decimal, so
             # both sides compare its unscaled integer (see wire_value).
@@ -86,6 +85,9 @@ def physical_values(array, column, spaced=False):
         elif pa.types.is_float16(typ):
             start = (array.offset + index) * 2
             yield memoryview(array.buffers()[1])[start:start + 2].hex()
+        elif pa.types.is_string(typ) or pa.types.is_large_string(typ):
+            # The stored bytes, so a damaged value that is not UTF-8 still compares.
+            yield scalar.as_buffer().to_pybytes().hex()
         else:
             value = scalar.as_py()
             if isinstance(value, uuid.UUID):
@@ -98,23 +100,42 @@ def byte_array_decimal(column):
     return column.physical_type == "BYTE_ARRAY" and getattr(logical, "type", None) == "DECIMAL"
 
 
+def int96_nanoseconds(value):
+    """A dumped INT96 value as Arrow C++ reads it: nanoseconds since the Unix
+    epoch, modulo 2**64. Arrow C++ computes the count in 64-bit arithmetic, so
+    a day outside about 1677 to 2262 wraps; comparing modulo 2**64 checks the
+    stored bytes against what PyArrow returns for every value. Julian day 0
+    reads as 0 whatever its nanoseconds, as Arrow C++ reads it."""
+    raw = bytes.fromhex(value)
+    nanos, days = struct.unpack("<QI", raw)
+    if days == 0:
+        return "0"
+    return str(((days - 2_440_588) * 86_400_000_000_000 + nanos) % (1 << 64))
+
+
 def wire_value(column, value):
     """A dumped value in the form physical_values yields. A byte-array decimal
-    is read as one signed integer, so every stored width of a value matches."""
-    if value is None or not byte_array_decimal(column):
+    is read as one signed integer, so every stored width of a value matches;
+    an INT96 value as its nanosecond count (see int96_nanoseconds)."""
+    if value is None:
+        return value
+    if column.physical_type == "INT96":
+        return int96_nanoseconds(value)
+    if not byte_array_decimal(column):
         return value
     return str(int.from_bytes(bytes.fromhex(value), "big", signed=True))
 
 
 def wire_values(column, values):
     """wire_value for each dumped value of a column, deciding the column's type once."""
-    if not byte_array_decimal(column):
+    if column.physical_type != "INT96" and not byte_array_decimal(column):
         return values
     return [wire_value(column, value) for value in values]
 
 
-def expected_leaves(table, parquet_schema):
-    """Derive leaf levels from Arrow parent validity and container offsets."""
+def expected_leaves(table, parquet_schema, first=0):
+    """Derive leaf levels from Arrow parent validity and container offsets.
+    The table's first leaf is leaf FIRST of the file's schema."""
     output = []
 
     def shape(field, definition=0, repetition=0, element=0):
@@ -128,7 +149,7 @@ def expected_leaves(table, parquet_schema):
             children = [shape(child, definition + 1, repetition + 1, definition + 1) for child in (typ.key_field, typ.item_field)]
         else:
             index = len(output)
-            column = parquet_schema.column(index)
+            column = parquet_schema.column(first + index)
             if (definition, repetition) != (column.max_definition_level, column.max_repetition_level):
                 raise ValueError("Arrow schema does not reproduce this legacy leaf's levels")
             entry = {"values": [], "definitions": [], "repetitions": [], "element": element, "max_def": definition, "max_rep": repetition, "column": column}

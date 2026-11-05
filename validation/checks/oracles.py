@@ -438,10 +438,57 @@ def pyarrow_child():
     return 0
 
 
+def field_leaves(reference):
+    """Each top-level field's name and its first and end leaf index, or None
+    when two top-level fields share a name and PyArrow cannot select one."""
+    schema = reference.schema
+    roots = [schema.column(index).path.split(".")[0] for index in range(len(schema))]
+    names = reference.schema_arrow.names
+    if len(set(names)) != len(names):
+        return None
+    spans, start = [], 0
+    for name in names:
+        end = start
+        while end < len(roots) and roots[end] == name:
+            end += 1
+        if end == start:
+            return None
+        spans.append((name, start, end))
+        start = end
+    return spans if start == len(roots) else None
+
+
+def group_leaves(compare_pyarrow, reference, group, wanted_leaves):
+    """PyArrow's expected leaves of row group GROUP by leaf index, with the
+    group's row count. A group PyArrow cannot read whole is read one top-level
+    field at a time, so a damaged column refuses only the leaves of its field."""
+    try:
+        table = reference.read_row_group(group)
+        return dict(enumerate(compare_pyarrow.expected_leaves(table, reference.schema))), table.num_rows
+    except Exception:
+        pass
+    spans = field_leaves(reference)
+    if spans is None:
+        return {}, None
+    leaves, rows = {}, reference.metadata.row_group(group).num_rows
+    for name, start, end in spans:
+        if not any(start <= leaf < end for leaf in wanted_leaves):
+            continue
+        try:
+            table = reference.read_row_group(group, columns=[name])
+            found = compare_pyarrow.expected_leaves(table, reference.schema, first=start)
+        except Exception:
+            continue
+        if len(found) != end - start or table.num_rows != rows:
+            continue
+        leaves.update({start + index: leaf for index, leaf in enumerate(found)})
+    return leaves, rows
+
+
 def pyarrow_verdicts(compare_pyarrow, request):
     """Compares each requested column with PyArrow's read of the file, by the
-    value, null, level, and path checks of compare_pyarrow. A row group that
-    PyArrow cannot read refuses every requested column in it."""
+    value, null, level, and path checks of compare_pyarrow. A column PyArrow
+    cannot read is refused; see group_leaves for how far a refusal reaches."""
     wanted = {(group, column): record for group, column, record in request["columns"]}
     try:
         reference = compare_pyarrow.pq.ParquetFile(request["path"])
@@ -452,14 +499,9 @@ def pyarrow_verdicts(compare_pyarrow, request):
         keys = [key for key in wanted if key[0] == group]
         if not keys:
             continue
-        try:
-            table = reference.read_row_group(group)
-            leaves = compare_pyarrow.expected_leaves(table, reference.schema)
-        except Exception:
-            verdicts.update({key: "refused" for key in keys})
-            continue
+        leaves, rows = group_leaves(compare_pyarrow, reference, group, [key[1] for key in keys])
         for key in keys:
-            if key[1] >= len(leaves):
+            if key[1] not in leaves:
                 verdicts[key] = "refused"
                 continue
             leaf = leaves[key[1]]
@@ -467,7 +509,7 @@ def pyarrow_verdicts(compare_pyarrow, request):
             try:
                 if ".".join(record.get("path", [])) != leaf["column"].path:
                     raise ValueError("path differs")
-                compare_pyarrow.validate_column(record, leaf, table.num_rows)
+                compare_pyarrow.validate_column(record, leaf, rows)
                 verdicts[key] = "agree"
             except Exception:
                 verdicts[key] = "differ"

@@ -482,8 +482,10 @@ fn startDataPageInner(ctx: Context, cursor: *Cursor, current: page.Page) Error!u
                 &.{}
             else if (info.is_compressed)
                 try decompress(ctx, stored, values_size)
+            else if (stored.len == values_size)
+                stored
             else
-                stored;
+                return error.CorruptPage;
             try beginValues(ctx, cursor, body, info.encoding, n);
         },
         else => return error.UnsupportedPage,
@@ -507,7 +509,8 @@ fn checkEncoding(physical: metadata.PhysicalType, encoding: metadata.Encoding) E
 }
 
 fn decompress(ctx: Context, payload: []const u8, uncompressed_size: usize) Error![]const u8 {
-    if (ctx.compression == .uncompressed) return payload;
+    // An uncompressed body is read in place; its header must still give its size.
+    if (ctx.compression == .uncompressed) return if (payload.len == uncompressed_size) payload else error.CorruptPage;
     if (!codec.isSupported(ctx.compression)) return error.UnsupportedCompression;
     // A page body is sized to its page. `resize` alone keeps up to half again
     // as much capacity, and the leaf holds that until its next page.
@@ -1971,6 +1974,25 @@ test "[failure] - [dictionary output]: an index bit width past 32 is corrupt eve
     const body = [_]u8{ 2, 0, 0, 0, 6, 0, 204 };
     const header: page.Header = .{ .page_type = .data_page, .uncompressed_size = body.len, .compressed_size = body.len, .data = .{ .num_values = 3, .encoding = .rle_dictionary, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
     try std.testing.expectError(error.CorruptPage, decodeDictionaryTestPage(ctx, &batch, header, &body, 3));
+}
+
+test "[failure] - [pages]: an uncompressed page whose header gives another size is corrupt" {
+    const gpa = std.testing.allocator;
+    var scratch: Scratch = .{};
+    defer scratch.deinit(gpa);
+    var batch: Batch = .{ .dictionary = true };
+    defer batch.deinit(gpa);
+    setColumn(&batch, dictionary_test_column, .spaced);
+    const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_column, .compression = .uncompressed, .options = .{} };
+    try decodeDictionary(ctx, &batch, dictionary_test_dict_header, &dictionary_test_dict_body);
+    // Definition level 0 for three rows: a valid body, one byte shorter than its header says.
+    const body = [_]u8{ 2, 0, 0, 0, 6, 0 };
+    const v1: page.Header = .{ .page_type = .data_page, .uncompressed_size = body.len + 1, .compressed_size = body.len, .data = .{ .num_values = 3, .encoding = .rle_dictionary, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
+    try std.testing.expectError(error.CorruptPage, decodeDictionaryTestPage(ctx, &batch, v1, &body, 3));
+    // A v2 page stores its levels apart; an unflagged values section must also match.
+    const levels = [_]u8{ 6, 0 };
+    const v2: page.Header = .{ .page_type = .data_page_v2, .uncompressed_size = levels.len + 1, .compressed_size = levels.len, .data_v2 = .{ .num_values = 3, .num_nulls = 3, .num_rows = 3, .encoding = .rle_dictionary, .definition_levels_byte_length = levels.len, .repetition_levels_byte_length = 0, .is_compressed = false } };
+    try std.testing.expectError(error.CorruptPage, decodeDictionaryTestPage(ctx, &batch, v2, &levels, 3));
 }
 
 test "[unit] - [dictionary output]: a new chunk dictionary replaces the previous mapping" {
