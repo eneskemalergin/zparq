@@ -427,6 +427,7 @@ for mode in "${modes[@]}"; do
       conformance_outcomes parallel_stage
       real_checks parallel_stage
       parallel_stage record-writer "$python" "$safe/bin/zarrow-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zarrow-record-write" --directory "$output/record-writer" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zarrow-dump "$safe/bin/zarrow-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
+      parallel_stage ipc "$python" "$safe/bin/zarrow-ipc-write" "$safe/bin/zarrow-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zarrow-ipc-write" --rewrite "$safe/bin/zarrow-ipc-rewrite" --directory "$output/ipc" "${record_fixtures[@]}"
       time_flags=(--report-only)
       real_time
       ;;
@@ -451,6 +452,7 @@ for mode in "${modes[@]}"; do
       parallel_stage writer "$python" "$bin/parquet-rs-dump" "$safe/bin/zarrow-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zarrow-rewrite" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/writer"
       parallel_stage records "$python" "$safe/lib/libzarrow_interop.so" -- "$python" -B "$checks/record_check.py" --library "$safe/lib/libzarrow_interop.so" --rewrite "$safe/bin/zarrow-rewrite" --directory "$output/records"
       parallel_stage ingestion "$python" "$safe/bin/zarrow-ingest" "$bin/arrow-cpp-rewrite" -- "$python" -B "$checks/check_ingestion.py" --ingest "$safe/bin/zarrow-ingest" --rewrite "$safe/bin/zarrow-rewrite" --cpp "$bin/arrow-cpp-rewrite" --directory "$output/ingestion" "${flat_fixtures[@]}"
+      parallel_stage ipc "$python" "$safe/bin/zarrow-ipc-write" "$safe/bin/zarrow-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zarrow-ipc-write" --rewrite "$safe/bin/zarrow-ipc-rewrite" --directory "$output/ipc" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage record-writer "$python" "$safe/bin/zarrow-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zarrow-record-write" --directory "$output/record-writer" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zarrow-dump "$safe/bin/zarrow-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
       parallel_stage leaks "$safe/bin/validate" -- "$safe/bin/validate" leaks --max-failures 2000 "${fixtures[@]}" "${inputs[@]}"
       parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${inputs[@]}"
@@ -511,7 +513,7 @@ fi
 # writer, ingestion, and record checks wrote, and the consumer's archive, are kept only
 # so that a failed run can be diagnosed.
 if [[ $state == pass ]]; then
-  for file in "$output"/writer/*.parquet "$output"/ingestion/*.parquet "$output"/record-writer/*.parquet "$output"/records/*.parquet; do
+  for file in "$output"/writer/*.parquet "$output"/ingestion/*.parquet "$output"/record-writer/*.parquet "$output"/records/*.parquet "$output"/ipc/*.arrow; do
     [[ -f $file ]] && rm -f -- "$file"
   done
   rm -f -- "$output/consumer/zarrow.tar.gz"

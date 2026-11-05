@@ -15,6 +15,7 @@ const thrift = @import("thrift.zig");
 
 pub const metadata = @import("metadata.zig");
 pub const arrow = @import("arrow.zig");
+pub const ipc = @import("ipc.zig");
 pub const writer = @import("writer.zig");
 pub const readRowGroup = @import("record.zig").readRowGroup;
 pub const readRowGroupColumns = @import("record.zig").readRowGroupColumns;

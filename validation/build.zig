@@ -25,7 +25,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(program);
-    for ([_][]const u8{ "zarrow-dump", "zarrow-rewrite", "zarrow-record-write", "zarrow-ingest", "zarrow-stream", "validate" }) |name| {
+    for ([_][]const u8{ "zarrow-dump", "zarrow-rewrite", "zarrow-record-write", "zarrow-ingest", "zarrow-stream", "zarrow-ipc-write", "zarrow-ipc-rewrite", "validate" }) |name| {
         b.getInstallStep().dependOn(&b.addInstallBinFile(program.getEmittedBin(), name).step);
     }
     b.installArtifact(b.addLibrary(.{

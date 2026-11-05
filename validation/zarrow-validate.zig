@@ -2,8 +2,8 @@
 //! whole-file validator, compiled once. The program runs as one of its commands
 //! by its own name, so each name is a copy of this program:
 //!
-//!   zarrow-dump, zarrow-rewrite, zarrow-record-write, zarrow-ingest, zarrow-stream
-//!                                                                the adapters
+//!   zarrow-dump, zarrow-rewrite, zarrow-record-write, zarrow-ingest, zarrow-stream,
+//!   zarrow-ipc-write, zarrow-ipc-rewrite                         the adapters
 //!   validate                                                     leaks, corrupt, sources, single-stream
 //!
 //! Also `zarrow-validate COMMAND OPERANDS...` runs any of them. A command reads
@@ -13,6 +13,7 @@
 const std = @import("std");
 const dump = @import("adapters/dump.zig");
 const ingest = @import("adapters/ingest.zig");
+const ipc = @import("adapters/ipc.zig");
 const record_write = @import("adapters/record_write.zig");
 const rewrite = @import("adapters/rewrite.zig");
 const stream = @import("adapters/stream.zig");
@@ -55,12 +56,16 @@ pub fn main(init: std.process.Init) !u8 {
         try stream.run(init, args);
         return 0;
     }
+    if (std.mem.eql(u8, command, "ipc-write") or std.mem.eql(u8, command, "ipc-rewrite")) {
+        try ipc.run(init, args);
+        return 0;
+    }
     return validate.run(init, args);
 }
 
 /// The adapter that a program of this name runs as, or null for any other name.
 fn adapterName(program: []const u8) ?[]const u8 {
-    inline for (.{ "dump", "rewrite", "record-write", "ingest", "stream" }) |name| {
+    inline for (.{ "dump", "rewrite", "record-write", "ingest", "stream", "ipc-write", "ipc-rewrite" }) |name| {
         if (std.mem.eql(u8, program, "zarrow-" ++ name)) return name;
     }
     return null;
