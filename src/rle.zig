@@ -323,6 +323,16 @@ pub fn encodeHybrid(comptime T: type, out: *std.Io.Writer, values: []const T, bi
     }
 }
 
+/// Writes `count` copies of `value` exactly as `encodeHybrid` writes a run of
+/// equal values: one RLE run from the threshold on, bit-packed values below it.
+/// Below the threshold the values fit a 24-entry buffer.
+pub fn encodeHybridRun(out: *std.Io.Writer, value: u16, count: usize, bit_width: u8) std.Io.Writer.Error!void {
+    if (count >= minRleRun(bit_width)) return writeRleRun(out, value, count, bit_width);
+    var values: [24]u16 = undefined;
+    @memset(values[0..count], value);
+    return encodeHybrid(u16, out, values[0..count], bit_width);
+}
+
 /// A run shorter than this costs more as bit-packed values than as an RLE
 /// run. An RLE run costs a header, its value, and a split of the bit-packed
 /// run around it, about 3 bytes at width 1; packed values cost `bit_width / 8`
@@ -371,6 +381,22 @@ pub fn encodeBooleans(allocator: std.mem.Allocator, out: *std.Io.Writer.Allocati
     try encodeHybrid(u8, &out.writer, values, 1);
     const length = std.math.cast(u32, out.written().len - start - 4) orelse return error.PageTooLarge;
     std.mem.writeInt(u32, out.written()[start..][0..4], length, .little);
+}
+
+test "[property] - [rle encoder]: a run of one value encodes as encodeHybrid encodes equal values" {
+    for ([_]u8{ 1, 2, 3, 9 }) |bit_width| {
+        for (0..40) |count| {
+            var expected_buffer: [256]u8 = undefined;
+            var expected = std.Io.Writer.fixed(&expected_buffer);
+            var values: [40]u16 = undefined;
+            @memset(values[0..count], 1);
+            try encodeHybrid(u16, &expected, values[0..count], bit_width);
+            var actual_buffer: [256]u8 = undefined;
+            var actual = std.Io.Writer.fixed(&actual_buffer);
+            try encodeHybridRun(&actual, 1, count, bit_width);
+            try std.testing.expectEqualSlices(u8, expected.buffered(), actual.buffered());
+        }
+    }
 }
 
 test "[unit] - [rle encoder]: booleans round-trip behind a length prefix" {

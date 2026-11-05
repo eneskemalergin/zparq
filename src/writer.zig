@@ -25,6 +25,7 @@ const rle = @import("rle.zig");
 const dict_encoding = @import("encoding/dictionary.zig");
 const delta = @import("encoding/delta.zig");
 const byte_stream_split = @import("encoding/byte_stream_split.zig");
+const crc32 = @import("crc32.zig");
 
 pub const BufferedWriter = @import("buffered_writer.zig").BufferedWriter;
 pub const BufferedOptions = @import("buffered_writer.zig").Options;
@@ -292,6 +293,9 @@ pub const Writer = struct {
     /// Bounds of the page being encoded and of the column being written.
     page: Bounds = .{},
     column_bounds: Bounds = .{},
+    /// Whether values feed the bounds at all: statistics or a page index use
+    /// them. Without either, the per-value work is skipped.
+    tracks_bounds: bool = true,
     page_first_row: u64 = 0,
     /// Pages of finished flat columns, in file order; a chunk names its range.
     pages: std.ArrayList(PageEntry) = .empty,
@@ -344,7 +348,7 @@ pub const Writer = struct {
         for (orders, fields) |*order, field| order.* = fieldOrder(field.physical_type);
         try sink.writeAll("PAR1");
         const encoder: codec.Encoder = .{ .codec = options.compression, .level = options.compression_level };
-        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator), .staged = .init(allocator), .plain_values = .init(allocator), .encoder = encoder, .orders = orders };
+        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator), .staged = .init(allocator), .plain_values = .init(allocator), .encoder = encoder, .orders = orders, .tracks_bounds = options.statistics or options.page_index };
     }
 
     pub fn deinit(writer: *Writer) void {
@@ -452,16 +456,31 @@ pub const Writer = struct {
             // A dictionary index takes up to four bytes, more than a narrow PLAIN value.
             const index_minimum: usize = if (writer.dict_enabled) 4 else 0;
             var accepted: usize = 0;
-            for (0..count) |i| {
+            if (fixedValueBytes(field) != null and view.nullCount() == 0) {
+                // Every value has one size, so the budget gives the count directly.
+                const each = @max(fixedValueBytes(field).?, index_minimum) + @intFromBool(field.nullable);
+                accepted = if (each == 0) count else @min(count, (writer.options.max_page_bytes -| bytes) / each);
+                bytes += accepted * each;
+            } else if (field.physical_type == .byte_array and !view.batch.dictionary and view.nullCount() == 0) {
+                // Each value costs its length, its four-byte prefix, and the one
+                // nullable byte, so the offsets give the cost of any run of values.
+                const each: usize = 4 + @as(usize, @intFromBool(field.nullable));
+                const offsets = view.batch.byteArrayOffsets()[view.offset..][0 .. view.len + 1];
+                const first = offsets[start];
+                var low: usize = 0;
+                var high: usize = count;
+                while (low < high) {
+                    const middle = (low + high + 1) / 2;
+                    const cost = bytes + middle * each + (offsets[start + middle] - first);
+                    if (cost <= writer.options.max_page_bytes) low = middle else high = middle - 1;
+                }
+                accepted = low;
+                bytes += accepted * each + (offsets[start + accepted] - first);
+            } else for (0..count) |i| {
                 const row = start + i;
                 const value_bytes: usize = if (view.isNull(row)) 0 else switch (field.physical_type) {
-                    .boolean => 1,
-                    .int32, .float => 4,
-                    .int64, .double => 8,
-                    .int96 => 12,
-                    .fixed_len_byte_array => field.type_length,
                     .byte_array => std.math.add(usize, view.byteArray(row).len, 4) catch return error.PageTooLarge,
-                    else => return error.UnsupportedType,
+                    else => fixedValueBytes(field) orelse return error.UnsupportedType,
                 };
                 const next_bytes = std.math.add(usize, bytes, @max(value_bytes, index_minimum) + @intFromBool(field.nullable)) catch return error.PageTooLarge;
                 if (next_bytes > writer.options.max_page_bytes) break;
@@ -494,7 +513,10 @@ pub const Writer = struct {
         const utf8 = if (node.logical_type) |annotation| annotation == .string else node.converted_type == .utf8;
         if (utf8) {
             if (batch.physical_type != .byte_array) return error.InvalidSchema;
-            for (0..batch.value_count) |i| if (!batch.isNull(i) and !std.unicode.utf8ValidateSlice(batch.byteArray(i))) return error.InvalidBatch;
+            // ASCII bytes are valid UTF-8, so a scan of all the bytes usually settles the check.
+            if (!bits.isAscii(batch.byteArrayData())) for (0..batch.value_count) |i| {
+                if (!batch.isNull(i) and !std.unicode.utf8ValidateSlice(batch.byteArray(i))) return error.InvalidBatch;
+            };
         }
         errdefer writer.state = .failed;
         var entry: usize = 0;
@@ -511,6 +533,7 @@ pub const Writer = struct {
             writer.page_values = 0;
             var cost: usize = 8;
             var page_rows: u64 = 0;
+            var page_nulls: usize = 0;
             const computed_levels = batch.definitionLevels() == null and leaf.max_definition_level > 0;
             if (computed_levels) {
                 writer.levels.clearRetainingCapacity();
@@ -538,6 +561,7 @@ pub const Writer = struct {
                 slot += @intFromBool(has_slot);
                 if (computed_levels) writer.levels.appendAssumeCapacity(definition);
                 page_rows += @intFromBool(leaf.max_repetition_level == 0 or batch.rep_levels.items[entry] == 0);
+                page_nulls += @intFromBool(definition < leaf.max_definition_level);
                 entry += 1;
             }
             if (entry == first) return error.PageTooLarge;
@@ -556,7 +580,18 @@ pub const Writer = struct {
             var current_slot = first_slot;
             var boolean_byte: u8 = 0;
             var boolean_count: u4 = 0;
-            for (first..entry) |i| {
+            const bulk = !use_dictionary and page_nulls == 0 and field.physical_type != .boolean and fixedValueBytes(field) != null;
+            if (bulk) {
+                // Every entry holds a value, so the PLAIN values are one run of value slots.
+                const width = fixedValueBytes(field).?;
+                const count = entry - first;
+                const values = batch.value_bytes.items[first_slot * width ..][0 .. count * width];
+                const order = writer.orders[writer.column];
+                if (order != .none) for (0..count) |k| try writer.observe(batch.physical_type, order, values[k * width ..][0..width]);
+                try out.writeAll(values);
+                writer.page_values = count;
+                current_slot = first_slot + count;
+            } else for (first..entry) |i| {
                 const definition: u16 = if (batch.definitionLevels()) |levels| levels[i] else if (leaf.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(current_slot));
                 if (definition < leaf.max_definition_level) writer.page.nulls += 1;
                 if (definition == leaf.max_definition_level) switch (batch.physical_type) {
@@ -861,10 +896,15 @@ pub const Writer = struct {
         writer.payload.clearRetainingCapacity();
         var sections: Levels = .{};
         if (field.nullable) {
-            writer.levels.clearRetainingCapacity();
-            try writer.levels.ensureTotalCapacityPrecise(writer.allocator, view.len);
-            for (0..view.len) |i| writer.levels.appendAssumeCapacity(@intFromBool(!view.isNull(i)));
-            sections.definition = try writeLevels(&writer.payload, writer.levels.items, 1, writer.options.page_version == .v1);
+            const prefixed = writer.options.page_version == .v1;
+            if (view.nullCount() == 0) {
+                sections.definition = try writeLevelRun(&writer.payload, 1, view.len, 1, prefixed);
+            } else {
+                writer.levels.clearRetainingCapacity();
+                try writer.levels.ensureTotalCapacityPrecise(writer.allocator, view.len);
+                for (0..view.len) |i| writer.levels.appendAssumeCapacity(@intFromBool(!view.isNull(i)));
+                sections.definition = try writeLevels(&writer.payload, writer.levels.items, 1, prefixed);
+            }
         }
         var boolean_byte: u8 = 0;
         var boolean_bits: u4 = 0;
@@ -894,6 +934,8 @@ pub const Writer = struct {
                 try writer.observe(field.physical_type, order, view.batch.value_bytes.items[start..][0..width]);
             };
             try out.writeAll(view.batch.value_bytes.items[view.offset * width ..][0 .. view.len * width]);
+        } else if (field.physical_type == .byte_array and !use_dictionary and view.nullCount() == 0) {
+            try writer.writePlainByteArrays(out, view);
         } else for (0..view.len) |i| {
             if (view.isNull(i)) {
                 writer.page.nulls += 1;
@@ -957,6 +999,27 @@ pub const Writer = struct {
         try writer.afterDataPage(used);
     }
 
+    /// Writes the PLAIN bytes of a page of present byte-array values: each value
+    /// is its four-byte length and its bytes. The page's bytes are reserved once
+    /// and filled in order, without a write call per value.
+    fn writePlainByteArrays(writer: *Writer, out: *std.Io.Writer, view: stream.View) Error!void {
+        const offsets = view.batch.byteArrayOffsets()[view.offset..][0 .. view.len + 1];
+        const data = view.batch.byteArrayData();
+        const total = std.math.add(usize, 4 * view.len, @as(usize, offsets[view.len] - offsets[0])) catch return error.PageTooLarge;
+        const dst = try out.writableSliceGreedy(total);
+        const order = writer.orders[writer.column];
+        var at: usize = 0;
+        for (0..view.len) |i| {
+            const bytes = data[offsets[i]..offsets[i + 1]];
+            if (bytes.len > std.math.maxInt(i32)) return error.PageTooLarge;
+            std.mem.writeInt(u32, dst[at..][0..4], @intCast(bytes.len), .little);
+            @memcpy(dst[at + 4 ..][0..bytes.len], bytes);
+            at += 4 + bytes.len;
+            try writer.observe(.byte_array, order, bytes);
+        }
+        out.end += total;
+    }
+
     /// Writes one page whose header counts `entries` level or value slots, whose
     /// values use `encoding`, and that holds `rows` rows. `sections` gives the
     /// byte lengths of the level sections at the front of the payload. The
@@ -972,7 +1035,8 @@ pub const Writer = struct {
         const prefix = if (v2) sections.repetition + sections.definition else 0;
         const stored = try writer.storePayload(payload, prefix);
         if (stored.len > std.math.maxInt(i32)) return error.PageTooLarge;
-        const header = try writer.pageHeader(.data, .{ .entries = entries, .rows = rows, .encoding = encoding, .sections = sections }, payload.len, stored);
+        const checksum: ?u32 = if (writer.options.checksums) crc32.hash(stored) else null;
+        const header = try writer.pageHeader(.data, .{ .entries = entries, .rows = rows, .encoding = encoding, .sections = sections }, payload.len, stored.len, checksum);
         writer.column_raw = std.math.add(u64, writer.column_raw, header.len + payload.len) catch return error.MetadataTooLarge;
         if (writer.column_raw > std.math.maxInt(i64) - writer.group_raw) return error.MetadataTooLarge;
         writer.column_encodings.add(encoding);
@@ -1026,7 +1090,7 @@ pub const Writer = struct {
     /// Serializes a page header into `header`. `uncompressed` is the payload
     /// size and `stored` the bytes that follow the header. A data page is a v2
     /// page when the options ask for it; a dictionary page is always v1.
-    fn pageHeader(writer: *Writer, kind: enum { data, dictionary }, shape: PageShape, uncompressed: usize, stored: []const u8) Error![]const u8 {
+    fn pageHeader(writer: *Writer, kind: enum { data, dictionary }, shape: PageShape, uncompressed: usize, stored_len: usize, checksum: ?u32) Error![]const u8 {
         try writer.header.ensureTotalCapacityPrecise(128);
         writer.header.clearRetainingCapacity();
         var compact: Compact = .{ .out = &writer.header.writer };
@@ -1036,8 +1100,8 @@ pub const Writer = struct {
             .data => if (v2) 3 else 0,
         });
         try compact.integer(2, @intCast(uncompressed));
-        try compact.integer(3, @intCast(stored.len));
-        if (writer.options.checksums) try compact.integer(4, @as(i32, @bitCast(std.hash.Crc32.hash(stored))));
+        try compact.integer(3, @intCast(stored_len));
+        if (checksum) |value| try compact.integer(4, @as(i32, @bitCast(value)));
         switch (kind) {
             .data => if (v2) {
                 try compact.field(8, 12);
@@ -1078,7 +1142,8 @@ pub const Writer = struct {
             const payload = writer.dictionary.plain.items;
             if (payload.len > std.math.maxInt(i32)) return error.PageTooLarge;
             const stored = try writer.storePayload(payload, 0);
-            const header = try writer.pageHeader(.dictionary, .{ .entries = writer.dictionary.len() }, payload.len, stored);
+            const checksum: ?u32 = if (writer.options.checksums) crc32.hash(stored) else null;
+            const header = try writer.pageHeader(.dictionary, .{ .entries = writer.dictionary.len() }, payload.len, stored.len, checksum);
             writer.column_raw = std.math.add(u64, writer.column_raw, header.len + payload.len) catch return error.MetadataTooLarge;
             if (writer.column_raw > std.math.maxInt(i64) - writer.group_raw) return error.MetadataTooLarge;
             const next = std.math.add(u64, writer.position, header.len + stored.len) catch return error.MetadataTooLarge;
@@ -1245,6 +1310,7 @@ pub const Writer = struct {
     /// Adds one plain-encoded non-null value to the page bounds. Byte arrays
     /// pass their bytes without the length prefix.
     inline fn observe(writer: *Writer, physical: metadata.PhysicalType, order: Order, bytes: []const u8) Error!void {
+        if (!writer.tracks_bounds) return;
         const page = &writer.page;
         switch (order) {
             .none => {},
@@ -1352,6 +1418,19 @@ pub const Writer = struct {
         return location;
     }
 };
+
+/// The PLAIN size of one value of a fixed-width field, or null for a byte array
+/// or a type the writer does not take.
+fn fixedValueBytes(field: Field) ?usize {
+    return switch (field.physical_type) {
+        .boolean => 1,
+        .int32, .float => 4,
+        .int64, .double => 8,
+        .int96 => 12,
+        .fixed_len_byte_array => field.type_length,
+        else => null,
+    };
+}
 
 /// Whether the option's dictionary policy covers the field's type. BOOLEAN
 /// has no dictionary form, and INT96 is left PLAIN.
@@ -1562,15 +1641,35 @@ const Levels = struct { repetition: usize = 0, definition: usize = 0 };
 /// the length. Returns the section's byte length, including a v1 prefix. The
 /// caller has checked that no level exceeds `maximum`.
 fn writeLevels(payload: *std.Io.Writer.Allocating, levels: []const u16, maximum: u16, prefixed: bool) Error!usize {
+    const section = try beginLevels(payload, prefixed);
+    try rle.encodeHybrid(u16, &payload.writer, levels, rle.bitWidth(maximum));
+    return finishLevels(payload, section, prefixed);
+}
+
+/// Writes a level section of `count` entries that all equal `level`; the bytes
+/// are those `writeLevels` writes for that slice.
+fn writeLevelRun(payload: *std.Io.Writer.Allocating, level: u16, count: usize, maximum: u16, prefixed: bool) Error!usize {
+    const section = try beginLevels(payload, prefixed);
+    try rle.encodeHybridRun(&payload.writer, level, count, rle.bitWidth(maximum));
+    return finishLevels(payload, section, prefixed);
+}
+
+/// Where a level section starts, and where its runs begin after a v1 length.
+const LevelSection = struct { start: usize, body: usize };
+
+fn beginLevels(payload: *std.Io.Writer.Allocating, prefixed: bool) Error!LevelSection {
     const start = payload.written().len;
     if (prefixed) try payload.writer.writeInt(u32, 0, .little);
-    const body = payload.written().len;
-    try rle.encodeHybrid(u16, &payload.writer, levels, rle.bitWidth(maximum));
+    return .{ .start = start, .body = payload.written().len };
+}
+
+/// Fills in a v1 section's length and returns the section's byte length.
+fn finishLevels(payload: *std.Io.Writer.Allocating, section: LevelSection, prefixed: bool) Error!usize {
     if (prefixed) {
-        const length = std.math.cast(u32, payload.written().len - body) orelse return error.PageTooLarge;
-        std.mem.writeInt(u32, payload.written()[start..][0..4], length, .little);
+        const length = std.math.cast(u32, payload.written().len - section.body) orelse return error.PageTooLarge;
+        std.mem.writeInt(u32, payload.written()[section.start..][0..4], length, .little);
     }
-    return payload.written().len - start;
+    return payload.written().len - section.start;
 }
 
 const Compact = struct {

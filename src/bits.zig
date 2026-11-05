@@ -87,6 +87,16 @@ pub fn store(bits: []u8, start: usize, word: u64, len: usize) void {
     }
 }
 
+/// Whether no byte of `bytes` has its high bit set, so the bytes are ASCII.
+/// Eight bytes are tested per step; the scan is exact.
+pub fn isAscii(bytes: []const u8) bool {
+    var high: u64 = 0;
+    var index: usize = 0;
+    while (index + 8 <= bytes.len) : (index += 8) high |= std.mem.readInt(u64, bytes[index..][0..8], .little);
+    for (bytes[index..]) |byte| high |= @as(u64, byte);
+    return high & 0x8080_8080_8080_8080 == 0;
+}
+
 /// Counts set bits in `len` bits starting at `start`.
 pub fn count(bits: []const u8, start: usize, len: usize) usize {
     std.debug.assert(start + len <= bits.len * 8);
@@ -140,4 +150,16 @@ test "[property] - [bitmap]: copy, fill, and count match a bit-by-bit reference"
         fill(&dst, dst_start, len, value);
         try std.testing.expectEqualSlices(u8, &want, &dst);
     }
+}
+
+test "[edge] - [bitmap]: isAscii sees a high bit at every byte position" {
+    var text: [19]u8 = undefined;
+    @memset(&text, 'a');
+    try std.testing.expect(isAscii(&text));
+    for (0..text.len) |at| {
+        text[at] = 0xc3;
+        try std.testing.expect(!isAscii(&text));
+        text[at] = 'a';
+    }
+    try std.testing.expect(isAscii(""));
 }

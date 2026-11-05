@@ -53,6 +53,7 @@ test {
     std.testing.refAllDecls(batch);
     std.testing.refAllDecls(bits);
     std.testing.refAllDecls(codec);
+    std.testing.refAllDecls(@import("crc32.zig"));
     std.testing.refAllDecls(decode);
     std.testing.refAllDecls(dictionary);
     std.testing.refAllDecls(metadata);
