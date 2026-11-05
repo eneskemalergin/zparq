@@ -272,6 +272,28 @@ test "[integration] - [Arrow stream]: projects fields in the requested order and
     try std.testing.expect(batches >= 2);
 }
 
+test "[integration] - [Arrow stream]: a column without nulls exports no validity buffer" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    defer reader.deinit();
+    const records = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 3, 0 }, .max_rows = 1000 });
+    var stream = try zarrow.arrow.exportRecordStream(records);
+    defer stream.release.?(&stream);
+    var url_nulls: i64 = 0;
+    while (true) {
+        var array: zarrow.arrow.Array = .{};
+        try std.testing.expectEqual(@as(c_int, 0), stream.get_next.?(&stream, &array));
+        const release = array.release orelse break;
+        defer release(&array);
+        const n = array.children.?[0];
+        try std.testing.expectEqual(@as(i64, 0), n.null_count);
+        try std.testing.expect(n.buffers.?[0] == null);
+        const url = array.children.?[1];
+        url_nulls += url.null_count;
+        if (url.null_count > 0) try std.testing.expect(url.buffers.?[0] != null);
+    }
+    try std.testing.expectEqual(@as(i64, 858), url_nulls);
+}
+
 test "[integration] - [Arrow stream]: every fixture streams the same arrays as readRowGroupColumns" {
     inline for (@typeInfo(support.fixtures).@"struct".decls) |decl| {
         var reader = try zarrow.openBuffer(gpa, @field(support.fixtures, decl.name), .{});

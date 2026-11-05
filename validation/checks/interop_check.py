@@ -184,6 +184,46 @@ def check_view_stream(library):
             release(stream)
             library.zarrow_close_reader(reader)
     print(f"PASS view stream of {len(expected)} rows read by PyArrow and DuckDB, equal to the plain column")
+    check_file_stream(library)
+
+
+def check_file_stream(library):
+    """A stream opened from a path by positional reads, over two selected fields
+    in a non-file order and across two row groups: PyArrow and DuckDB read the
+    same rows as the plain read, and a missing path fails."""
+    path = Path(__file__).resolve().parents[2] / "tests/data/dictionary_fallback.parquet"
+    names = ["n", "url"]
+    expected = pq.read_table(path, columns=names)
+    rows = list(zip(expected.column("n").to_pylist(), expected.column("url").to_pylist()))
+    fields = (c.c_size_t * 2)(3, 0)
+    library.zarrow_open_file_stream.argtypes = [c.c_char_p, c.POINTER(c.c_size_t), c.c_size_t, c.POINTER(Stream)]
+    library.zarrow_open_file_stream.restype = c.c_int
+    missing = Stream()
+    assert library.zarrow_open_file_stream(str(path.with_name("missing.parquet")).encode(), fields, 2, c.byref(missing)) != 0
+    for consumer in ("pyarrow", "duckdb"):
+        stream = Stream()
+        records = None
+        try:
+            assert library.zarrow_open_file_stream(str(path).encode(), fields, 2, c.byref(stream)) == 0
+            records = pa.RecordBatchReader._import_from_c(c.addressof(stream))
+            if consumer == "pyarrow":
+                table = records.read_all()
+                assert table.column_names == names, table.column_names
+                for chunk in table.column("url").chunks:
+                    chunk.validate(full=True)
+                read = list(zip(table.column("n").to_pylist(), table.column("url").to_pylist()))
+            else:
+                connection = duckdb.connect()
+                connection.execute("SET threads=1")
+                read = [tuple(row) for row in connection.from_arrow(records).fetchall()]
+                connection.close()
+            if read != rows:
+                raise AssertionError(f"file stream read by {consumer} differs from the plain read")
+        finally:
+            records = None
+            gc.collect()
+            release(stream)
+    print(f"PASS file stream of {len(rows)} rows over two fields read by PyArrow and DuckDB, equal to the plain read")
 
 
 if __name__ == "__main__":

@@ -61,6 +61,71 @@ export fn zarrow_open_view_stream(reader: *zarrow.Reader, column: usize, stream:
     return 0;
 }
 
+/// A file-backed stream: the file and its reader stay open until the stream is
+/// released, after the inner stream that borrows the reader.
+const FileStream = struct {
+    allocator: std.mem.Allocator,
+    file: std.Io.File,
+    reader: zarrow.Reader,
+    inner: zarrow.arrow.Stream,
+};
+
+/// The file backend for a single-threaded process; positional reads need no task pool.
+var single_threaded: std.Io.Threaded = .init_single_threaded;
+
+/// Opens the Parquet file at `path` by positional reads and exports the
+/// batches of the top-level fields `fields` as a stream of struct arrays, in
+/// row group order. Releasing the stream closes the file. Arrays returned by
+/// the stream stay valid after the stream is released.
+export fn zarrow_open_file_stream(path: [*:0]const u8, fields: [*]const usize, count: usize, stream: *zarrow.arrow.Stream) c_int {
+    stream.* = openFileStream(std.mem.span(path), fields[0..count]) catch return 1;
+    return 0;
+}
+
+fn openFileStream(path: []const u8, fields: []const usize) !zarrow.arrow.Stream {
+    const allocator = std.heap.page_allocator;
+    const io = single_threaded.io();
+    const owned = try allocator.create(FileStream);
+    errdefer allocator.destroy(owned);
+    owned.allocator = allocator;
+    owned.file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    errdefer owned.file.close(io);
+    owned.reader = try zarrow.openFile(allocator, io, owned.file, .{});
+    errdefer owned.reader.deinit();
+    var records = try zarrow.RecordBatchReader.init(allocator, &owned.reader, .{ .fields = fields });
+    errdefer records.deinit();
+    owned.inner = try zarrow.arrow.exportRecordStream(records);
+    return .{ .get_schema = fileSchema, .get_next = fileNext, .get_last_error = fileError, .release = releaseFileStream, .private_data = owned };
+}
+
+fn fileOwner(stream: *zarrow.arrow.Stream) *FileStream {
+    return @ptrCast(@alignCast(stream.private_data.?));
+}
+
+fn fileSchema(stream: *zarrow.arrow.Stream, schema: *zarrow.arrow.Schema) callconv(.c) c_int {
+    return fileOwner(stream).inner.get_schema.?(&fileOwner(stream).inner, schema);
+}
+
+fn fileNext(stream: *zarrow.arrow.Stream, array: *zarrow.arrow.Array) callconv(.c) c_int {
+    return fileOwner(stream).inner.get_next.?(&fileOwner(stream).inner, array);
+}
+
+fn fileError(stream: *zarrow.arrow.Stream) callconv(.c) ?[*:0]const u8 {
+    return fileOwner(stream).inner.get_last_error.?(&fileOwner(stream).inner);
+}
+
+fn releaseFileStream(stream: *zarrow.arrow.Stream) callconv(.c) void {
+    const owned = fileOwner(stream);
+    const io = single_threaded.io();
+    const allocator = owned.allocator;
+    owned.inner.release.?(&owned.inner);
+    owned.reader.deinit();
+    owned.file.close(io);
+    allocator.destroy(owned);
+    stream.release = null;
+    stream.private_data = null;
+}
+
 export fn zarrow_read_group(reader: *zarrow.Reader, group: usize, array: *zarrow.arrow.Array, schema: *zarrow.arrow.Schema) c_int {
     const result = zarrow.readRowGroup(std.heap.page_allocator, reader, group) catch |err| {
         std.debug.print("record export: {s}\n", .{@errorName(err)});
