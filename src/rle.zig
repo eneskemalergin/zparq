@@ -355,6 +355,37 @@ fn writeRleRun(out: *std.Io.Writer, value: anytype, count: usize, bit_width: u8)
     }
 }
 
+/// Failures of `encodeBooleans`: scratch memory, the sink, and a section too
+/// long for its 4-byte length.
+pub const BooleanError = std.Io.Writer.Error || std.mem.Allocator.Error || error{PageTooLarge};
+
+/// Appends `count` PLAIN booleans, bit `i` of `plain` being value `i`, as one
+/// RLE boolean section: a 4-byte little-endian length, then the hybrid at bit
+/// width 1.
+pub fn encodeBooleans(allocator: std.mem.Allocator, out: *std.Io.Writer.Allocating, plain: []const u8, count: usize) BooleanError!void {
+    const values = try allocator.alloc(u8, count);
+    defer allocator.free(values);
+    for (values, 0..) |*value, i| value.* = (plain[i / 8] >> @intCast(i % 8)) & 1;
+    const start = out.written().len;
+    try out.writer.writeInt(u32, 0, .little);
+    try encodeHybrid(u8, &out.writer, values, 1);
+    const length = std.math.cast(u32, out.written().len - start - 4) orelse return error.PageTooLarge;
+    std.mem.writeInt(u32, out.written()[start..][0..4], length, .little);
+}
+
+test "[unit] - [rle encoder]: booleans round-trip behind a length prefix" {
+    const plain = [_]u8{ 0b1010_0110, 0b0000_0001 };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try encodeBooleans(std.testing.allocator, &out, &plain, 9);
+    const written = out.written();
+    try std.testing.expectEqual(@as(u32, @intCast(written.len - 4)), std.mem.readInt(u32, written[0..4], .little));
+    var decoder = try Decoder.init(written[4..], 1);
+    var values: [9]u8 = undefined;
+    try decoder.decode(u8, &values);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 1, 0, 0, 1, 0, 1, 1 }, &values);
+}
+
 test "[property] - [rle encoder]: encoded values decode back at every width and run shape" {
     var prng = std.Random.DefaultPrng.init(0x5eed);
     const random = prng.random();

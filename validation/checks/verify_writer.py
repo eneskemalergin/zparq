@@ -2,9 +2,11 @@
 
 Every codec the writer encodes, in data page v1 and v2, is read back by PyArrow
 (checksums verified), DuckDB, and parquet-rs (its dump must equal the dump of the
-PyArrow-written source). Requires PyArrow and DuckDB. Outputs are retained in the
-supplied directory; existing files are never replaced. This command is separate
-from Zig tests.
+PyArrow-written source). Each value encoding is checked the same way, with
+uncompressed, Snappy, and Zstd pages in both versions, and its page and footer
+encodings must match the request. Requires PyArrow and DuckDB. Outputs are
+retained in the supplied directory; existing files are never replaced. This
+command is separate from Zig tests.
 """
 
 import argparse
@@ -213,12 +215,109 @@ def check_duckdb_filters(connection, path, source):
 # The codecs the writer encodes, and the data page versions it writes.
 CODECS = ("uncompressed", "snappy", "gzip", "zstd", "lz4_raw", "brotli")
 PAGE_VERSIONS = ("v1", "v2")
+# The codecs of the encoding matrix: uncompressed, Snappy, and Zstd pages.
+ENCODING_CODECS = ("uncompressed", "snappy", "zstd")
 
 
 def parquet_rs_dump(binary, path):
     """The columns that parquet-rs reads from `path`: their values, levels, and paths."""
     run = subprocess.run([str(binary), str(path)], capture_output=True, timeout=120, check=True)
     return [json.loads(line) for line in run.stdout.decode().splitlines()]
+
+
+# Each value encoding the writer can choose, as rewrite options, with the
+# encodings its column chunks must name in the footer. The dictionary bound
+# of 4 KiB makes the dictionary fall back partway through a chunk.
+ENCODINGS = (
+    ("dictionary-off", ["--dictionary=off"],
+     {"string": ["PLAIN"]}, {"string": ["RLE_DICTIONARY"]}),
+    ("dictionary-all", ["--dictionary=all"],
+     {"int64": ["RLE_DICTIONARY"], "float64": ["RLE_DICTIONARY"], "string": ["RLE_DICTIONARY"]}, {"bool": ["RLE_DICTIONARY"]}),
+    ("dictionary-fallback", ["--dictionary-bytes=4096"],
+     {"string": ["RLE_DICTIONARY", "PLAIN"]}, {}),
+    ("delta-integers", ["--dictionary=off", "--integer=delta_binary_packed"],
+     {"int64": ["DELTA_BINARY_PACKED"]}, {"int64": ["RLE_DICTIONARY"]}),
+    ("delta-length", ["--dictionary=off", "--byte-array=delta_length_byte_array"],
+     {"string": ["DELTA_LENGTH_BYTE_ARRAY"]}, {}),
+    ("delta-bytes", ["--dictionary=off", "--byte-array=delta_byte_array"],
+     {"string": ["DELTA_BYTE_ARRAY"]}, {}),
+    ("byte-stream-split", ["--dictionary=off", "--float=byte_stream_split"],
+     {"float64": ["BYTE_STREAM_SPLIT"]}, {}),
+    ("boolean-rle", ["--dictionary=off", "--boolean=rle"],
+     {"bool": ["RLE"]}, {}),
+    ("all-encodings", ["--dictionary=all", "--dictionary-bytes=4096", "--integer=delta_binary_packed", "--byte-array=delta_byte_array", "--float=byte_stream_split", "--boolean=rle"],
+     {"int64": ["RLE_DICTIONARY", "DELTA_BINARY_PACKED"], "float64": ["RLE_DICTIONARY", "BYTE_STREAM_SPLIT"], "string": ["RLE_DICTIONARY", "DELTA_BYTE_ARRAY"], "bool": ["RLE"]}, {"bool": ["RLE_DICTIONARY"]}),
+)
+
+
+ENCODING_IDS = {"PLAIN": 0, "RLE": 3, "DELTA_BINARY_PACKED": 5, "DELTA_LENGTH_BYTE_ARRAY": 6,
+                "DELTA_BYTE_ARRAY": 7, "RLE_DICTIONARY": 8, "BYTE_STREAM_SPLIT": 9}
+
+
+def page_encodings(data, column):
+    """The (page type, encoding) of each page of a column chunk, read from the page headers.
+
+    Page type 0 is a data page, 2 a dictionary page, and 3 a data page v2. The
+    encoding is field 2 of a v1 data page or dictionary header, and field 4 of
+    a v2 data page header.
+    """
+    start = column.dictionary_page_offset if column.dictionary_page_offset is not None else column.data_page_offset
+    pos, end = start, start + column.total_compressed_size
+    pages = []
+    while pos < end:
+        reader = Compact(data, pos)
+        header = reader.struct()
+        if 8 in header:
+            encoding = header[8][4]
+        elif 5 in header:
+            encoding = header[5][2]
+        else:
+            encoding = header[7][2]
+        pages.append((header[1], encoding))
+        pos = reader.pos + header[3]
+    return pages
+
+
+def check_encodings(path, expected_present, expected_absent):
+    """Checks the encodings of each column chunk of the first row group.
+
+    The footer names the encodings a chunk uses, and the page headers must use
+    them: each expected encoding appears in a page, and each forbidden one in
+    none. A chunk that uses RLE_DICTIONARY has a dictionary page, which comes
+    before its data pages. Returns a list of failures.
+    """
+    failures = []
+    data = Path(path).read_bytes()
+    metadata = pq.ParquetFile(path).metadata
+    for index in range(metadata.num_columns):
+        column = metadata.row_group(0).column(index)
+        name = column.path_in_schema
+        named = set(column.encodings)
+        pages = page_encodings(data, column)
+        used = {encoding for _, encoding in pages}
+        for encoding in expected_present.get(name, []):
+            if ENCODING_IDS[encoding] not in used:
+                failures.append(f"{path}: {name} has no page with {encoding}; pages use {sorted(used)}")
+            if encoding not in named:
+                failures.append(f"{path}: {name} names {sorted(named)}, expected {encoding}")
+        for encoding in expected_absent.get(name, []):
+            if ENCODING_IDS[encoding] in used or encoding in named:
+                failures.append(f"{path}: {name} uses {encoding}, which it must not use")
+        dictionary_pages = [i for i, (kind, _) in enumerate(pages) if kind == 2]
+        if ENCODING_IDS["RLE_DICTIONARY"] in used and not dictionary_pages:
+            failures.append(f"{path}: {name} uses RLE_DICTIONARY without a dictionary page")
+        if dictionary_pages and column.dictionary_page_offset is None:
+            failures.append(f"{path}: {name} has a dictionary page the footer does not name")
+        if column.dictionary_page_offset is not None and column.dictionary_page_offset >= column.data_page_offset:
+            failures.append(f"{path}: {name} dictionary page follows its data pages")
+    return failures
+
+
+def check_parquet_rs(binary, expected, target):
+    """parquet-rs must decode the output to the same values, levels, and paths as `expected`, the dump of the source."""
+    if parquet_rs_dump(binary, target) != expected:
+        return [f"{target}: parquet-rs values, levels, or paths differ from the source"]
+    return []
 
 
 def main():
@@ -241,6 +340,7 @@ def main():
     cases = []
     connection = duckdb.connect()
     connection.execute("SET threads=1")
+    expected_rows_plain = list(zip(*(column.to_pylist() for column in table.columns)))
     for name, options in (
         ("plain", {"compression": "none", "use_dictionary": False}),
         ("snappy", {"compression": "snappy", "use_dictionary": True}),
@@ -284,6 +384,34 @@ def main():
                               "source_bytes": source.stat().st_size, "output_bytes": target.stat().st_size,
                               "pyarrow": pa.__version__, "duckdb": duckdb.__version__, "status": "pass"})
                 print(f"PASS {target.name}: PyArrow, DuckDB, and parquet-rs", flush=True)
+    # The encoding matrix rewrites the PLAIN source, the first one written above.
+    plain_source = args.directory / f"source-plain-{args.rows}.parquet"
+    expected_dump = parquet_rs_dump(args.parquet_rs, plain_source)
+    for name, flags, present, absent in ENCODINGS:
+        for codec in ENCODING_CODECS:
+            for version in PAGE_VERSIONS:
+                target = args.directory / f"encoded-{name}-{codec}-{version}-{args.rows}.parquet"
+                if target.exists():
+                    raise FileExistsError(target)
+                command = [args.rewrite.resolve(), plain_source, target, codec, *flags]
+                if version == "v2":
+                    command.append("--page-v2")
+                subprocess.run(command, check=True, timeout=120)
+                actual = pq.read_table(target, page_checksum_verification=True)
+                if not equal_values(table, actual):
+                    raise AssertionError(f"PyArrow schema/values/nulls differ: {target}")
+                if connection.execute("SELECT * FROM read_parquet(?)", [str(target)]).fetchall() != expected_rows_plain:
+                    raise AssertionError(f"DuckDB values/nulls differ: {target}")
+                failures = check_encodings(target, present, absent) + check_statistics_and_index(target, table)
+                failures += check_duckdb_filters(connection, target, table) + check_parquet_rs(args.parquet_rs, expected_dump, target)
+                if failures:
+                    raise AssertionError("\n".join(failures[:20]))
+                metadata = pq.ParquetFile(target).metadata
+                cases.append({"source": str(plain_source), "output": str(target), "rows": args.rows,
+                              "row_groups": metadata.num_row_groups, "compression": codec, "page_version": version,
+                              "encoding": name, "source_bytes": plain_source.stat().st_size, "output_bytes": target.stat().st_size,
+                              "pyarrow": pa.__version__, "duckdb": duckdb.__version__, "status": "pass"})
+                print(f"PASS encoded-{name}-{codec}-{version}: PyArrow, DuckDB, and parquet-rs; encodings as requested", flush=True)
     report = args.directory / f"writer-check-{args.rows}.json"
     with report.open("x") as output:
         json.dump(cases, output, indent=2)

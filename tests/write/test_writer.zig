@@ -968,3 +968,216 @@ test "[edge] - [writer dictionary]: an all-null column writes no dictionary page
     defer actual.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 4), actual.null_count);
 }
+
+/// A nullable batch of one fixed-width physical type. `slots` holds one value
+/// per row, including the rows that are null.
+fn nullableFixed(allocator: std.mem.Allocator, physical: zarrow.PhysicalType, slots: []const u8, valid: []const bool) !zarrow.Batch {
+    var batch: zarrow.Batch = .{ .physical_type = physical, .max_definition_level = 1, .len = valid.len, .value_count = valid.len, .row_count = valid.len };
+    errdefer batch.deinit(allocator);
+    try batch.validity_bits.appendNTimes(allocator, 0, (valid.len + 7) / 8);
+    var nulls: usize = 0;
+    for (valid, 0..) |present, i| {
+        if (present) batch.validity_bits.items[i / 8] |= @as(u8, 1) << @intCast(i % 8) else nulls += 1;
+    }
+    batch.null_slots = nulls;
+    batch.null_count = nulls;
+    if (physical == .boolean) {
+        // Booleans are bit-packed: row i is bit i of `slots`.
+        try batch.value_bytes.appendNTimes(allocator, 0, (valid.len + 7) / 8);
+        for (0..valid.len) |i| {
+            if ((slots[i / 8] >> @intCast(i % 8)) & 1 == 1) batch.value_bytes.items[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+        }
+    } else try batch.value_bytes.appendSlice(allocator, slots);
+    return batch;
+}
+
+/// Writes four nullable flat columns (INT32 with extreme values, INT64, DOUBLE,
+/// and a UTF-8 string column with repeats) with `options`, reads them back, and
+/// compares every value and null. Rows 5 to 9 are null, so one page is all null.
+fn encodingRoundtrip(allocator: std.mem.Allocator, options: zarrow.writer.Options) !void {
+    const rows = 24;
+    const words = [_][]const u8{ "delta", "deltas", "delta", "", "dewy", "dew", "zebra", "delta" };
+    var valid: [rows]bool = undefined;
+    var narrow: [rows]i32 = undefined;
+    var wide: [rows]i64 = undefined;
+    var floats: [rows]f64 = undefined;
+    var strings: [rows][]const u8 = undefined;
+    var previous: i64 = 0;
+    for (0..rows) |i| {
+        valid[i] = i / 5 != 1 and i % 5 != 2;
+        narrow[i] = switch (i % 4) {
+            0 => std.math.maxInt(i32),
+            1 => std.math.minInt(i32),
+            2 => @intCast(i * 7),
+            else => -@as(i32, @intCast(i)),
+        };
+        previous += if (i % 3 == 0) -1_000_000_007 else 1_000_000_007 * @as(i64, @intCast(i % 5));
+        wide[i] = previous;
+        floats[i] = if (i % 6 == 0) -0.0 else @as(f64, @floatFromInt(i)) / 4.0;
+        strings[i] = words[i % words.len];
+    }
+    var columns = [_]zarrow.Batch{
+        try nullableFixed(gpa, .int32, std.mem.sliceAsBytes(&narrow), &valid),
+        try nullableFixed(gpa, .int64, std.mem.sliceAsBytes(&wide), &valid),
+        try nullableFixed(gpa, .double, std.mem.sliceAsBytes(&floats), &valid),
+        try nullableStrings(gpa, &strings, &valid),
+    };
+    defer for (&columns) |*column| column.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    const fields = [_]zarrow.writer.Field{
+        .{ .name = "i32", .physical_type = .int32 },
+        .{ .name = "i64", .physical_type = .int64 },
+        .{ .name = "f64", .physical_type = .double },
+        .{ .name = "s", .physical_type = .byte_array, .utf8 = true },
+    };
+    var writer = try zarrow.writer.Writer.init(allocator, &output.writer, &fields, options);
+    defer writer.deinit();
+    try writer.writeBatch(&.{
+        .{ .batch = &columns[0], .offset = 0, .len = rows },
+        .{ .batch = &columns[1], .offset = 0, .len = rows },
+        .{ .batch = &columns[2], .offset = 0, .len = rows },
+        .{ .batch = &columns[3], .offset = 0, .len = rows },
+    });
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    for (&columns, 0..) |*expected, column| {
+        var actual = try reader.readColumn(gpa, 0, column, .{});
+        defer actual.deinit(gpa);
+        try support.expectSameBatch(expected, &actual);
+    }
+}
+
+/// The settings of the encoding round trips: delta and split encodings, delta
+/// byte arrays, a dictionary that falls back partway (later pages then use the
+/// delta encodings), coalesced pages, and compressed pages in both versions.
+const encoding_cases = [_]zarrow.writer.Options{
+    .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_length_byte_array, .float = .byte_stream_split } },
+    .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .byte_array = .delta_byte_array } },
+    .{ .max_page_rows = 5, .dictionary = .all, .dictionary_page_bytes = 24, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_byte_array, .float = .byte_stream_split } },
+    .{ .max_page_rows = 7, .dictionary = .off, .coalesce_pages = true, .encodings = .{ .float = .byte_stream_split, .integer = .delta_binary_packed } },
+    .{ .max_page_rows = 5, .compression = .snappy, .dictionary = .all, .dictionary_page_bytes = 24, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_length_byte_array, .float = .byte_stream_split, .boolean = .rle } },
+    .{ .max_page_rows = 5, .compression = .zstd, .page_version = .v2, .dictionary = .off, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_byte_array, .float = .byte_stream_split, .boolean = .rle } },
+};
+
+test "[integration] - [writer encodings]: delta, byte stream split, and dictionary pages round-trip" {
+    for (encoding_cases) |options| try encodingRoundtrip(gpa, options);
+}
+
+/// One case of `encoding_cases`, so each allocation sweep is its own test.
+fn encodingCase(allocator: std.mem.Allocator, index: usize) !void {
+    try encodingRoundtrip(allocator, encoding_cases[index]);
+}
+
+test "[failure] - [writer encodings]: frees partial state on allocation failure with delta and split encodings" {
+    try std.testing.checkAllAllocationFailures(gpa, encodingCase, .{0});
+}
+
+test "[failure] - [writer encodings]: frees partial state on allocation failure with delta byte arrays" {
+    try std.testing.checkAllAllocationFailures(gpa, encodingCase, .{1});
+}
+
+test "[failure] - [writer encodings]: frees partial state on allocation failure after a dictionary fallback" {
+    try std.testing.checkAllAllocationFailures(gpa, encodingCase, .{2});
+}
+
+test "[failure] - [writer encodings]: frees partial state on allocation failure with coalesced pages" {
+    try std.testing.checkAllAllocationFailures(gpa, encodingCase, .{3});
+}
+
+test "[unit] - [writer dictionary]: fixed-length binary and FLOAT values round-trip through dictionary pages" {
+    const fixed_values = [_][4]u8{ .{ 1, 2, 3, 4 }, .{ 9, 9, 9, 9 }, .{ 1, 2, 3, 4 }, .{ 0, 0, 0, 0 }, .{ 9, 9, 9, 9 }, .{ 1, 2, 3, 4 } };
+    var fixed = try requiredBatch(gpa, .fixed_len_byte_array, &fixed_values);
+    defer fixed.deinit(gpa);
+    fixed.type_length = 4;
+    const float_values = [_]f32{ 1.5, -0.0, 1.5, 0.0, -0.0, 2.25 };
+    var floats = try requiredBatch(gpa, .float, &float_values);
+    defer floats.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    const fields = [_]zarrow.writer.Field{
+        .{ .name = "b", .physical_type = .fixed_len_byte_array, .type_length = 4, .nullable = false },
+        .{ .name = "f", .physical_type = .float, .nullable = false },
+    };
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &fields, .{ .dictionary = .all, .max_page_rows = 4 });
+    defer writer.deinit();
+    try writer.writeBatch(&.{ .{ .batch = &fixed, .offset = 0, .len = fixed_values.len }, .{ .batch = &floats, .offset = 0, .len = float_values.len } });
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    for (0..fields.len) |column| {
+        try std.testing.expect(reader.metadata.row_groups[0].columns[column].encodings.has(.rle_dictionary));
+    }
+    var actual_fixed = try reader.readColumn(gpa, 0, 0, .{});
+    defer actual_fixed.deinit(gpa);
+    try support.expectSameBatch(&fixed, &actual_fixed);
+    var actual_floats = try reader.readColumn(gpa, 0, 1, .{});
+    defer actual_floats.deinit(gpa);
+    try support.expectSameBatch(&floats, &actual_floats);
+}
+
+test "[integration] - [writer encodings]: boolean RLE pages round-trip with nulls" {
+    const rows = 37;
+    var valid: [rows]bool = undefined;
+    var bits: [(rows + 7) / 8]u8 = @splat(0);
+    for (0..rows) |i| {
+        valid[i] = i % 7 != 3;
+        if (i % 9 < 4) bits[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+    }
+    var column = try nullableFixed(gpa, .boolean, &bits, &valid);
+    defer column.deinit(gpa);
+    for ([_]zarrow.writer.Options{
+        .{ .max_page_rows = 8, .encodings = .{ .boolean = .rle } },
+        .{ .max_page_rows = 8, .encodings = .{ .boolean = .rle }, .coalesce_pages = true },
+    }) |options| {
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "b", .physical_type = .boolean }}, options);
+        defer writer.deinit();
+        try writer.writeBatch(&.{.{ .batch = &column, .offset = 0, .len = rows }});
+        try writer.finish();
+
+        var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+        defer reader.deinit();
+        try std.testing.expect(reader.metadata.row_groups[0].columns[0].encodings.has(.rle));
+        var actual = try reader.readColumn(gpa, 0, 0, .{});
+        defer actual.deinit(gpa);
+        try support.expectSameBatch(&column, &actual);
+    }
+}
+
+test "[edge] - [writer encodings]: a delta page larger than its PLAIN size is still written" {
+    // Sixteen values fill a page of 128 PLAIN bytes exactly. Their differences
+    // span 64 bits, so the DELTA_BINARY_PACKED page is larger than the PLAIN one.
+    var values: [16]i64 = undefined;
+    for (&values, 0..) |*value, i| value.* = @as(i64, @intCast(i)) *% 0x5555_5555_5555_5555;
+    var batch = try requiredBatch(gpa, .int64, &values);
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "x", .physical_type = .int64, .nullable = false }}, .{
+        .max_page_rows = 16,
+        .max_page_bytes = 128,
+        .dictionary = .off,
+        .encodings = .{ .integer = .delta_binary_packed },
+    });
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = values.len }});
+    try writer.finish();
+
+    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    try std.testing.expect(reader.metadata.row_groups[0].columns[0].encodings.has(.delta_binary_packed));
+    var actual = try reader.readColumn(gpa, 0, 0, .{});
+    defer actual.deinit(gpa);
+    try std.testing.expectEqualSlices(i64, &values, try actual.values(i64));
+}
+
+test "[integration] - [nested writer]: value encodings keep levels and records" {
+    const options: zarrow.writer.Options = .{ .max_page_rows = 2, .encodings = .{ .integer = .delta_binary_packed, .float = .byte_stream_split, .byte_array = .delta_byte_array, .boolean = .rle } };
+    try nestedRoundtrip(gpa, options);
+    try std.testing.checkAllAllocationFailures(gpa, nestedRoundtrip, .{options});
+}

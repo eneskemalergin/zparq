@@ -23,6 +23,8 @@ const batch_mod = @import("batch.zig");
 const bits = @import("bits.zig");
 const rle = @import("rle.zig");
 const dict_encoding = @import("encoding/dictionary.zig");
+const delta = @import("encoding/delta.zig");
+const byte_stream_split = @import("encoding/byte_stream_split.zig");
 
 pub const BufferedWriter = @import("buffered_writer.zig").BufferedWriter;
 pub const BufferedOptions = @import("buffered_writer.zig").Options;
@@ -45,6 +47,31 @@ pub const Dictionary = enum { off, byte_arrays, all };
 /// compressed values, and records the null and row counts in its header.
 pub const PageVersion = enum { v1, v2 };
 
+/// INT32 and INT64 values. DELTA_BINARY_PACKED stores differences between
+/// neighbours in blocks of 128 values.
+pub const IntegerEncoding = enum { plain, delta_binary_packed };
+
+/// BYTE_ARRAY values. The delta encodings store the lengths as
+/// DELTA_BINARY_PACKED; DELTA_BYTE_ARRAY also stores each value's prefix shared
+/// with the previous value.
+pub const ByteArrayEncoding = enum { plain, delta_length_byte_array, delta_byte_array };
+
+/// FLOAT and DOUBLE values. BYTE_STREAM_SPLIT puts each byte position of the
+/// values in its own stream.
+pub const FloatEncoding = enum { plain, byte_stream_split };
+
+/// BOOLEAN values. RLE stores runs of equal values in the RLE/bit-packed hybrid.
+pub const BooleanEncoding = enum { plain, rle };
+
+/// Value encodings of the pages that are not dictionary encoded. Each option
+/// applies to the physical types named in its comment; other types stay PLAIN.
+pub const Encodings = struct {
+    integer: IntegerEncoding = .plain,
+    byte_array: ByteArrayEncoding = .plain,
+    float: FloatEncoding = .plain,
+    boolean: BooleanEncoding = .plain,
+};
+
 pub const Options = struct {
     /// Codec of every page: uncompressed, Snappy, Gzip, Zstd, LZ4_RAW, or Brotli.
     /// LZ4 (codec 5) is read-only and is refused.
@@ -53,15 +80,17 @@ pub const Options = struct {
     /// default. A codec without a level refuses a value.
     compression_level: ?i32 = null,
     page_version: PageVersion = .v1,
+    /// Value encodings of pages that are not dictionary encoded.
+    encodings: Encodings = .{},
     /// Dictionary encoding of value pages. A column's first pages use it until
     /// its dictionary passes `dictionary_page_bytes`; the rest of the column
-    /// chunk is PLAIN. The default matches the peers: PyArrow and parquet-rs
-    /// dictionary-encode byte arrays by default, and PyArrow also encodes
-    /// fixed-width types when asked.
+    /// chunk uses `encodings`. PyArrow and parquet-rs enable dictionaries by
+    /// default for every type, so `all` matches them; this default covers byte
+    /// arrays only.
     dictionary: Dictionary = .byte_arrays,
     /// Bound on the dictionary page, in PLAIN bytes. A page that leaves the
-    /// dictionary past the bound is still dictionary encoded; later pages are
-    /// PLAIN. The default, 1 MiB, is PyArrow's and parquet-rs's default.
+    /// dictionary past the bound is still dictionary encoded; later pages use
+    /// `encodings`. The default, 1 MiB, is PyArrow's and parquet-rs's default.
     dictionary_page_bytes: usize = 1024 * 1024,
     /// Combines small appends into bounded pages, trading one extra value copy
     /// and retained page storage for fewer page headers and compressor resets.
@@ -284,6 +313,10 @@ pub const Writer = struct {
     column_data_offset: ?u64 = null,
     /// Dictionary indices of the non-null values of the page being encoded.
     indices: std.ArrayList(u32) = .empty,
+    /// PLAIN bytes of the page's present values, before a value encoding that
+    /// is not PLAIN transforms them into the payload. `page_values` counts them.
+    plain_values: std.Io.Writer.Allocating,
+    page_values: usize = 0,
 
     /// Borrows fields, their names, and sink until deinit. A successful init
     /// writes the leading magic. Failure may leave a partial destination.
@@ -311,7 +344,7 @@ pub const Writer = struct {
         for (orders, fields) |*order, field| order.* = fieldOrder(field.physical_type);
         try sink.writeAll("PAR1");
         const encoder: codec.Encoder = .{ .codec = options.compression, .level = options.compression_level };
-        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator), .staged = .init(allocator), .encoder = encoder, .orders = orders };
+        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator), .staged = .init(allocator), .plain_values = .init(allocator), .encoder = encoder, .orders = orders };
     }
 
     pub fn deinit(writer: *Writer) void {
@@ -319,6 +352,7 @@ pub const Writer = struct {
         writer.dictionary.deinit(writer.allocator);
         writer.indices.deinit(writer.allocator);
         writer.staged.deinit();
+        writer.plain_values.deinit();
         writer.groups.deinit(writer.allocator);
         writer.pages.deinit(writer.allocator);
         writer.bound_bytes.deinit(writer.allocator);
@@ -469,7 +503,12 @@ pub const Writer = struct {
             const first = entry;
             const first_slot = slot;
             const use_dictionary = writer.dict_enabled;
+            const field = writer.fields[writer.column];
+            const encoding = valueEncoding(writer.options, field);
+            const staged = !use_dictionary and encoding != .plain;
             writer.indices.clearRetainingCapacity();
+            writer.plain_values.clearRetainingCapacity();
+            writer.page_values = 0;
             var cost: usize = 8;
             var page_rows: u64 = 0;
             const computed_levels = batch.definitionLevels() == null and leaf.max_definition_level > 0;
@@ -505,7 +544,8 @@ pub const Writer = struct {
             try writer.payload.ensureTotalCapacityPrecise(cost);
             writer.payload.clearRetainingCapacity();
             try writer.header.ensureTotalCapacityPrecise(128);
-            const out = &writer.payload.writer;
+            if (staged) try writer.plain_values.ensureUnusedCapacity(cost);
+            const out = if (staged) &writer.plain_values.writer else &writer.payload.writer;
             const prefixed = writer.options.page_version == .v1;
             var sections: Levels = .{};
             if (leaf.max_repetition_level > 0) sections.repetition = try writeLevels(&writer.payload, batch.rep_levels.items[first..entry], leaf.max_repetition_level, prefixed);
@@ -554,11 +594,13 @@ pub const Writer = struct {
                     },
                 };
                 current_slot += @intFromBool(definition >= leaf.element_definition_level);
+                writer.page_values += @intFromBool(definition == leaf.max_definition_level);
             }
             if (boolean_count != 0) try out.writeByte(boolean_byte);
             const used = writer.indices.items.len > 0;
             if (used) try dict_encoding.encodeIndices(out, writer.indices.items, writer.dictionary.len());
-            try writer.emitPage(entry - first, page_rows, if (used) .rle_dictionary else .plain, sections);
+            if (staged) try writer.encodeValues(field);
+            try writer.emitPage(entry - first, page_rows, if (used) .rle_dictionary else if (staged) encoding else .plain, sections);
             try writer.afterDataPage(used);
         }
         if (slot != batch.value_count) return error.InvalidBatch;
@@ -817,7 +859,6 @@ pub const Writer = struct {
         try writer.payload.ensureTotalCapacityPrecise(capacity);
         try writer.header.ensureTotalCapacityPrecise(128);
         writer.payload.clearRetainingCapacity();
-        const out = &writer.payload.writer;
         var sections: Levels = .{};
         if (field.nullable) {
             writer.levels.clearRetainingCapacity();
@@ -828,7 +869,16 @@ pub const Writer = struct {
         var boolean_byte: u8 = 0;
         var boolean_bits: u4 = 0;
         const use_dictionary = writer.dict_enabled and view.len > view.nullCount();
+        const encoding = valueEncoding(writer.options, field);
+        // A value encoding other than PLAIN is applied to the page's PLAIN bytes.
+        const staged = !use_dictionary and encoding != .plain;
         writer.indices.clearRetainingCapacity();
+        writer.plain_values.clearRetainingCapacity();
+        writer.page_values = view.len - view.nullCount();
+        // Reserving the staging bytes first keeps allocation failures out of the
+        // staging writer, which reports them as WriteFailed.
+        if (staged) try writer.plain_values.ensureUnusedCapacity(capacity);
+        const out = if (staged) &writer.plain_values.writer else &writer.payload.writer;
         const bulk = builtin.cpu.arch.endian() == .little and view.nullCount() == 0 and field.physical_type != .boolean and field.physical_type != .byte_array and !use_dictionary;
         if (bulk) {
             const width: usize = switch (field.physical_type) {
@@ -902,7 +952,8 @@ pub const Writer = struct {
         if (boolean_bits > 0) try out.writeByte(boolean_byte);
         const used = writer.indices.items.len > 0;
         if (used) try dict_encoding.encodeIndices(out, writer.indices.items, writer.dictionary.len());
-        try writer.emitPage(view.len, view.len, if (used) .rle_dictionary else .plain, sections);
+        if (staged) try writer.encodeValues(field);
+        try writer.emitPage(view.len, view.len, if (used) .rle_dictionary else if (staged) encoding else .plain, sections);
         try writer.afterDataPage(used);
     }
 
@@ -913,7 +964,10 @@ pub const Writer = struct {
     /// column is staging, the page waits for flushStaged.
     fn emitPage(writer: *Writer, entries: usize, rows: u64, encoding: metadata.Encoding, sections: Levels) Error!void {
         const payload = writer.payload.written();
-        if (payload.len > writer.options.max_page_bytes) return error.PageTooLarge;
+        // The page limit counts the PLAIN size of the values, which the callers
+        // estimate before encoding. An encoded page may exceed that size by its
+        // encoding's overhead, so only PLAIN payloads are checked against the limit.
+        if (encoding == .plain and payload.len > writer.options.max_page_bytes) return error.PageTooLarge;
         const v2 = writer.options.page_version == .v2;
         const prefix = if (v2) sections.repetition + sections.definition else 0;
         const stored = try writer.storePayload(payload, prefix);
@@ -1055,6 +1109,36 @@ pub const Writer = struct {
         if (!used_dictionary or writer.dictionary.bytes() <= writer.options.dictionary_page_bytes) return;
         writer.dict_enabled = false;
         try writer.flushStaged();
+    }
+
+    /// Encodes the PLAIN bytes staged for a page, which hold `page_values`
+    /// present values, into the payload with the column's value encoding.
+    fn encodeValues(writer: *Writer, field: Field) Error!void {
+        const plain = writer.plain_values.written();
+        const count = writer.page_values;
+        // No delta or run encoding of a page exceeds twice its PLAIN bytes plus
+        // a few headers; reserving that keeps allocation failures out of the sink.
+        try writer.payload.ensureUnusedCapacity(2 * plain.len + 256);
+        const out = &writer.payload.writer;
+        switch (valueEncoding(writer.options, field)) {
+            .delta_binary_packed => if (field.physical_type == .int64) {
+                const values = try writer.allocator.alloc(i64, count);
+                defer writer.allocator.free(values);
+                for (values, 0..) |*value, i| value.* = std.mem.readInt(i64, plain[i * 8 ..][0..8], .little);
+                try delta.encodeBinaryPacked(i64, out, values);
+            } else {
+                const values = try writer.allocator.alloc(i32, count);
+                defer writer.allocator.free(values);
+                for (values, 0..) |*value, i| value.* = std.mem.readInt(i32, plain[i * 4 ..][0..4], .little);
+                try delta.encodeBinaryPacked(i32, out, values);
+            },
+            .delta_length_byte_array => try delta.encodeLengthByteArray(writer.allocator, out, plain, count),
+            .delta_byte_array => try delta.encodeByteArray(writer.allocator, out, plain, count),
+            .byte_stream_split => try byte_stream_split.encode(writer.allocator, out, plain, if (field.physical_type == .float) 4 else 8),
+            .rle => try rle.encodeBooleans(writer.allocator, &writer.payload, plain, count),
+            else => unreachable,
+        }
+        writer.plain_values.clearRetainingCapacity();
     }
 
     /// Writes one non-null value as PLAIN bytes, or records its dictionary
@@ -1279,6 +1363,21 @@ fn dictionaryEnabled(options: Options, field: Field) bool {
             .int32, .int64, .float, .double, .fixed_len_byte_array, .byte_array => true,
             else => false,
         },
+    };
+}
+
+/// The encoding of a page's values when they are not dictionary encoded.
+fn valueEncoding(options: Options, field: Field) metadata.Encoding {
+    return switch (field.physical_type) {
+        .int32, .int64 => if (options.encodings.integer == .delta_binary_packed) .delta_binary_packed else .plain,
+        .byte_array => switch (options.encodings.byte_array) {
+            .plain => .plain,
+            .delta_length_byte_array => .delta_length_byte_array,
+            .delta_byte_array => .delta_byte_array,
+        },
+        .float, .double => if (options.encodings.float == .byte_stream_split) .byte_stream_split else .plain,
+        .boolean => if (options.encodings.boolean == .rle) .rle else .plain,
+        else => .plain,
     };
 }
 
