@@ -1011,14 +1011,36 @@ fn copyNarrow(comptime T: type, node: *Node, column: Column, rows: usize) Error!
     if (value_bytes.len < (column.slot + rows) * 4) return error.InvalidMetadata;
     const source = value_bytes[column.slot * 4 ..][0 .. rows * 4];
     const out: []T = @as([*]T, @ptrCast(@alignCast(node.values.ptr)))[0..rows];
-    var outside = false;
-    for (out, 0..) |*item, row| {
-        const value = std.mem.readInt(i32, source[row * 4 ..][0..4], .little);
-        const low: std.meta.Int(.unsigned, @bitSizeOf(T)) = @truncate(@as(u32, @bitCast(value)));
-        item.* = @bitCast(low);
-        outside = outside or @as(i32, item.*) != value;
+    if (!narrowInt32(T, out, source)) return error.InvalidArray;
+}
+
+/// Narrows the little-endian INT32 values of `source` to `out`, and reports
+/// whether every value fits `T`. A value fits when, shifted by the midpoint of
+/// a signed `T`'s range, its bits above `T` are zero. Groups of eight values
+/// are narrowed and checked as vectors; the remaining values take a scalar loop.
+fn narrowInt32(comptime T: type, out: []T, source: []const u8) bool {
+    const lanes = 8;
+    const Words = @Vector(lanes, u32);
+    const Unsigned = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const bias: u32 = if (@typeInfo(T).int.signedness == .signed) 1 << (@bitSizeOf(T) - 1) else 0;
+    const bias_words: Words = @splat(bias);
+    const shift: Words = @splat(@bitSizeOf(T));
+    var outside: Words = @splat(0);
+    var i: usize = 0;
+    while (i + lanes <= out.len) : (i += lanes) {
+        const words: Words = @as(*align(1) const Words, @ptrCast(source[i * 4 ..].ptr)).*;
+        const narrow: @Vector(lanes, Unsigned) = @truncate(words);
+        out[i..][0..lanes].* = @bitCast(narrow);
+        outside |= (words +% bias_words) >> shift;
     }
-    if (outside) return error.InvalidArray;
+    var fits = @reduce(.Or, outside) == 0;
+    while (i < out.len) : (i += 1) {
+        const value: u32 = @bitCast(std.mem.readInt(i32, source[i * 4 ..][0..4], .little));
+        const low: Unsigned = @truncate(value);
+        out[i] = @bitCast(low);
+        fits = fits and (value +% bias) >> @bitSizeOf(T) == 0;
+    }
+    return fits;
 }
 
 /// Appends one record of `node` from the leaf cursors `columns`. Every leaf
@@ -1712,6 +1734,29 @@ test "[unit] - [record]: column copies match the per-record path on every flat l
         var reference = try assembleRange(allocator, &plan, &batches, range[0], range[1]);
         defer if (reference.release) |release| release(&reference);
         try expectSameArray(&exported, &reference, &copied);
+    }
+}
+
+test "[edge] - [record]: narrowInt32 accepts the bounds of each narrow type and refuses one past them" {
+    inline for (.{ i8, u8, i16, u16 }) |T| {
+        const low: i32 = if (@typeInfo(T).int.signedness == .signed) std.math.minInt(T) else 0;
+        const high: i32 = std.math.maxInt(T);
+        // Eleven values: one vector of eight, then a three-value tail, with the bounds in both.
+        const values = [_]i32{ low, high, 0, low, high, high, low, 1, low, high, 0 };
+        var source: [values.len * 4]u8 = undefined;
+        var out: [values.len]T = undefined;
+        for (values, 0..) |value, i| std.mem.writeInt(i32, source[i * 4 ..][0..4], value, .little);
+        try std.testing.expect(narrowInt32(T, &out, &source));
+        for (values, out) |value, item| try std.testing.expectEqual(value, @as(i32, item));
+        // One value past either bound, in a vector lane and in the tail.
+        for ([_]usize{ 5, 9 }) |at| {
+            for ([_]i32{ high + 1, low - 1 }) |past| {
+                var changed = values;
+                changed[at] = past;
+                for (changed, 0..) |value, i| std.mem.writeInt(i32, source[i * 4 ..][0..4], value, .little);
+                try std.testing.expect(!narrowInt32(T, &out, &source));
+            }
+        }
     }
 }
 

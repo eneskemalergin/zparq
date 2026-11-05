@@ -279,8 +279,13 @@ const Totals = struct { bytes: u64 = 0, sum: u64 = 0 };
 fn touch(totals: *Totals, pointer: ?*const anyopaque, len: usize) void {
     const base: [*]const u8 = @ptrCast(pointer orelse return);
     totals.bytes += len;
-    var acc: u64 = 0;
+    // Four 64-bit lanes at a time; XOR is associative, so the lanes fold to
+    // the value of one 64-bit word at a time, as the peers' consumers compute it.
+    const Lanes = @Vector(4, u64);
+    var lanes: Lanes = @splat(0);
     var i: usize = 0;
+    while (i + 32 <= len) : (i += 32) lanes ^= @as(Lanes, @bitCast(base[i..][0..32].*));
+    var acc: u64 = @reduce(.Xor, lanes);
     while (i + 8 <= len) : (i += 8) acc ^= std.mem.readInt(u64, base[i..][0..8], .little);
     while (i < len) : (i += 1) acc ^= base[i];
     totals.sum +%= acc;

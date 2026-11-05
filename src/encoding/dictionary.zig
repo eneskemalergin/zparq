@@ -37,6 +37,20 @@ pub fn gatherFixedBytes(dictionary: []const u8, width: usize, indices: []const u
     }
 }
 
+/// Largest index in `values`, reduced eight lanes at a time.
+pub fn maxIndex(values: []const u32) u32 {
+    const Lanes = @Vector(8, u32);
+    var lanes: Lanes = @splat(0);
+    var i: usize = 0;
+    while (i + 8 <= values.len) : (i += 8) {
+        const chunk: Lanes = values[i..][0..8].*;
+        lanes = @max(lanes, chunk);
+    }
+    var max = @reduce(.Max, lanes);
+    for (values[i..]) |value| max = @max(max, value);
+    return max;
+}
+
 /// Indices decoded per call of the index decoder by `gatherByteArrays`.
 pub const BLOCK = 1024;
 
@@ -59,9 +73,7 @@ pub fn gatherByteArrays(
         const block = indices[0..n];
         try decoder.decode(u32, block);
         // One comparison of the block's largest index replaces a check per value.
-        var largest: u32 = 0;
-        for (block) |index| largest = @max(largest, index);
-        if (largest >= dictionary_ends.len) return error.CorruptPage;
+        if (maxIndex(block) >= dictionary_ends.len) return error.CorruptPage;
         var total: usize = 0;
         for (block) |index| total += entryLength(dictionary_ends, index);
         const start = bytes.items.len;

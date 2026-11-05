@@ -1237,20 +1237,6 @@ fn scatterAny(width: usize, region: []u8, dense: []const u8, validity: BitRange)
     }
 }
 
-/// Largest index in `values`, reduced eight lanes at a time.
-fn maxIndex(values: []const u32) u32 {
-    const Lanes = @Vector(8, u32);
-    var lanes: Lanes = @splat(0);
-    var i: usize = 0;
-    while (i + 8 <= values.len) : (i += 8) {
-        const chunk: Lanes = values[i..][0..8].*;
-        lanes = @max(lanes, chunk);
-    }
-    var max = @reduce(.Max, lanes);
-    for (values[i..]) |value| max = @max(max, value);
-    return max;
-}
-
 /// Gathers the dictionary entries of the next `present` values into the slots
 /// of `region`, which holds one slot of `width` bytes per value slot.
 fn gatherDictionary(step: Step, region: []u8, width: usize, present: usize, validity: ?BitRange) Error!void {
@@ -1265,7 +1251,7 @@ fn gatherDictionary(step: Step, region: []u8, width: usize, present: usize, vali
         12 => try gatherFixed(12, step, region, dict, count, present, validity),
         else => {
             const indices = try dictionaryIndices(step, present);
-            if (maxIndex(indices) >= count) return error.CorruptPage;
+            if (dictionary.maxIndex(indices) >= count) return error.CorruptPage;
             var k: usize = 0;
             const slots = region.len / width;
             for (0..slots) |i| {
@@ -1324,7 +1310,7 @@ fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_coun
             pos = 0;
             const block = @min(BLOCK - have, undecoded);
             try decoder.decode(u32, buf[have..][0..block]);
-            if (maxIndex(buf[have..][0..block]) >= dict_count) return error.CorruptPage;
+            if (dictionary.maxIndex(buf[have..][0..block]) >= dict_count) return error.CorruptPage;
             have += block;
             buf[have] = 0;
             undecoded -= block;
@@ -1389,7 +1375,7 @@ fn gatherDense(comptime width: usize, region: []u8, dict: []const u8, dict_count
         } else {
             const take = @min(BLOCK, present - i);
             try decoder.decode(u32, buf[0..take]);
-            if (maxIndex(buf[0..take]) >= dict_count) return error.CorruptPage;
+            if (dictionary.maxIndex(buf[0..take]) >= dict_count) return error.CorruptPage;
             for (out[i..][0..take], buf[0..take]) |*slot, index| slot.* = entries[index];
             i += take;
         }
