@@ -9,6 +9,9 @@
 //! size. Stored-page and header buffers are reused across pages and rewinds.
 //! Limits are passed per call, so a caller that owns several readers can
 //! share one decode budget.
+//!
+//! `seek` starts a chunk with an OffsetIndex at a row and stops it before a
+//! later row, so a filtered stream reads only the pages of the rows it selects.
 
 const std = @import("std");
 
@@ -57,6 +60,14 @@ pub const PageReader = struct {
     seen_data: bool = false,
     /// Decode the leaf's values into the window in dictionary form (see `Batch.dictionary`).
     dictionary: bool = false,
+    /// Data page locations from the OffsetIndex, owned by the caller. Empty
+    /// reads the chunk in order from its start. Set by `seek`, which then
+    /// reads only the pages from `next_page` up to `stop_page`.
+    locations: []const metadata.PageLocation = &.{},
+    next_page: usize = 0,
+    stop_page: usize = 0,
+    /// Rows of the row group that the locations describe.
+    rows: u64 = 0,
 
     /// A reader with no chunk: `fill` is never called on it, and `deinit`
     /// frees only buffers it owns. Holds no file state.
@@ -112,12 +123,65 @@ pub const PageReader = struct {
         pages.scratch.dict_count = 0;
         pages.seen_data = false;
         pages.seen_dictionary = false;
+        pages.locations = &.{};
+        pages.next_page = 0;
+        pages.stop_page = 0;
+    }
+
+    /// Starts the chunk at row `row` of a row group of `rows` rows, and stops
+    /// before the first page that begins at or after `end`. The pages between
+    /// are read through `locations`, the chunk's data page locations; pages
+    /// outside them are never read. The dictionary page, if any, is read
+    /// first. Returns the rows of the page holding `row` that come before
+    /// `row`; the caller drops them. The reader must be fresh (see `rewind`),
+    /// and `locations` must outlive its reads.
+    pub fn seek(pages: *PageReader, limits: Limits, locations: []const metadata.PageLocation, rows: u64, row: u64, end: u64) Error!u64 {
+        if (locations.len == 0 or row >= end or end > rows) return error.InvalidMetadata;
+        pages.rewind();
+        if (pages.start < @as(u64, @intCast(locations[0].offset))) {
+            // The locations are not installed yet, so this reads the page at the chunk start in order.
+            decode.setColumn(&pages.batch, pages.column, .spaced);
+            pages.batch.dictionary = pages.dictionary;
+            pages.pos = pages.start;
+            try pages.readPage(limits);
+            if (!pages.seen_dictionary or pages.seen_data) return error.CorruptPage;
+        }
+        pages.locations = locations;
+        pages.rows = rows;
+        // The page holding `row` is the last one that starts at or before it.
+        const first = countBelow(locations, row + 1) - 1;
+        const stop = countBelow(locations, end);
+        const first_row: u64 = @intCast(locations[first].first_row);
+        pages.next_page = first;
+        pages.stop_page = stop;
+        // A flat leaf has one entry per row, so the rows left are exact. A repeated
+        // leaf's entries are counted by its pages, and the total bounds them.
+        if (pages.column.max_repetition_level == 0) pages.remaining = pages.total - first_row;
+        return row - first_row;
+    }
+
+    /// Number of pages whose first row is below `limit`. The locations are sorted by row.
+    fn countBelow(locations: []const metadata.PageLocation, limit: u64) usize {
+        var lo: usize = 0;
+        var hi: usize = locations.len;
+        while (lo < hi) {
+            const middle = lo + (hi - lo) / 2;
+            if (@as(u64, @intCast(locations[middle].first_row)) < limit) lo = middle + 1 else hi = middle;
+        }
+        return lo;
+    }
+
+    /// Whether a data page is left to read: an indexed chunk has pages up to
+    /// its stop page, and an unindexed one has entries left.
+    fn pagesLeft(pages: *const PageReader) bool {
+        if (pages.locations.len > 0) return pages.next_page < pages.stop_page;
+        return pages.remaining > 0;
     }
 
     /// Entries of the chunk not decoded yet: the rest of the current page and
-    /// every page after it.
+    /// every page after it. Only its zero-ness is exact for a seeked chunk.
     pub fn pending(pages: *const PageReader) u64 {
-        return pages.remaining + pages.cursor.left;
+        return pages.cursor.left + if (pages.pagesLeft()) @max(pages.remaining, 1) else 0;
     }
 
     /// Empties the batch and fills it with the next window of at most
@@ -135,7 +199,11 @@ pub const PageReader = struct {
         decode.setColumn(&pages.batch, pages.column, .spaced);
         pages.batch.dictionary = pages.dictionary;
         while (pages.cursor.left == 0) {
-            if (pages.remaining == 0) return 0;
+            if (!pages.pagesLeft()) return 0;
+            if (pages.locations.len > 0) {
+                pages.pos = @intCast(pages.locations[pages.next_page].offset);
+                pages.next_page += 1;
+            }
             try pages.readPage(limits);
         }
         const n = @min(max_entries, pages.cursor.left);
@@ -208,6 +276,14 @@ pub const PageReader = struct {
                 try decode.decodeDictionary(pages.context(limits), &pages.batch, header, payload);
             },
             .data_page, .data_page_v2 => {
+                // A flat leaf's entries are its rows, so the page must hold the rows its index gives.
+                // Otherwise the leaves of a row group would disagree about where rows start.
+                if (pages.locations.len > 0 and pages.column.max_repetition_level == 0) {
+                    const page_index = pages.next_page - 1;
+                    const first_row: u64 = @intCast(pages.locations[page_index].first_row);
+                    const next_row: u64 = if (page_index + 1 < pages.locations.len) @intCast(pages.locations[page_index + 1].first_row) else pages.rows;
+                    if (next_row < first_row or count != next_row - first_row) return error.CorruptPage;
+                }
                 pages.seen_data = true;
                 const current: page.Page = .{ .header = header, .payload = payload, .offset = 0 };
                 try decode.checkPage(options, header, payload);

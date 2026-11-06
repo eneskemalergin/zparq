@@ -22,6 +22,14 @@
 //! `nextArray` and `nextArrow` return the same batch as an owned Arrow struct
 //! array, one child per selected field. The schema plan is built on first use,
 //! so callers that only read Parquet do not pay for it.
+//!
+//! With a `filter`, the stream reads only the row ranges that may match it
+//! (see `predicate.zig`). A row group whose statistics rule out the filter is
+//! not read, and a page whose index entry rules it out is not read in any
+//! selected leaf. The stream still returns every row of the ranges it reads,
+//! so a batch may hold rows that do not match. Each range starts at its first
+//! row in every leaf: a leaf seeks to the page holding that row, and drops the
+//! rows of that page before it.
 
 const std = @import("std");
 
@@ -32,6 +40,7 @@ const codec = @import("codec.zig");
 const decode = @import("decode.zig");
 const metadata = @import("metadata.zig");
 const page_reader = @import("page_reader.zig");
+const predicate = @import("predicate.zig");
 const reader_mod = @import("reader.zig");
 const record = @import("record.zig");
 const stream = @import("stream.zig");
@@ -58,6 +67,10 @@ pub const RecordBatchReaderOptions = struct {
     view_fields: []const usize = &.{},
     /// Row groups in order. Null selects every row group.
     row_groups: ?[]const usize = null,
+    /// Conditions on top-level flat fields, combined with AND. Rows outside
+    /// the ranges that may match are not read; the rows that are read are
+    /// returned unfiltered. Byte literals are borrowed until the stream is destroyed.
+    filter: []const predicate.Term = &.{},
     /// Root records in one batch.
     max_rows: usize = 65_536,
     /// Logical output bytes of one batch, counted per entry as `RowCursor` does.
@@ -78,7 +91,7 @@ pub const RecordBatchReaderOptions = struct {
 pub const default_decode_base_bytes = 64 * 1024 * 1024;
 pub const default_decode_leaf_bytes = 4 * 1024 * 1024;
 
-pub const Error = page_reader.Error || record.Error || error{ InvalidOptions, OutputTooLarge, CursorFailed };
+pub const Error = page_reader.Error || record.Error || metadata.Error || predicate.Error || error{ InvalidOptions, OutputTooLarge, CursorFailed };
 
 /// Output bytes of one byte-array slot beyond its plain charge: a view is 16
 /// bytes, which replaces the 4-byte offset that a plain slot costs.
@@ -127,11 +140,15 @@ const Leaf = struct {
     /// starts among them. Relative to `entry`, and reset when `entry` moves.
     scanned: usize = 0,
     starts: usize = 0,
+    /// OffsetIndex of the chunk in `locations_group`, read when a range seeks into it.
+    locations: []metadata.PageLocation = &.{},
+    locations_group: ?usize = null,
 
     fn deinit(leaf: *Leaf, allocator: std.mem.Allocator) void {
         leaf.pages.deinit();
         leaf.out.deinit(allocator);
         leaf.spare.deinit(allocator);
+        if (leaf.locations.len > 0) allocator.free(leaf.locations);
         leaf.* = undefined;
     }
 };
@@ -160,12 +177,25 @@ pub const RecordBatchReader = struct {
     payloads: std.ArrayList(u8) = .empty,
     views: []stream.View,
     groups: []usize,
-    /// Index in `groups` of the next row group to load.
+    /// Index in `groups` of the next row group to find ranges in.
     group_pos: usize = 0,
-    /// Whether `leaves` hold a row group that has not been finished.
+    /// Whether `leaves` hold a row range that has not been finished.
     loaded: bool = false,
-    /// Root records of the loaded group that are neither in a batch nor staged.
+    /// Root records of the loaded range that are neither in a batch nor staged.
     group_remaining: usize = 0,
+    /// Whether the loaded range is a whole row group, which the end-of-group checks apply to.
+    segment_whole: bool = true,
+    /// Filter terms, owned, and the leaf of each term's field.
+    filter: []predicate.Term,
+    filter_columns: []usize,
+    /// Row spans of the group `range_group` that may match the filter, and the
+    /// index of the next one to read.
+    ranges: std.ArrayList(predicate.Interval) = .empty,
+    range_pos: usize = 0,
+    range_group: usize = 0,
+    /// Bytes of a ColumnIndex and of an OffsetIndex, read from a file source one at a time.
+    index_bytes: std.ArrayList(u8) = .empty,
+    offset_bytes: std.ArrayList(u8) = .empty,
     /// Output bytes that every batch charges for byte-array leaves' first offset.
     base_cost: usize = 0,
     /// Footprint of every leaf, kept current while a batch fills its windows.
@@ -197,7 +227,7 @@ pub const RecordBatchReader = struct {
         errdefer result.deinit();
         // The plan checks the dictionary fields' types, so a bad option fails here.
         if (result.dictionary.len > 0) _ = try result.ensurePlan();
-        _ = try result.startGroup();
+        _ = try result.startSegment();
         return result;
     }
 
@@ -211,6 +241,11 @@ pub const RecordBatchReader = struct {
         stream_reader.allocator.free(stream_reader.leaves);
         stream_reader.allocator.free(stream_reader.views);
         stream_reader.allocator.free(stream_reader.groups);
+        stream_reader.allocator.free(stream_reader.filter);
+        stream_reader.allocator.free(stream_reader.filter_columns);
+        stream_reader.ranges.deinit(stream_reader.allocator);
+        stream_reader.index_bytes.deinit(stream_reader.reader.gpa);
+        stream_reader.offset_bytes.deinit(stream_reader.reader.gpa);
         stream_reader.allocator.free(stream_reader.fields);
         stream_reader.allocator.free(stream_reader.dictionary);
         stream_reader.allocator.free(stream_reader.view_fields);
@@ -226,6 +261,8 @@ pub const RecordBatchReader = struct {
     /// Restarts from the first selected row group. Keeps page buffers.
     pub fn rewind(stream_reader: *RecordBatchReader) void {
         stream_reader.group_pos = 0;
+        stream_reader.range_pos = 0;
+        stream_reader.ranges.clearRetainingCapacity();
         stream_reader.loaded = false;
         stream_reader.group_remaining = 0;
         stream_reader.failed = false;
@@ -244,7 +281,7 @@ pub const RecordBatchReader = struct {
         }
         while (stream_reader.group_remaining == 0) {
             if (stream_reader.loaded) try stream_reader.finishGroup();
-            if (!try stream_reader.startGroup()) return null;
+            if (!try stream_reader.startSegment()) return null;
         }
         stream_reader.totalFootprint();
 
@@ -364,11 +401,27 @@ pub const RecordBatchReader = struct {
 
     // --- Row groups ---
 
-    /// Validates every selected chunk of the next row group and keeps the
-    /// buffers of the previous one. Returns false when no group is left.
-    fn startGroup(stream_reader: *RecordBatchReader) Error!bool {
-        if (stream_reader.group_pos == stream_reader.groups.len) return false;
-        const group = stream_reader.groups[stream_reader.group_pos];
+    /// Starts the next row range: the next range of the current group, or the
+    /// first range of the next group that has one. Returns false when no range is left.
+    fn startSegment(stream_reader: *RecordBatchReader) Error!bool {
+        while (stream_reader.range_pos == stream_reader.ranges.items.len) {
+            if (stream_reader.group_pos == stream_reader.groups.len) return false;
+            const group = stream_reader.groups[stream_reader.group_pos];
+            stream_reader.group_pos += 1;
+            try stream_reader.findRanges(group);
+            stream_reader.range_group = group;
+            stream_reader.range_pos = 0;
+        }
+        const range = stream_reader.ranges.items[stream_reader.range_pos];
+        stream_reader.range_pos += 1;
+        try stream_reader.beginRange(stream_reader.range_group, range);
+        return true;
+    }
+
+    /// Validates every selected chunk of `group` and positions each leaf at the
+    /// first row of `range`, keeping the buffers of the previous range.
+    fn beginRange(stream_reader: *RecordBatchReader, group: usize, range: predicate.Interval) Error!void {
+        const rows = try stream_reader.rowsOf(group);
         for (stream_reader.leaves) |*leaf| {
             var fresh = try PageReader.init(stream_reader.reader, group, leaf.column);
             fresh.allocator = leaf.pages.allocator;
@@ -385,20 +438,102 @@ pub const RecordBatchReader = struct {
             leaf.scanned = 0;
             leaf.starts = 0;
         }
+        stream_reader.totalFootprint();
+        const whole = range.start == 0 and range.end == rows;
+        stream_reader.segment_whole = whole;
+        if (!whole) for (0..stream_reader.leaves.len) |index| {
+            // A leaf with an OffsetIndex seeks to the page holding the range's first row.
+            // Without one it reads from the chunk start and drops the rows before the range.
+            const skip = if (try stream_reader.locationsOf(index, group)) |locations|
+                try stream_reader.seekLeaf(index, locations, rows, range.start, range.end)
+            else
+                range.start;
+            if (skip > 0) try stream_reader.dropRecords(index, skip);
+        };
         stream_reader.walked = 0;
-        const rows = stream_reader.reader.metadata.row_groups[group].num_rows;
-        stream_reader.group_remaining = std.math.cast(usize, rows) orelse return error.InvalidMetadata;
-        stream_reader.group_pos += 1;
+        stream_reader.group_remaining = std.math.cast(usize, range.end - range.start) orelse return error.InvalidMetadata;
         stream_reader.loaded = true;
-        return true;
     }
 
-    /// Checks that every selected chunk ended with its row group.
+    /// Checks that every selected chunk ended with its row group, for a
+    /// whole-group range. A partial range stops where its rows end, and the
+    /// leaves' windows may hold rows after it.
     fn finishGroup(stream_reader: *RecordBatchReader) Error!void {
-        for (stream_reader.leaves) |*leaf| {
+        if (stream_reader.segment_whole) for (stream_reader.leaves) |*leaf| {
             if (leaf.pages.pending() != 0 or leaf.entry != leaf.pages.batch.len) return error.InvalidMetadata;
-        }
+        };
         stream_reader.loaded = false;
+    }
+
+    fn rowsOf(stream_reader: *const RecordBatchReader, group: usize) Error!u64 {
+        const rows = stream_reader.reader.metadata.row_groups[group].num_rows;
+        return std.math.cast(u64, rows) orelse error.InvalidMetadata;
+    }
+
+    /// Fills `ranges` with the spans of `group` that may match the filter: the
+    /// whole group when there is no filter, else the spans that every term allows.
+    fn findRanges(stream_reader: *RecordBatchReader, group: usize) Error!void {
+        const allocator = stream_reader.allocator;
+        stream_reader.ranges.clearRetainingCapacity();
+        stream_reader.range_pos = 0;
+        const rows = try stream_reader.rowsOf(group);
+        if (rows == 0) return;
+        try stream_reader.ranges.append(allocator, .{ .start = 0, .end = rows });
+        for (stream_reader.filter, stream_reader.filter_columns) |term, column| {
+            const spans = try stream_reader.termSpans(group, term, column, rows);
+            defer allocator.free(spans);
+            const both = try predicate.intersect(allocator, stream_reader.ranges.items, spans);
+            defer allocator.free(both);
+            stream_reader.ranges.clearRetainingCapacity();
+            try stream_reader.ranges.appendSlice(allocator, both);
+            if (stream_reader.ranges.items.len == 0) return;
+        }
+    }
+
+    /// The spans of `group` that may match `term` on leaf `column`, from its
+    /// statistics and page index. The caller frees the result.
+    fn termSpans(stream_reader: *RecordBatchReader, group: usize, term: predicate.Term, column: usize, rows: u64) Error![]predicate.Interval {
+        const allocator = stream_reader.allocator;
+        const reader = stream_reader.reader;
+        const meta = &reader.metadata;
+        const chunk = meta.row_groups[group].columns[column];
+        const leaf = meta.columns[column];
+        const kind = predicate.columnOf(leaf, meta.schema[leaf.node]);
+        const ordered = columnOrdered(meta.column_orders, column);
+        if (!predicate.mayMatch(term.op, kind, boundsOf(chunk.statistics, rows, ordered))) return allocator.alloc(predicate.Interval, 0);
+        const index_location = chunk.column_index orelse return wholeGroup(allocator, rows);
+        const offset_location = chunk.offset_index orelse return wholeGroup(allocator, rows);
+        // The parsed index borrows its bounds from the index bytes, so it lives
+        // in an arena and is read before the next index read reuses the buffers.
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const index_bytes = try reader.indexBytes(&stream_reader.index_bytes, index_location);
+        const index = try metadata.parseColumnIndex(arena.allocator(), index_bytes);
+        const offset_bytes = try reader.indexBytes(&stream_reader.offset_bytes, offset_location);
+        const locations = try metadata.parseOffsetIndex(arena.allocator(), offset_bytes);
+        if (locations.len == 0 or locations.len != index.null_pages.len) return wholeGroup(allocator, rows);
+        return predicate.pageRanges(allocator, term.op, kind, rows, locations, index, ordered);
+    }
+
+    /// The OffsetIndex locations of leaf `index` in `group`, read on first use
+    /// for the group. Null when the chunk has no OffsetIndex.
+    fn locationsOf(stream_reader: *RecordBatchReader, index: usize, group: usize) Error!?[]const metadata.PageLocation {
+        const leaf = &stream_reader.leaves[index];
+        const chunk = stream_reader.reader.metadata.row_groups[group].columns[leaf.column];
+        const location = chunk.offset_index orelse return null;
+        if (leaf.locations_group != group) {
+            if (leaf.locations.len > 0) stream_reader.allocator.free(leaf.locations);
+            leaf.locations = &.{};
+            leaf.locations_group = null;
+            const bytes = try stream_reader.reader.indexBytes(&stream_reader.offset_bytes, location);
+            const items = try metadata.parseOffsetIndex(stream_reader.allocator, bytes);
+            errdefer if (items.len > 0) stream_reader.allocator.free(items);
+            const rows = try stream_reader.rowsOf(group);
+            if (items.len > 0 and @as(u64, @intCast(items[items.len - 1].first_row)) > rows) return error.InvalidMetadata;
+            leaf.locations = items;
+            leaf.locations_group = group;
+        }
+        return leaf.locations;
     }
 
     // --- Windows and records ---
@@ -450,9 +585,61 @@ pub const RecordBatchReader = struct {
     /// Decodes up to `want` more entries into the window of leaf `index`,
     /// within the decode budget that the other leaves' retained buffers leave.
     fn fillLeaf(stream_reader: *RecordBatchReader, index: usize, want: usize) Error!usize {
-        const budget = stream_reader.limits.max_decode_bytes;
         const leaf = &stream_reader.leaves[index];
         const before = footprint(leaf) + stream_reader.step.stepBytes();
+        const limits = try stream_reader.enterLeaf(index);
+        const result = leaf.pages.fill(limits, want);
+        stream_reader.leaveLeaf(index);
+        const filled = try result;
+        stream_reader.retained = stream_reader.retained - before + footprint(leaf) + stream_reader.step.stepBytes();
+        return filled;
+    }
+
+    /// Positions leaf `index` at row `row` of `locations` (see `PageReader.seek`)
+    /// within the decode budget, and returns the rows to drop.
+    fn seekLeaf(stream_reader: *RecordBatchReader, index: usize, locations: []const metadata.PageLocation, rows: u64, row: u64, end: u64) Error!u64 {
+        const leaf = &stream_reader.leaves[index];
+        const before = footprint(leaf) + stream_reader.step.stepBytes();
+        const limits = try stream_reader.enterLeaf(index);
+        const result = leaf.pages.seek(limits, locations, rows, row, end);
+        stream_reader.leaveLeaf(index);
+        const skip = try result;
+        stream_reader.retained = stream_reader.retained - before + footprint(leaf) + stream_reader.step.stepBytes();
+        return skip;
+    }
+
+    /// Drops the next `count` records of leaf `index`, decoding them as needed,
+    /// so the leaf starts at the first row of its range. Each decoded run is
+    /// dropped as soon as it is complete, so the window stays small.
+    fn dropRecords(stream_reader: *RecordBatchReader, index: usize, count: u64) Error!void {
+        const leaf = &stream_reader.leaves[index];
+        var todo = std.math.cast(usize, count) orelse return error.InvalidMetadata;
+        while (todo > 0) {
+            const ready = completeRecords(leaf, todo);
+            if (ready > 0) {
+                // Records are counted from the window's first entry, so it
+                // must start a record, as it must for a batch.
+                try checkRecordStarts(leaf[0..1]);
+                const span = try spanOf(leaf, ready);
+                leaf.entry += span.entries;
+                leaf.slot += span.slots;
+                leaf.cursor = .{};
+                leaf.scanned = 0;
+                leaf.starts = 0;
+                try compact(stream_reader.allocator, leaf, &stream_reader.remap);
+                todo -= ready;
+                continue;
+            }
+            if (leaf.pages.pending() == 0) return error.InvalidMetadata;
+            _ = try stream_reader.fillLeaf(index, MAX_STEP);
+        }
+    }
+
+    /// Attaches the shared decode state to leaf `index` for one decode call and
+    /// returns that call's limits. `leaveLeaf` must follow the call.
+    fn enterLeaf(stream_reader: *RecordBatchReader, index: usize) Error!page_reader.Limits {
+        const budget = stream_reader.limits.max_decode_bytes;
+        const leaf = &stream_reader.leaves[index];
         // The decode call counts this leaf's window and scratch against its own
         // budget, and the shared step buffers once they are swapped in. Every
         // other byte the stream holds comes off the top.
@@ -465,22 +652,23 @@ pub const RecordBatchReader = struct {
         const others = windows + stream_reader.poolBytes();
         if (others > budget) return error.DecodeTooLarge;
         // The codec state and the step buffers are attached to this leaf for this
-        // page only. Every page is its own frame, and each leaf finishes its
+        // call only. Every page is its own frame, and each leaf finishes its
         // entries before the next one decodes, so one set of each serves all leaves.
         // The libraries allocate the codec state, so it is not counted in the decode budget.
         std.mem.swap(codec.Scratch, &leaf.pages.scratch.codec, &stream_reader.codec_scratch);
         leaf.pages.scratch.swapStep(&stream_reader.step);
-        const result = leaf.pages.fill(.{
+        return .{
             .max_stored_page_bytes = stream_reader.limits.max_stored_page_bytes,
             .max_header_bytes = stream_reader.limits.max_header_bytes,
             .max_decode_bytes = budget - @as(usize, @intCast(others)),
             .payloads = &stream_reader.payloads,
-        }, want);
+        };
+    }
+
+    fn leaveLeaf(stream_reader: *RecordBatchReader, index: usize) void {
+        const leaf = &stream_reader.leaves[index];
         leaf.pages.scratch.swapStep(&stream_reader.step);
         std.mem.swap(codec.Scratch, &leaf.pages.scratch.codec, &stream_reader.codec_scratch);
-        const filled = try result;
-        stream_reader.retained = stream_reader.retained - before + footprint(leaf) + stream_reader.step.stepBytes();
-        return filled;
     }
 
     /// Bytes of released storage the pool keeps for the next batches. Counted
@@ -592,6 +780,10 @@ pub const RecordBatchReader = struct {
         errdefer allocator.free(dictionary);
         const view_fields = try checkViewFields(allocator, reader, options);
         errdefer allocator.free(view_fields);
+        const filter = try allocator.dupe(predicate.Term, options.filter);
+        errdefer allocator.free(filter);
+        const filter_columns = try checkFilter(allocator, reader, filter);
+        errdefer allocator.free(filter_columns);
         const group_count = reader.metadata.row_groups.len;
         const groups = try allocator.alloc(usize, if (options.row_groups) |list| list.len else group_count);
         errdefer allocator.free(groups);
@@ -653,6 +845,8 @@ pub const RecordBatchReader = struct {
             .leaves = leaves,
             .views = views,
             .groups = groups,
+            .filter = filter,
+            .filter_columns = filter_columns,
             .fields = fields,
             .dictionary = dictionary,
             .view_fields = view_fields,
@@ -660,6 +854,50 @@ pub const RecordBatchReader = struct {
         };
     }
 };
+
+/// Checks the filter terms and returns the leaf of each term's field. A field
+/// must be a top-level flat leaf, so that its row count and its positions are
+/// the row group's.
+fn checkFilter(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, terms: []const predicate.Term) Error![]usize {
+    const columns = try allocator.alloc(usize, terms.len);
+    errdefer allocator.free(columns);
+    const schema = reader.metadata.schema;
+    for (terms, columns) |term, *column| {
+        if (schema.len == 0) return error.InvalidSchema;
+        if (term.field >= schema[0].num_children) return error.InvalidOptions;
+        const span = try topLevelLeaves(schema, term.field);
+        if (span.count != 1) return error.UnsupportedPredicate;
+        const leaf = reader.metadata.columns[span.first];
+        if (leaf.path.len != 1 or leaf.max_repetition_level != 0) return error.UnsupportedPredicate;
+        try predicate.check(term, predicate.columnOf(leaf, schema[leaf.node]));
+        column.* = span.first;
+    }
+    return columns;
+}
+
+/// Whether the column order of leaf `column` defines its min and max. A file
+/// without column orders does not, so its bounds are never used.
+fn columnOrdered(orders: []const metadata.ColumnOrder, column: usize) bool {
+    return column < orders.len and orders[column] == .type_defined;
+}
+
+/// The bounds a chunk's statistics give for `rows` rows.
+fn boundsOf(statistics: ?metadata.Statistics, rows: u64, ordered: bool) predicate.Bounds {
+    const stats = statistics orelse return .{ .rows = rows, .ordered = ordered };
+    return .{
+        .rows = rows,
+        .nulls = if (stats.null_count) |count| predicate.countOf(count, rows) else null,
+        .min = stats.min_value,
+        .max = stats.max_value,
+        .ordered = ordered,
+    };
+}
+
+fn wholeGroup(allocator: std.mem.Allocator, rows: u64) Error![]predicate.Interval {
+    const whole = try allocator.alloc(predicate.Interval, 1);
+    whole[0] = .{ .start = 0, .end = rows };
+    return whole;
+}
 
 /// The leaf range that `record.assemble` reads for one batch view. A flat view
 /// is its row range. A repeated view holds every entry and slot of its batch.

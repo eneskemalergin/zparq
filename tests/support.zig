@@ -11,6 +11,7 @@ pub const fixtures = struct {
     pub const delta_fixed = @embedFile("data/delta_fixed.parquet");
     pub const delta_length_byte_array = @embedFile("data/delta_length_byte_array.parquet");
     pub const dictionary_fallback = @embedFile("data/dictionary_fallback.parquet");
+    pub const pruning = @embedFile("data/pruning.parquet");
     pub const dictionary_v2 = @embedFile("data/dictionary_v2.parquet");
     pub const flat_plain = @embedFile("data/flat_plain.parquet");
     pub const gzip_v1 = @embedFile("data/gzip_v1.parquet");

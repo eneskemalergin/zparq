@@ -52,6 +52,21 @@ def dictionary_fallback_table() -> pa.Table:
     })
 
 
+def pruning_table() -> pa.Table:
+    """Sorted ids, a key that changes every 100 rows with nulls and one
+    all-null run, and a nested list, in three row groups of 1000 rows whose
+    pages are about 2 KiB. Each id n carries the name "n<n>"."""
+    rows = 3000
+    key = [None if 1000 <= i < 1100 or i % 9 == 0 else (i // 100) % 40 for i in range(rows)]
+    tags = [None if i % 13 == 0 else ([i % 3] if i % 4 else [i, None]) for i in range(rows)]
+    return pa.table({
+        "id": pa.array(range(rows), pa.int64()),
+        "key": pa.array(key, pa.int32()),
+        "name": pa.array([f"n{i}" for i in range(rows)], pa.string()),
+        "tags": pa.array(tags, pa.list_(pa.int32())),
+    })
+
+
 def write(name: str, table: pa.Table, **options) -> None:
     path = os.path.join(output_dir, name)
     pq.write_table(table, path, **options)
@@ -161,6 +176,19 @@ def main() -> None:
         ),
         use_dictionary=False,
         compression="none",
+        store_schema=False,
+    )
+    write(
+        "pruning.parquet",
+        pruning_table(),
+        use_dictionary=False,
+        compression="none",
+        data_page_version="1.0",
+        row_group_size=1000,
+        data_page_size=2048,
+        write_batch_size=64,
+        write_statistics=True,
+        write_page_index=True,
         store_schema=False,
     )
 

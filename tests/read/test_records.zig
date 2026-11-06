@@ -670,3 +670,69 @@ test "[integration] - [record batch reader]: a page of many values streams under
     }
     try std.testing.expectEqual(rows, seen);
 }
+
+/// The same `rows` rows of an int64 and a double column, written in row groups
+/// of `group_rows` rows and pages of 1,024 rows. Caller frees.
+fn groupedFile(allocator: std.mem.Allocator, rows: usize, group_rows: usize) ![]u8 {
+    var ints: zarrow.Batch = .{ .physical_type = .int64, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
+    defer ints.deinit(gpa);
+    var doubles: zarrow.Batch = .{ .physical_type = .double, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
+    defer doubles.deinit(gpa);
+    try ints.value_bytes.resize(gpa, rows * 8);
+    try doubles.value_bytes.resize(gpa, rows * 8);
+    for (0..rows) |i| {
+        std.mem.writeInt(i64, ints.value_bytes.items[i * 8 ..][0..8], @intCast(i *% 2654435761), .little);
+        std.mem.writeInt(u64, doubles.value_bytes.items[i * 8 ..][0..8], @bitCast(@as(f64, @floatFromInt(i)) / 7.0), .little);
+    }
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    errdefer output.deinit();
+    const fields = [_]zarrow.writer.Field{
+        .{ .name = "id", .physical_type = .int64, .nullable = false },
+        .{ .name = "x", .physical_type = .double, .nullable = false },
+    };
+    var writer = try zarrow.writer.Writer.init(gpa, &output.writer, &fields, .{ .max_page_rows = 1024, .statistics = false, .page_index = false });
+    defer writer.deinit();
+    var start: usize = 0;
+    while (start < rows) : (start += group_rows) {
+        const len = @min(group_rows, rows - start);
+        try writer.beginRowGroup(len);
+        try writer.appendColumn(.{ .batch = &ints, .offset = start, .len = len });
+        try writer.endColumn();
+        try writer.appendColumn(.{ .batch = &doubles, .offset = start, .len = len });
+        try writer.endColumn();
+    }
+    try writer.finish();
+    return output.toOwnedSlice();
+}
+
+/// Peak live bytes of reading every batch of `bytes` in batches of `max_rows` rows.
+fn batchedPeak(bytes: []const u8, max_rows: usize) !usize {
+    var counting: Counting = .{ .backing = gpa };
+    const allocator = counting.allocator();
+    var reader = try zarrow.openBuffer(allocator, bytes, .{});
+    defer reader.deinit();
+    var stream = try zarrow.RecordBatchReader.init(allocator, &reader, .{ .max_rows = max_rows });
+    defer stream.deinit();
+    var rows: usize = 0;
+    while (try stream.next()) |batch| rows += batch.rows;
+    try std.testing.expectEqual(@as(usize, 48 * 1024), rows);
+    return counting.peak;
+}
+
+test "[property] - [record batch reader]: peak live bytes follow the batch, not the row-group size" {
+    const rows: usize = 48 * 1024;
+    var peaks: [3]usize = undefined;
+    for ([_]usize{ 1024, 8 * 1024, rows }, &peaks) |group_rows, *peak| {
+        const file = try groupedFile(gpa, rows, group_rows);
+        defer gpa.free(file);
+        peak.* = try batchedPeak(file, 1024);
+    }
+    // Every file has the same pages, so a stream whose memory follows the batch
+    // holds the same windows for each, and fewer groups leave less footer
+    // metadata. A stream that held a row group would grow with it: read in
+    // batches of the whole file, these files peak at about 67, 163, and 800 KiB.
+    // Each larger group size may not exceed the one before by more than 1/8.
+    try std.testing.expect(peaks[1] <= peaks[0] + peaks[0] / 8);
+    try std.testing.expect(peaks[2] <= peaks[1] + peaks[1] / 8);
+}

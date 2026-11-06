@@ -1,0 +1,337 @@
+//! Filtered record batches: every matching row is returned, the rows read are
+//! in file order, and whole row groups and pages that cannot match are skipped.
+
+const std = @import("std");
+const zarrow = @import("zarrow");
+const support = @import("../support.zig");
+const gpa = std.testing.allocator;
+
+const predicate = zarrow.predicate;
+
+// The rows of support.fixtures.pruning (tools/fixtures.py, pruning_table).
+const rows: i64 = 3000;
+
+fn keyOf(id: i64) ?i32 {
+    if ((id >= 1000 and id < 1100) or @mod(id, 9) == 0) return null;
+    return @intCast(@mod(@divTrunc(id, 100), 40));
+}
+
+/// The list of row `id` in `tags`: null, or `len` elements whose first is `first`.
+const Tags = struct { len: usize, first: i32 };
+
+fn tagsOf(id: i64) ?Tags {
+    if (@mod(id, 13) == 0) return null;
+    if (@mod(id, 4) != 0) return .{ .len = 1, .first = @intCast(@mod(id, 3)) };
+    return .{ .len = 2, .first = @intCast(id) };
+}
+
+/// Reads the ids of field 0 for every row the stream returns, in order.
+fn readIds(allocator: std.mem.Allocator, reader: *const zarrow.Reader, filter: []const predicate.Term) ![]i64 {
+    var stream = try zarrow.RecordBatchReader.init(allocator, reader, .{ .fields = &.{0}, .filter = filter, .max_rows = 500 });
+    defer stream.deinit();
+    var ids: std.ArrayList(i64) = .empty;
+    errdefer ids.deinit(allocator);
+    while (try stream.next()) |batch| {
+        try ids.appendSlice(allocator, try batch.columns[0].values(i64));
+    }
+    return ids.toOwnedSlice(allocator);
+}
+
+/// Checks that `returned` is strictly increasing and contains every id of `wanted`.
+fn expectReturnedCovers(returned: []const i64, wanted: []const i64) !void {
+    if (returned.len > 1) for (returned[1..], returned[0 .. returned.len - 1]) |next, previous| {
+        try std.testing.expect(next > previous);
+    };
+    var at: usize = 0;
+    for (wanted) |id| {
+        while (at < returned.len and returned[at] < id) at += 1;
+        try std.testing.expect(at < returned.len and returned[at] == id);
+    }
+}
+
+fn idsWhere(allocator: std.mem.Allocator, comptime keep: fn (i64) bool) ![]i64 {
+    var list: std.ArrayList(i64) = .empty;
+    errdefer list.deinit(allocator);
+    var id: i64 = 0;
+    while (id < rows) : (id += 1) if (keep(id)) try list.append(allocator, id);
+    return list.toOwnedSlice(allocator);
+}
+
+test "[integration] - [record batch]: a range on a sorted column returns every match and skips most pages" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    defer reader.deinit();
+    const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .between = .{ .lo = .{ .signed = 250 }, .hi = .{ .signed = 349 } } } }};
+    const returned = try readIds(gpa, &reader, &filter);
+    defer gpa.free(returned);
+    const wanted = try idsWhere(gpa, struct {
+        fn keep(id: i64) bool {
+            return id >= 250 and id <= 349;
+        }
+    }.keep);
+    defer gpa.free(wanted);
+    try expectReturnedCovers(returned, wanted);
+    try std.testing.expect(returned.len < 1000);
+}
+
+test "[integration] - [record batch]: a filter that no row group can satisfy reads nothing" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    defer reader.deinit();
+    const none = [_]predicate.Term{.{ .field = 0, .op = .{ .eq = .{ .signed = 5000 } } }};
+    const returned = try readIds(gpa, &reader, &none);
+    defer gpa.free(returned);
+    try std.testing.expectEqual(@as(usize, 0), returned.len);
+    const below = [_]predicate.Term{.{ .field = 1, .op = .{ .eq = .{ .signed = 99 } } }};
+    const low = try readIds(gpa, &reader, &below);
+    defer gpa.free(low);
+    try std.testing.expectEqual(@as(usize, 0), low.len);
+}
+
+test "[integration] - [record batch]: a row group the statistics rule out is not read" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    defer reader.deinit();
+    const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .between = .{ .lo = .{ .signed = 2500 }, .hi = .{ .signed = 2600 } } } }};
+    const returned = try readIds(gpa, &reader, &filter);
+    defer gpa.free(returned);
+    // Groups 0 and 1 hold ids below 2000, so only group 2 may return rows.
+    try std.testing.expect(returned.len > 0 and returned[0] >= 2000);
+    try std.testing.expect(returned.len <= 1000);
+    const wanted = try idsWhere(gpa, struct {
+        fn keep(id: i64) bool {
+            return id >= 2500 and id <= 2600;
+        }
+    }.keep);
+    defer gpa.free(wanted);
+    try expectReturnedCovers(returned, wanted);
+}
+
+test "[integration] - [record batch]: an equality on a column with nulls returns every match" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    defer reader.deinit();
+    const filter = [_]predicate.Term{.{ .field = 1, .op = .{ .eq = .{ .signed = 5 } } }};
+    const returned = try readIds(gpa, &reader, &filter);
+    defer gpa.free(returned);
+    const wanted = try idsWhere(gpa, struct {
+        fn keep(id: i64) bool {
+            const key = keyOf(id) orelse return false;
+            return key == 5;
+        }
+    }.keep);
+    defer gpa.free(wanted);
+    try expectReturnedCovers(returned, wanted);
+    try std.testing.expect(returned.len < rows);
+}
+
+test "[integration] - [record batch]: is_null keeps the all-null run of a column" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    defer reader.deinit();
+    const filter = [_]predicate.Term{.{ .field = 1, .op = .is_null }};
+    const returned = try readIds(gpa, &reader, &filter);
+    defer gpa.free(returned);
+    const wanted = try idsWhere(gpa, struct {
+        fn keep(id: i64) bool {
+            return keyOf(id) == null;
+        }
+    }.keep);
+    defer gpa.free(wanted);
+    try expectReturnedCovers(returned, wanted);
+}
+
+test "[integration] - [record batch]: a conjunction returns every row that all of its terms allow" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    defer reader.deinit();
+    const filter = [_]predicate.Term{
+        .{ .field = 0, .op = .{ .ge = .{ .signed = 1500 } } },
+        .{ .field = 1, .op = .{ .between = .{ .lo = .{ .signed = 3 }, .hi = .{ .signed = 7 } } } },
+    };
+    const returned = try readIds(gpa, &reader, &filter);
+    defer gpa.free(returned);
+    const wanted = try idsWhere(gpa, struct {
+        fn keep(id: i64) bool {
+            const key = keyOf(id) orelse return false;
+            return id >= 1500 and key >= 3 and key <= 7;
+        }
+    }.keep);
+    defer gpa.free(wanted);
+    try expectReturnedCovers(returned, wanted);
+    try std.testing.expect(returned.len < 1500);
+}
+
+test "[integration] - [record batch]: flat and nested columns stay aligned with the filtered rows" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    defer reader.deinit();
+    const filter = [_]predicate.Term{.{ .field = 1, .op = .{ .eq = .{ .signed = 12 } } }};
+    var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 2, 3 }, .filter = &filter, .max_rows = 300 });
+    defer stream.deinit();
+    var returned: std.ArrayList(i64) = .empty;
+    defer returned.deinit(gpa);
+    while (try stream.next()) |batch| {
+        try std.testing.expectEqual(batch.rows, batch.columns[0].len);
+        try std.testing.expectEqual(batch.rows, batch.columns[1].len);
+        try std.testing.expectEqual(batch.rows, batch.columns[2].len);
+        var lists = try batch.columns[2].batch.listView(gpa);
+        defer lists.deinit(gpa);
+        const elements = try batch.columns[2].batch.values(i32);
+        const ids = try batch.columns[0].values(i64);
+        for (0..batch.rows) |row| {
+            const name = batch.columns[1].byteArray(row);
+            try std.testing.expectEqual(ids[row], try std.fmt.parseInt(i64, name[1..], 10));
+            try returned.append(gpa, ids[row]);
+            const expected = tagsOf(ids[row]);
+            try std.testing.expectEqual(expected == null, lists.isNull(row));
+            if (expected) |tags| {
+                const slots = lists.slots(row);
+                try std.testing.expectEqual(tags.len, slots.end - slots.start);
+                try std.testing.expectEqual(tags.first, elements[slots.start]);
+            }
+        }
+    }
+    const wanted = try idsWhere(gpa, struct {
+        fn keep(id: i64) bool {
+            return keyOf(id) != null and keyOf(id).? == 12;
+        }
+    }.keep);
+    defer gpa.free(wanted);
+    try expectReturnedCovers(returned.items, wanted);
+}
+
+test "[integration] - [record batch]: a column the filter does not select is still pruned" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    defer reader.deinit();
+    const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .between = .{ .lo = .{ .signed = 250 }, .hi = .{ .signed = 349 } } } }};
+    var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{2}, .filter = &filter, .max_rows = 500 });
+    defer stream.deinit();
+    var names: std.ArrayList(i64) = .empty;
+    defer names.deinit(gpa);
+    while (try stream.next()) |batch| {
+        for (0..batch.rows) |row| {
+            const name = batch.columns[0].byteArray(row);
+            try names.append(gpa, try std.fmt.parseInt(i64, name[1..], 10));
+        }
+    }
+    for (250..350) |id| try std.testing.expect(std.mem.indexOfScalar(i64, names.items, @intCast(id)) != null);
+    try std.testing.expect(names.items.len < 1000);
+}
+
+test "[integration] - [record batch]: a file without statistics keeps every row" {
+    // plain_crc.parquet has no statistics, so no predicate may skip its rows.
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.plain_crc, .{});
+    defer reader.deinit();
+    const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .eq = .{ .signed = 2 } } }};
+    var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .filter = &filter });
+    defer stream.deinit();
+    var total: usize = 0;
+    while (try stream.next()) |batch| total += batch.rows;
+    try std.testing.expectEqual(@as(usize, 3), total);
+}
+
+test "[failure] - [record batch]: rejects filters the leaf type or the schema cannot evaluate" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    // flat_plain fields: b (bool), i32, i64, f32, f64, s (string), flba.
+    const boolean_eq = [_]predicate.Term{.{ .field = 0, .op = .{ .eq = .{ .signed = 1 } } }};
+    try std.testing.expectError(error.UnsupportedPredicate, zarrow.RecordBatchReader.init(gpa, &reader, .{ .filter = &boolean_eq }));
+    const kind = [_]predicate.Term{.{ .field = 1, .op = .{ .eq = .{ .unsigned = 1 } } }};
+    try std.testing.expectError(error.InvalidPredicate, zarrow.RecordBatchReader.init(gpa, &reader, .{ .filter = &kind }));
+    const nan = [_]predicate.Term{.{ .field = 4, .op = .{ .lt = .{ .float = std.math.nan(f64) } } }};
+    try std.testing.expectError(error.UnsupportedPredicate, zarrow.RecordBatchReader.init(gpa, &reader, .{ .filter = &nan }));
+    const missing = [_]predicate.Term{.{ .field = 99, .op = .is_null }};
+    try std.testing.expectError(error.InvalidOptions, zarrow.RecordBatchReader.init(gpa, &reader, .{ .filter = &missing }));
+    // is_not_null has no literal, so it is accepted on any leaf type, including booleans.
+    const boolean_null = [_]predicate.Term{.{ .field = 0, .op = .is_not_null }};
+    var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .filter = &boolean_null });
+    stream.deinit();
+}
+
+test "[failure] - [record batch]: a repeated field cannot be filtered" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    defer reader.deinit();
+    const tags = [_]predicate.Term{.{ .field = 3, .op = .is_null }};
+    try std.testing.expectError(error.UnsupportedPredicate, zarrow.RecordBatchReader.init(gpa, &reader, .{ .filter = &tags }));
+}
+
+/// Reads a zigzag varint of the compact protocol at `bytes[at.*]` and moves past it.
+fn readZigzag(bytes: []const u8, at: *usize) !i64 {
+    var value: u64 = 0;
+    var shift: u6 = 0;
+    while (true) {
+        const byte = bytes[at.*];
+        at.* += 1;
+        value |= @as(u64, byte & 0x7f) << shift;
+        if (byte & 0x80 == 0) break;
+        shift += 7;
+    }
+    const half: i64 = @intCast(value >> 1);
+    return if (value & 1 == 0) half else -half - 1;
+}
+
+/// The OffsetIndex locations of leaf `column` in row group 0.
+fn locationsOf(reader: *const zarrow.Reader, buffer: *std.ArrayList(u8), column: usize) ![]zarrow.metadata.PageLocation {
+    const chunk = reader.metadata.row_groups[0].columns[column];
+    const bytes = try reader.indexBytes(buffer, chunk.offset_index.?);
+    return zarrow.metadata.parseOffsetIndex(gpa, bytes);
+}
+
+test "[failure] - [record batch]: a filtered range refuses a nested page that begins inside a record" {
+    const file = try gpa.dupe(u8, support.fixtures.pruning);
+    defer gpa.free(file);
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(gpa);
+
+    // Find a page k of `tags` (leaf 3) whose rows hold the first row of an `id`
+    // page (leaf 0) after their own first row, so a range from that `id` page
+    // seeks into page k and drops rows of it.
+    var original = try zarrow.openBuffer(gpa, file, .{});
+    const tags = try locationsOf(&original, &buffer, 3);
+    defer gpa.free(tags);
+    const ids = try locationsOf(&original, &buffer, 0);
+    defer gpa.free(ids);
+    const group_rows: i64 = original.metadata.row_groups[0].num_rows;
+    original.deinit();
+    var target: ?struct { page: usize, start: i64 } = null;
+    search: for (1..tags.len) |k| {
+        const end = if (k + 1 < tags.len) tags[k + 1].first_row else group_rows;
+        for (ids) |id_page| if (id_page.first_row > tags[k].first_row and id_page.first_row < end) {
+            target = .{ .page = k, .start = id_page.first_row };
+            break :search;
+        };
+    }
+    const found = target orelse return error.TestUnexpectedResult;
+
+    // Page k is an uncompressed v1 data page. Its header begins with fields 1
+    // to 3 (type, uncompressed size, compressed size) as zigzag varints, so the
+    // payload is the page's last `compressed size` bytes. The payload begins
+    // with the repetition levels: a 4-byte length, then the hybrid runs. Setting
+    // the first level to 1 makes the page begin inside a record.
+    const location = tags[found.page];
+    const page_start: usize = @intCast(location.offset);
+    const page = file[page_start..][0..@intCast(location.compressed_size)];
+    var at: usize = 1;
+    _ = try readZigzag(page, &at);
+    at += 1;
+    _ = try readZigzag(page, &at);
+    at += 1;
+    const payload_len: usize = @intCast(try readZigzag(page, &at));
+    var levels = page.len - payload_len + 4;
+    var header: u64 = 0;
+    var shift: u6 = 0;
+    while (true) : (shift += 7) {
+        const byte = page[levels];
+        levels += 1;
+        header |= @as(u64, byte & 0x7f) << shift;
+        if (byte & 0x80 == 0) break;
+    }
+    // An RLE run's value byte follows its header; a bit-packed run's first
+    // byte holds the first level in its low bit (bit width 1).
+    if (header & 1 == 0) page[levels] = 1 else page[levels] |= 1;
+
+    var reader = try zarrow.openBuffer(gpa, file, .{});
+    defer reader.deinit();
+    const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .ge = .{ .signed = found.start } } }};
+    const result = blk: {
+        var stream = zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 3 }, .filter = &filter }) catch |err| break :blk err;
+        defer stream.deinit();
+        while (stream.next() catch |err| break :blk err) |_| {}
+        break :blk error.TestUnexpectedResult;
+    };
+    try std.testing.expectEqual(error.CorruptPage, result);
+}

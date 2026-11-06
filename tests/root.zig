@@ -5,6 +5,7 @@ test {
     _ = @import("read/test_footer.zig");
     _ = @import("read/test_columns.zig");
     _ = @import("read/test_stream.zig");
+    _ = @import("read/test_pruning.zig");
     _ = @import("read/test_records.zig");
     _ = @import("read/test_dictionary.zig");
     _ = @import("read/test_views.zig");

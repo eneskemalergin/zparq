@@ -215,6 +215,25 @@ pub const Reader = struct {
         }
     }
 
+    /// Returns the bytes of a ColumnIndex or OffsetIndex, which must lie before
+    /// the footer. A file source reads them into `buffer`; the caller parses
+    /// them before the next call that reuses it.
+    pub fn indexBytes(reader: *const Reader, buffer: *std.ArrayList(u8), location: metadata.IndexLocation) ReadError![]const u8 {
+        if (location.offset < 0 or location.length < 0) return error.InvalidMetadata;
+        const start: u64 = @intCast(location.offset);
+        const end = std.math.add(u64, start, @intCast(location.length)) catch return error.InvalidMetadata;
+        if (end > reader.dataEnd()) return error.InvalidMetadata;
+        switch (reader.source) {
+            .buffer => |bytes| return bytes[@intCast(start)..@intCast(end)],
+            .file => |file| {
+                const len: usize = @intCast(end - start);
+                try buffer.resize(reader.gpa, len);
+                if (try file.file.readPositionalAll(file.io, buffer.items, start) != len) return error.Truncated;
+                return buffer.items;
+            },
+        }
+    }
+
     /// Finds a leaf column by dotted path, such as `"point.x"`.
     pub fn findColumn(reader: *const Reader, dotted_path: []const u8) ?usize {
         return metadata.findColumn(reader.metadata.columns, dotted_path);

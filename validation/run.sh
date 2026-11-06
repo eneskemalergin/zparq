@@ -428,6 +428,7 @@ for mode in "${modes[@]}"; do
       real_checks parallel_stage
       parallel_stage record-writer "$python" "$safe/bin/zarrow-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zarrow-record-write" --directory "$output/record-writer" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zarrow-dump "$safe/bin/zarrow-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
       parallel_stage ipc "$python" "$safe/bin/zarrow-ipc-write" "$safe/bin/zarrow-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zarrow-ipc-write" --rewrite "$safe/bin/zarrow-ipc-rewrite" --directory "$output/ipc" "${record_fixtures[@]}"
+      parallel_stage prune "$python" "$safe/bin/zarrow-prune" "$safe/bin/zarrow-rewrite" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zarrow-prune" --rewrite "$safe/bin/zarrow-rewrite" --directory "$output/prune" --cases 12 "$root/tests/data/pruning.parquet"
       time_flags=(--report-only)
       real_time
       ;;
@@ -437,7 +438,7 @@ for mode in "${modes[@]}"; do
       ;;
     integration)
       stage unit-budget "$validation/build.zig" -- unit_budget
-      parallel_stage selftest "$python" -- bash -c "cd '$checks' && '$python' -B oracles_test.py && '$python' -B compare_test.py && '$python' -B features.py '$root' && cd '$validation' && zig build validate-test -j'$jobs' --cache-dir '$validation/.zig-cache'"
+      parallel_stage selftest "$python" -- bash -c "cd '$checks' && '$python' -B oracles_test.py && '$python' -B compare_test.py && '$python' -B features.py '$root' && '$python' -B prune_check.py --selftest && cd '$validation' && zig build validate-test -j'$jobs' --cache-dir '$validation/.zig-cache'"
       parallel_stage values "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/oracles.py" compare --zarrow "$safe/bin/zarrow-dump" --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage stream "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --stream --allow-unsupported --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
@@ -454,6 +455,7 @@ for mode in "${modes[@]}"; do
       parallel_stage ingestion "$python" "$safe/bin/zarrow-ingest" "$bin/arrow-cpp-rewrite" -- "$python" -B "$checks/check_ingestion.py" --ingest "$safe/bin/zarrow-ingest" --rewrite "$safe/bin/zarrow-rewrite" --cpp "$bin/arrow-cpp-rewrite" --directory "$output/ingestion" "${flat_fixtures[@]}"
       parallel_stage ipc "$python" "$safe/bin/zarrow-ipc-write" "$safe/bin/zarrow-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zarrow-ipc-write" --rewrite "$safe/bin/zarrow-ipc-rewrite" --directory "$output/ipc" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage record-writer "$python" "$safe/bin/zarrow-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zarrow-record-write" --directory "$output/record-writer" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zarrow-dump "$safe/bin/zarrow-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
+      parallel_stage prune "$python" "$safe/bin/zarrow-prune" "$safe/bin/zarrow-rewrite" "$real_dir/corpus.tsv" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zarrow-prune" --rewrite "$safe/bin/zarrow-rewrite" --directory "$output/prune" --cases 24 --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick "${fixtures[@]}" "${inputs[@]}"
       parallel_stage leaks "$safe/bin/validate" -- "$safe/bin/validate" leaks --max-failures 2000 "${fixtures[@]}" "${inputs[@]}"
       parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${inputs[@]}"
       parallel_stage single-stream "$safe/bin/validate" -- "$safe/bin/validate" single-stream "${fixtures[@]}" "${inputs[@]}"

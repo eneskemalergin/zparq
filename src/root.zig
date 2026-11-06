@@ -16,6 +16,7 @@ const thrift = @import("thrift.zig");
 pub const metadata = @import("metadata.zig");
 pub const arrow = @import("arrow.zig");
 pub const ipc = @import("ipc.zig");
+pub const predicate = @import("predicate.zig");
 pub const writer = @import("writer.zig");
 pub const readRowGroup = @import("record.zig").readRowGroup;
 pub const readRowGroupColumns = @import("record.zig").readRowGroupColumns;
@@ -59,6 +60,7 @@ test {
     std.testing.refAllDecls(dictionary);
     std.testing.refAllDecls(metadata);
     std.testing.refAllDecls(plain);
+    std.testing.refAllDecls(predicate);
     std.testing.refAllDecls(page);
     std.testing.refAllDecls(reader);
     std.testing.refAllDecls(@import("record_writer.zig"));
