@@ -30,6 +30,11 @@ DEFAULT_PYTHON = TOOLS_BIN / "peer-python"
 # The only PATH a measured process sees; see environment.bench_env.
 MEASURED_PATH = "/usr/local/bin:/usr/bin:/bin"
 
+# The prefix of every zarrow reader's command. zebrac has no per-command
+# environment, so env sets glibc's huge-page tunable and then execs the reader.
+# The peers run without it. See bench/README.md.
+ZARROW_LAUNCHER = ["/usr/bin/env", "GLIBC_TUNABLES=glibc.malloc.hugetlb=1"]
+
 DEFAULT_ZEBRAC = shutil.which("zebrac") or "zebrac"
 
 REDUCTION_INT64 = "sum_i64_mod64"

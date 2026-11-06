@@ -40,7 +40,8 @@ def main():
     query = f"SELECT {', '.join(quote(name) for name in names)} FROM file('{escaped}', Parquet)"
     argv = [args.clickhouse]
     if not args.default_threads:
-        argv += ["--max_threads", "1"]
+        # `max_threads` alone leaves the Parquet input format parsing on its own pool.
+        argv += ["--max_threads", "1", "--max_parsing_threads", "1"]
     # Rows in file order: ClickHouse otherwise reads row groups in parallel and may emit them out of order.
     argv += [
         "--input_format_parquet_preserve_order",

@@ -70,6 +70,8 @@ Each stage writes its own log. Stages that only read zarrow's built binaries and
 
 The adapters and the validator are built ReleaseSafe, so undefined behavior in zarrow becomes a crash a check sees. `real-time` alone uses a ReleaseFast build of the stream adapter (`real-build`), so its ratios measure the build users run. Builds go to `validation/zig-out/`.
 
+The real-world checks (`checks/real_data.py` and `checks/real_peers.py`) run zarrow with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` (`ZARROW_ENV` in `checks/real_data.py`), because zarrow's large page bodies are fresh allocations that huge pages fault in more cheaply. The peers keep their own allocators and environment, and a value already in `GLIBC_TUNABLES` stays, with this setting appended.
+
 ## Outcomes against parquet-rs
 
 `checks/oracles.py` classifies each file, from worst to best: `crash` (zarrow died or hung), `differ` (both decoded a column to different values), `peer-crash` (parquet-rs died or hung; never agreement), `peer-reject` or `peer-column-error` (parquet-rs failed where zarrow read), `zarrow-reject` or `unsupported:NAME` (zarrow returned a named error where parquet-rs read), `both-reject`, `both-column-error`, and `pass`. Both readers run under a 1 GiB address-space limit with no core files.

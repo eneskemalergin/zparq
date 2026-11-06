@@ -100,10 +100,26 @@ class Failure(Exception):
 
 # --- zarrow: the adapter's outcome and digests -------------------------------
 
+# Every zarrow process this module starts runs with glibc's huge-page tunable:
+# its large page bodies are fresh allocations, and huge pages cut their fault
+# cost (validation/README.md). The peers' environments are not changed.
+HUGETLB_TUNABLE = "glibc.malloc.hugetlb=1"
+
+
+def zarrow_env():
+    """The environment of a zarrow process: this one's, with the huge-page tunable
+    appended to any GLIBC_TUNABLES already set."""
+    tunables = os.environ.get("GLIBC_TUNABLES")
+    value = f"{tunables}:{HUGETLB_TUNABLE}" if tunables else HUGETLB_TUNABLE
+    return {**os.environ, "GLIBC_TUNABLES": value}
+
+
+ZARROW_ENV = zarrow_env()
+
 
 def zarrow_run(binary, path, digest=False):
     argv = [str(binary)] + (["--digest"] if digest else []) + [str(path)]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT)
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=ZARROW_ENV)
     if proc.returncode != 0:
         raise Failure(f"zarrow-stream exited {proc.returncode}: {proc.stderr.strip()[-300:]}")
     lines = proc.stdout.splitlines()
@@ -120,7 +136,7 @@ def zarrow_run(binary, path, digest=False):
 
 def zarrow_rows(binary, path):
     """The row count of a stream that passes, from its outcome line."""
-    proc = subprocess.run([str(binary), str(path)], capture_output=True, text=True, timeout=TIMEOUT)
+    proc = subprocess.run([str(binary), str(path)], capture_output=True, text=True, timeout=TIMEOUT, env=ZARROW_ENV)
     head = proc.stdout.splitlines()[0] if proc.stdout else ""
     for field in head.split():
         if field.startswith("rows="):
@@ -333,7 +349,9 @@ class Layout:
         self.leaves = metadata.num_columns
         self.largest = [0] * self.leaves
         # F is the parsed footer, which zarrow-stream reports; its bytes are smaller.
-        report = subprocess.run([str(binary), "--footer", str(path)], capture_output=True, text=True, timeout=TIMEOUT)
+        report = subprocess.run(
+            [str(binary), "--footer", str(path)], capture_output=True, text=True, timeout=TIMEOUT, env=ZARROW_ENV
+        )
         fields = dict(part.split("=") for part in report.stdout.split())
         if report.returncode or "parsed_bytes" not in fields:
             raise Failure(f"no footer report for {path.name}: {report.stdout.strip()[:120]!r}")
@@ -402,14 +420,15 @@ def _sample(pid, marker):
     return fields.get("VmRSS", 0), fields.get("VmHWM", 0)
 
 
-def sampled(argv, interval=0.005):
-    """Runs ARGV and samples its RSS every INTERVAL seconds once it runs. The
-    peak is the highest kernel high-water mark seen, which only ever rises."""
+def sampled(argv, interval=0.005, env=None):
+    """Runs ARGV with environment ENV (the caller's when None) and samples its RSS
+    every INTERVAL seconds once it runs. The peak is the highest kernel
+    high-water mark seen, which only ever rises."""
     start = time.perf_counter()
     marker = b"".join(os.fsencode(part) + b"\0" for part in argv)
     rss, peak = [], 0
     with tempfile.TemporaryFile() as output:
-        proc = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT, env=env)
         while True:
             done, status, _ = os.wait4(proc.pid, os.WNOHANG)
             if done:
@@ -426,9 +445,9 @@ def sampled(argv, interval=0.005):
     return Sampled(proc.returncode, wall, max([peak] + rss), rss, text)
 
 
-def timed(argv):
+def timed(argv, env=None):
     start = time.perf_counter()
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT)
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=env)
     return time.perf_counter() - start, proc
 
 
@@ -523,7 +542,7 @@ def stage_memory(args):
                 continue
             layout = Layout(path, args.zarrow)
             bound = layout.bound()
-            ours = sampled([args.zarrow, str(path)])
+            ours = sampled([args.zarrow, str(path)], env=ZARROW_ENV)
             theirs = sampled([sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(path)])
             if ours.returncode or theirs.returncode:
                 raise Failure(f"exit {ours.returncode} zarrow, {theirs.returncode} PyArrow")
@@ -557,8 +576,8 @@ def stage_memory(args):
     return 1 if problems else 0
 
 
-def startup_seconds(argv):
-    return statistics.median(timed(argv)[0] for _ in range(STARTUP_RUNS))
+def startup_seconds(argv, env=None):
+    return statistics.median(timed(argv, env)[0] for _ in range(STARTUP_RUNS))
 
 
 def repeat_count(zarrow, path, zarrow_startup, python_startup):
@@ -566,7 +585,7 @@ def repeat_count(zarrow, path, zarrow_startup, python_startup):
     each reader, with its startup removed, is timed; the faster one sets the
     count, so that both readers' samples last about SAMPLE_SECONDS. The count
     only sets the length of a sample: the per-stream ratio does not depend on it."""
-    ours = timed([str(zarrow), str(path)])[0] - zarrow_startup
+    ours = timed([str(zarrow), str(path)], ZARROW_ENV)[0] - zarrow_startup
     theirs = timed([sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(path)])[0] - python_startup
     single = max(min(ours, theirs), MIN_SINGLE_SECONDS)
     return min(MAX_REPEAT, max(1, round(SAMPLE_SECONDS / single)))
@@ -574,7 +593,7 @@ def repeat_count(zarrow, path, zarrow_startup, python_startup):
 
 def stage_time(args):
     problems = checks = 0
-    zarrow_startup = startup_seconds([str(args.zarrow), str(args.fixture)])
+    zarrow_startup = startup_seconds([str(args.zarrow), str(args.fixture)], ZARROW_ENV)
     python_startup = startup_seconds([sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(args.fixture)])
     rows, missing = selected_rows(args)
     for name in missing:
@@ -600,7 +619,7 @@ def stage_time(args):
                 order = ["zarrow", "pyarrow"] if round_ % 2 == 0 else ["pyarrow", "zarrow"]
                 for reader in order:
                     if reader == "zarrow":
-                        wall, proc = timed([str(args.zarrow), "--repeat", str(repeats), str(path)])
+                        wall, proc = timed([str(args.zarrow), "--repeat", str(repeats), str(path)], ZARROW_ENV)
                         if proc.returncode or not proc.stdout.startswith("pass "):
                             raise Failure(f"zarrow-stream failed in round {round_}")
                         ours.append((wall - zarrow_startup) / repeats)
@@ -712,7 +731,7 @@ def stage_cold(args):
                         if reader == "zarrow"
                         else [sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(path)]
                     )
-                    wall, proc = timed(argv)
+                    wall, proc = timed(argv, ZARROW_ENV if reader == "zarrow" else None)
                     if proc.returncode or (reader == "zarrow" and not proc.stdout.startswith("pass ")):
                         raise Failure(f"{reader} failed in round {round_}")
                     warm_pages = residency(path)[0]
@@ -812,7 +831,7 @@ def zarrow_dictionary_fields(binary, path, indices):
     """The digests of every field of PATH from zarrow's stream, with the fields
     INDICES exported as dictionary arrays."""
     argv = [str(binary), "--digest", "--dictionary", ",".join(str(index) for index in indices), str(path)]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT)
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=ZARROW_ENV)
     lines = proc.stdout.splitlines()
     if proc.returncode != 0 or not lines or not lines[0].startswith("pass "):
         raise Failure(f"zarrow-stream with dictionary fields: {(lines[0] if lines else proc.stderr.strip())[:200]!r}")
@@ -868,7 +887,7 @@ def stage_dictionary_cost(args):
     python_startup = statistics.median(
         timed([sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(args.fixture)])[0] for _ in range(3)
     )
-    zarrow_startup = statistics.median(timed([str(args.zarrow), str(args.fixture)])[0] for _ in range(3))
+    zarrow_startup = statistics.median(timed([str(args.zarrow), str(args.fixture)], ZARROW_ENV)[0] for _ in range(3))
     rows, missing = selected_rows(args)
     for name in missing:
         problems += 1
@@ -888,7 +907,7 @@ def stage_dictionary_cost(args):
             listed = ",".join(str(index) for index in indices)
             zarrow_argv = [str(args.zarrow), "--dictionary", listed, str(path)]
             pyarrow_argv = [sys.executable, "-I", "-B", __file__, "pyarrow-dictionary-stream", "--indices", listed, str(path)]
-            ours = sampled(zarrow_argv)
+            ours = sampled(zarrow_argv, env=ZARROW_ENV)
             theirs = sampled(pyarrow_argv)
             if ours.returncode or theirs.returncode or not ours.output.startswith("pass ") or not theirs.output.startswith("pass "):
                 raise Failure(f"exit {ours.returncode} zarrow, {theirs.returncode} PyArrow")
@@ -906,7 +925,7 @@ def stage_dictionary_cost(args):
                 order = ["zarrow", "pyarrow"] if round_ % 2 == 0 else ["pyarrow", "zarrow"]
                 for reader in order:
                     if reader == "zarrow":
-                        wall, proc = timed(zarrow_argv)
+                        wall, proc = timed(zarrow_argv, ZARROW_ENV)
                         if proc.returncode:
                             raise Failure(f"zarrow-stream failed in round {round_}")
                         ours_times.append(wall - zarrow_startup)
@@ -942,7 +961,7 @@ def zarrow_view_fields(binary, path, indices):
     """The digests of every field of PATH from zarrow's stream, with the fields
     INDICES exported as binary or utf-8 view arrays."""
     argv = [str(binary), "--digest", "--views", ",".join(str(index) for index in indices), str(path)]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT)
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=ZARROW_ENV)
     lines = proc.stdout.splitlines()
     if proc.returncode != 0 or not lines or not lines[0].startswith("pass "):
         raise Failure(f"zarrow-stream with view fields: {(lines[0] if lines else proc.stderr.strip())[:200]!r}")

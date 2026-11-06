@@ -40,7 +40,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from real_data import Failure, sampled  # noqa: E402
+from real_data import ZARROW_ENV, Failure, sampled  # noqa: E402
 
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
@@ -53,14 +53,16 @@ TIMEOUT = 1800
 
 
 class Peer:
-    """One reader: time(path) and default(path) are argv lists for the timed runs, digest(path) for values."""
+    """One reader: time(path) and default(path) are argv lists for the timed runs, digest(path) for values.
+    ENV is the environment of its processes; None inherits the caller's."""
 
-    def __init__(self, name, time, digest, default=None, prints=True):
+    def __init__(self, name, time, digest, default=None, prints=True, env=None):
         self.name = name
         self.time = time
         self.digest = digest
         self.default = default or time
         self.prints = prints
+        self.env = env
 
     def ok(self, run):
         if run.returncode:
@@ -81,7 +83,8 @@ def peer_table(bin_dir, zarrow):
 
     def clickhouse_time(one_thread):
         def argv(path):
-            head = [clickhouse, "--max_threads", "1"] if one_thread else [clickhouse]
+            # `max_threads` alone leaves the Parquet input format parsing on its own pool.
+            head = [clickhouse, "--max_threads", "1", "--max_parsing_threads", "1"] if one_thread else [clickhouse]
             query = f"SELECT * FROM file('{path}', Parquet) FORMAT Null"
             settings = ["--input_format_parquet_preserve_order", "1", "--input_format_parquet_max_block_size", str(BATCH_ROWS)]
             return head + settings + ["--query", query]
@@ -89,7 +92,12 @@ def peer_table(bin_dir, zarrow):
         return argv
 
     return [
-        Peer("zarrow", lambda path: [str(zarrow), str(path)], lambda path: [str(zarrow), "--digest", str(path)]),
+        Peer(
+            "zarrow",
+            lambda path: [str(zarrow), str(path)],
+            lambda path: [str(zarrow), "--digest", str(path)],
+            env=ZARROW_ENV,
+        ),
         Peer(
             "arrow-cpp",
             program("arrow-cpp-stream"),
@@ -160,7 +168,7 @@ def rows_count(line):
 
 def digest_outcome(peer, path):
     """The digests of one reader: ("pass", lines), or ("refused", the reader's error name)."""
-    proc = subprocess.run(peer.digest(path), capture_output=True, text=True, timeout=TIMEOUT)
+    proc = subprocess.run(peer.digest(path), capture_output=True, text=True, timeout=TIMEOUT, env=peer.env)
     if proc.returncode:
         raise Failure(f"exit {proc.returncode}: {proc.stderr.strip()[-300:]}")
     lines = proc.stdout.splitlines()
@@ -254,7 +262,7 @@ def startup_of(peer, fixture, default, runs=3):
     """The median wall time of the reader on the small fixture: its startup."""
     walls = []
     for _ in range(runs):
-        run = sampled((peer.default if default else peer.time)(fixture))
+        run = sampled((peer.default if default else peer.time)(fixture), env=peer.env)
         if not peer.ok(run):
             raise Failure(f"{peer.name} failed on the startup fixture")
         walls.append(run.wall)
@@ -268,7 +276,7 @@ def time_file(peers, path, rounds, startup, default):
     for round_ in range(rounds):
         start = round_ % len(peers)
         for peer in peers[start:] + peers[:start]:
-            run = sampled((peer.default if default else peer.time)(path))
+            run = sampled((peer.default if default else peer.time)(path), env=peer.env)
             if not peer.ok(run):
                 raise Failure(f"{peer.name} failed in round {round_}: exit {run.returncode}")
             if not run.rss_kib:
@@ -349,24 +357,34 @@ def measure(args, peers, startup, recorded, names):
                 raise Failure(f"zarrow {fastest_ratio:.2f} times the fastest peer, over {bound}")
             print(f"PASS {name}: zarrow {fastest_ratio:.2f} times the fastest peer (max {bound})")
             checks += 1
-            zarrow_time, zarrow_peak = summary["zarrow"]
-            for peer in peers[1:]:
-                key = f"{name} {peer.name}"
-                if peer_bounds.get((name, peer.name), ["-"])[0] == "-":
-                    raise Failure(f"{key} has no bounds recorded in peers.tsv")
-                low, high, peak_max = peer_bounds[(name, peer.name)]
-                seconds, peak = summary[peer.name]
-                ratio = seconds / zarrow_time
-                if not float(low) <= ratio <= float(high):
-                    raise Failure(f"{key} time ratio {ratio:.2f} outside the recorded {low} to {high}")
-                peak_ratio = peak / zarrow_peak
-                if peak_ratio > float(peak_max):
-                    raise Failure(f"{key} peak ratio {peak_ratio:.2f} over the recorded {peak_max}")
-                print(f"PASS {key}: time ratio {ratio:.2f} ({low} to {high}), peak ratio {peak_ratio:.2f} (max {peak_max})")
-                checks += 1
         except Failure as error:
             problems += 1
             print(f"FAIL {name}: {error}")
+            continue
+        # Each peer is checked on its own, so one peer out of its bounds does not
+        # hide another's.
+        zarrow_time, zarrow_peak = summary["zarrow"]
+        for peer in peers[1:]:
+            key = f"{name} {peer.name}"
+            if peer_bounds.get((name, peer.name), ["-"])[0] == "-":
+                problems += 1
+                print(f"FAIL {key}: no bounds recorded in peers.tsv")
+                continue
+            low, high, peak_max = peer_bounds[(name, peer.name)]
+            seconds, peak = summary[peer.name]
+            ratio = seconds / zarrow_time
+            peak_ratio = peak / zarrow_peak
+            wrong = []
+            if not float(low) <= ratio <= float(high):
+                wrong.append(f"time ratio {ratio:.2f} outside the recorded {low} to {high}")
+            if peak_ratio > float(peak_max):
+                wrong.append(f"peak ratio {peak_ratio:.2f} over the recorded {peak_max}")
+            if wrong:
+                problems += 1
+                print(f"FAIL {key}: {'; '.join(wrong)}")
+                continue
+            print(f"PASS {key}: time ratio {ratio:.2f} ({low} to {high}), peak ratio {peak_ratio:.2f} (max {peak_max})")
+            checks += 1
     print(f"checks={checks} failures={problems}")
     return 1 if problems else 0
 

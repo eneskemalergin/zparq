@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .constants import ROOT, SCHEMA_VERSION
+from .constants import ROOT, SCHEMA_VERSION, ZARROW_LAUNCHER
 from .environment import vcs_info
 from .model import Case, HostInfo, Measurement, Tool
 from .storage import crc32_of, write_json
@@ -64,13 +64,24 @@ def result_mean_ns(result: dict[str, Any]) -> float | None:
 # The per-scan figure of every row subtracts this baseline: the exec of a
 # program that does nothing, timed in the same batch.
 PER_SCAN_BASELINE = "startup-native"
+# zarrow's rows start through the launcher that sets their environment, so they
+# subtract the exec of that launcher instead.
+ZARROW_BASELINE = "startup-zarrow"
+
+
+def through_zarrow_launcher(tool: Tool | None) -> bool:
+    return tool is not None and tool.command_prefix[: len(ZARROW_LAUNCHER)] == ZARROW_LAUNCHER
+
+
+def per_scan_baseline_id(tool: Tool | None) -> str:
+    return ZARROW_BASELINE if through_zarrow_launcher(tool) else PER_SCAN_BASELINE
 
 
 def startup_baseline_id(tool: Tool | None) -> str:
     """The baseline of a row's own runtime: the interpreter and import of a Python reader."""
     if tool is not None and tool.peer == "python":
         return f"startup-{tool.id}"
-    return PER_SCAN_BASELINE
+    return per_scan_baseline_id(tool)
 
 
 def both_fresh(result: dict[str, Any], baseline: dict[str, Any]) -> bool:
@@ -197,7 +208,7 @@ def render_case_section(
                     output,
                     fmt_ms(mean),
                     *dispersion_cells(result),
-                    fmt_ms_precise(per_scan_ns(result, baselines.get(PER_SCAN_BASELINE), repeats)),
+                    fmt_ms_precise(per_scan_ns(result, baselines.get(per_scan_baseline_id(tool)), repeats)),
                     "-" if share is None else f"{share:.0f}",
                     fmt_mb(result.get("rss_mean")),
                     result.get("sample_count") or "-",
@@ -466,7 +477,7 @@ def write_report(
         [
             f"- The fairness rules, the measured environment, and the input modes are in [bench/README.md]({readme}#fairness).",
             "- Times are whole-process wall time from zebrac. Startup baselines in each case show the process startup share.",
-            "- Per scan is (row mean minus the startup-native mean of the same batch) divided by the repeats of a process. For Python rows it still holds the interpreter start; their startup % column is the share of their own baseline.",
+            "- Per scan is (row mean minus the startup-native mean of the same batch, or startup-zarrow for zarrow rows) divided by the repeats of a process. For Python rows it still holds the interpreter start; their startup % column is the share of their own baseline.",
             "- Output groups are not interchangeable: a dense aggregate is not an Arrow array or a spaced leaf. Compare within a group.",
             "- Cached rows were measured in an earlier run with the same host, tool, data, and measurement identity. The state column shows the cache date.",
             "- These are reduction checks, not full physical-value equality checks. Use `validation/run.sh` and `tools/peers/smoke.py` for broader correctness.",

@@ -51,10 +51,11 @@ from harness.constants import (
     SCHEMA_VERSION,
     STANDARD_CODECS,
     STANDARD_ENCODINGS,
+    ZARROW_LAUNCHER,
 )
 from harness.environment import bench_env, build_env
 from harness.model import Case, DataStamp, HarnessError, HostInfo, Measurement, Tool
-from harness.report import md_table, render_case_section, result_mean_ns
+from harness.report import md_table, per_scan_baseline_id, render_case_section, result_mean_ns
 from harness.runner import acceptance_error, compact_metrics, parse_output
 from harness.storage import crc32_of, fingerprint_paths, fingerprint_summary, parquet_footer_crc32, read_history, safe_name
 
@@ -1015,6 +1016,15 @@ class HarnessTests(unittest.TestCase):
         self.assertNotIn("startup 10.0 ms", text)
         self.assertIn("| Baseline | ms | median | min | cv % | n | state |", text)
         self.assertIn("| startup-native | 10.0 |", text)
+
+    def test_zarrow_rows_subtract_the_launcher_baseline(self):
+        def reader(command_prefix):
+            return Tool(id="r", label="r", family="x", output="dense_batch", capabilities=capabilities(),
+                        command_prefix=command_prefix, binary=None, source_paths=[])
+
+        self.assertEqual(per_scan_baseline_id(reader([*ZARROW_LAUNCHER, "/bin/parquet_scan"])), "startup-zarrow")
+        self.assertEqual(per_scan_baseline_id(reader(["/bin/parquet_scan"])), "startup-native")
+        self.assertEqual(per_scan_baseline_id(None), "startup-native")
 
     def test_report_shows_median_min_and_cv(self):
         case = sample_case()

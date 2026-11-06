@@ -20,6 +20,7 @@ from .constants import (
     STANDARD_CODECS,
     STANDARD_ENCODINGS,
     TOOLS_BIN,
+    ZARROW_LAUNCHER,
 )
 from .model import Capabilities, Case, HarnessError, Tool
 
@@ -116,7 +117,7 @@ def make_tools(args: argparse.Namespace) -> list[Tool]:
             family="pure Zig",
             output=output,
             capabilities=caps,
-            command_prefix=[str(native_binary), *flags],
+            command_prefix=[*ZARROW_LAUNCHER, str(native_binary), *flags],
             binary=native_binary,
             build_cmd=native_build,
             build_key="zarrow",
@@ -210,6 +211,10 @@ def make_tools(args: argparse.Namespace) -> list[Tool]:
         baseline_tool(
             "startup-native", "startup: native process", Path("/bin/true"), ["/bin/true"],
             "Exec of a program that returns at once. The startup share of every native row.",
+        ),
+        baseline_tool(
+            "startup-zarrow", "startup: zarrow launcher", Path("/bin/true"), [*ZARROW_LAUNCHER, "/bin/true"],
+            "The launcher that sets zarrow's environment, then an exec of a program that returns at once. The startup share of every zarrow row.",
         ),
         baseline_tool(
             "startup-pyarrow", "startup: Python with PyArrow", py, [str(py), "-c", "import pyarrow.parquet, pyarrow.compute"],
