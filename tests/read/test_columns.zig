@@ -1,5 +1,5 @@
 //! Column decoding through `Reader.readColumn`. Expected values are the
-//! values `tools/fixtures.py` gave PyArrow 25.0.1 to write.
+//! values `tools/fixtures.py` gave PyArrow 25.0.1 or DuckDB 1.5.5 to write.
 
 const std = @import("std");
 
@@ -9,6 +9,8 @@ const support = @import("../support.zig");
 const flat_plain = support.fixtures.flat_plain;
 const nested = support.fixtures.nested;
 const dictionary_v2 = support.fixtures.dictionary_v2;
+const duckdb_flat_plain = support.fixtures.duckdb_flat_plain;
+const duckdb_nullable = support.fixtures.duckdb_nullable;
 const plain_crc = support.fixtures.plain_crc;
 const snappy_v1 = support.fixtures.snappy_v1;
 const snappy_v2 = support.fixtures.snappy_v2;
@@ -96,6 +98,84 @@ test "[integration] - [encoded columns]: preserves independently written Gzip an
     try expectFlatColumns(support.fixtures.delta_length_byte_array);
     try expectFlatColumns(support.fixtures.delta_byte_array);
     try expectFlatColumns(support.fixtures.delta_fixed);
+}
+
+test "[regression] - [columns]: DuckDB-written copies read every value" {
+    // DuckDB writes FIXED_LEN_BYTE_ARRAY as BYTE_ARRAY, whose null slots are
+    // empty, so the copy's binary column is not compared with the flat helper.
+    {
+        var reader = try zarrow.openBuffer(gpa, duckdb_flat_plain, .{});
+        defer reader.deinit();
+        {
+            var batch = try reader.readColumn(gpa, 0, 0, .{});
+            defer batch.deinit(gpa);
+            try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
+            const want = [_]bool{ true, false, false, true, false, false, true, true };
+            for (want, 0..) |value, i| try std.testing.expectEqual(value, batch.boolean(i));
+        }
+        {
+            var batch = try reader.readColumn(gpa, 0, 2, .{});
+            defer batch.deinit(gpa);
+            try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
+            try std.testing.expectEqualSlices(i64, &.{ 10, 0, -30, 40, 0, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
+        }
+        {
+            var batch = try reader.readColumn(gpa, 0, 5, .{});
+            defer batch.deinit(gpa);
+            try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
+            const want = [_][]const u8{ "a", "", "", "hello", "", "zz", "été", "x" ** 40 };
+            for (want, 0..) |value, i| try std.testing.expectEqualStrings(value, batch.byteArray(i));
+        }
+    }
+
+    var reader = try zarrow.openBuffer(gpa, duckdb_nullable, .{});
+    defer reader.deinit();
+
+    {
+        var batch = try reader.readColumn(gpa, 0, 0, .{});
+        defer batch.deinit(gpa);
+        var present: [64]bool = undefined;
+        for (&present, 0..) |*value, i| value.* = i % 5 != 2;
+        try expectValidity(&batch, &present);
+        var want: [64]i64 = undefined;
+        for (&want, 0..) |*value, i| value.* = if (i % 5 == 2) 0 else @as(i64, @intCast(i)) * 7919 - 1000;
+        try std.testing.expectEqualSlices(i64, &want, try batch.values(i64));
+    }
+    {
+        var batch = try reader.readColumn(gpa, 0, 1, .{});
+        defer batch.deinit(gpa);
+        var present: [64]bool = undefined;
+        for (&present, 0..) |*value, i| value.* = i % 9 != 4;
+        try expectValidity(&batch, &present);
+        const colors = [_][]const u8{ "red", "green", "blue", "amber" };
+        for (0..64) |i| {
+            const want: []const u8 = if (i % 9 == 4) "" else colors[i % 4];
+            try std.testing.expectEqualStrings(want, batch.byteArray(i));
+        }
+    }
+    {
+        // Each row is a null list, an empty list, or [tN, NULL]. The entries
+        // of the first two take no element slot; [tN, NULL] takes two slots.
+        const names = [_][]const u8{ "t0", "t1", "t2" };
+        var want: [82]?[]const u8 = undefined;
+        var n: usize = 0;
+        for (0..64) |i| {
+            if (i % 7 == 3 or i % 4 == 0) continue;
+            want[n] = names[i % 3];
+            want[n + 1] = null;
+            n += 2;
+        }
+        try std.testing.expectEqual(want.len, n);
+        var batch = try reader.readColumn(gpa, 0, 2, .{});
+        defer batch.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 105), batch.len);
+        try std.testing.expectEqual(@as(usize, 64), batch.null_count);
+        try std.testing.expectEqual(want.len, batch.valueCount());
+        for (want, 0..) |entry, e| {
+            try std.testing.expectEqual(entry == null, batch.isNull(e));
+            if (entry) |value| try std.testing.expectEqualStrings(value, batch.byteArray(e));
+        }
+    }
 }
 
 test "[integration] - [plain columns]: dense layout keeps only present values" {

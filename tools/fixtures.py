@@ -1,13 +1,14 @@
 """Write the small Parquet fixtures that the zarrow unit tests embed.
 
-Run with PyArrow 25.0.1 from the repository root:
+Run with the pinned peer Python (PyArrow 25.0.1 and DuckDB 1.5.5) from the
+repository root:
 
-    python tools/fixtures.py [DIRECTORY]
+    tools/bin/peer-python tools/fixtures.py [DIRECTORY]
 
 The fixtures go to tests/data unless DIRECTORY is given. Each fixture is
-written with fixed writer options so the bytes are stable for a given PyArrow
-version. The tests assert values that PyArrow wrote, not values a zarrow writer
-produced.
+written with fixed writer options so the bytes are stable for a given writer
+version. The tests assert values that the named writer produced, not values a
+zarrow writer produced.
 """
 
 import os
@@ -15,6 +16,7 @@ from decimal import Decimal
 import struct
 import sys
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -73,6 +75,33 @@ def write(name: str, table: pa.Table, **options) -> None:
     print(f"wrote {name} ({os.path.getsize(path)} bytes)")
 
 
+def write_duckdb_copy(source: str, name: str) -> None:
+    """Rewrites the fixture `source` with DuckDB and SNAPPY, so the same values
+    come from a DuckDB file."""
+    path = os.path.join(output_dir, name)
+    con = duckdb.connect()
+    con.sql(f"COPY (SELECT * FROM read_parquet('{os.path.join(output_dir, source)}')) TO '{path}' (FORMAT parquet, COMPRESSION snappy)")
+    print(f"wrote {name} ({os.path.getsize(path)} bytes)")
+
+
+def write_duckdb_nullable(name: str) -> None:
+    """A 64-row DuckDB table with an optional PLAIN column, a dictionary
+    column, and a list of dictionary strings with null lists, empty lists, and
+    null elements. The column values follow the same formulas as the tests."""
+    path = os.path.join(output_dir, name)
+    con = duckdb.connect()
+    con.sql("""
+        CREATE TABLE t AS SELECT
+          CASE WHEN i % 5 = 2 THEN NULL ELSE i * 7919 - 1000 END::BIGINT AS id,
+          CASE WHEN i % 9 = 4 THEN NULL ELSE ['red', 'green', 'blue', 'amber'][i % 4 + 1] END AS s,
+          CASE WHEN i % 7 = 3 THEN NULL WHEN i % 4 = 0 THEN []::VARCHAR[]
+               ELSE [('t' || (i % 3)), NULL]::VARCHAR[] END AS tags
+        FROM range(64) r(i)
+    """)
+    con.sql(f"COPY t TO '{path}' (FORMAT parquet, COMPRESSION snappy)")
+    print(f"wrote {name} ({os.path.getsize(path)} bytes)")
+
+
 def main() -> None:
     global output_dir
     if len(sys.argv) > 2:
@@ -81,6 +110,9 @@ def main() -> None:
         output_dir = sys.argv[1]
     if pa.__version__ != "25.0.1":
         sys.exit(f"expected pyarrow 25.0.1, found {pa.__version__}")
+    if duckdb.__version__ != "1.5.5":
+        sys.exit(f"expected duckdb 1.5.5, found {duckdb.__version__}")
+    write_duckdb_nullable("duckdb_nullable.parquet")
     write("nested_strings.parquet", pa.table({
         "items": pa.array([None, [], [None], ["a", None, "bb"]], pa.list_(pa.string())),
     }), compression="zstd", use_dictionary=False, store_schema=False)
@@ -163,6 +195,7 @@ def main() -> None:
         write_statistics=True,
         store_schema=False,
     )
+    write_duckdb_copy("flat_plain.parquet", "duckdb_flat_plain.parquet")
     write(
         "nested.parquet",
         pa.table(

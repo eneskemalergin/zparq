@@ -4,7 +4,8 @@
 //!
 //! A decoder borrows its input. Run headers are checked against the bytes
 //! that remain; asking for more values than the input holds returns
-//! `error.CorruptPage`.
+//! `error.CorruptPage`. A zero run header ends the data, as it does in
+//! parquet-rs and Arrow C++, so asking for more values after it is corrupt.
 
 const std = @import("std");
 
@@ -83,6 +84,9 @@ pub const Decoder = struct {
 
     fn nextRun(d: *Decoder) Error!void {
         const header = try readUleb32(d.bytes, &d.pos);
+        // A zero header ends the data. Callers read a run only for values the
+        // data still owes, so the bytes after it are never read as runs.
+        if (header == 0) return error.CorruptPage;
         const count: u64 = header >> 1;
         if (header & 1 == 1) {
             // `count` groups of 8 values. A writer may stop the final group's
@@ -247,13 +251,15 @@ pub fn decodeBitPackedMsb(comptime T: type, bytes: []const u8, bit_width: u8, ou
     return (d.bit_pos + 7) / 8;
 }
 
-/// Returns the number of bits needed to store `max_value`.
-/// Checks that the runs of a level section hold exactly `count` values, the
-/// page's `num_values`. Only the final bit-packed group may carry values past
-/// `count`, as padding. A run that begins at or after `count`, a bit-packed run
+/// Checks that the runs of a level section cover `count` values, the page's
+/// `num_values`. A bit-packed run holds whole groups of eight, so the final
+/// bit-packed run may carry values past `count` as padding; those values are
+/// never decoded. A run that begins at or after `count`, a bit-packed run
 /// whose groups other than its last are not all present, and runs that end
 /// short of `count` are corrupt. A writer may stop the last group's bytes
-/// early, and then only the values whose bits are present count.
+/// early, and then only the values whose bits are present count. A zero header
+/// ends the data, so it must come after the count; zero bytes past the count
+/// are padding.
 pub fn checkCount(bytes: []const u8, bit_width: u8, count: usize) Error!void {
     const width: u64 = bit_width;
     const want: u64 = count;
@@ -261,8 +267,12 @@ pub fn checkCount(bytes: []const u8, bit_width: u8, count: usize) Error!void {
     var total: u64 = 0;
     var last_packed = false;
     while (pos < bytes.len) {
-        if (total >= want) return error.CorruptPage;
+        if (total >= want) {
+            if (!std.mem.allEqual(u8, bytes[pos..], 0)) return error.CorruptPage;
+            break;
+        }
         const header = try readUleb32(bytes, &pos);
+        if (header == 0) return error.CorruptPage;
         const runs: u64 = header >> 1;
         if (header & 1 == 1) {
             if (runs > 0) {
@@ -284,10 +294,11 @@ pub fn checkCount(bytes: []const u8, bit_width: u8, count: usize) Error!void {
         }
     }
     if (total == want) return;
-    if (last_packed and total > want and total - want < 8) return;
+    if (last_packed and total > want) return;
     return error.CorruptPage;
 }
 
+/// Returns the number of bits needed to store `max_value`.
 pub fn bitWidth(max_value: u64) u8 {
     return @intCast(64 - @clz(max_value));
 }
@@ -545,6 +556,48 @@ test "[unit] - [level runs]: a bit-packed final group may pad past the count" {
     try std.testing.expectError(error.CorruptPage, checkCount(&cut, 3, 11));
 }
 
+test "[regression] - [level runs]: a final bit-packed run may pad past the count by whole groups" {
+    // Width 1: one bit-packed run of 32 groups (256 values), of which the
+    // first eight are the page's values; the rest is zero padding.
+    var run = [_]u8{0} ** 33;
+    run[0] = 0x41;
+    try checkCount(&run, 1, 8);
+    try checkCount(&run, 1, 256);
+    try std.testing.expectError(error.CorruptPage, checkCount(&run, 1, 0));
+    // Bytes of the run's groups that the count needs must be present.
+    try std.testing.expectError(error.CorruptPage, checkCount(run[0..10], 1, 8));
+    // A run after the count is covered is corrupt, even after padding.
+    var followed = [_]u8{0} ** 35;
+    followed[0] = 0x41;
+    followed[33] = 0x02;
+    try std.testing.expectError(error.CorruptPage, checkCount(&followed, 1, 8));
+}
+
+test "[failure] - [level runs]: values after a zero run header are corrupt" {
+    // Width 1: a zero header ends the data, so the bit-packed run after it,
+    // which holds 1, 0, 1, is never read.
+    const bytes = [_]u8{ 0x00, 0x00, 0x03, 0x05 };
+    try std.testing.expectError(error.CorruptPage, checkCount(&bytes, 1, 3));
+    var decoder = try Decoder.init(&bytes, 1);
+    var out: [3]u8 = undefined;
+    try std.testing.expectError(error.CorruptPage, decoder.decode(u8, &out));
+}
+
+test "[edge] - [level runs]: zero bytes after the last value are padding" {
+    // Width 1: eight values of 1, then three zero bytes. The zeros hold no
+    // values and are never read, so the section counts eight values.
+    const rle = [_]u8{ 0x10, 0x01, 0x00, 0x00, 0x00 };
+    try checkCount(&rle, 1, 8);
+    var rle_decoder = try Decoder.init(&rle, 1);
+    var rle_out: [8]u8 = undefined;
+    try rle_decoder.decode(u8, &rle_out);
+    try std.testing.expectEqualSlices(u8, &([_]u8{1} ** 8), &rle_out);
+    // A bit-packed group of 1, 0, 1, 0, 0, 0, 0, 0 with zero bytes after it.
+    const group = [_]u8{ 0x03, 0x05, 0x00, 0x00 };
+    try checkCount(&group, 1, 8);
+    try checkCount(&group, 1, 3);
+}
+
 test "[property] - [rle hybrid]: decodeBitmap matches the value decoder" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
@@ -553,12 +606,13 @@ test "[property] - [rle hybrid]: decodeBitmap matches the value decoder" {
     var want: [200]u8 = undefined;
     var got: [32]u8 = undefined;
     for (0..500) |_| {
-        // Random runs: RLE runs of 0 or 1, and bit-packed groups.
+        // Random runs: RLE runs of 0 or 1, and bit-packed groups. An RLE run
+        // holds at least one value, since a zero header ends the data.
         var len: usize = 0;
         var values: usize = 0;
         while (len < 56 and values < 180) {
             if (random.boolean()) {
-                const run = random.uintAtMost(u8, 20);
+                const run = 1 + random.uintAtMost(u8, 19);
                 encoded[len] = run << 1;
                 encoded[len + 1] = @intFromBool(random.boolean());
                 len += 2;
