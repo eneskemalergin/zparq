@@ -54,10 +54,15 @@ pub fn maxIndex(values: []const u32) u32 {
 /// Indices decoded per call of the index decoder by `gatherByteArrays`.
 pub const BLOCK = 1024;
 
+/// Where a dictionary entry's bytes are: an offset into the dictionary's bytes,
+/// and its length.
+const Span = struct { from: u32, len: u32 };
+
 /// Gathers `ends.len` byte arrays from a dictionary stored as end offsets plus
 /// bytes, taking their indices from `decoder` one block at a time. Each block
-/// sizes its reservation from the entry lengths, then copies the entries.
-/// Appends the values to `bytes` and writes their end offsets to `ends`.
+/// locates its entries once, sizes its reservation from their lengths, then
+/// copies them. Appends the values to `bytes` and writes their end offsets to
+/// `ends`.
 pub fn gatherByteArrays(
     allocator: std.mem.Allocator,
     dictionary_ends: []const u32,
@@ -67,6 +72,7 @@ pub fn gatherByteArrays(
     bytes: *std.ArrayList(u8),
 ) Error!void {
     var indices: [BLOCK]u32 = undefined;
+    var spans: [BLOCK]Span = undefined;
     var done: usize = 0;
     while (done < ends.len) {
         const n = @min(BLOCK, ends.len - done);
@@ -75,26 +81,23 @@ pub fn gatherByteArrays(
         // One comparison of the block's largest index replaces a check per value.
         if (maxIndex(block) >= dictionary_ends.len) return error.CorruptPage;
         var total: usize = 0;
-        for (block) |index| total += entryLength(dictionary_ends, index);
+        for (block, spans[0..n]) |index, *span| {
+            const from = if (index == 0) 0 else dictionary_ends[index - 1];
+            span.* = .{ .from = from, .len = dictionary_ends[index] - from };
+            total += span.len;
+        }
         const start = bytes.items.len;
         if (total > std.math.maxInt(u32) - start) return error.CorruptPage;
         try bytes.ensureUnusedCapacity(allocator, total);
         const region = bytes.addManyAsSliceAssumeCapacity(total);
         var written: usize = 0;
-        for (block, ends[done..][0..n]) |index, *end| {
-            const from = if (index == 0) 0 else dictionary_ends[index - 1];
-            const value = dictionary_bytes[from..dictionary_ends[index]];
-            plain.copyBytes(region[written..][0..value.len], value);
-            written += value.len;
+        for (spans[0..n], ends[done..][0..n]) |span, *end| {
+            plain.copyBytes(region[written..][0..span.len], dictionary_bytes[span.from..][0..span.len]);
+            written += span.len;
             end.* = @intCast(start + written);
         }
         done += n;
     }
-}
-
-fn entryLength(ends: []const u32, index: u32) usize {
-    const from = if (index == 0) 0 else ends[index - 1];
-    return ends[index] - from;
 }
 
 /// Failures of `Builder.index`: memory, or a value or dictionary that the

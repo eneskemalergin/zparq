@@ -877,7 +877,10 @@ fn appendEntry(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) Er
     const valid = source != null and def == column.max_definition_level;
     if (column.max_definition_level > 0) {
         if (index % 8 == 0) try batch.validity_bits.append(allocator, 0);
-        bits.set(batch.validity_bits.items, index, valid);
+        // Written without a branch: validity varies from entry to entry.
+        const mask = @as(u8, 1) << @intCast(index & 7);
+        const byte = &batch.validity_bits.items[index >> 3];
+        byte.* = (byte.* & ~mask) | (@as(u8, @intFromBool(valid)) * mask);
         ctx.cost += 1;
     }
     const node = ctx.records.leaf_nodes[leaf];
@@ -921,7 +924,12 @@ fn appendEntry(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) Er
 fn copyFixed(node: *const Node, value: Source, dst: []u8) Error!void {
     const raw = try bufferOf(value.array, 1);
     switch (node.store) {
-        .fixed => @memcpy(dst, raw[value.index * node.width ..][0..node.width]),
+        // Comptime-sized copies for the common 4- and 8-byte widths.
+        .fixed => switch (node.width) {
+            4 => dst[0..4].* = raw[value.index * 4 ..][0..4].*,
+            8 => dst[0..8].* = raw[value.index * 8 ..][0..8].*,
+            else => @memcpy(dst, raw[value.index * node.width ..][0..node.width]),
+        },
         .widen_i8 => std.mem.writeInt(i32, dst[0..4], @as(i8, @bitCast(raw[value.index])), .little),
         .widen_u8 => std.mem.writeInt(i32, dst[0..4], raw[value.index], .little),
         .widen_i16 => std.mem.writeInt(i32, dst[0..4], std.mem.readInt(i16, raw[value.index * 2 ..][0..2], .little), .little),

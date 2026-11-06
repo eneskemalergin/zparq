@@ -519,6 +519,16 @@ pub const Writer = struct {
             };
         }
         errdefer writer.state = .failed;
+        // Byte-array widths are read per entry; every other type has one width.
+        const fixed_width: usize = switch (batch.physical_type) {
+            .boolean => 1,
+            .int32, .float => 4,
+            .int64, .double => 8,
+            .int96 => 12,
+            .fixed_len_byte_array => batch.type_length,
+            .byte_array => 0,
+            else => return error.UnsupportedType,
+        };
         var entry: usize = 0;
         var slot: usize = 0;
         while (entry < batch.len) {
@@ -545,15 +555,7 @@ pub const Writer = struct {
                 const has_slot = definition >= leaf.element_definition_level;
                 const present = definition == leaf.max_definition_level;
                 if (has_slot and slot >= batch.value_count) return error.InvalidBatch;
-                const width: usize = if (!present) 0 else switch (batch.physical_type) {
-                    .boolean => 1,
-                    .int32, .float => 4,
-                    .int64, .double => 8,
-                    .int96 => 12,
-                    .fixed_len_byte_array => batch.type_length,
-                    .byte_array => batch.byteArray(slot).len + 4,
-                    else => return error.UnsupportedType,
-                };
+                const width: usize = if (!present) 0 else if (batch.physical_type == .byte_array) batch.byteArray(slot).len + 4 else fixed_width;
                 const charged = if (present and writer.dict_enabled) @max(width, 4) else width;
                 const next = std.math.add(usize, cost, charged + 6) catch return error.PageTooLarge;
                 if (next > writer.options.max_page_bytes) break;
