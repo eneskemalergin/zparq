@@ -285,7 +285,7 @@ pub fn parse(allocator: std.mem.Allocator, footer: []const u8, limits: Limits) E
     while (try r.readFieldBegin(&last)) |field| switch (field.id) {
         1 => if (field.type == .i32) {
             meta.version = try r.readI32();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         2 => if (field.type == .list) {
             const list = try r.readListBegin();
             if (list.elem != .@"struct") return error.InvalidThrift;
@@ -316,13 +316,13 @@ pub fn parse(allocator: std.mem.Allocator, footer: []const u8, limits: Limits) E
         } else return error.InvalidThrift,
         5 => if (field.type == .list) {
             meta.key_value_metadata = try parseKeyValues(allocator, &r);
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         6 => if (field.type == .binary) {
             meta.created_by = try r.readBinary();
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         7 => if (field.type == .list) {
             meta.column_orders = try parseColumnOrders(allocator, &r);
-        } else try r.skipField(field.type),
+        } else return error.InvalidThrift,
         8 => if (field.type == .@"struct") {
             meta.encrypted = true;
             try r.skipField(field.type);
@@ -1154,6 +1154,20 @@ test "[failure] - [schema element]: rejects a known field with the wrong wire ty
     // INT32 type, repetition written as an empty binary (field 3, wire type 8), name "x".
     var r = thrift.Reader.init(&.{ 0x15, 0x02, 0x28, 0x00, 0x18, 0x01, 'x', 0x00 });
     try std.testing.expectError(error.InvalidThrift, parseSchemaElement(&r));
+}
+
+test "[failure] - [file metadata]: rejects a version written as a bool" {
+    // Field 1 (version) with wire type bool_false: the footer's first field is damaged.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidThrift, parse(arena.allocator(), &.{ 0x12, 0x00 }, .{}));
+}
+
+test "[failure] - [file metadata]: rejects created_by written as an i64" {
+    // Field 6 (created_by) with wire type i64 and the value 0.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidThrift, parse(arena.allocator(), &.{ 0x66, 0x00, 0x00 }, .{}));
 }
 
 test "[unit] - [schema element]: skips an unknown field id" {

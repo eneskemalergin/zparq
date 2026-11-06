@@ -461,17 +461,16 @@ def field_leaves(reference):
 def group_leaves(compare_pyarrow, reference, group, wanted_leaves):
     """PyArrow's expected leaves of row group GROUP by leaf index, with the
     group's row count. A group PyArrow cannot read whole is read one top-level
-    field at a time, so a damaged column refuses only the leaves of its field."""
+    field at a time, then one leaf at a time, so a damaged column refuses only
+    the leaves that cannot be read."""
     try:
         table = reference.read_row_group(group)
         return dict(enumerate(compare_pyarrow.expected_leaves(table, reference.schema))), table.num_rows
     except Exception:
         pass
-    spans = field_leaves(reference)
-    if spans is None:
-        return {}, None
     leaves, rows = {}, reference.metadata.row_group(group).num_rows
-    for name, start, end in spans:
+    spans = field_leaves(reference)
+    for name, start, end in spans or []:
         if not any(start <= leaf < end for leaf in wanted_leaves):
             continue
         try:
@@ -482,6 +481,18 @@ def group_leaves(compare_pyarrow, reference, group, wanted_leaves):
         if len(found) != end - start or table.num_rows != rows:
             continue
         leaves.update({start + index: leaf for index, leaf in enumerate(found)})
+    # A struct or list that holds a damaged leaf is refused whole, though its other
+    # leaves may read alone. Each leaf still missing is read by its own path.
+    for leaf in wanted_leaves:
+        if leaf in leaves:
+            continue
+        try:
+            table = reference.read_row_group(group, columns=[reference.schema.column(leaf).path])
+            found = compare_pyarrow.expected_leaves(table, reference.schema, first=leaf)
+        except Exception:
+            continue
+        if len(found) == 1 and table.num_rows == rows:
+            leaves[leaf] = found[0]
     return leaves, rows
 
 

@@ -477,7 +477,11 @@ pub const RecordBatchReader = struct {
         stream_reader.ranges.clearRetainingCapacity();
         stream_reader.range_pos = 0;
         const rows = try stream_reader.rowsOf(group);
-        if (rows == 0) return;
+        if (rows == 0) {
+            // No range is read, so each selected chunk is validated here, as a read of it would be.
+            for (stream_reader.leaves) |leaf| _ = try stream_reader.reader.chunkSpan(group, leaf.column);
+            return;
+        }
         try stream_reader.ranges.append(allocator, .{ .start = 0, .end = rows });
         for (stream_reader.filter, stream_reader.filter_columns) |term, column| {
             const spans = try stream_reader.termSpans(group, term, column, rows);

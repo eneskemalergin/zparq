@@ -295,6 +295,8 @@ pub fn decodeChunk(
             _ => return error.UnsupportedPage,
         }
     }
+    // Bytes left in the chunk after its last value must be empty pages.
+    if (entries > 0) while (try pages.next()) |tail| try checkTrailingPage(tail.header);
     trim(batch);
 }
 
@@ -317,6 +319,17 @@ fn reserveInner(ctx: Context, batch: *Batch, entries: usize) Error!void {
     }
     if (batch.max_definition_level > 1 or batch.max_repetition_level > 0) try batch.def_levels.ensureTotalCapacity(allocator, entries);
     if (batch.max_repetition_level > 0) try batch.rep_levels.ensureTotalCapacity(allocator, entries);
+}
+
+/// Checks a page that follows a chunk's last value. The pages of a chunk fill its
+/// declared size, so what follows the values is an index page or an empty data page.
+pub fn checkTrailingPage(header: page.Header) Error!void {
+    switch (header.page_type) {
+        .index_page => {},
+        .data_page => if (header.data.?.num_values != 0) return error.CorruptPage,
+        .data_page_v2 => if (header.data_v2.?.num_values != 0) return error.CorruptPage,
+        else => return error.CorruptPage,
+    }
 }
 
 /// Checks a page against the page size limit and, when enabled, its CRC.

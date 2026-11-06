@@ -356,6 +356,20 @@ test "[failure] - [columns]: a page that ends past its declared chunk end is ref
     try std.testing.expectError(error.Truncated, cursor.next());
 }
 
+test "[failure] - [columns]: a chunk whose declared size holds another page is refused on every path" {
+    // Column b of flat_plain.parquet ends its page at byte 46, where column i32 begins.
+    // Declared up to the end of column i32's chunk (byte 131), the chunk holds b's
+    // page and then a page of 8 values. The pages must fill the declared size, so
+    // every path refuses.
+    var reader = try zarrow.openBuffer(gpa, flat_plain, .{});
+    defer reader.deinit();
+    reader.metadata.row_groups[0].columns[0].total_compressed_size = 127;
+    try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{}));
+    var cursor = try zarrow.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 });
+    defer cursor.deinit();
+    try std.testing.expectError(error.CorruptPage, cursor.next());
+}
+
 test "[integration] - [columns]: a parquet-mr 1.2.8 file may end a page in its padding" {
     // The same chunk, declared 74 bytes, read from a file that names a writer
     // whose chunks can run past the declared end.

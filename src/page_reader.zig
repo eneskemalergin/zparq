@@ -58,6 +58,8 @@ pub const PageReader = struct {
     header_bytes: std.ArrayList(u8) = .empty,
     seen_dictionary: bool = false,
     seen_data: bool = false,
+    /// Whether the bytes after the chunk's last value were checked (see `checkTail`).
+    tail_checked: bool = false,
     /// Decode the leaf's values into the window in dictionary form (see `Batch.dictionary`).
     dictionary: bool = false,
     /// Data page locations from the OffsetIndex, owned by the caller. Empty
@@ -122,6 +124,7 @@ pub const PageReader = struct {
         pages.cursor = .{};
         pages.scratch.dict_count = 0;
         pages.seen_data = false;
+        pages.tail_checked = false;
         pages.seen_dictionary = false;
         pages.locations = &.{};
         pages.next_page = 0;
@@ -228,11 +231,10 @@ pub const PageReader = struct {
         };
     }
 
-    /// Reads the next page of the chunk. A dictionary is decoded into the
-    /// scratch; a data page starts the cursor, and its entries are decoded by `fill`.
-    fn readPage(pages: *PageReader, limits: Limits) Error!void {
+    /// Parses the header of the page at `pos`, which must lie before `end`, and moves
+    /// `pos` past it. The header is read in as many bytes as it takes, up to the limit.
+    fn readHeader(pages: *PageReader, limits: Limits) Error!page.Header {
         const allocator = pages.reader.gpa;
-        if (pages.pos == pages.end or pages.pos >= pages.declared) return error.Truncated;
         const limit: usize = @intCast(@min(pages.end - pages.pos, limits.max_header_bytes));
         var size: usize = @min(limit, 128);
         const parsed = while (true) {
@@ -246,9 +248,31 @@ pub const PageReader = struct {
             };
             break result;
         };
-        const header = parsed.header;
-        if (header.compressed_size > limits.max_stored_page_bytes or header.uncompressed_size > pages.reader.options.max_page_bytes) return error.PageTooLarge;
         pages.pos += parsed.len;
+        return parsed.header;
+    }
+
+    /// After the chunk's last value, the pages must fill its declared size: any bytes
+    /// left before it are empty pages. Only a chunk with values is checked, and a
+    /// filtered (indexed) read does not reach the end of its chunk.
+    fn checkTail(pages: *PageReader, limits: Limits) Error!void {
+        if (pages.tail_checked or pages.locations.len > 0) return;
+        pages.tail_checked = true;
+        while (pages.pos < pages.declared) {
+            const header = try pages.readHeader(limits);
+            if (header.compressed_size > pages.end - pages.pos) return error.Truncated;
+            try decode.checkTrailingPage(header);
+            pages.pos += header.compressed_size;
+        }
+    }
+
+    /// Reads the next page of the chunk. A dictionary is decoded into the
+    /// scratch; a data page starts the cursor, and its entries are decoded by `fill`.
+    fn readPage(pages: *PageReader, limits: Limits) Error!void {
+        const allocator = pages.reader.gpa;
+        if (pages.pos == pages.end or pages.pos >= pages.declared) return error.Truncated;
+        const header = try pages.readHeader(limits);
+        if (header.compressed_size > limits.max_stored_page_bytes or header.uncompressed_size > pages.reader.options.max_page_bytes) return error.PageTooLarge;
         if (header.compressed_size > pages.end - pages.pos) return error.Truncated;
         const payload: []const u8 = switch (pages.reader.source) {
             .buffer => |bytes| bytes[@intCast(pages.pos)..][0..header.compressed_size],
@@ -294,6 +318,7 @@ pub const PageReader = struct {
             .index_page => {},
             _ => return error.UnsupportedPage,
         }
+        if (count > 0 and pages.remaining == 0) try pages.checkTail(limits);
     }
 
     /// The buffer a stored page is read into. A dictionary page is copied out

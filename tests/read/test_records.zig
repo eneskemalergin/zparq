@@ -272,6 +272,29 @@ test "[edge] - [record batch reader]: an empty row group selection yields no bat
     try std.testing.expectEqual(@as(?*const zarrow.RecordBatch, null), try stream.next());
 }
 
+test "[failure] - [record batch reader]: refuses a row group of zero rows whose chunks hold values" {
+    // Byte 1257 of flat_plain.parquet is the row group's num_rows (8). Zeroed, the
+    // chunks still declare 8 values, so a whole-column read refuses the group.
+    var bytes: [support.fixtures.flat_plain.len]u8 = support.fixtures.flat_plain.*;
+    try std.testing.expectEqual(@as(u8, 0x10), bytes[1257]);
+    bytes[1257] = 0;
+    var reader = try zarrow.openBuffer(gpa, &bytes, .{});
+    defer reader.deinit();
+    try std.testing.expectError(error.InvalidMetadata, reader.readColumn(gpa, 0, 0, .{}));
+    try std.testing.expectError(error.InvalidMetadata, zarrow.RecordBatchReader.init(gpa, &reader, .{}));
+}
+
+test "[failure] - [record batch reader]: refuses a chunk whose declared size holds another page" {
+    // The chunk of column b in flat_plain.parquet, declared up to the end of the
+    // next chunk, holds a page of values after b's page (see test_columns).
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    reader.metadata.row_groups[0].columns[0].total_compressed_size = 127;
+    var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0} });
+    defer stream.deinit();
+    try std.testing.expectError(error.CorruptPage, stream.next());
+}
+
 test "[failure] - [record batch reader]: rejects bad options, fields, and row groups" {
     var reader = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
     defer reader.deinit();

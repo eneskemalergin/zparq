@@ -170,16 +170,40 @@ test "[property] - [Arrow IPC file]: a file reads back to the same stream, compr
     }
 }
 
-test "[failure] - [Arrow IPC file]: every damaged byte and every truncation is read or refused without a crash" {
+/// The nested fixture as an IPC file, and where its footer begins: the file
+/// ends with the footer, its 4-byte length, and the 6-byte magic.
+fn nestedFileFooter() !struct { file: []u8, footer: usize } {
     const file = try fixtureFile(gpa, support.fixtures.nested, .{}, .{});
-    defer gpa.free(file);
+    const footer_len = std.mem.readInt(u32, file[file.len - 10 ..][0..4], .little);
+    return .{ .file = file, .footer = file.len - 10 - footer_len };
+}
+
+/// Flips each byte of `file[start..end]` in turn and reads the file.
+fn damageFile(file: []const u8, start: usize, end: usize) !void {
     const damaged = try gpa.dupe(u8, file);
     defer gpa.free(damaged);
-    for (0..file.len) |offset| {
+    for (start..end) |offset| {
         damaged[offset] ^= 0x5a;
         _ = readFileRows(gpa, damaged) catch {};
         damaged[offset] = file[offset];
     }
+}
+
+test "[failure] - [Arrow IPC file]: every damaged byte of its messages is read or refused without a crash" {
+    const nested = try nestedFileFooter();
+    defer gpa.free(nested.file);
+    try damageFile(nested.file, 0, nested.footer);
+}
+
+test "[failure] - [Arrow IPC file]: every damaged byte of its footer is read or refused without a crash" {
+    const nested = try nestedFileFooter();
+    defer gpa.free(nested.file);
+    try damageFile(nested.file, nested.footer, nested.file.len);
+}
+
+test "[failure] - [Arrow IPC file]: every truncation is read or refused without a crash" {
+    const file = try fixtureFile(gpa, support.fixtures.nested, .{}, .{});
+    defer gpa.free(file);
     for (0..file.len) |length| {
         _ = readFileRows(gpa, file[0..length]) catch {};
     }
@@ -312,16 +336,19 @@ test "[failure] - [Arrow IPC]: a stream without the continuation marker is refus
 }
 
 test "[failure] - [Arrow IPC]: an allocation failure at any point leaks nothing" {
-    const options: zarrow.RecordBatchReaderOptions = .{ .dictionary_fields = &.{0} };
+    // Three row groups give three batches, each with a dictionary batch for the
+    // string field. The dictionary output's own failures, over a larger
+    // fixture, are in the dictionary suite.
+    const options: zarrow.RecordBatchReaderOptions = .{ .dictionary_fields = &.{1} };
     var counted: std.heap.DebugAllocator(.{}) = .init;
     var counting = std.testing.FailingAllocator.init(counted.allocator(), .{});
-    const bytes = try fixtureIpc(counting.allocator(), support.fixtures.dictionary_fallback, options);
+    const bytes = try fixtureIpc(counting.allocator(), support.fixtures.dictionary_v2, options);
     counting.allocator().free(bytes);
     try std.testing.expect(counted.deinit() != .leak);
     for (0..counting.allocations) |index| {
         var debug: std.heap.DebugAllocator(.{}) = .init;
         var induced = std.testing.FailingAllocator.init(debug.allocator(), .{ .fail_index = index });
-        if (fixtureIpc(induced.allocator(), support.fixtures.dictionary_fallback, options)) |written| {
+        if (fixtureIpc(induced.allocator(), support.fixtures.dictionary_v2, options)) |written| {
             induced.allocator().free(written);
         } else |err| switch (err) {
             // The output sink is an `Allocating` writer, which reports its own failure as WriteFailed.
