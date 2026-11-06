@@ -36,6 +36,22 @@ def read_ipc(path, kind):
         return ipc.open_stream(source).read_all()
 
 
+def pyarrow_files(stream_path):
+    """Whether PyArrow writes the batches of an IPC stream as an IPC file: a
+    file holds one dictionary per field, so batches whose dictionaries differ
+    are refused."""
+    reader = ipc.open_stream(str(stream_path))
+    try:
+        with ipc.new_file(pa.BufferOutputStream(), reader.schema) as writer:
+            for batch in reader:
+                writer.write_batch(batch)
+    except pa.ArrowInvalid as error:
+        if "replacement" not in str(error):
+            raise
+        return False
+    return True
+
+
 def decoded(table):
     """The table with dictionary and view columns replaced by their values."""
     columns = []
@@ -89,8 +105,19 @@ def main():
                 for mode, flag in (("dictionary", "--dictionary"), ("views", "--views")):
                     target = fresh(args.directory / f"{number}-zarrow-{kind}-{mode}.arrow")
                     command = [args.write.resolve(), source, target, kind, "none", flag, *map(str, strings)]
+                    name = f"{source.name} zarrow {kind} {mode}"
+                    if kind == "file" and mode == "dictionary" and not pyarrow_files(args.directory / f"{number}-zarrow-stream-{mode}.arrow"):
+                        # A file holds one dictionary per field. PyArrow refuses these
+                        # batches as a file, so zarrow must refuse them by name.
+                        run = subprocess.run([str(part) for part in command], capture_output=True, timeout=600)
+                        refused = run.returncode != 0 and b"DictionaryReplacement" in run.stderr
+                        results.append({"case": name, "status": "pass" if refused else "fail"})
+                        if not refused:
+                            failures += 1
+                            print(f"FAIL {name}: written although PyArrow refuses its dictionaries as a file", flush=True)
+                        continue
                     subprocess.run([str(part) for part in command], check=True, capture_output=True, timeout=600)
-                    check(f"{source.name} zarrow {kind} {mode}", table, decoded(read_ipc(target, kind)))
+                    check(name, table, decoded(read_ipc(target, kind)))
         for kind in KINDS:
             for label, codec in CODECS:
                 made = fresh(args.directory / f"{number}-pyarrow-{kind}-{label}.arrow")

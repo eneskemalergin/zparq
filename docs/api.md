@@ -131,7 +131,7 @@ Record arrays and schemas own independent storage. Their allocator and its state
 
 `ReaderOptions` bounds the input. `max_metadata_bytes` (default 64 MiB) limits one message's metadata, and `max_body_bytes` (default 256 MiB) limits one message's body as stored and, for a compressed body, the decoded size of its buffers. The stored sizes are checked before the bytes are read, and the reader grows its buffers only as input arrives.
 
-The reader returns one allocation per message body. The arrays of a batch point into it, and it is freed when the last of those arrays is released. Dictionary bodies are shared by every batch that uses them. The writer sends a dictionary before each record batch that uses one; the reader accepts a dictionary once and reuses it across batches.
+The reader returns one allocation per message body. The arrays of a batch point into it, and it is freed when the last of those arrays is released. Dictionary bodies are shared by every batch that uses them. The stream writer sends a dictionary before each record batch that uses one; the reader accepts a dictionary once and reuses it across batches. A file holds one dictionary per field, as the format requires: the file writer writes a field's first dictionary, writes none for a later batch whose dictionary is equal to it, and returns `DictionaryReplacement` for a later batch whose dictionary differs. The `RecordBatchReader` builds each batch's dictionary from the rows it holds (see `dictionary_fields`), so such batches usually need the stream format.
 
 Sliced arrays are written as their values. A validity bitmap or offsets buffer that starts off a byte or zero boundary is rebased in the output, so a sliced array and the same values stored unsliced produce the same bytes.
 

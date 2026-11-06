@@ -149,10 +149,12 @@ test "[property] - [Arrow IPC]: a stream read back writes the same bytes, compre
 }
 
 test "[property] - [Arrow IPC file]: a file reads back to the same stream, compressed or not" {
+    // A file holds one dictionary per field, so the dictionary case reads one
+    // row group: one batch and one dictionary.
     const cases = [_]struct { bytes: []const u8, options: zarrow.RecordBatchReaderOptions }{
         .{ .bytes = support.fixtures.flat_plain, .options = .{} },
         .{ .bytes = support.fixtures.nested, .options = .{} },
-        .{ .bytes = support.fixtures.dictionary_fallback, .options = .{ .dictionary_fields = &.{0} } },
+        .{ .bytes = support.fixtures.dictionary_fallback, .options = .{ .dictionary_fields = &.{0}, .row_groups = &.{0} } },
     };
     const codecs = [_]?zarrow.ipc.Codec{ null, .zstd, .lz4_frame };
     for (cases) |case| {
@@ -328,4 +330,46 @@ test "[failure] - [Arrow IPC]: an allocation failure at any point leaks nothing"
         }
         try std.testing.expect(debug.deinit() != .leak);
     }
+}
+
+/// The first batch of `dictionary_fallback` with its string fields as
+/// dictionaries, written `times` times to one IPC file. Caller frees.
+fn repeatedDictionaryFile(allocator: std.mem.Allocator, times: usize) ![]u8 {
+    var reader = try zarrow.openBuffer(allocator, support.fixtures.dictionary_fallback, .{});
+    defer reader.deinit();
+    var records = try zarrow.RecordBatchReader.init(allocator, &reader, .{ .dictionary_fields = &.{ 0, 1 } });
+    defer records.deinit();
+    var schema = try records.arrowSchema();
+    defer schema.release.?(&schema);
+    var array = (try records.nextArray()).?;
+    defer array.release.?(&array);
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    var writer = try zarrow.ipc.FileWriter.init(allocator, &output.writer, &schema, .{});
+    defer writer.deinit();
+    for (0..times) |_| try writer.writeArray(&array);
+    try writer.finish();
+    return allocator.dupe(u8, output.written());
+}
+
+test "[edge] - [Arrow IPC file]: batches that repeat a dictionary write it once" {
+    const once = try repeatedDictionaryFile(gpa, 1);
+    defer gpa.free(once);
+    const twice = try repeatedDictionaryFile(gpa, 2);
+    defer gpa.free(twice);
+    // A url of the first row group: its bytes are in the dictionary batch only.
+    const value = "u56132/1";
+    try std.testing.expectEqual(std.mem.count(u8, once, value), std.mem.count(u8, twice, value));
+    try std.testing.expect(std.mem.count(u8, once, value) > 0);
+    try std.testing.expectEqual(2 * try readFileRows(gpa, once), try readFileRows(gpa, twice));
+}
+
+test "[failure] - [Arrow IPC file]: a batch whose dictionary differs from an earlier one is refused" {
+    // Each row group of the fixture gives a batch with its own dictionary. The
+    // file format holds one dictionary per field, and a stream may replace it.
+    const options: zarrow.RecordBatchReaderOptions = .{ .dictionary_fields = &.{0} };
+    try std.testing.expectError(error.DictionaryReplacement, fixtureFile(gpa, support.fixtures.dictionary_fallback, options, .{}));
+    const stream = try fixtureIpc(gpa, support.fixtures.dictionary_fallback, options);
+    defer gpa.free(stream);
+    try std.testing.expectEqual(@as(usize, 3000), try readRows(gpa, stream));
 }

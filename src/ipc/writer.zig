@@ -6,7 +6,9 @@
 //! Sliced arrays are rebased in the output: validity bits are copied when
 //! their start is not a byte boundary, offsets are rebased when their base is
 //! above zero, and data buffers are written in place. A dictionary is written
-//! as its own dictionary batch before each record batch that uses it. Views
+//! as its own dictionary batch before each record batch that uses it. A file
+//! holds one dictionary per field: a batch whose dictionary equals the written
+//! one writes none, and a different one is `DictionaryReplacement`. Views
 //! carry their data buffers, and the C Data sizes buffer is not written.
 //!
 //! Buffer pointers and extents come from the producer; the writer checks counts
@@ -18,7 +20,7 @@ const bits = @import("../bits.zig");
 const compression = @import("compression.zig");
 const format = @import("format.zig");
 
-pub const Error = error{ OutOfMemory, WriteFailed, InvalidState, InvalidArray, InvalidSchema, UnsupportedType, StreamFailed, Overflow, CompressionFailed };
+pub const Error = error{ OutOfMemory, WriteFailed, InvalidState, InvalidArray, InvalidSchema, UnsupportedType, StreamFailed, Overflow, CompressionFailed, DictionaryReplacement };
 
 /// The end-of-continuation marker that precedes every encapsulated message.
 const continuation: u32 = 0xFFFF_FFFF;
@@ -48,6 +50,9 @@ pub const StreamWriter = struct {
     position: u64 = 0,
     dictionary_blocks: std.ArrayList(format.Block) = .empty,
     record_blocks: std.ArrayList(format.Block) = .empty,
+    /// A file holds one dictionary per id, so it keeps the uncompressed body of
+    /// each id's dictionary to compare later batches' dictionaries with.
+    written: std.ArrayList(Written) = .empty,
     state: enum { open, failed, finished } = .open,
 
     /// Borrows `sink` until `deinit`. The schema is read here, and it may be
@@ -86,6 +91,8 @@ pub const StreamWriter = struct {
     pub fn deinit(self: *StreamWriter) void {
         self.dictionary_blocks.deinit(self.allocator);
         self.record_blocks.deinit(self.allocator);
+        for (self.written.items) |item| self.allocator.free(item.body);
+        self.written.deinit(self.allocator);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -202,6 +209,7 @@ pub const StreamWriter = struct {
         const values = pending.array;
         try layout.add(&pending.field, values, try nonNegative(values.offset), try nonNegative(values.length));
         if (layout.dictionaries.items.len != 0) return error.UnsupportedType;
+        if (self.kind == .file) if (try self.sameAsWritten(pending.id, values.length, layout.pieces.items)) return;
         try self.encode(&layout);
         const spans = try bodySpans(self.allocator, layout.pieces.items);
         defer self.allocator.free(spans.buffers);
@@ -216,6 +224,32 @@ pub const StreamWriter = struct {
         const offset = self.position;
         try self.emit(metadata, layout.pieces.items);
         if (self.kind == .file) try self.dictionary_blocks.append(self.allocator, block(offset, metadata.len, spans.body_length));
+    }
+
+    /// For a file: whether the dictionary `id` was written with these values,
+    /// so it is not written again. A different dictionary for a written id is
+    /// `DictionaryReplacement`, since a file holds one dictionary per id (a
+    /// stream may replace it). The first dictionary of an id is kept.
+    fn sameAsWritten(self: *StreamWriter, id: i64, length: i64, pieces: []const []const u8) Error!bool {
+        var size: usize = 8;
+        for (pieces) |piece| size += 8 + piece.len;
+        const body = try self.allocator.alloc(u8, size);
+        var kept = false;
+        defer if (!kept) self.allocator.free(body);
+        std.mem.writeInt(i64, body[0..8], length, .little);
+        var at: usize = 8;
+        for (pieces) |piece| {
+            std.mem.writeInt(u64, body[at..][0..8], piece.len, .little);
+            @memcpy(body[at + 8 ..][0..piece.len], piece);
+            at += 8 + piece.len;
+        }
+        for (self.written.items) |item| if (item.id == id) {
+            if (std.mem.eql(u8, item.body, body)) return true;
+            return error.DictionaryReplacement;
+        };
+        try self.written.append(self.allocator, .{ .id = id, .body = body });
+        kept = true;
+        return false;
     }
 
     fn block(offset: u64, metadata_length: usize, body_length: i64) format.Block {
@@ -257,6 +291,10 @@ pub const FileWriter = struct {
         return self.inner.finish();
     }
 };
+
+/// The values of a dictionary a file has written: its length, then each body
+/// piece behind its length, before compression.
+const Written = struct { id: i64, body: []u8 };
 
 /// A dictionary to write before the record batch that uses it.
 const Pending = struct {
