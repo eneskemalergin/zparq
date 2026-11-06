@@ -44,10 +44,11 @@ pub fn decimalToI128(bytes: []const u8) error{DecimalOutOfRange}!i128 {
         for (bytes[0..start]) |byte| if (byte != extend) return error.DecimalOutOfRange;
         if ((bytes[start] & 0x80 != 0) != negative) return error.DecimalOutOfRange;
     }
-    var buffer = [_]u8{extend} ** 16;
-    const tail = bytes[start..];
-    @memcpy(buffer[16 - tail.len ..], tail);
-    return std.mem.readInt(i128, &buffer, .big);
+    // Shifting the bytes in over all ones (negative) or all zeros gives the
+    // sign extension without a variable-length copy.
+    var value: u128 = if (negative) std.math.maxInt(u128) else 0;
+    for (bytes[start..]) |byte| value = (value << 8) | byte;
+    return @bitCast(value);
 }
 
 test "[unit] - [int96]: converts Spark timestamps and rejects out-of-range days" {

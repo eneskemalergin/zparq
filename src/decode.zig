@@ -1260,6 +1260,7 @@ fn gatherDictionary(step: Step, region: []u8, width: usize, present: usize, vali
     const count = ctx.scratch.dict_count;
     switch (width) {
         4 => try gatherFixed(4, step, region, dict, count, present, validity),
+        7 => try gatherFixed(7, step, region, dict, count, present, validity),
         8 => try gatherFixed(8, step, region, dict, count, present, validity),
         12 => try gatherFixed(12, step, region, dict, count, present, validity),
         else => {
@@ -1714,7 +1715,7 @@ test "[property] - [dictionary gather]: block gather matches a per-slot referenc
     var dict: [2048 * 12]u8 = undefined;
     random.bytes(&dict);
     for (0..120) |_| {
-        const widths = [_]usize{ 4, 8, 12 };
+        const widths = [_]usize{ 4, 7, 8, 12 };
         const width: usize = widths[random.uintLessThan(usize, widths.len)];
         // Validity starts at a random bit, so words straddle the bitmap's bytes.
         const offset = random.uintAtMost(usize, 9);
@@ -1773,8 +1774,10 @@ test "[property] - [dictionary gather]: block gather matches a per-slot referenc
         const validity_range: ?BitRange = if (slots == present) null else range;
         switch (width) {
             4 => try gatherChunks(4, got, &dict, dict_count, &decoder, present, validity_range),
+            7 => try gatherChunks(7, got, &dict, dict_count, &decoder, present, validity_range),
             8 => try gatherChunks(8, got, &dict, dict_count, &decoder, present, validity_range),
-            else => try gatherChunks(12, got, &dict, dict_count, &decoder, present, validity_range),
+            12 => try gatherChunks(12, got, &dict, dict_count, &decoder, present, validity_range),
+            else => unreachable,
         }
         try std.testing.expectEqualSlices(u8, want, got);
     }
