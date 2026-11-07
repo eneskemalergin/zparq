@@ -986,7 +986,10 @@ fn byteArrayStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRan
         .plain_dictionary, .rle_dictionary => if (present > 0) {
             if (ctx.scratch.dict_count == 0) return error.CorruptPage;
             const decoder = try indexDecoder(step);
-            try dictionary.gatherByteArrays(ctx.allocator, ctx.scratch.dict_ends.items, ctx.scratch.dict_values.items, decoder, dense_ends, &batch.bytes);
+            // The windowed gather reads up to `dictionary.WINDOW` bytes past an entry's
+            // start, so it takes the dictionary's spare capacity as well.
+            try ctx.scratch.dict_values.ensureUnusedCapacity(ctx.scratch_allocator, dictionary.WINDOW);
+            try dictionary.gatherByteArrays(ctx.allocator, ctx.scratch.dict_ends.items, ctx.scratch.dict_values.allocatedSlice(), decoder, dense_ends, &batch.bytes);
         },
         else => return error.UnsupportedEncoding,
     }
@@ -1256,7 +1259,9 @@ fn gatherDictionary(step: Step, region: []u8, width: usize, present: usize, vali
     const ctx = step.ctx;
     if (present == 0) return @memset(region, 0);
     if (ctx.scratch.dict_count == 0) return error.CorruptPage;
-    const dict = ctx.scratch.dict_values.items;
+    // The gathers read up to `dictionary.WINDOW` bytes past an entry's start, so they take the spare capacity too.
+    try ctx.scratch.dict_values.ensureUnusedCapacity(ctx.scratch_allocator, dictionary.WINDOW);
+    const dict = ctx.scratch.dict_values.allocatedSlice();
     const count = ctx.scratch.dict_count;
     switch (width) {
         4 => try gatherFixed(4, step, region, dict, count, present, validity),
@@ -1379,6 +1384,10 @@ fn gatherDense(comptime width: usize, region: []u8, dict: []const u8, dict_count
     const Slot = [width]u8;
     const out: []Slot = @as([*]Slot, @ptrCast(region.ptr))[0..present];
     const entries: [*]const Slot = @ptrCast(dict.ptr);
+    // A 7-byte entry is moved as one 8-byte word, which writes the first byte of the
+    // next slot: that slot is written after it, so the byte is overwritten. The
+    // column's last slot has no next slot, so it takes the exact 7-byte copy.
+    const word_moves = width == 7 and dict.len > dict_count * width;
     var buf: [BLOCK]u32 = undefined;
     var i: usize = 0;
     while (i < present) {
@@ -1390,7 +1399,12 @@ fn gatherDense(comptime width: usize, region: []u8, dict: []const u8, dict_count
             const take = @min(BLOCK, present - i);
             try decoder.decode(u32, buf[0..take]);
             if (dictionary.maxIndex(buf[0..take]) >= dict_count) return error.CorruptPage;
-            for (out[i..][0..take], buf[0..take]) |*slot, index| slot.* = entries[index];
+            const moves = if (word_moves) (if (i + take == present) take - 1 else take) else 0;
+            for (buf[0..moves], i..) |index, slot| {
+                const word = std.mem.readInt(u64, dict[@as(usize, index) * width ..][0..8], .little);
+                std.mem.writeInt(u64, region[slot * width ..][0..8], word, .little);
+            }
+            for (out[i + moves ..][0 .. take - moves], buf[moves..take]) |*slot, index| slot.* = entries[index];
             i += take;
         }
     }
@@ -1874,6 +1888,28 @@ test "[unit] - [decode]: dense dictionary gather fills runs and decodes packed b
     // The run's index 2 is past a two-entry dictionary.
     var short = try rle.Decoder.init(&body, 2);
     try std.testing.expectError(error.CorruptPage, gatherDense(4, &region, std.mem.sliceAsBytes(dict[0..2]), 2, &short, expected.len));
+}
+
+test "[unit] - [decode]: seven-byte dictionary gather moves whole entries" {
+    // Three 7-byte entries. With a spare byte after them, each value but the last moves
+    // as one 8-byte word; without it, every value takes the exact copy. The results match.
+    const entries = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 };
+    var padded = [_]u8{0} ** 32;
+    @memcpy(padded[0..entries.len], &entries);
+    // A bit-packed group of eight 8-bit indices, then an RLE run of ten 2s.
+    const packed_indices = [_]u8{ 0x03, 2, 0, 1, 1, 0, 2, 2, 1 };
+    const packed_values = [_]usize{ 2, 0, 1, 1, 0, 2, 2, 1 };
+    const run = [_]u8{ 20, 2 };
+    for ([_][]const u8{ padded[0 .. entries.len + 1], &entries }) |dict| {
+        var region: [7 * 10]u8 = undefined;
+        var packed_decoder = try rle.Decoder.init(&packed_indices, 8);
+        try gatherDense(7, &region, dict, 3, &packed_decoder, packed_values.len);
+        for (packed_values, 0..) |index, slot| try std.testing.expectEqualSlices(u8, entries[index * 7 ..][0..7], region[slot * 7 ..][0..7]);
+
+        var run_decoder = try rle.Decoder.init(&run, 8);
+        try gatherDense(7, &region, dict, 3, &run_decoder, 10);
+        for (0..10) |slot| try std.testing.expectEqualSlices(u8, entries[14..21], region[slot * 7 ..][0..7]);
+    }
 }
 
 const dictionary_test_column: metadata.Column = .{ .node = 0, .path = &.{"s"}, .physical_type = .byte_array, .type_length = 0, .max_definition_level = 1, .max_repetition_level = 0, .element_definition_level = 0 };

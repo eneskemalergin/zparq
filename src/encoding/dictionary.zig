@@ -58,11 +58,34 @@ pub const BLOCK = 1024;
 /// and its length.
 const Span = struct { from: u32, len: u32 };
 
+/// Bytes read from an entry's start by the windowed copy of `gatherByteArrays`.
+/// An entry of at most this length is copied whole; the bytes past its end
+/// are overwritten by the next entry or left in the spare capacity.
+pub const WINDOW = 32;
+
+/// Copies each span's entry into `region` as a `window`-byte move, which
+/// writes past the entry's end into the next value's place, and writes the
+/// end offsets from `start`. Each entry is at most `window` bytes long.
+fn copyWindows(comptime window: usize, region: []u8, dictionary_bytes: []const u8, spans: []const Span, ends: []u32, start: usize) void {
+    var written: usize = 0;
+    for (spans, ends) |span, *end| {
+        region[written..][0..window].* = dictionary_bytes[span.from..][0..window].*;
+        written += span.len;
+        end.* = @intCast(start + written);
+    }
+}
+
 /// Gathers `ends.len` byte arrays from a dictionary stored as end offsets plus
 /// bytes, taking their indices from `decoder` one block at a time. Each block
 /// locates its entries once, sizes its reservation from their lengths, then
 /// copies them. Appends the values to `bytes` and writes their end offsets to
 /// `ends`.
+///
+/// A block whose entries are all at most `WINDOW` bytes, and whose window
+/// reads stay inside `dictionary_bytes`, copies each entry as one fixed
+/// window, so no entry takes a length-dependent path. `dictionary_bytes` may
+/// hold capacity past its last entry for those reads: the caller passes the
+/// dictionary's allocated slice, at least `WINDOW` bytes longer than its entries.
 pub fn gatherByteArrays(
     allocator: std.mem.Allocator,
     dictionary_ends: []const u32,
@@ -81,20 +104,42 @@ pub fn gatherByteArrays(
         // One comparison of the block's largest index replaces a check per value.
         if (maxIndex(block) >= dictionary_ends.len) return error.CorruptPage;
         var total: usize = 0;
+        var longest: u32 = 0;
+        var last_from: u32 = 0;
+        const last_end = dictionary_ends.len - 1;
         for (block, spans[0..n]) |index, *span| {
-            const from = if (index == 0) 0 else dictionary_ends[index - 1];
+            // Index 0 starts at 0: its predecessor is read at a clamped index and masked, so no branch depends on the index.
+            const from = dictionary_ends[@min(index -% 1, last_end)] * @intFromBool(index != 0);
             span.* = .{ .from = from, .len = dictionary_ends[index] - from };
             total += span.len;
+            longest = @max(longest, span.len);
+            last_from = @max(last_from, from);
         }
         const start = bytes.items.len;
         if (total > std.math.maxInt(u32) - start) return error.CorruptPage;
-        try bytes.ensureUnusedCapacity(allocator, total);
-        const region = bytes.addManyAsSliceAssumeCapacity(total);
-        var written: usize = 0;
-        for (spans[0..n], ends[done..][0..n]) |span, *end| {
-            plain.copyBytes(region[written..][0..span.len], dictionary_bytes[span.from..][0..span.len]);
-            written += span.len;
-            end.* = @intCast(start + written);
+        if (longest <= WINDOW and @as(usize, last_from) + WINDOW <= dictionary_bytes.len) {
+            try bytes.ensureUnusedCapacity(allocator, total + WINDOW);
+            const region = bytes.addManyAsSliceAssumeCapacity(total + WINDOW);
+            const ends_block = ends[done..][0..n];
+            // The narrowest window that holds the block's longest entry, so short
+            // values write few bytes beyond their own.
+            if (longest <= 8) {
+                copyWindows(8, region, dictionary_bytes, spans[0..n], ends_block, start);
+            } else if (longest <= 16) {
+                copyWindows(16, region, dictionary_bytes, spans[0..n], ends_block, start);
+            } else {
+                copyWindows(WINDOW, region, dictionary_bytes, spans[0..n], ends_block, start);
+            }
+            bytes.shrinkRetainingCapacity(start + total);
+        } else {
+            try bytes.ensureUnusedCapacity(allocator, total);
+            const region = bytes.addManyAsSliceAssumeCapacity(total);
+            var written: usize = 0;
+            for (spans[0..n], ends[done..][0..n]) |span, *end| {
+                plain.copyBytes(region[written..][0..span.len], dictionary_bytes[span.from..][0..span.len]);
+                written += span.len;
+                end.* = @intCast(start + written);
+            }
         }
         done += n;
     }
@@ -300,4 +345,49 @@ test "[unit] - [dictionary]: gathers byte arrays into one buffer" {
     // Index 2 is past a two-entry dictionary.
     var short = try rle.Decoder.init(&.{ 0x03, 0x12, 0x00 }, 2);
     try std.testing.expectError(error.CorruptPage, gatherByteArrays(std.testing.allocator, &.{ 2, 2 }, "ab", &short, ends[0..1], &bytes));
+}
+
+/// Gathers one bit-packed group of eight indices and checks the bytes and end
+/// offsets against a slice of each entry. The dictionary is gathered twice: with
+/// `WINDOW` spare bytes after it, which takes the fixed-window copy, and without.
+fn expectByteGather(dictionary: []const u8, ends: []const u32, indices: [8]u8) !void {
+    const gpa = std.testing.allocator;
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(gpa);
+    var expected_ends: [8]u32 = undefined;
+    for (indices, &expected_ends) |index, *end| {
+        const from = if (index == 0) 0 else ends[index - 1];
+        try expected.appendSlice(gpa, dictionary[from..ends[index]]);
+        end.* = @intCast(expected.items.len);
+    }
+
+    var encoded: [9]u8 = undefined;
+    encoded[0] = 0x03;
+    @memcpy(encoded[1..], &indices);
+    var padded = [_]u8{0} ** 128;
+    @memcpy(padded[0..dictionary.len], dictionary);
+    for ([_][]const u8{ padded[0 .. dictionary.len + WINDOW], dictionary }) |source| {
+        var decoder = try rle.Decoder.init(&encoded, 8);
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(gpa);
+        var got_ends: [8]u32 = undefined;
+        try gatherByteArrays(gpa, ends, source, &decoder, &got_ends, &bytes);
+        try std.testing.expectEqualStrings(expected.items, bytes.items);
+        try std.testing.expectEqualSlices(u32, &expected_ends, &got_ends);
+    }
+}
+
+test "[unit] - [dictionary]: byte arrays gather through fixed windows of 8, 16 and 32 bytes" {
+    // Each dictionary's longest entry picks the window; a longer entry takes the per-value copy.
+    const short = "a" ++ "bc" ++ "defghijk";
+    try expectByteGather(short, &.{ 1, 3, short.len }, .{ 2, 0, 2, 1, 0, 2, 1, 2 });
+
+    const medium = "123456789" ++ "abcdefghijklmnop";
+    try expectByteGather(medium, &.{ 9, medium.len }, .{ 1, 0, 1, 1, 0, 0, 1, 0 });
+
+    const long = "ABCDEFGHIJKLMNOPQ" ++ "0123456789abcdefghijklmnopqrstuv";
+    try expectByteGather(long, &.{ 17, long.len }, .{ 0, 1, 1, 0, 1, 0, 0, 1 });
+
+    const longer = "q" ++ [_]u8{'z'} ** 33;
+    try expectByteGather(longer, &.{ 1, longer.len }, .{ 1, 0, 1, 1, 0, 1, 0, 0 });
 }
