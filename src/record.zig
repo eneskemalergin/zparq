@@ -942,7 +942,10 @@ fn copySlots(node: *Node, column: Column, rows: usize) Error!void {
         .decimal => switch (node.physical) {
             .int32 => try copyDecimal(.int32, node, column, rows),
             .int64 => try copyDecimal(.int64, node, column, rows),
-            else => try copyDecimal(.bytes, node, column, rows),
+            else => if (batch.physical_type == .fixed_len_byte_array and batch.type_length >= 1 and batch.type_length <= 8)
+                try copyDecimalWindow(node, column, rows)
+            else
+                try copyDecimal(.bytes, node, column, rows),
         },
         .int96 => try copyInt96(node, column, rows),
         .int8 => try copyNarrow(i8, node, column, rows),
@@ -988,6 +991,29 @@ fn copyDecimal(comptime source: DecimalSource, node: *Node, column: Column, rows
             continue;
         }
         std.mem.writeInt(i128, out, try decimalAt(source, batch, column.slot + row), .little);
+    }
+}
+
+/// Copies decimals stored as fixed-width values of 1 to 8 bytes: one load per
+/// value. A value whose 8-byte window would pass the buffer takes the general
+/// conversion.
+noinline fn copyDecimalWindow(node: *Node, column: Column, rows: usize) Error!void {
+    const batch = column.batch;
+    const width: usize = batch.type_length;
+    const values = batch.value_bytes.items;
+    for (0..rows) |row| {
+        const slot = column.slot + row;
+        const out = node.values[row * 16 ..][0..16];
+        if (batch.isNull(slot)) {
+            @memset(out, 0);
+            continue;
+        }
+        const from = slot * width;
+        const value = if (from + 8 <= values.len)
+            logical.decimalWindow(values[from..][0..8], width)
+        else
+            try logical.decimalToI128(batch.byteArray(slot));
+        std.mem.writeInt(i128, out, value, .little);
     }
 }
 

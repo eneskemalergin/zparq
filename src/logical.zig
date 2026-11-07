@@ -30,6 +30,16 @@ pub fn float16ToF32(value: [2]u8) f32 {
     return @floatCast(half);
 }
 
+/// Converts the big-endian two's complement value in the first `width` bytes of
+/// `window`, with 1 <= width <= 8, to i128. One load replaces the byte loop:
+/// the arithmetic shift drops the bytes past `width` and sign-fills the rest.
+pub fn decimalWindow(window: *const [8]u8, width: usize) i128 {
+    std.debug.assert(width >= 1 and width <= 8);
+    const raw: i64 = @bitCast(std.mem.readInt(u64, window, .big));
+    const shift: u6 = @intCast(64 - 8 * width);
+    return raw >> shift;
+}
+
 /// Converts the unscaled value of a DECIMAL stored as BYTE_ARRAY or
 /// FIXED_LEN_BYTE_ARRAY (big-endian two's complement) to i128. Values wider
 /// than 16 bytes must still fit in i128.
@@ -100,4 +110,22 @@ test "[unit] - [decimal]: sign-extends big-endian unscaled values" {
     try std.testing.expectEqual(@as(i128, -2), try decimalToI128(&.{ 0xff, 0xfe }));
     try std.testing.expectEqual(@as(i128, -1), try decimalToI128(&([_]u8{0xff} ** 20)));
     try std.testing.expectError(error.DecimalOutOfRange, decimalToI128(&([_]u8{0x01} ++ [_]u8{0} ** 16)));
+}
+
+test "[unit] - [decimal]: a fixed-width window converts like the byte loop" {
+    const values = [_][]const u8{
+        &.{0x01},
+        &.{0xff},
+        &.{ 0x80, 0x00 },
+        &.{ 0x7f, 0xff, 0xff },
+        &.{ 0xff, 0x00, 0x01 },
+        &.{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd },
+        &.{ 0x80, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    for (values) |value| {
+        // The bytes past the value hold garbage: the conversion must shift them out.
+        var window = [_]u8{0xee} ** 8;
+        @memcpy(window[0..value.len], value);
+        try std.testing.expectEqual(try decimalToI128(value), decimalWindow(&window, value.len));
+    }
 }
