@@ -16,6 +16,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    // The package version from build.zig.zon, which the writer stamps into each
+    // file's `created_by` so readers can recognise the release that wrote it.
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    module.addOptions("build_options", options);
     // Zstd pages are coded by the system libzstd, Brotli pages by
     // libbrotlidec and libbrotlienc, LZ4 pages by liblz4, and gzip pages are
     // inflated and deflated by libdeflate.

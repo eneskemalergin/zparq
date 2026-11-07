@@ -152,6 +152,8 @@ For ordered columns:
 1. Call `endColumn()` after exactly that many rows. Repeat in schema order.
 1. Call `finish()` after all groups. This writes the footer and flushes the sink.
 
+The footer's `created_by` is `zarrow version X.Y.Z`, the package version that `zarrow.version` also holds, so a reader can tell which release wrote a file. Written files are standard Parquet with no zarrow-specific metadata.
+
 `writeBatch` is a convenience that writes one row group from aligned column views. Empty batches add no group. Finishing without groups produces an empty schema-valid file.
 
 Appends borrow input only during the call and emit pages whose values are dictionary encoded or use the value encodings, in data page v1 by default. By default they emit pages immediately. Row and byte limits split larger appends; smaller appends can produce smaller pages. `coalesce_pages = true` copies small appends into one bounded pending page before encoding, reducing compressor resets at the cost of that extra buffer and copy. No full row-group value buffer is required. Defaults are 8192 rows and 1 MiB of uncompressed payload per page. Footer metadata grows with row groups and is capped separately. The footer limit also bounds a conservative serialization reservation.
