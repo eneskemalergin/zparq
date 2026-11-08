@@ -159,9 +159,9 @@ pub fn exportBatch(allocator: std.mem.Allocator, batch: *batch_mod.Batch, name: 
     if (batch.physical_type == .byte_array and batch.bytes.items.len > std.math.maxInt(i32)) return error.OffsetOverflow;
     const schema_owner = try allocator.create(SchemaOwner);
     errdefer allocator.destroy(schema_owner);
-    const owned_name = try allocator.dupeZ(u8, name);
+    const owned_name = try allocator.dupeSentinel(u8, name, 0);
     errdefer allocator.free(owned_name);
-    const owned_format = try allocator.dupeZ(u8, format);
+    const owned_format = try allocator.dupeSentinel(u8, format, 0);
     errdefer allocator.free(owned_format);
     const owner = try allocator.create(ArrayOwner);
     owner.* = .{ .allocator = allocator, .batch = batch.*, .buffers = .{ null, null, null } };

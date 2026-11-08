@@ -72,7 +72,7 @@ fn expectFlatColumns(bytes: []const u8) !void {
         var batch = try reader.readColumn(gpa, 0, 5, .{});
         defer batch.deinit(gpa);
         try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
-        const want = [_][]const u8{ "a", "", "", "hello", "", "zz", "été", "x" ** 40 };
+        const want = [_][]const u8{ "a", "", "", "hello", "", "zz", "été", comptime support.repeat("x", 40) };
         for (want, 0..) |value, i| try std.testing.expectEqualStrings(value, batch.byteArray(i));
         try std.testing.expectEqual(@as(usize, 9), batch.byteArrayOffsets().len);
     }
@@ -123,7 +123,7 @@ test "[regression] - [columns]: DuckDB-written copies read every value" {
             var batch = try reader.readColumn(gpa, 0, 5, .{});
             defer batch.deinit(gpa);
             try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
-            const want = [_][]const u8{ "a", "", "", "hello", "", "zz", "été", "x" ** 40 };
+            const want = [_][]const u8{ "a", "", "", "hello", "", "zz", "été", comptime support.repeat("x", 40) };
             for (want, 0..) |value, i| try std.testing.expectEqualStrings(value, batch.byteArray(i));
         }
     }
@@ -190,7 +190,7 @@ test "[integration] - [plain columns]: dense layout keeps only present values" {
 
     try reader.readColumnInto(gpa, 0, 5, .{ .layout = .dense }, &batch);
     try std.testing.expectEqual(@as(usize, 6), batch.valueCount());
-    const want = [_][]const u8{ "a", "", "hello", "zz", "été", "x" ** 40 };
+    const want = [_][]const u8{ "a", "", "hello", "zz", "été", comptime support.repeat("x", 40) };
     for (want, 0..) |value, i| try std.testing.expectEqualStrings(value, batch.byteArray(i));
 }
 
@@ -427,8 +427,8 @@ test "[integration] - [columns]: dictionary v2 pages preserve nulls across row g
     const expected = [_][]const i64{ &.{ 1, 0, 2, 1 }, &.{ 2, 0, 1, 2 }, &.{1} };
     const dense = [_][]const i64{ &.{ 1, 2, 1 }, &.{ 2, 1, 2 }, &.{1} };
     const strings = [_][]const ?[]const u8{
-        &.{ "a" ** 100, null, "b" ** 200, "a" ** 100 },
-        &.{ "c" ** 1024, null, "d" ** 2048, "c" ** 1024 },
+        &.{ comptime support.repeat("a", 100), null, comptime support.repeat("b", 200), comptime support.repeat("a", 100) },
+        &.{ comptime support.repeat("c", 1024), null, comptime support.repeat("d", 2048), comptime support.repeat("c", 1024) },
         &.{"z"},
     };
     try std.testing.expectEqual(expected.len, reader.metadata.row_groups.len);
@@ -548,7 +548,7 @@ test "[failure] - [columns]: refuses unknown page types, encodings, and physical
 
     var physical = try zparq.openBuffer(gpa, flat_plain, .{});
     defer physical.deinit();
-    const unknown: zparq.PhysicalType = @enumFromInt(9);
+    const unknown: zparq.PhysicalType = support.enumFromInt(zparq.PhysicalType, 9);
     physical.metadata.columns[0].physical_type = unknown;
     physical.metadata.row_groups[0].columns[0].physical_type = unknown;
     try std.testing.expectError(error.UnsupportedPhysicalType, physical.readColumn(gpa, 0, 0, .{}));

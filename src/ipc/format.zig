@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const flatbuffer = @import("flatbuffer.zig");
+const compat = @import("../compat.zig");
 
 /// The metadata version this writer emits: MetadataVersion V5.
 pub const metadata_version = 4;
@@ -87,41 +88,41 @@ pub const DecodeError = flatbuffer.ParseError || FormatError || error{OutOfMemor
 /// dictionary schema.
 pub fn formatOf(allocator: std.mem.Allocator, t: Type) error{OutOfMemory}![:0]u8 {
     return switch (t) {
-        .bool => allocator.dupeZ(u8, "b"),
-        .int => |int| allocator.dupeZ(u8, switch (int.bits) {
+        .bool => allocator.dupeSentinel(u8, "b", 0),
+        .int => |int| allocator.dupeSentinel(u8, switch (int.bits) {
             8 => if (int.signed) "c" else "C",
             16 => if (int.signed) "s" else "S",
             32 => if (int.signed) "i" else "I",
             else => if (int.signed) "l" else "L",
-        }),
-        .float => |precision| allocator.dupeZ(u8, switch (precision) {
+        }, 0),
+        .float => |precision| allocator.dupeSentinel(u8, switch (precision) {
             .half => "e",
             .single => "f",
             .double => "g",
-        }),
+        }, 0),
         .decimal => |decimal| if (decimal.bits == 256)
             std.fmt.allocPrintSentinel(allocator, "d:{d},{d},256", .{ decimal.precision, decimal.scale }, 0)
         else
             std.fmt.allocPrintSentinel(allocator, "d:{d},{d}", .{ decimal.precision, decimal.scale }, 0),
-        .date => |unit| allocator.dupeZ(u8, if (unit == .day) "tdD" else "tdm"),
-        .time => |time| allocator.dupeZ(u8, switch (time.unit) {
+        .date => |unit| allocator.dupeSentinel(u8, if (unit == .day) "tdD" else "tdm", 0),
+        .time => |time| allocator.dupeSentinel(u8, switch (time.unit) {
             .second => "tts",
             .millisecond => "ttm",
             .microsecond => "ttu",
             .nanosecond => "ttn",
-        }),
+        }, 0),
         .timestamp => |timestamp| std.fmt.allocPrintSentinel(allocator, "ts{c}:{s}", .{ timeUnitChar(timestamp.unit), timestamp.zone }, 0),
         .fixed_binary => |width| std.fmt.allocPrintSentinel(allocator, "w:{d}", .{width}, 0),
-        .binary => allocator.dupeZ(u8, "z"),
-        .large_binary => allocator.dupeZ(u8, "Z"),
-        .utf8 => allocator.dupeZ(u8, "u"),
-        .large_utf8 => allocator.dupeZ(u8, "U"),
-        .binary_view => allocator.dupeZ(u8, "vz"),
-        .utf8_view => allocator.dupeZ(u8, "vu"),
-        .list => allocator.dupeZ(u8, "+l"),
-        .large_list => allocator.dupeZ(u8, "+L"),
-        .struct_ => allocator.dupeZ(u8, "+s"),
-        .map => allocator.dupeZ(u8, "+m"),
+        .binary => allocator.dupeSentinel(u8, "z", 0),
+        .large_binary => allocator.dupeSentinel(u8, "Z", 0),
+        .utf8 => allocator.dupeSentinel(u8, "u", 0),
+        .large_utf8 => allocator.dupeSentinel(u8, "U", 0),
+        .binary_view => allocator.dupeSentinel(u8, "vz", 0),
+        .utf8_view => allocator.dupeSentinel(u8, "vu", 0),
+        .list => allocator.dupeSentinel(u8, "+l", 0),
+        .large_list => allocator.dupeSentinel(u8, "+L", 0),
+        .struct_ => allocator.dupeSentinel(u8, "+s", 0),
+        .map => allocator.dupeSentinel(u8, "+m", 0),
     };
 }
 
@@ -231,11 +232,11 @@ fn writeType(builder: *flatbuffer.Builder, t: Type) flatbuffer.BuildError!Writte
     return switch (t) {
         .bool => .{ .id = .bool, .mark = try builder.table(&.{}) },
         .int => |int| .{ .id = .int, .mark = try builder.table(&.{ .{ .i32 = int.bits }, .{ .u8 = @intFromBool(int.signed) } }) },
-        .float => |precision| .{ .id = .floating_point, .mark = try builder.table(&.{.{ .i16 = @intCast(@intFromEnum(precision)) }}) },
+        .float => |precision| .{ .id = .floating_point, .mark = try builder.table(&.{.{ .i16 = @intCast(compat.enumToInt(precision)) }}) },
         .decimal => |decimal| .{ .id = .decimal, .mark = try builder.table(&.{ .{ .i32 = decimal.precision }, .{ .i32 = decimal.scale }, .{ .i32 = decimal.bits } }) },
-        .date => |unit| .{ .id = .date, .mark = try builder.table(&.{.{ .i16 = @intCast(@intFromEnum(unit)) }}) },
-        .time => |time| .{ .id = .time, .mark = try builder.table(&.{ .{ .i16 = @intCast(@intFromEnum(time.unit)) }, .{ .i32 = time.bits } }) },
-        .timestamp => |timestamp| .{ .id = .timestamp, .mark = try builder.table(&.{ .{ .i16 = @intCast(@intFromEnum(timestamp.unit)) }, .{ .ref = try builder.string(timestamp.zone) } }) },
+        .date => |unit| .{ .id = .date, .mark = try builder.table(&.{.{ .i16 = @intCast(compat.enumToInt(unit)) }}) },
+        .time => |time| .{ .id = .time, .mark = try builder.table(&.{ .{ .i16 = @intCast(compat.enumToInt(time.unit)) }, .{ .i32 = time.bits } }) },
+        .timestamp => |timestamp| .{ .id = .timestamp, .mark = try builder.table(&.{ .{ .i16 = @intCast(compat.enumToInt(timestamp.unit)) }, .{ .ref = try builder.string(timestamp.zone) } }) },
         .fixed_binary => |width| .{ .id = .fixed_size_binary, .mark = try builder.table(&.{.{ .i32 = width }}) },
         .binary => .{ .id = .binary, .mark = try builder.table(&.{}) },
         .large_binary => .{ .id = .large_binary, .mark = try builder.table(&.{}) },
@@ -262,7 +263,7 @@ pub fn writeField(builder: *flatbuffer.Builder, field: Field) (flatbuffer.BuildE
     return builder.table(&.{
         .{ .ref = name },
         .{ .u8 = @intFromBool(field.nullable) },
-        .{ .u8 = @intFromEnum(type_table.id) },
+        .{ .u8 = compat.enumToInt(type_table.id) },
         .{ .ref = type_table.mark },
         dictionary,
         children,
@@ -293,7 +294,7 @@ fn writeBatch(builder: *flatbuffer.Builder, batch: Batch) flatbuffer.BuildError!
         _ = try builder.scalar(i64, batch.buffers[b].offset);
     }
     const buffers = try builder.endVector(batch.buffers.len);
-    const compression: flatbuffer.Value = if (batch.codec) |codec| .{ .ref = try builder.table(&.{ .{ .u8 = @intFromEnum(codec) }, .{ .u8 = 0 } }) } else .none;
+    const compression: flatbuffer.Value = if (batch.codec) |codec| .{ .ref = try builder.table(&.{ .{ .u8 = compat.enumToInt(codec) }, .{ .u8 = 0 } }) } else .none;
     try builder.startVector(batch.variadic.len, 8, 8);
     var v = batch.variadic.len;
     while (v > 0) {
@@ -389,7 +390,7 @@ pub fn writeMessage(allocator: std.mem.Allocator, header: HeaderKind, body_lengt
     const header_mark = try build.write(&builder);
     const message = try builder.table(&.{
         .{ .i16 = metadata_version },
-        .{ .u8 = @intFromEnum(header) },
+        .{ .u8 = compat.enumToInt(header) },
         .{ .ref = header_mark },
         .{ .i64 = body_length },
     });

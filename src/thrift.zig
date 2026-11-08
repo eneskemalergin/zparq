@@ -7,6 +7,7 @@
 //! exhaust the stack.
 
 const std = @import("std");
+const compat = @import("compat.zig");
 
 pub const Error = error{InvalidThrift};
 
@@ -118,7 +119,7 @@ pub const Reader = struct {
 
     pub fn readListBegin(r: *Reader) Error!ListHeader {
         const header = try r.readByte();
-        const elem: Type = @enumFromInt(@as(u4, @truncate(header)));
+        const elem: Type = compat.enumFromInt(Type, @as(u4, @truncate(header)));
         var len: u64 = header >> 4;
         if (len == 15) len = try r.readVarint();
         // Every element takes at least one byte, so a count above the bytes
@@ -132,7 +133,7 @@ pub const Reader = struct {
     pub fn readFieldBegin(r: *Reader, last_id: *i16) Error!?Field {
         const header = try r.readByte();
         if (header == 0) return null;
-        const field_type: Type = @enumFromInt(@as(u4, @truncate(header)));
+        const field_type: Type = compat.enumFromInt(Type, @as(u4, @truncate(header)));
         const delta: u4 = @intCast(header >> 4);
         const id: i16 = if (delta != 0)
             std.math.add(i16, last_id.*, delta) catch return error.InvalidThrift
@@ -195,8 +196,8 @@ pub const Reader = struct {
                 // Each entry holds a key and a value of at least one byte each.
                 if (len > r.remaining() / 2) return error.InvalidThrift;
                 const kinds = try r.readByte();
-                const key: Type = @enumFromInt(@as(u4, @truncate(kinds >> 4)));
-                const value: Type = @enumFromInt(@as(u4, @truncate(kinds)));
+                const key: Type = compat.enumFromInt(Type, @as(u4, @truncate(kinds >> 4)));
+                const value: Type = compat.enumFromInt(Type, @as(u4, @truncate(kinds)));
                 try r.enter();
                 defer r.depth -= 1;
                 for (0..@intCast(len)) |_| {
@@ -273,7 +274,7 @@ test "[unit] - [thrift]: skips nested structs, lists, maps, and bool list elemen
         // field 3: double, field 4: uuid
         0x17, 0,
         0,    0,    0,    0,    0,    0,    0,    0x1d,
-    } ++ [_]u8{0xaa} ** 16 ++ [_]u8{
+    } ++ @as([16]u8, @splat(0xaa)) ++ [_]u8{
         // field 5: i8, stop, then one trailing byte the skip must not consume.
         0x13, 0x7f, 0x00, 0xee,
     };
@@ -299,7 +300,7 @@ test "[failure] - [thrift]: rejects lengths and counts past the end of input" {
 
 test "[failure] - [thrift]: bounds nesting depth while skipping" {
     // MAX_DEPTH + 1 nested structs, each opened by field 1 of type struct.
-    const bytes = [_]u8{0x1c} ** (MAX_DEPTH + 1) ++ [_]u8{0x00} ** (MAX_DEPTH + 2);
+    const bytes = @as([MAX_DEPTH + 1]u8, @splat(0x1c)) ++ @as([MAX_DEPTH + 2]u8, @splat(0x00));
     var r = Reader.init(&bytes);
     try std.testing.expectError(error.InvalidThrift, r.skipStruct());
 }

@@ -9,6 +9,7 @@
 const std = @import("std");
 
 const brotli = @import("brotli.zig");
+const compat = @import("compat.zig");
 const metadata = @import("metadata.zig");
 
 pub const Error = error{
@@ -369,7 +370,7 @@ test "[unit] - [encoder]: keeps one zstd context and one gzip compressor across 
 test "[edge] - [encoder]: every level bound of a codec decodes to its input" {
     var scratch: Scratch = .{};
     defer scratch.deinit(std.testing.allocator);
-    const text = "the quick brown fox jumps over the lazy dog " ** 40;
+    const text = comptime compat.repeatSlice("the quick brown fox jumps over the lazy dog ", 40);
     var out: [text.len]u8 = undefined;
     for ([_]struct { codec: metadata.Codec, levels: [2]i32 }{
         .{ .codec = .zstd, .levels = .{ 1, 22 } },
@@ -396,18 +397,18 @@ test "[unit] - [snappy]: decodes literals and every copy tag" {
     try decodeSnappy(&.{ 9, 8, 'a', 'b', 'c', 9, 3 }, out[0..9]);
     try std.testing.expectEqualStrings("abcabcabc", out[0..9]);
     try decodeSnappy(&.{ 65, 0, 'x', 254, 1, 0 }, &out);
-    try std.testing.expectEqualStrings(&([_]u8{'x'} ** 65), &out);
+    try std.testing.expectEqualStrings(&@as([65]u8, @splat('x')), &out);
     try decodeSnappy(&.{ 6, 8, 'a', 'b', 'c', 11, 3, 0, 0, 0 }, out[0..6]);
     try std.testing.expectEqualStrings("abcabc", out[0..6]);
 
     for (1..5) |width| {
-        var encoded = [_]u8{0} ** 70;
+        var encoded: [70]u8 = @splat(0);
         encoded[0] = 64;
         encoded[1] = @intCast((59 + width) << 2);
         encoded[2] = 63;
         @memset(encoded[2 + width ..][0..64], 'y');
         try decodeSnappy(encoded[0 .. 2 + width + 64], out[0..64]);
-        try std.testing.expectEqualStrings(&([_]u8{'y'} ** 64), out[0..64]);
+        try std.testing.expectEqualStrings(&@as([64]u8, @splat('y')), out[0..64]);
     }
 }
 

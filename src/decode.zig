@@ -1224,7 +1224,7 @@ fn scatterWidth(comptime width: usize, region: []u8, dense: []const u8, validity
             @memcpy(out[i..][0..take], in[k..][0..take]);
             k += take;
         } else if (word == 0) {
-            @memset(out[i..][0..take], [_]u8{0} ** width);
+            @memset(out[i..][0..take], @as(Slot, @splat(0)));
         } else {
             var w = word;
             for (out[i..][0..take]) |*slot| {
@@ -1232,7 +1232,7 @@ fn scatterWidth(comptime width: usize, region: []u8, dense: []const u8, validity
                     slot.* = in[k];
                     k += 1;
                 } else {
-                    slot.* = [_]u8{0} ** width;
+                    slot.* = @splat(0);
                 }
                 w >>= 1;
             }
@@ -1305,7 +1305,7 @@ const BLOCK = dictionary.BLOCK;
 fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_count: usize, decoder: *rle.Decoder, present: usize, validity: ?BitRange) Error!void {
     const Slot = [width]u8;
     const Word = @Int(.unsigned, width * 8);
-    const zero: Slot = [_]u8{0} ** width;
+    const zero: Slot = @splat(0);
     const out: []Slot = @as([*]Slot, @ptrCast(region.ptr))[0 .. region.len / width];
     const entries: [*]const Slot = @ptrCast(dict.ptr);
     // Decoded indices are buf[pos..have]. Every index stored in `buf` was
@@ -1873,14 +1873,14 @@ test "[unit] - [decode]: dense dictionary gather fills runs and decodes packed b
     // 0,1,2,0,1,2,0,1 of which the first two values are taken.
     const body = [_]u8{ 20, 2, 3, 0x24, 0x49 };
     const dict = [_]u32{ 10, 20, 30 };
-    const expected = [_]u32{30} ** 10 ++ [_]u32{ 10, 20 };
+    const expected = @as([10]u32, @splat(30)) ++ [_]u32{ 10, 20 };
     var region: [48]u8 align(4) = undefined;
     var decoder = try rle.Decoder.init(&body, 2);
     try gatherDense(4, &region, std.mem.sliceAsBytes(&dict), dict.len, &decoder, expected.len);
     try std.testing.expectEqualSlices(u32, &expected, std.mem.bytesAsSlice(u32, &region));
 
     const wide = [_]u64{ 7, 8, 9 };
-    const wide_expected = [_]u64{9} ** 10 ++ [_]u64{ 7, 8 };
+    const wide_expected = @as([10]u64, @splat(9)) ++ [_]u64{ 7, 8 };
     var wide_region: [96]u8 align(8) = undefined;
     var wide_decoder = try rle.Decoder.init(&body, 2);
     try gatherDense(8, &wide_region, std.mem.sliceAsBytes(&wide), wide.len, &wide_decoder, wide_expected.len);
@@ -1895,7 +1895,7 @@ test "[unit] - [decode]: seven-byte dictionary gather moves whole entries" {
     // Three 7-byte entries. With a spare byte after them, each value but the last moves
     // as one 8-byte word; without it, every value takes the exact copy. The results match.
     const entries = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 };
-    var padded = [_]u8{0} ** 32;
+    var padded: [32]u8 = @splat(0);
     @memcpy(padded[0..entries.len], &entries);
     // A bit-packed group of eight 8-bit indices, then an RLE run of ten 2s.
     const packed_indices = [_]u8{ 0x03, 2, 0, 1, 1, 0, 2, 2, 1 };

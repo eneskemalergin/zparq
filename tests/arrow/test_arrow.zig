@@ -304,8 +304,8 @@ test "[integration] - [Arrow stream]: a column without nulls exports no validity
 }
 
 test "[integration] - [Arrow stream]: every fixture streams the same arrays as readRowGroupColumns" {
-    inline for (@typeInfo(support.fixtures).@"struct".decls) |decl| {
-        var reader = try zparq.openBuffer(gpa, @field(support.fixtures, decl.name), .{});
+    inline for (comptime support.fixtureNames()) |name| {
+        var reader = try zparq.openBuffer(gpa, @field(support.fixtures, name), .{});
         defer reader.deinit();
         const fields = try gpa.alloc(usize, reader.metadata.schema[0].num_children);
         defer gpa.free(fields);
@@ -457,7 +457,7 @@ test "[failure] - [Arrow stream]: allocation failures leave no leak in any strea
 }
 
 test "[integration] - [Arrow import]: copies unaligned unsigned values and binary offsets" {
-    var raw: [13]u8 align(8) = .{0} ** 13;
+    var raw: [13]u8 align(8) = @splat(0);
     std.mem.writeInt(u32, raw[1..5], 99, .little);
     std.mem.writeInt(u32, raw[5..9], 0xffffffff, .little);
     std.mem.writeInt(u32, raw[9..13], 7, .little);

@@ -870,7 +870,7 @@ fn schemaOf(block: *Block, field: *const format.Field, depth: usize) Error!*arro
     const node = try arena.create(arrow.Schema);
     block.built += 1;
     var flags: i64 = if (field.nullable) 2 else 0;
-    const name = try arena.dupeZ(u8, field.name);
+    const name = try arena.dupeSentinel(u8, field.name, 0);
     if (field.dictionary) |dictionary| {
         if (dictionary.ordered) flags |= 1;
         const value = try arena.create(arrow.Schema);

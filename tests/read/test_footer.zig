@@ -213,9 +213,9 @@ test "[failure] - [schema]: refuses a nesting depth past the limit" {
     const leaf: zparq.metadata.SchemaNode = .{ .name = "x", .physical_type = .int32, .repetition = .required };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var shallow = [_]zparq.metadata.SchemaNode{root} ++ [_]zparq.metadata.SchemaNode{group} ** 63 ++ [_]zparq.metadata.SchemaNode{leaf};
+    var shallow = [_]zparq.metadata.SchemaNode{root} ++ @as([63]zparq.metadata.SchemaNode, @splat(group)) ++ [_]zparq.metadata.SchemaNode{leaf};
     _ = try zparq.metadata.buildColumns(arena.allocator(), &shallow, .{});
-    var deep = [_]zparq.metadata.SchemaNode{root} ++ [_]zparq.metadata.SchemaNode{group} ** 64 ++ [_]zparq.metadata.SchemaNode{leaf};
+    var deep = [_]zparq.metadata.SchemaNode{root} ++ @as([64]zparq.metadata.SchemaNode, @splat(group)) ++ [_]zparq.metadata.SchemaNode{leaf};
     try std.testing.expectError(error.SchemaTooDeep, zparq.metadata.buildColumns(arena.allocator(), &deep, .{}));
 }
 

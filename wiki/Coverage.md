@@ -127,7 +127,7 @@ How each Arrow type moves: out of a Parquet file (through the record stream or `
 
 ## How it is checked
 
-- **Unit tests** (`zig build test`, in Debug and ReleaseFast) read small files written by PyArrow and DuckDB and compare them with values built by hand or taken from those writers, not from a zparq round trip. They need no Python, network, or corpus.
+- **Unit tests** (`zig build test`, in Debug and in the fast release mode: `ReleaseFast` on Zig 0.16, `fast` on Zig 0.17) read small files written by PyArrow and DuckDB and compare them with values built by hand or taken from those writers, not from a zparq round trip. They need no Python, network, or corpus.
 - **Independent readers.** The validation suite in the source repository compares every value, null, and level zparq reads with PyArrow and with parquet-rs, two decoders that share no code. Parquet files zparq writes are read back by PyArrow, DuckDB, and parquet-rs, and its Arrow IPC streams and files by PyArrow; all must hold the input's values.
 - **The parquet-testing corpus.** Every file of Apache's parquet-testing repository, at a pinned commit, must keep the outcome recorded for it against parquet-rs: the same values for most files, and for the rest a named refusal, a file parquet-rs cannot read, or a recorded difference with its reason.
 - **Damaged input.** Every byte of each small test file's pages is flipped in turn, and seeded campaigns damage copies of the corpus; every read must end in values or a named error, with no crash and no leaked byte. Every allocation is also failed in turn for the test files, and up to 40 per file for the corpus.

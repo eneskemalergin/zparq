@@ -23,6 +23,7 @@ const std = @import("std");
 const arrow = @import("arrow.zig");
 const batch_mod = @import("batch.zig");
 const bits = @import("bits.zig");
+const compat = @import("compat.zig");
 const decode = @import("decode.zig");
 const logical = @import("logical.zig");
 const metadata = @import("metadata.zig");
@@ -1054,7 +1055,7 @@ fn copyNarrow(comptime T: type, node: *Node, column: Column, rows: usize) Error!
 fn narrowInt32(comptime T: type, out: []T, source: []const u8) bool {
     const lanes = 8;
     const Words = @Vector(lanes, u32);
-    const Unsigned = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const Unsigned = @Int(.unsigned, @bitSizeOf(T));
     const bias: u32 = if (@typeInfo(T).int.signedness == .signed) 1 << (@bitSizeOf(T) - 1) else 0;
     const bias_words: Words = @splat(bias);
     const shift: Words = @splat(@bitSizeOf(T));
@@ -1402,8 +1403,8 @@ fn primitiveFormat(allocator: std.mem.Allocator, source: metadata.SchemaNode, no
             .utf8 => .string,
             .date => .date,
             .decimal => .{ .decimal = .{ .precision = source.precision orelse return error.InvalidSchema, .scale = source.scale orelse return error.InvalidSchema } },
-            .uint_8, .uint_16, .uint_32, .uint_64 => .{ .integer = .{ .bit_width = @as(u8, 8) << @intCast(@intFromEnum(converted) - @intFromEnum(metadata.ConvertedType.uint_8)), .signed = false } },
-            .int_8, .int_16, .int_32, .int_64 => .{ .integer = .{ .bit_width = @as(u8, 8) << @intCast(@intFromEnum(converted) - @intFromEnum(metadata.ConvertedType.int_8)), .signed = true } },
+            .uint_8, .uint_16, .uint_32, .uint_64 => .{ .integer = .{ .bit_width = @as(u8, 8) << @intCast(compat.enumToInt(converted) - compat.enumToInt(metadata.ConvertedType.uint_8)), .signed = false } },
+            .int_8, .int_16, .int_32, .int_64 => .{ .integer = .{ .bit_width = @as(u8, 8) << @intCast(compat.enumToInt(converted) - compat.enumToInt(metadata.ConvertedType.int_8)), .signed = true } },
             .time_millis => .{ .time = .{ .unit = .millis, .adjusted_to_utc = true } },
             .time_micros => .{ .time = .{ .unit = .micros, .adjusted_to_utc = true } },
             .timestamp_millis => .{ .timestamp = .{ .unit = .millis, .adjusted_to_utc = true } },
@@ -1514,12 +1515,12 @@ fn exportSchemaNode(owner: *SchemaOwner, node: *const Node) Error!arrow.Schema {
         child.*.* = try exportSchemaNode(owner, source);
     }
     owner.references += 1;
-    var result: arrow.Schema = .{ .format = (try allocator.dupeZ(u8, node.format)).ptr, .name = (try allocator.dupeZ(u8, node.name)).ptr, .flags = if (node.nullable) 2 else 0, .n_children = @intCast(children.len), .children = children.ptr, .release = releaseSchema, .private_data = owner };
+    var result: arrow.Schema = .{ .format = (try allocator.dupeSentinel(u8, node.format, 0)).ptr, .name = (try allocator.dupeSentinel(u8, node.name, 0)).ptr, .flags = if (node.nullable) 2 else 0, .n_children = @intCast(children.len), .children = children.ptr, .release = releaseSchema, .private_data = owner };
     if (node.view) result.format = if (node.value == .utf8) "vu" else "vz";
     if (node.dictionary) {
         // The indices are int32, and the values are the field's own type, unordered.
         const values = try allocator.create(arrow.Schema);
-        values.* = .{ .format = (try allocator.dupeZ(u8, node.format)).ptr, .name = (try allocator.dupeZ(u8, "")).ptr, .release = releaseSchema, .private_data = owner };
+        values.* = .{ .format = (try allocator.dupeSentinel(u8, node.format, 0)).ptr, .name = (try allocator.dupeSentinel(u8, "", 0)).ptr, .release = releaseSchema, .private_data = owner };
         owner.references += 1;
         result.format = "i";
         result.dictionary = values;
@@ -1606,7 +1607,7 @@ fn appendTestStrings(allocator: std.mem.Allocator, batch: *batch_mod.Batch, valu
 /// empty byte array, or zero bytes, as the decoder leaves them. The struct's
 /// children have definition levels, and the struct is null where its level is 0.
 fn buildTestLeaves(allocator: std.mem.Allocator, batches: *[test_leaves]batch_mod.Batch) !void {
-    const all = [_]bool{true} ** test_rows;
+    const all: [test_rows]bool = @splat(true);
     const nothing = [_]u16{};
     const i16_valid = [_]bool{ true, false, true, true, false, true, true, true, true };
     const u8_valid = [_]bool{ true, true, true, false, true, true, false, true, true };
@@ -1650,7 +1651,7 @@ fn buildTestLeaves(allocator: std.mem.Allocator, batches: *[test_leaves]batch_mo
     batches[9] = try testLeaf(allocator, .int32, 0, 1, &dec_valid, &nothing);
     try appendTestValues(i32, allocator, &batches[9], &.{ 12345, -1, 0, 99999, 7, -99999, 1, 2, 3 });
     batches[10] = try testLeaf(allocator, .int96, 0, 1, &ts_valid, &nothing);
-    var timestamps = [_][12]u8{[_]u8{0} ** 12} ** test_rows;
+    var timestamps: [test_rows][12]u8 = @splat(@as([12]u8, @splat(0)));
     for (0..test_rows) |i| {
         if (!ts_valid[i]) continue;
         std.mem.writeInt(i64, timestamps[i][0..8], @as(i64, @intCast(i + 1)) * 1000, .little);
@@ -1741,7 +1742,7 @@ fn expectSameArray(schema: *const arrow.Schema, expected: *const arrow.Array, ac
 
 test "[unit] - [record]: column copies match the per-record path on every flat leaf kind" {
     const allocator = std.testing.allocator;
-    var batches: [test_leaves]batch_mod.Batch = [_]batch_mod.Batch{.{}} ** test_leaves;
+    var batches: [test_leaves]batch_mod.Batch = @splat(.{});
     defer deinitTestLeaves(allocator, &batches);
     try buildTestLeaves(allocator, &batches);
     var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{}, &.{});
@@ -1786,7 +1787,7 @@ test "[edge] - [record]: narrowInt32 accepts the bounds of each narrow type and 
 
 test "[unit] - [record]: a flat struct's children are null where the struct is" {
     const allocator = std.testing.allocator;
-    var batches: [test_leaves]batch_mod.Batch = [_]batch_mod.Batch{.{}} ** test_leaves;
+    var batches: [test_leaves]batch_mod.Batch = @splat(.{});
     defer deinitTestLeaves(allocator, &batches);
     try buildTestLeaves(allocator, &batches);
     var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{}, &.{});
@@ -1863,7 +1864,7 @@ fn assembleFixture(allocator: std.mem.Allocator, batches: *[test_leaves]batch_mo
 
 test "[failure] - [record]: flat assembly survives every allocation failure" {
     const allocator = std.testing.allocator;
-    var batches: [test_leaves]batch_mod.Batch = [_]batch_mod.Batch{.{}} ** test_leaves;
+    var batches: [test_leaves]batch_mod.Batch = @splat(.{});
     defer deinitTestLeaves(allocator, &batches);
     try buildTestLeaves(allocator, &batches);
     try std.testing.checkAllAllocationFailures(allocator, assembleFixture, .{&batches});

@@ -7,6 +7,7 @@
 const std = @import("std");
 
 const metadata = @import("metadata.zig");
+const compat = @import("compat.zig");
 const thrift = @import("thrift.zig");
 
 const Encoding = metadata.Encoding;
@@ -70,7 +71,7 @@ pub fn parseHeader(bytes: []const u8) Error!struct { header: Header, len: usize 
     var last: i16 = 0;
     while (try r.readFieldBegin(&last)) |field| switch (field.id) {
         1 => if (field.type == .i32) {
-            header.page_type = @enumFromInt(try r.readI32());
+            header.page_type = compat.enumFromInt(PageType, try r.readI32());
             seen |= 1;
         } else return error.InvalidThrift,
         2 => if (field.type == .i32) {
@@ -161,15 +162,15 @@ fn parseDataPage(r: *thrift.Reader) thrift.Error!DataPage {
             seen |= 1;
         } else return error.InvalidThrift,
         2 => if (field.type == .i32) {
-            page.encoding = @enumFromInt(try r.readI32());
+            page.encoding = compat.enumFromInt(Encoding, try r.readI32());
             seen |= 2;
         } else return error.InvalidThrift,
         3 => if (field.type == .i32) {
-            page.definition_level_encoding = @enumFromInt(try r.readI32());
+            page.definition_level_encoding = compat.enumFromInt(Encoding, try r.readI32());
             seen |= 4;
         } else return error.InvalidThrift,
         4 => if (field.type == .i32) {
-            page.repetition_level_encoding = @enumFromInt(try r.readI32());
+            page.repetition_level_encoding = compat.enumFromInt(Encoding, try r.readI32());
             seen |= 8;
         } else return error.InvalidThrift,
         else => try r.skipField(field.type),
@@ -206,7 +207,7 @@ fn parseDataPageV2(r: *thrift.Reader) thrift.Error!DataPageV2 {
             seen |= 4;
         } else return error.InvalidThrift,
         4 => if (field.type == .i32) {
-            page.encoding = @enumFromInt(try r.readI32());
+            page.encoding = compat.enumFromInt(Encoding, try r.readI32());
             seen |= 8;
         } else return error.InvalidThrift,
         5 => if (field.type == .i32) {
@@ -238,7 +239,7 @@ fn parseDictionaryPage(r: *thrift.Reader) thrift.Error!DictionaryPage {
             seen |= 1;
         } else return error.InvalidThrift,
         2 => if (field.type == .i32) {
-            page.encoding = @enumFromInt(try r.readI32());
+            page.encoding = compat.enumFromInt(Encoding, try r.readI32());
             seen |= 2;
         } else return error.InvalidThrift,
         else => try r.skipField(field.type),

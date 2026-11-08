@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
 from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
@@ -57,8 +59,16 @@ def baseline_tool(tool_id: str, label: str, binary: Path, command_prefix: list[s
                 source_paths=[], baseline=True, notes=notes)
 
 
+def fast_mode(zig: str) -> str:
+    """The `-Doptimize` name of the fast release mode: Zig 0.17 says `fast`, Zig 0.16 `ReleaseFast`."""
+    minor = int(subprocess.run([zig, "version"], capture_output=True, text=True, check=True).stdout.split(".")[1])
+    return "fast" if minor >= 17 else "ReleaseFast"
+
+
 def make_tools(args: argparse.Namespace) -> list[Tool]:
     py = Path(args.python)
+    # The Zig command that builds bench/scan: ZPARQ_ZIG, zig by default.
+    zig = os.environ.get("ZPARQ_ZIG", "zig")
 
     # The readers below take each column's reading from its physical and Arrow
     # types, so any column name is in their scope. DuckDB names its columns in SQL.
@@ -94,7 +104,7 @@ def make_tools(args: argparse.Namespace) -> list[Tool]:
     )
 
     native_binary = BENCH / "scan" / "zig-out" / "bin" / "parquet_scan"
-    native_build = ["zig", "build", "-Doptimize=ReleaseFast"]
+    native_build = [zig, "build", f"-Doptimize={fast_mode(zig)}"]
     native_cwd = BENCH / "scan"
     native_sources = [
         ROOT / "src",
@@ -122,7 +132,7 @@ def make_tools(args: argparse.Namespace) -> list[Tool]:
             build_cmd=native_build,
             build_key="zparq",
             build_cwd=native_cwd,
-            compiler_cmd=["zig", "version"],
+            compiler_cmd=[zig, "version"],
             source_paths=native_sources,
             notes=notes,
         )

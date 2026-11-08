@@ -2,6 +2,7 @@
 //! package into it from an archive of the repository's files, so only the
 //! files `build.zig.zon` lists in `.paths` reach this build.
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
@@ -19,6 +20,12 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
-    if (b.args) |args| run.addArgs(args);
+    // `zig build run -- ARGS` reaches the program through addPassthruArgs on Zig 0.17
+    // and through b.args on Zig 0.16.
+    if (comptime builtin.zig_version.minor >= 17) {
+        run.addPassthruArgs();
+    } else if (b.args) |args| {
+        run.addArgs(args);
+    }
     b.step("run", "Run the consumer").dependOn(&run.step);
 }

@@ -4,7 +4,7 @@ The shortest useful zparq program opens a Parquet file and reads each of its col
 
 ## 1. Install Zig and the codec libraries
 
-zparq needs Zig 0.16.0. Its page codecs are the reference C and C++ libraries. All but Snappy are linked from the system; on Fedora they are these packages:
+zparq needs Zig 0.16.0 or 0.17.1. Its page codecs are the reference C and C++ libraries. All but Snappy are linked from the system; on Fedora they are these packages:
 
 ```sh
 sudo dnf install libzstd-devel brotli-devel lz4-devel libdeflate-devel

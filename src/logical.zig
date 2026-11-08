@@ -108,8 +108,8 @@ test "[edge] - [int96]: checks the final timestamp at both i64 limits" {
 test "[unit] - [decimal]: sign-extends big-endian unscaled values" {
     try std.testing.expectEqual(@as(i128, 0x0102), try decimalToI128(&.{ 0x01, 0x02 }));
     try std.testing.expectEqual(@as(i128, -2), try decimalToI128(&.{ 0xff, 0xfe }));
-    try std.testing.expectEqual(@as(i128, -1), try decimalToI128(&([_]u8{0xff} ** 20)));
-    try std.testing.expectError(error.DecimalOutOfRange, decimalToI128(&([_]u8{0x01} ++ [_]u8{0} ** 16)));
+    try std.testing.expectEqual(@as(i128, -1), try decimalToI128(&@as([20]u8, @splat(0xff))));
+    try std.testing.expectError(error.DecimalOutOfRange, decimalToI128(&([_]u8{0x01} ++ @as([16]u8, @splat(0)))));
 }
 
 test "[unit] - [decimal]: a fixed-width window converts like the byte loop" {
@@ -124,7 +124,7 @@ test "[unit] - [decimal]: a fixed-width window converts like the byte loop" {
     };
     for (values) |value| {
         // The bytes past the value hold garbage: the conversion must shift them out.
-        var window = [_]u8{0xee} ** 8;
+        var window: [8]u8 = @splat(0xee);
         @memcpy(window[0..value.len], value);
         try std.testing.expectEqual(try decimalToI128(value), decimalWindow(&window, value.len));
     }

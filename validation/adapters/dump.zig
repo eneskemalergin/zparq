@@ -14,6 +14,7 @@
 const std = @import("std");
 
 const zparq = @import("zparq");
+const compat = @import("../compat.zig");
 
 /// `args[0]` is the command name; the operands follow it.
 pub fn run(init: std.process.Init, args: []const []const u8) !void {
@@ -65,7 +66,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
                 defer cursor.deinit();
                 var row: usize = 0;
                 while (try cursor.next()) |view| {
-                    try writer.print("{{\"group\":{d},\"column\":{d},\"offset\":{d},\"physical\":{d},\"path\":", .{ group, index, row, @intFromEnum(column.physical_type) });
+                    try writer.print("{{\"group\":{d},\"column\":{d},\"offset\":{d},\"physical\":{d},\"path\":", .{ group, index, row, compat.enumToInt(column.physical_type) });
                     try std.json.Stringify.value(column.path, .{}, writer);
                     try writer.writeAll(",\"values\":[");
                     for (0..view.len) |i| {
@@ -126,7 +127,7 @@ fn writeRowRecord(writer: *std.Io.Writer, group: usize, index: usize, row: usize
     const batch = view.batch;
     const definition: u16 = if (batch.definitionLevels()) |levels| levels[view.offset] else if (batch.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(view.offset));
     try writer.print(",\"physical\":{d},\"rows\":1,\"entries\":1,\"nulls\":{d},\"values\":[", .{
-        @intFromEnum(batch.physical_type), @intFromBool(definition != batch.max_definition_level),
+        compat.enumToInt(batch.physical_type), @intFromBool(definition != batch.max_definition_level),
     });
     if (batch.isNull(view.offset)) try writer.writeAll("null") else try writeValue(writer, batch, view.offset);
     try writer.writeAll("],\"definition_levels\":");
@@ -267,7 +268,7 @@ const Leaf = struct {
         try writer.print("{{\"group\":{d},\"column\":{d},\"path\":", .{ group, index });
         try std.json.Stringify.value(column.path, .{}, writer);
         try writer.print(",\"physical\":{d},\"rows\":{d},\"entries\":{d},\"nulls\":{d},\"values\":[", .{
-            @intFromEnum(column.physical_type), leaf.rows, leaf.entries, leaf.nulls,
+            compat.enumToInt(column.physical_type), leaf.rows, leaf.entries, leaf.nulls,
         });
         try writer.writeAll(leaf.values.written());
         try writer.writeAll("],\"definition_levels\":");
@@ -280,7 +281,7 @@ const Leaf = struct {
 
 fn writeBatch(writer: *std.Io.Writer, batch: *const zparq.Batch) !void {
     try writer.print(",\"physical\":{d},\"rows\":{d},\"entries\":{d},\"nulls\":{d},\"values\":[", .{
-        @intFromEnum(batch.physical_type), batch.rowCount(), batch.len, batch.null_count,
+        compat.enumToInt(batch.physical_type), batch.rowCount(), batch.len, batch.null_count,
     });
     for (0..batch.valueCount()) |i| {
         if (i != 0) try writer.writeByte(',');

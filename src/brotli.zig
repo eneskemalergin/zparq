@@ -8,6 +8,7 @@
 //! declared page size returns `error.DecompressedSizeMismatch`.
 
 const std = @import("std");
+const compat = @import("compat.zig");
 
 pub const Error = error{
     CorruptCompressedData,
@@ -128,7 +129,7 @@ test "[failure] - [brotli]: rejects output that differs from the declared size" 
 }
 
 test "[unit] - [brotli]: encodes streams that decode to their input at every quality" {
-    const text = "abcabcabc" ** 50;
+    const text = comptime compat.repeatSlice("abcabcabc", 50);
     var packed_bytes: [text.len + 64]u8 = undefined;
     var out: [text.len]u8 = undefined;
     for ([_]i32{ 0, 5, 11 }) |quality| {

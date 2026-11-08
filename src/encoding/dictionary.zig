@@ -302,7 +302,7 @@ test "[unit] - [dictionary encoder]: indices decode back through the reader's de
     // values are one bit-packed group, so the header is (1 << 1) | 1.
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    const zeros = [_]u32{0} ** 5;
+    const zeros: [5]u32 = @splat(0);
     try encodeIndices(&out.writer, &zeros, 1);
     try std.testing.expectEqualSlices(u8, &.{ 0, 3 }, out.written());
     var decoded: [5]u32 = undefined;
@@ -364,7 +364,7 @@ fn expectByteGather(dictionary: []const u8, ends: []const u32, indices: [8]u8) !
     var encoded: [9]u8 = undefined;
     encoded[0] = 0x03;
     @memcpy(encoded[1..], &indices);
-    var padded = [_]u8{0} ** 128;
+    var padded: [128]u8 = @splat(0);
     @memcpy(padded[0..dictionary.len], dictionary);
     for ([_][]const u8{ padded[0 .. dictionary.len + WINDOW], dictionary }) |source| {
         var decoder = try rle.Decoder.init(&encoded, 8);
@@ -388,6 +388,6 @@ test "[unit] - [dictionary]: byte arrays gather through fixed windows of 8, 16 a
     const long = "ABCDEFGHIJKLMNOPQ" ++ "0123456789abcdefghijklmnopqrstuv";
     try expectByteGather(long, &.{ 17, long.len }, .{ 0, 1, 1, 0, 1, 0, 0, 1 });
 
-    const longer = "q" ++ [_]u8{'z'} ** 33;
+    const longer = "q" ++ @as([33]u8, @splat('z'));
     try expectByteGather(longer, &.{ 1, longer.len }, .{ 1, 0, 1, 1, 0, 1, 0, 0 });
 }

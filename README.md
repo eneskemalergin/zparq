@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://ziglang.org/download/"><img src="https://img.shields.io/badge/zig-0.16.0-F7A41D?style=flat-square&logo=zig&logoColor=white" alt="Zig 0.16.0"></a>
+  <a href="https://ziglang.org/download/"><img src="https://img.shields.io/badge/zig-0.16.0%20and%200.17.1-F7A41D?style=flat-square&logo=zig&logoColor=white" alt="Zig 0.16.0 and 0.17.1"></a>
   <a href="#status"><img src="https://img.shields.io/badge/version-0.0.0-8A8372?style=flat-square" alt="Version 0.0.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-4B9D6E?style=flat-square" alt="Apache 2.0"></a>
 </p>
@@ -81,7 +81,7 @@ This is `validation/consumer/main.zig` in the source repository, which the valid
 
 ## Build
 
-Requires Zig 0.16.0 and these system libraries (Fedora package names):
+Requires Zig 0.16.0 or 0.17.1 and these system libraries (Fedora package names):
 
 - `libzstd-devel`: Zstd pages, and Zstd buffers in Arrow IPC.
 - `brotli-devel`: Brotli pages.
@@ -92,7 +92,8 @@ Snappy 1.2.2 is fetched by the build and compiled in; `-Dsnappy=system` links th
 
 ```sh
 zig build test --summary all
-zig build test -Doptimize=ReleaseFast --summary all
+zig build test -Doptimize=ReleaseFast --summary all  # Zig 0.16
+zig build test -Doptimize=fast --summary all         # Zig 0.17
 ```
 
 To use zparq from another Zig project, add it as a dependency in `build.zig.zon` and import its module in `build.zig`:

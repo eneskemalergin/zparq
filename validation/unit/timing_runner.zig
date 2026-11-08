@@ -30,7 +30,13 @@ pub fn main(init: std.process.Init.Minimal) void {
     var line: [1024]u8 = undefined;
     const stdout = Io.File.stdout();
     for (builtin.test_functions) |test_fn| {
-        testing.allocator_instance = .{};
+        // Zig 0.17 replaced the testing allocator's struct literal with a
+        // `SafeAllocator` that takes its backing allocator in `init`.
+        if (comptime builtin.zig_version.minor >= 17) {
+            testing.allocator_instance = .init(std.heap.page_allocator, .{});
+        } else {
+            testing.allocator_instance = .{};
+        }
         testing.io_instance = .init(testing.allocator, .{ .argv0 = .init(init.args), .environ = init.environ });
         testing.log_level = .warn;
         testing.environ = init.environ;
@@ -42,7 +48,11 @@ pub fn main(init: std.process.Init.Minimal) void {
         };
         const elapsed = started.untilNow(runner_io, .awake).toMicroseconds();
         testing.io_instance.deinit();
-        const leaked = testing.allocator_instance.deinit() == .leak;
+        // Zig 0.17's `deinit` returns the number of leaks; Zig 0.16's returns `.leak` or `.ok`.
+        const leaked = if (comptime builtin.zig_version.minor >= 17)
+            testing.allocator_instance.deinit() != 0
+        else
+            testing.allocator_instance.deinit() == .leak;
         const result = if (leaked) "leak" else if (log_errors != errors_before and std.mem.eql(u8, outcome, "pass")) "logged-error" else outcome;
         if (!std.mem.eql(u8, result, "pass") and !std.mem.eql(u8, result, "skip")) failed += 1;
         const text = std.fmt.bufPrint(&line, "{s}\t{d}\t{s}\n", .{ result, elapsed, test_fn.name }) catch continue;
@@ -65,14 +75,23 @@ pub fn fuzz(
     }
 }
 
+// Zig 0.17's `zig fmt` rewrites `@intFromEnum` to `@backingInt`, which Zig 0.16
+// cannot compile. This runner is its own test root, so it keeps a copy of the
+// shim that the validation package uses.
+// zig fmt: off
+fn enumToInt(e: anytype) @typeInfo(@TypeOf(e)).@"enum".tag_type {
+    return @intFromEnum(e);
+}
+// zig fmt: on
+
 pub fn log(
     comptime level: std.log.Level,
     comptime scope: @EnumLiteral(),
     comptime format: []const u8,
     args: anytype,
 ) void {
-    if (@intFromEnum(level) <= @intFromEnum(std.log.Level.err)) log_errors +|= 1;
-    if (@intFromEnum(level) <= @intFromEnum(testing.log_level)) {
+    if (enumToInt(level) <= enumToInt(std.log.Level.err)) log_errors +|= 1;
+    if (enumToInt(level) <= enumToInt(testing.log_level)) {
         std.debug.print("[" ++ @tagName(scope) ++ "] (" ++ @tagName(level) ++ "): " ++ format ++ "\n", args);
     }
 }

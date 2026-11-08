@@ -37,7 +37,7 @@ pub fn load64(bits: []const u8, start: usize) u64 {
         if (shift == 0) return low;
         return (low >> shift) | (@as(u64, bits[byte + 8]) << @intCast(@as(u7, 64) - shift));
     }
-    var buffer = [_]u8{0} ** 16;
+    var buffer: [16]u8 = @splat(0);
     const n = @min(9, bits.len -| byte);
     @memcpy(buffer[0..n], bits[byte..][0..n]);
     const low = std.mem.readInt(u64, buffer[0..8], .little);

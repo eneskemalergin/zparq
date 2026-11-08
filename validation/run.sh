@@ -64,6 +64,8 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 validation="$root/validation"
 checks="$validation/checks"
 bin="$root/tools/bin"
+# The Zig command that builds the validation packages: ZPARQ_ZIG (default zig).
+zig=${ZPARQ_ZIG:-zig}
 output="" seed=1 duration=60 jobs=2 memory=4 strict=0 bless=0 tier=""
 modes=() inputs=()
 
@@ -240,19 +242,36 @@ fast_build_stage() {
   stage real-build "$validation/build.zig" -- build_fast
 }
 
+# Zig 0.17 spells the optimize modes debug, safe, fast, and small; Zig 0.16 spells
+# them Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. The stages name them the
+# 0.16 way, and this maps the name to the spelling of the compiler in $zig.
+zig_optimize() {
+  local minor
+  minor=$("$zig" version | cut -d. -f2)
+  if (( minor >= 17 )); then
+    case $1 in
+      Debug) echo debug ;;
+      ReleaseSafe) echo safe ;;
+      ReleaseFast) echo fast ;;
+    esac
+  else
+    echo "$1"
+  fi
+}
+
 build() {
   # ReleaseSafe: the adapters and the validator keep Zig's bounds and overflow
   # checks, so undefined behavior in zparq becomes a crash a check can see.
-  (cd "$validation" && zig build -j"$jobs" -Doptimize=ReleaseSafe -p "$safe" --cache-dir "$validation/.zig-cache")
+  (cd "$validation" && "$zig" build -j"$jobs" -Doptimize="$(zig_optimize ReleaseSafe)" -p "$safe" --cache-dir "$validation/.zig-cache")
 }
 
 # ReleaseFast: the build users run, so real-world timings compare like with like.
 build_fast() {
-  (cd "$validation" && zig build -j"$jobs" -Doptimize=ReleaseFast -p "$fast" --cache-dir "$validation/.zig-cache")
+  (cd "$validation" && "$zig" build -j"$jobs" -Doptimize="$(zig_optimize ReleaseFast)" -p "$fast" --cache-dir "$validation/.zig-cache")
 }
 
 unit_budget() {
-  (cd "$validation" && zig build unit-timing -j"$jobs" -p "$validation/zig-out/timing" --cache-dir "$validation/.zig-cache") || return 1
+  (cd "$validation" && "$zig" build unit-timing -j"$jobs" -p "$validation/zig-out/timing" --cache-dir "$validation/.zig-cache") || return 1
   local suite status=0
   for suite in internal public; do
     "$validation/zig-out/timing/timing/$suite" >"$output/timing-$suite.tsv" || status=1
@@ -273,7 +292,7 @@ consumer() {
   mkdir -p "$work/project"
   cp -- "$validation/consumer/build.zig" "$validation/consumer/build.zig.zon" "$validation/consumer/main.zig" "$work/project/"
   (cd "$root" && git ls-files --cached --others --exclude-standard -z | tar --null -czf "$archive" --transform 's,^,zparq/,' -T -) || return 1
-  (cd "$work/project" && zig fetch --save=zparq "file://$archive") || return 1
+  (cd "$work/project" && "$zig" fetch --save=zparq "file://$archive") || return 1
   hash=$(sed -n 's/.*\.hash = "\(.*\)".*/\1/p' "$work/project/build.zig.zon")
   package="$work/project/zig-pkg/$hash"
   # The fetched package holds exactly the files that build.zig.zon's .paths
@@ -286,7 +305,7 @@ consumer() {
   (cd "$package" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) >"$work/fetched-paths.txt" || return 1
   diff "$work/expected-paths.txt" "$work/fetched-paths.txt" || { echo "the fetched files differ from the .paths of build.zig.zon"; return 1; }
   for mode in $consumer_modes; do
-    (cd "$work/project" && zig build run -Doptimize="$mode" --cache-dir "$validation/.zig-cache" -p "$work/out-$mode" -- "$root/tests/data/nested.parquet") >"$work/$mode.txt" || return 1
+    (cd "$work/project" && "$zig" build run -Doptimize="$(zig_optimize "$mode")" --cache-dir "$validation/.zig-cache" -p "$work/out-$mode" -- "$root/tests/data/nested.parquet") >"$work/$mode.txt" || return 1
     # The whole output, one line per leaf of the file, against the recorded lines.
     cmp -s "$work/$mode.txt" "$validation/consumer/expected.txt" || { echo "unexpected output in $mode:"; diff "$validation/consumer/expected.txt" "$work/$mode.txt"; return 1; }
   done
@@ -299,7 +318,7 @@ corpus_passing() {
 }
 
 coverage() {
-  (cd "$validation" && zig build unit-coverage -j"$jobs" -p "$validation/zig-out/coverage" --cache-dir "$validation/.zig-cache") || return 1
+  (cd "$validation" && "$zig" build unit-coverage -j"$jobs" -p "$validation/zig-out/coverage" --cache-dir "$validation/.zig-cache") || return 1
   local suite
   # The per-suite data is only the input of the merge: it lives in the build output,
   # reset by each run, so the run record keeps the merged report alone.
@@ -415,8 +434,10 @@ dev_summary() {
 
 safe="$validation/zig-out/safe"
 fast="$validation/zig-out/fast"
-# A shell function that runs as a parallel stage runs in a bash of its own (see execute).
-export root validation output jobs consumer_modes
+# A shell function that runs as a parallel stage runs in a bash of its own (see execute),
+# so the values and helpers it uses are exported.
+export root validation output jobs consumer_modes zig
+export -f zig_optimize
 echo "run directory: $output"
 stage build "$validation/build.zig" -- build
 for mode in "${modes[@]}"; do
@@ -438,7 +459,7 @@ for mode in "${modes[@]}"; do
       ;;
     integration)
       stage unit-budget "$validation/build.zig" -- unit_budget
-      parallel_stage selftest "$python" -- bash -c "cd '$checks' && '$python' -B oracles_test.py && '$python' -B compare_test.py && '$python' -B features.py '$root' && '$python' -B prune_check.py --selftest && cd '$validation' && zig build validate-test -j'$jobs' --cache-dir '$validation/.zig-cache'"
+      parallel_stage selftest "$python" -- bash -c "cd '$checks' && '$python' -B oracles_test.py && '$python' -B compare_test.py && '$python' -B features.py '$root' && '$python' -B prune_check.py --selftest && cd '$validation' && '$zig' build validate-test -j'$jobs' --cache-dir '$validation/.zig-cache'"
       parallel_stage values "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/compare_pyarrow.py" --dump "$safe/bin/zparq-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-dump" -- "$python" -B "$checks/oracles.py" compare --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage stream "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/compare_pyarrow.py" --stream --allow-unsupported --dump "$safe/bin/zparq-dump" "${fixtures[@]}" "${inputs[@]}"
@@ -521,7 +542,7 @@ if [[ $state == pass ]]; then
   rm -f -- "$output/consumer/zparq.tar.gz"
 fi
 python3 -B - "$output" "$root" "$state" "${modes[*]}" "$seed" "$duration" "$jobs" "$memory" "$strict" "$bless" "$tier" "${inputs[@]}" <<'EOF'
-import json, pathlib, re, subprocess, sys
+import json, os, pathlib, re, subprocess, sys
 output, root, state, modes = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 seed, duration, jobs, memory, strict, bless, tier = sys.argv[5:12]
 inputs = sys.argv[12:]
@@ -567,7 +588,7 @@ report = {
     "identity": {
         "revision": run("git", "rev-parse", "--verify", "-q", "HEAD") or None,
         "changed": [line[3:] for line in run("git", "status", "--porcelain").splitlines()],
-        "zig": run("zig", "version"),
+        "zig": run(os.environ.get("ZPARQ_ZIG", "zig"), "version"),
         "peers": peers,
     },
     "mutation": mutation,

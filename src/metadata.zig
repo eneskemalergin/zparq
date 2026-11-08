@@ -7,6 +7,7 @@
 //! the returned `FileMetaData`.
 
 const std = @import("std");
+const compat = @import("compat.zig");
 
 const thrift = @import("thrift.zig");
 
@@ -163,13 +164,13 @@ pub const EncodingSet = struct {
     bits: u32 = 0,
 
     pub fn add(set: *EncodingSet, encoding: Encoding) void {
-        const id = @intFromEnum(encoding);
+        const id = compat.enumToInt(encoding);
         const bit: u5 = if (id >= 0 and id < 31) @intCast(id) else 31;
         set.bits |= @as(u32, 1) << bit;
     }
 
     pub fn has(set: EncodingSet, encoding: Encoding) bool {
-        const id = @intFromEnum(encoding);
+        const id = compat.enumToInt(encoding);
         if (id < 0 or id > 31) return false;
         return set.bits & (@as(u32, 1) << @intCast(id)) != 0;
     }
@@ -371,7 +372,7 @@ fn parseSchemaElement(r: *thrift.Reader) Error!SchemaNode {
     var last: i16 = 0;
     while (try r.readFieldBegin(&last)) |field| switch (field.id) {
         1 => if (field.type == .i32) {
-            node.physical_type = @enumFromInt(try r.readI32());
+            node.physical_type = compat.enumFromInt(PhysicalType, try r.readI32());
         } else return error.InvalidThrift,
         2 => if (field.type == .i32) {
             node.type_length = try r.readI32();
@@ -379,7 +380,7 @@ fn parseSchemaElement(r: *thrift.Reader) Error!SchemaNode {
         3 => if (field.type == .i32) {
             // Checked here, not where the schema is flattened, so the root
             // element is checked too.
-            const repetition: Repetition = @enumFromInt(try r.readI32());
+            const repetition: Repetition = compat.enumFromInt(Repetition, try r.readI32());
             switch (repetition) {
                 .required, .optional, .repeated => node.repetition = repetition,
                 _ => return error.InvalidSchema,
@@ -395,7 +396,7 @@ fn parseSchemaElement(r: *thrift.Reader) Error!SchemaNode {
             node.num_children = @intCast(count);
         } else return error.InvalidThrift,
         6 => if (field.type == .i32) {
-            node.converted_type = @enumFromInt(try r.readI32());
+            node.converted_type = compat.enumFromInt(ConvertedType, try r.readI32());
         } else return error.InvalidThrift,
         7 => if (field.type == .i32) {
             node.scale = try r.readI32();
@@ -779,7 +780,7 @@ fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnChunk, path: []const []c
     var last: i16 = 0;
     while (try r.readFieldBegin(&last)) |field| switch (field.id) {
         1 => if (field.type == .i32) {
-            chunk.physical_type = @enumFromInt(try r.readI32());
+            chunk.physical_type = compat.enumFromInt(PhysicalType, try r.readI32());
             seen |= 1;
         } else return error.InvalidThrift,
         2 => if (field.type == .list) {
@@ -791,7 +792,7 @@ fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnChunk, path: []const []c
                     try r.skipElement(list.elem);
                     continue;
                 }
-                chunk.encodings.add(@enumFromInt(try r.readI32()));
+                chunk.encodings.add(compat.enumFromInt(Encoding, try r.readI32()));
             }
         } else return error.InvalidThrift,
         3 => if (field.type == .list) {
@@ -805,7 +806,7 @@ fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnChunk, path: []const []c
             }
         } else return error.InvalidThrift,
         4 => if (field.type == .i32) {
-            chunk.codec = @enumFromInt(try r.readI32());
+            chunk.codec = compat.enumFromInt(Codec, try r.readI32());
             seen |= 2;
         } else return error.InvalidThrift,
         5 => if (field.type == .i64) {

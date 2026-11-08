@@ -1,6 +1,7 @@
 //! Builds the `zparq` module, runs its unit tests, and checks the formatting of
 //! the shipped sources and build files.
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
@@ -50,7 +51,7 @@ pub fn build(b: *std.Build) void {
                 .PROJECT_VERSION_PATCH = 2,
                 .HAVE_SYS_UIO_H_01 = 1,
             });
-            const flags: []const []const u8 = if (optimize == .Debug)
+            const flags: []const []const u8 = if (optimize == @TypeOf(optimize).Debug)
                 &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti", "-fno-semantic-interposition", "-DHAVE_BUILTIN_CTZ=1", "-DHAVE_BUILTIN_EXPECT=1", "-DHAVE_BUILTIN_PREFETCH=1", "-DHAVE_ATTRIBUTE_ALWAYS_INLINE=1" }
             else
                 &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti", "-fno-semantic-interposition", "-DHAVE_BUILTIN_CTZ=1", "-DHAVE_BUILTIN_EXPECT=1", "-DHAVE_BUILTIN_PREFETCH=1", "-DHAVE_ATTRIBUTE_ALWAYS_INLINE=1", "-DNDEBUG" };
@@ -66,7 +67,12 @@ pub fn build(b: *std.Build) void {
         },
     }
 
-    const fmt = b.addFmt(.{ .paths = &.{ "src", "tests", "build.zig", "build.zig.zon" }, .check = true });
+    // Zig 0.17 takes the paths of a format step as LazyPath values; Zig 0.16 takes strings.
+    const fmt_paths = if (comptime builtin.zig_version.minor >= 17)
+        &[_]std.Build.LazyPath{ b.path("src"), b.path("tests"), b.path("build.zig"), b.path("build.zig.zon") }
+    else
+        &[_][]const u8{ "src", "tests", "build.zig", "build.zig.zon" };
+    const fmt = b.addFmt(.{ .paths = fmt_paths, .check = true });
     b.step("fmt", "Fail when src/, tests/, or the build files are not zig fmt clean").dependOn(&fmt.step);
 
     const test_step = b.step("test", "Run the unit tests in src/ and tests/");

@@ -375,9 +375,9 @@ const Thrift = struct {
     fn field(t: *Thrift, last: *i16, id: i16, kind: Kind) !void {
         const delta = id - last.*;
         if (delta > 0 and delta <= 15) {
-            try t.byte(@as(u8, @intCast(delta)) << 4 | @intFromEnum(kind));
+            try t.byte(@as(u8, @intCast(delta)) << 4 | support.enumToInt(kind));
         } else {
-            try t.byte(@intFromEnum(kind));
+            try t.byte(support.enumToInt(kind));
             try t.zigzag(id);
         }
         last.* = id;
@@ -405,9 +405,9 @@ const Thrift = struct {
 
     fn listHeader(t: *Thrift, len: usize, kind: Kind) !void {
         if (len < 15) {
-            try t.byte(@as(u8, @intCast(len)) << 4 | @intFromEnum(kind));
+            try t.byte(@as(u8, @intCast(len)) << 4 | support.enumToInt(kind));
         } else {
-            try t.byte(0xf0 | @intFromEnum(kind));
+            try t.byte(0xf0 | support.enumToInt(kind));
             try t.varint(len);
         }
     }

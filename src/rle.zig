@@ -515,7 +515,7 @@ test "[edge] - [rle hybrid]: bit width 0 decodes zeros from both run kinds" {
     var d = try Decoder.init(&.{ 0x08, 0x03 }, 0);
     var out: [12]u32 = undefined;
     try d.decode(u32, &out);
-    try std.testing.expectEqualSlices(u32, &([_]u32{0} ** 12), &out);
+    try std.testing.expectEqualSlices(u32, &@as([12]u32, @splat(0)), &out);
 }
 
 test "[failure] - [rle hybrid]: rejects data that ends before the requested count" {
@@ -559,7 +559,7 @@ test "[unit] - [level runs]: a bit-packed final group may pad past the count" {
 test "[regression] - [level runs]: a final bit-packed run may pad past the count by whole groups" {
     // Width 1: one bit-packed run of 32 groups (256 values), of which the
     // first eight are the page's values; the rest is zero padding.
-    var run = [_]u8{0} ** 33;
+    var run: [33]u8 = @splat(0);
     run[0] = 0x41;
     try checkCount(&run, 1, 8);
     try checkCount(&run, 1, 256);
@@ -567,7 +567,7 @@ test "[regression] - [level runs]: a final bit-packed run may pad past the count
     // Bytes of the run's groups that the count needs must be present.
     try std.testing.expectError(error.CorruptPage, checkCount(run[0..10], 1, 8));
     // A run after the count is covered is corrupt, even after padding.
-    var followed = [_]u8{0} ** 35;
+    var followed: [35]u8 = @splat(0);
     followed[0] = 0x41;
     followed[33] = 0x02;
     try std.testing.expectError(error.CorruptPage, checkCount(&followed, 1, 8));
@@ -591,7 +591,7 @@ test "[edge] - [level runs]: zero bytes after the last value are padding" {
     var rle_decoder = try Decoder.init(&rle, 1);
     var rle_out: [8]u8 = undefined;
     try rle_decoder.decode(u8, &rle_out);
-    try std.testing.expectEqualSlices(u8, &([_]u8{1} ** 8), &rle_out);
+    try std.testing.expectEqualSlices(u8, &@as([8]u8, @splat(1)), &rle_out);
     // A bit-packed group of 1, 0, 1, 0, 0, 0, 0, 0 with zero bytes after it.
     const group = [_]u8{ 0x03, 0x05, 0x00, 0x00 };
     try checkCount(&group, 1, 8);

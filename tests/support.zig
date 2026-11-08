@@ -30,6 +30,49 @@ pub const fixtures = struct {
     pub const zstd_v2 = @embedFile("data/zstd_v2.parquet");
 };
 
+// Zig 0.17's `zig fmt` rewrites `@intFromEnum` and `@enumFromInt` to
+// `@backingInt` and `@fromBackingInt`, which Zig 0.16 cannot compile. These
+// shims keep the conversions out of the formatter's reach. They copy
+// `src/compat.zig`, which the tests cannot import.
+// zig fmt: off
+
+/// The integer value of an enum: `@intFromEnum` on both versions. Zig 0.17's
+/// formatter rewrites that builtin to `@backingInt`, which Zig 0.16 lacks.
+pub fn enumToInt(e: anytype) @typeInfo(@TypeOf(e)).@"enum".tag_type {
+    return @intFromEnum(e);
+}
+
+/// The value of enum `E` for the integer `raw`: `@enumFromInt` on both versions.
+/// Zig 0.17's formatter rewrites that builtin to `@fromBackingInt`, which Zig
+/// 0.16 lacks.
+pub fn enumFromInt(comptime E: type, raw: anytype) E {
+    return @enumFromInt(raw);
+}
+
+// zig fmt: on
+
+/// The fixture names in declaration order. Zig 0.17 lists a container's
+/// declarations as `decl_names`; Zig 0.16 lists `decls` with a name each.
+pub fn fixtureNames() []const [:0]const u8 {
+    const info = @typeInfo(fixtures).@"struct";
+    if (comptime @hasField(@TypeOf(info), "decl_names")) return info.decl_names;
+    comptime var names: [info.decls.len][:0]const u8 = undefined;
+    inline for (info.decls, 0..) |d, i| names[i] = d.name;
+    const out = names;
+    return &out;
+}
+
+/// The bytes of `s` repeated `n` times, as a comptime-known slice. Zig 0.17
+/// removed the `**` operator on arrays and slices.
+pub fn repeat(comptime s: []const u8, comptime n: usize) []const u8 {
+    comptime {
+        @setEvalBranchQuota(n * s.len * 16 + 1000);
+        var out: []const u8 = "";
+        for (0..n) |_| out = out ++ s;
+        return out;
+    }
+}
+
 /// Checks that `actual` holds the rows of `expected` for a flat column: the
 /// length, each row's null flag, and each present value through the accessor
 /// of its physical type. Byte layouts are checked by the suites that own them.

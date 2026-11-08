@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("zparq-validate.zig"),
             .target = target,
             .optimize = optimize,
-            .strip = optimize == .ReleaseFast,
+            .strip = optimize == @TypeOf(optimize).ReleaseFast,
             .imports = imports,
         }),
     });

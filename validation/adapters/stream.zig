@@ -284,7 +284,9 @@ fn touch(totals: *Totals, pointer: ?*const anyopaque, len: usize) void {
     const Lanes = @Vector(4, u64);
     var lanes: Lanes = @splat(0);
     var i: usize = 0;
-    while (i + 32 <= len) : (i += 32) lanes ^= @as(Lanes, @bitCast(base[i..][0..32].*));
+    // The lanes load through a vector pointer: Zig 0.17 lowers a bitcast from a
+    // byte array to a vector into one load per lane.
+    while (i + 32 <= len) : (i += 32) lanes ^= @as(*align(1) const Lanes, @ptrCast(base + i)).*;
     var acc: u64 = @reduce(.Xor, lanes);
     while (i + 8 <= len) : (i += 8) acc ^= std.mem.readInt(u64, base[i..][0..8], .little);
     while (i < len) : (i += 1) acc ^= base[i];

@@ -18,6 +18,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const codec = @import("codec.zig");
 const metadata = @import("metadata.zig");
+const compat = @import("compat.zig");
 const stream = @import("stream.zig");
 const batch_mod = @import("batch.zig");
 const bits = @import("bits.zig");
@@ -814,7 +815,7 @@ pub const Writer = struct {
             try compact.integer(5, @intCast(writer.fields.len));
             try compact.stop();
             for (writer.fields) |field| {
-                try compact.integer(1, @intFromEnum(field.physical_type));
+                try compact.integer(1, compat.enumToInt(field.physical_type));
                 if (field.physical_type == .fixed_len_byte_array) try compact.integer(2, @intCast(field.type_length));
                 try compact.integer(3, @intFromBool(field.nullable));
                 try compact.binary(4, field.name);
@@ -834,7 +835,7 @@ pub const Writer = struct {
             for (writer.fields, writer.chunks.items[g * writer.fields.len ..][0..writer.fields.len], 0..) |field, chunk, column| {
                 try compact.long(2, @intCast(chunk.offset));
                 try compact.field(3, 12);
-                try compact.integer(1, @intFromEnum(field.physical_type));
+                try compact.integer(1, compat.enumToInt(field.physical_type));
                 try compact.field(2, 9);
                 try compact.list(@popCount(chunk.encodings.bits), 5);
                 for (0..32) |id| if ((chunk.encodings.bits >> @intCast(id)) & 1 != 0) try compact.signed(@intCast(id));
@@ -842,7 +843,7 @@ pub const Writer = struct {
                 const path = if (writer.leaves) |leaves| leaves[column].path else &.{field.name};
                 try compact.list(path.len, 8);
                 for (path) |name| try compact.string(name);
-                try compact.integer(4, @intFromEnum(writer.options.compression));
+                try compact.integer(4, compat.enumToInt(writer.options.compression));
                 try compact.long(5, @intCast(chunk.values));
                 try compact.long(6, @intCast(chunk.raw_size));
                 try compact.long(7, @intCast(chunk.size));
@@ -1111,7 +1112,7 @@ pub const Writer = struct {
                 try compact.integer(1, @intCast(shape.entries));
                 try compact.integer(2, @intCast(writer.page.nulls));
                 try compact.integer(3, @intCast(shape.rows));
-                try compact.integer(4, @intFromEnum(shape.encoding));
+                try compact.integer(4, compat.enumToInt(shape.encoding));
                 try compact.integer(5, @intCast(shape.sections.definition));
                 try compact.integer(6, @intCast(shape.sections.repetition));
                 try compact.field(7, if (writer.options.compression != .uncompressed) 1 else 2);
@@ -1119,7 +1120,7 @@ pub const Writer = struct {
             } else {
                 try compact.field(5, 12);
                 try compact.integer(1, @intCast(shape.entries));
-                try compact.integer(2, @intFromEnum(shape.encoding));
+                try compact.integer(2, compat.enumToInt(shape.encoding));
                 try compact.integer(3, 3);
                 try compact.integer(4, 3);
                 try compact.stop();
@@ -1127,7 +1128,7 @@ pub const Writer = struct {
             .dictionary => {
                 try compact.field(7, 12);
                 try compact.integer(1, @intCast(shape.entries));
-                try compact.integer(2, @intFromEnum(metadata.Encoding.plain));
+                try compact.integer(2, compat.enumToInt(metadata.Encoding.plain));
                 try compact.stop();
             },
         }
@@ -1679,12 +1680,12 @@ const Compact = struct {
     out: *std.Io.Writer,
 
     fn schemaNode(c: *Compact, node: metadata.SchemaNode) Error!void {
-        if (node.physical_type) |physical| try c.integer(1, @intFromEnum(physical));
+        if (node.physical_type) |physical| try c.integer(1, compat.enumToInt(physical));
         if (node.type_length) |length| try c.integer(2, length);
-        if (node.repetition) |repetition| try c.integer(3, @intFromEnum(repetition));
+        if (node.repetition) |repetition| try c.integer(3, compat.enumToInt(repetition));
         try c.binary(4, node.name);
         if (node.isGroup()) try c.integer(5, @intCast(node.num_children));
-        if (node.converted_type) |converted| try c.integer(6, @intFromEnum(converted));
+        if (node.converted_type) |converted| try c.integer(6, compat.enumToInt(converted));
         if (node.scale) |scale| try c.integer(7, scale);
         if (node.precision) |precision| try c.integer(8, precision);
         if (node.field_id) |id| try c.integer(9, id);
@@ -1790,12 +1791,12 @@ fn expectHybrid(levels: []const u16, bit_width: u8, expected: []const u8) !void 
 
 test "[unit] - [level encoder]: thirty equal levels form one RLE run" {
     // Header 30 << 1 = 0x3c, then the one-byte value 1.
-    try expectHybrid(&([_]u16{1} ** 30), 1, &.{ 0x3c, 0x01 });
+    try expectHybrid(&@as([30]u16, @splat(1)), 1, &.{ 0x3c, 0x01 });
 }
 
 test "[edge] - [level encoder]: eight equal levels at bit width 1 stay bit-packed" {
     // Below the bit width 1 threshold of 24 values, the run is packed: header 0x03, byte 0xff.
-    try expectHybrid(&([_]u16{1} ** 8), 1, &.{ 0x03, 0xff });
+    try expectHybrid(&@as([8]u16, @splat(1)), 1, &.{ 0x03, 0xff });
 }
 
 test "[unit] - [level encoder]: alternating levels form one bit-packed group" {
@@ -1805,7 +1806,7 @@ test "[unit] - [level encoder]: alternating levels form one bit-packed group" {
 
 test "[edge] - [level encoder]: all-null levels form one RLE run of zeros" {
     // Header 24 << 1 = 0x30, then the value 0.
-    try expectHybrid(&([_]u16{0} ** 24), 1, &.{ 0x30, 0x00 });
+    try expectHybrid(&@as([24]u16, @splat(0)), 1, &.{ 0x30, 0x00 });
 }
 
 test "[edge] - [level encoder]: a section ending mid-group zero-fills its last group" {
@@ -1837,7 +1838,7 @@ test "[unit] - [level encoder]: runs around a group of 8 mix RLE and bit-packed 
 
 test "[unit] - [level encoder]: bit width 9 stores RLE values in two bytes" {
     // Header 8 << 1 = 0x10, then the value 300 = 0x012c little-endian.
-    try expectHybrid(&([_]u16{300} ** 8), 9, &.{ 0x10, 0x2c, 0x01 });
+    try expectHybrid(&@as([8]u16, @splat(300)), 9, &.{ 0x10, 0x2c, 0x01 });
 }
 
 test "[unit] - [level encoder]: bit width 9 packs a group into nine bytes" {
@@ -1848,7 +1849,7 @@ test "[unit] - [level encoder]: bit width 9 packs a group into nine bytes" {
 test "[unit] - [level encoder]: a level section starts with its byte length" {
     var payload: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer payload.deinit();
-    _ = try writeLevels(&payload, &([_]u16{1} ** 30), 1, true);
+    _ = try writeLevels(&payload, &@as([30]u16, @splat(1)), 1, true);
     try std.testing.expectEqualSlices(u8, &.{ 0x02, 0x00, 0x00, 0x00, 0x3c, 0x01 }, payload.written());
 }
 
