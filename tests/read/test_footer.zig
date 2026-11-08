@@ -84,6 +84,18 @@ test "[integration] - [footer]: derives nested paths and level maxima" {
     try std.testing.expectEqual(zarrow.LogicalType.list, reader.metadata.schema[1].logical_type.?);
 }
 
+test "[unit] - [footer]: finds top-level fields by name and skips nested names" {
+    var reader = try zarrow.openBuffer(std.testing.allocator, nested, .{});
+    defer reader.deinit();
+    // Top-level fields `list_i32` (a three-level list: group, repeated `list`,
+    // leaf `element`) and `point` (a struct of `x` and `y`).
+    try std.testing.expectEqual(@as(?usize, 0), reader.fieldIndex("list_i32"));
+    try std.testing.expectEqual(@as(?usize, 1), reader.fieldIndex("point"));
+    for ([_][]const u8{ "list", "element", "x", "point.x", "missing", "" }) |name| {
+        try std.testing.expectEqual(@as(?usize, null), reader.fieldIndex(name));
+    }
+}
+
 test "[failure] - [footer]: rejects missing or wrong magic and impossible footer lengths" {
     const gpa = std.testing.allocator;
     try std.testing.expectError(error.Truncated, zarrow.openBuffer(gpa, "", .{}));

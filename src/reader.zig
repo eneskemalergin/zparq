@@ -238,6 +238,27 @@ pub const Reader = struct {
     pub fn findColumn(reader: *const Reader, dotted_path: []const u8) ?usize {
         return metadata.findColumn(reader.metadata.columns, dotted_path);
     }
+
+    /// The index of the first top-level field named exactly `name`, as
+    /// `RecordBatchReaderOptions.fields` and the filter terms take it, or null.
+    /// A nested name such as `"point.x"` is not a top-level field.
+    pub fn fieldIndex(reader: *const Reader, name: []const u8) ?usize {
+        const schema = reader.metadata.schema;
+        if (schema.len == 0) return null;
+        // The schema lists its nodes in pre-order, so each top-level field is
+        // followed by its subtree: count the nodes still owed to skip past it.
+        var at: usize = 1;
+        for (0..schema[0].num_children) |field| {
+            if (at >= schema.len) return null;
+            if (std.mem.eql(u8, schema[at].name, name)) return field;
+            var owed: usize = 1;
+            while (owed > 0) : (at += 1) {
+                if (at >= schema.len) return null;
+                owed = owed - 1 + schema[at].num_children;
+            }
+        }
+        return null;
+    }
 };
 
 pub const Source = union(enum) {

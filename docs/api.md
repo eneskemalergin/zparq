@@ -55,7 +55,7 @@ while (try stream.next()) |batch| {
 This fragment assumes an existing reader, allocator, and consumer.
 
 - `init` checks the options, the selected fields and row groups, and the chunks of the first row group. `allocator` owns the stream's storage, including the decoded windows that exported arrays adopt, so it must outlive every array the stream returns. The reader must outlive the stream.
-- `fields` lists top-level field indices in output order. An empty list selects every field. A field with several leaves contributes all of them, in schema order. `row_groups` selects and orders row groups; null selects all of them.
+- `fields` lists top-level field indices in output order. `reader.fieldIndex(name)` returns the index of the first top-level field named exactly `name`, or null; a dotted path names a leaf column (`findColumn`), not a field. An empty list selects every field. A field with several leaves contributes all of them, in schema order. `row_groups` selects and orders row groups; null selects all of them.
 - `next()` returns a `RecordBatch` with `rows` root records and one `BatchView` per selected leaf, in output order. Every view has `len == rows`.
 - A flat leaf's view is a row range of `view.batch`, starting at `view.offset`. The range is borrowed from the leaf's decoded window, which the stream fills across page boundaries as the batch needs it.
 - A repeated leaf's view holds copied level entries and values for the rows. Read it through `view.batch`, whose `rowCount()` is `rows`, with `definitionLevels`, `repetitionLevels`, and `listView`. Its `offset` is 0.
