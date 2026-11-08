@@ -1,0 +1,86 @@
+# Memory and limits
+
+Every buffer zarrow keeps has an owner and a limit of its own: the footer, a stored page, a page header, the decoded values, the output handed back, and a buffered row group. Each limit says what it counts and what it leaves out. A limit on how much one call returns or one page holds ends that batch, view, or page early, and the next one carries on; a limit on something that must be held whole is a named error, never a silent truncation. None of them is a limit on the process: allocator overhead, the stack, the codec libraries' own state, and RSS are outside all of them.
+
+## Opening and whole-column reads
+
+The reader's options apply to everything read through it, cursors and streams included.
+
+| Option              | Default   | At the limit       |
+| ------------------- | --------- | ------------------ |
+| `max_footer_bytes`  | 64 MiB    | `FooterTooLarge`   |
+| `max_page_bytes`    | 64 MiB    | `PageTooLarge`     |
+| `max_chunk_bytes`   | unlimited | `ChunkTooLarge`    |
+| `max_decode_bytes`  | unlimited | `DecodeTooLarge`   |
+
+- `max_page_bytes` applies to the uncompressed size every page header declares, before anything is decompressed.
+- `max_chunk_bytes` and `max_decode_bytes` are opt-in for whole-column reads: `readColumn` holds a whole decoded chunk, so its memory follows the chunk unless you set them. The decode limit counts the `Batch` and decode scratch, including retained capacity and the overlap while a buffer grows; it leaves out metadata, stored chunk bytes, and the input.
+- The schema itself is bounded too: at most 1,000,000 schema elements (`error.InvalidSchema` past it) and a nesting depth of 64 (`error.SchemaTooDeep`).
+
+## Cursors
+
+`ColumnCursor` and `RowCursor` take their own limits, and the reader's smaller ones still apply.
+
+| Option                  | Default | At the limit       |
+| ----------------------- | ------- | ------------------ |
+| `max_rows`              | 65,536  | ends the view      |
+| `max_output_bytes`      | 8 MiB   | `OutputTooLarge`   |
+| `max_stored_page_bytes` | 64 MiB  | `PageTooLarge`     |
+| `max_header_bytes`      | 64 KiB  | `HeaderTooLarge`   |
+| `max_decode_bytes`      | 64 MiB  | `DecodeTooLarge`   |
+
+A cursor keeps the largest page, dictionary, and scratch it has seen, so its memory follows the page size rather than the row group size. It decompresses each page whole, and decodes its values a view at a time. `max_output_bytes` counts validity and offsets with the values; a single value, or for `RowCursor` a single record, that cannot fit fails rather than being split.
+
+## Record batches
+
+A `RecordBatchReader` has the same row and output limits per batch, and the stored-page and header limits per selected leaf. Its decode budget is one budget for the whole stream: the decoded windows, page bodies, scratch, and dictionaries of every selected leaf together, with their retained capacity, and the released storage it keeps for the next Arrow batch. The default is 64 MiB plus 4 MiB for each selected leaf: the base covers one page body at the default page limit, and each leaf's share covers its other pages, its dictionary, and its window of one batch.
+
+The leaves of a row group are decoded in step, so the current page body of every selected leaf is held at once. A writer that stores a whole row group's column in one page makes those bodies large; set `max_decode_bytes` yourself for such files.
+
+For a stream over a file, the peak of requested live bytes is bounded by:
+
+```math
+\text{peak} \le F + \sum_{l} \left( S_l + H + L \right) + D + O
+```
+
+- $`F`$: the footer metadata parsed at open, at most `max_footer_bytes`.
+- $`S_l`$: the stored bytes of leaf $`l`$'s current page, at most `max_stored_page_bytes`. A buffer source stores nothing, so $`S_l = 0`$.
+- $`H`$: one leaf's header buffer, at most `max_header_bytes`.
+- $`L`$: the stream's fixed state for one leaf: its page reader, two batches, and a view.
+- $`D`$: `max_decode_bytes`: the retained decode state of every leaf, the released storage kept for reuse, and the decode temporaries the leaves take in turn.
+- $`O`$: the copied rows of one batch, at most `max_output_bytes`, and their retained capacity.
+
+The leaves share one stored-page buffer for compressed v1 pages and for dictionaries they do not keep, so the sum over $`S_l`$ overstates that part. Flat rows an Arrow array takes over add nothing to $`O`$: they belong to the array until it is released, outside the stream's limits.
+
+A dictionary field is charged its plain output plus 4 bytes per row, and a view field its plain output plus 12 bytes per row, so $`O`$ bounds both.
+
+## Writers
+
+| Option                  | Default   | Applies to              |
+| ----------------------- | --------- | ----------------------- |
+| `max_page_rows`         | 8,192     | every page              |
+| `max_page_bytes`        | 1 MiB     | every page              |
+| `dictionary_page_bytes` | 1 MiB     | every dictionary        |
+| `max_footer_bytes`      | 64 MiB    | the footer              |
+| `max_row_groups`        | 65,536    | the file                |
+| `max_group_rows`        | 65,536    | `BufferedWriter` groups |
+| `max_group_bytes`       | 64 MiB    | `BufferedWriter` groups |
+| `max_group_rows`        | 1,048,576 | `RecordWriter` groups   |
+| `max_group_bytes`       | 64 MiB    | `RecordWriter` groups   |
+
+- Page limits split larger appends across pages. Only a single value larger than `max_page_bytes` fails, with `error.PageTooLarge`. With `coalesce_pages`, small appends are copied into one bounded pending page first.
+- A dictionary-encoded chunk holds its pages until the dictionary is final, so its memory grows with the pages before the fallback, or with the whole chunk when the dictionary never reaches its bound.
+- The footer grows with the row groups and is capped by `max_footer_bytes` (`error.MetadataTooLarge`), which also bounds the bytes kept for statistics bounds.
+- A row or record larger than its group's byte limit fails with `error.GroupTooLarge`. The group limits count logical bytes (values, offsets, levels, and validity), not allocations; buffers keep their capacity for the next group.
+
+## Arrow IPC
+
+The IPC reader bounds one message's metadata by `max_metadata_bytes` (64 MiB, `error.MetadataTooLarge`) and its body by `max_body_bytes` (256 MiB, `error.BodyTooLarge`), checked before the bytes are read; for a compressed body the limit also applies to the decoded size of its buffers.
+
+## Outside every limit
+
+- The state the C codec libraries keep, such as libzstd's and Brotli's contexts: the libraries allocate it themselves, outside the allocator you pass.
+- Allocator overhead, the stack, and process RSS.
+- Arrays and copies a consumer holds after they were handed out.
+
+A leaf decompresses each page into one buffer that grows to the largest page it has held, so a large page body is one allocation of its full size, and the first touch of new memory faults it in page by page. An allocator that backs large buffers with huge pages, or glibc run with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, faults them in 2 MiB units instead, which costs less time. The bounds above count requested bytes, so they do not change with it; RSS does.

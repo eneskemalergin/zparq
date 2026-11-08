@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="#what-it-does">What it does</a> | <a href="#example">Example</a> | <a href="#build">Build</a> | <a href="#checks">Checks</a> | <a href="#status">Status</a>
+  <a href="#what-it-does">What it does</a> | <a href="#documentation">Documentation</a> | <a href="#example">Example</a> | <a href="#build">Build</a> | <a href="#checks">Checks</a> | <a href="#status">Status</a>
 </p>
 
 <!-- markdownlint-enable MD041 -->
@@ -41,7 +41,13 @@ zarrow is a Zig library that reads and writes Apache Parquet and exchanges Arrow
 - **Exchanges Arrow:** record batches leave as Arrow C Data arrays or an Arrow C stream, struct arrays come in to the record writer, and Arrow IPC streams and files are read and written.
 - **Keeps memory to its limits:** stored pages, headers, decoding, returned output, footer metadata, and buffered row groups each have their own limit, and a record that does not fit fails whole rather than in fragments.
 
-The API, its lifetimes, and its limits are in [`docs/api.md`](docs/api.md).
+## Documentation
+
+The [wiki](wiki/Home.md) follows a file from its bytes to Arrow arrays and back, with runs on the repository's test files:
+
+[Getting started](wiki/Getting-Started.md) | [Inside a Parquet file](wiki/Inside-a-Parquet-File.md) | [Reading columns](wiki/Reading-Columns.md) | [Record batches](wiki/Record-Batches.md) | [Filters and pruning](wiki/Filters-and-Pruning.md) | [Arrow exchange](wiki/Arrow-Exchange.md) | [Arrow IPC](wiki/Arrow-IPC.md) | [Writing files](wiki/Writing-Files.md) | [Memory and limits](wiki/Memory-and-Limits.md) | [Errors](wiki/Errors.md) | [Coverage](wiki/Coverage.md)
+
+The API reference, with every lifetime and limit, is [`docs/api.md`](docs/api.md).
 
 ## Example
 

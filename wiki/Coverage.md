@@ -1,0 +1,134 @@
+# Coverage
+
+What zarrow reads it is meant to write too, apart from the deprecated forms (PLAIN_DICTIONARY, BIT_PACKED, Hadoop LZ4) whose successors it writes. The tables below show where that holds today. A "no" is a named error when zarrow meets the feature, never values read as something else ([Errors](Errors#zarrow-does-not-support-it)); for an annotation the error comes when the column becomes Arrow arrays, since a plain column read returns the physical values. Bloom filters are the one exception: zarrow ignores them.
+
+## Physical types
+
+| Type                   | Read | Write |
+| ---------------------- | ---- | ----- |
+| BOOLEAN                | yes  | yes   |
+| INT32                  | yes  | yes   |
+| INT64                  | yes  | yes   |
+| INT96                  | yes  | yes   |
+| FLOAT                  | yes  | yes   |
+| DOUBLE                 | yes  | yes   |
+| BYTE_ARRAY             | yes  | yes   |
+| FIXED_LEN_BYTE_ARRAY   | yes  | yes   |
+
+- Values keep their bits: a NaN, an infinity, and a negative zero come back as stored.
+- INT96 chunks are written with null counts but no minimum or maximum. Converted to Arrow, INT96 reads as a timestamp in nanoseconds.
+
+## Logical types
+
+Reading a column gives physical values whatever the annotation. The annotation matters when values become Arrow arrays ([Arrow exchange](Arrow-Exchange#a-whole-row-group)) and when Arrow arrays become a file ([Writing files](Writing-Files#from-arrow)).
+
+| Annotation              | To Arrow | From Arrow |
+| ----------------------- | -------- | ---------- |
+| signed INT              | yes      | yes        |
+| unsigned INT            | yes      | yes        |
+| STRING                  | yes      | yes        |
+| DATE                    | yes      | yes        |
+| TIME                    | yes      | yes        |
+| TIMESTAMP               | yes      | yes        |
+| DECIMAL                 | yes      | yes        |
+| FLOAT16                 | yes      | yes        |
+| LIST                    | yes      | yes        |
+| MAP                     | yes      | yes        |
+| legacy two-level lists  | no       | no         |
+| ENUM                    | no       | no         |
+| UUID                    | no       | no         |
+| JSON                    | no       | no         |
+| BSON                    | no       | no         |
+| INTERVAL                | no       | no         |
+| VARIANT                 | no       | no         |
+| GEOMETRY                | no       | no         |
+| GEOGRAPHY               | no       | no         |
+
+- DECIMAL converts to Decimal128 and must fit it; from Arrow, `d:P,S` with P up to 38 is written. TIMESTAMP keeps whether it is adjusted to UTC, but not a zone name.
+- A schema may nest at most 64 levels deep; a deeper one fails at open with `SchemaTooDeep`.
+
+## Encodings and codecs
+
+| Encoding                 | Read        | Write |
+| ------------------------ | ----------- | ----- |
+| PLAIN                    | yes         | yes   |
+| PLAIN_DICTIONARY         | yes         | no    |
+| RLE_DICTIONARY           | yes         | yes   |
+| RLE                      | yes         | yes   |
+| BIT_PACKED               | levels only | no    |
+| DELTA_BINARY_PACKED      | yes         | yes   |
+| DELTA_LENGTH_BYTE_ARRAY  | yes         | yes   |
+| DELTA_BYTE_ARRAY         | yes         | yes   |
+| BYTE_STREAM_SPLIT        | yes         | yes   |
+
+- PLAIN_DICTIONARY is the deprecated name of the same dictionary scheme; zarrow writes RLE_DICTIONARY pages after a PLAIN dictionary page.
+- BIT_PACKED is read only as the deprecated level encoding; as a value encoding it is refused.
+- BYTE_STREAM_SPLIT is written for FLOAT and DOUBLE, and the delta encodings for the integer and byte-array types they are defined for.
+
+| Codec          | Read | Write |
+| -------------- | ---- | ----- |
+| UNCOMPRESSED   | yes  | yes   |
+| SNAPPY         | yes  | yes   |
+| GZIP           | yes  | yes   |
+| ZSTD           | yes  | yes   |
+| LZ4_RAW        | yes  | yes   |
+| LZ4            | yes  | no    |
+| BROTLI         | yes  | yes   |
+| LZO            | no   | no    |
+
+- LZ4 is the deprecated Hadoop framing. A page is read as Hadoop frames when they account for all its bytes, and as one raw block otherwise; LZ4_RAW is written instead.
+- Gzip and Zstd accept concatenated members and frames and check their content checksums. A Zstd frame that needs a dictionary is refused.
+
+## Pages and metadata
+
+| Feature             | Read          | Write       |
+| ------------------- | ------------- | ----------- |
+| data page v1        | yes           | yes         |
+| data page v2        | yes           | yes         |
+| dictionary page     | yes           | yes         |
+| page CRC-32         | checked       | yes         |
+| chunk statistics    | used to prune | yes         |
+| ColumnIndex         | used to prune | flat leaves |
+| OffsetIndex         | used to prune | flat leaves |
+| bloom filter        | ignored       | no          |
+| modular encryption  | no            | no          |
+| external chunks     | no            | no          |
+
+## Arrow formats
+
+How each Arrow type moves: out of a Parquet file (through the record stream or `readRowGroup`), into one (through `RecordWriter`), and through Arrow IPC (both ways).
+
+| Arrow type            | From Parquet | To Parquet | IPC |
+| --------------------- | ------------ | ---------- | --- |
+| boolean               | yes          | yes        | yes |
+| 8 and 16-bit integers | yes          | yes        | yes |
+| 32 and 64-bit integers| yes          | yes        | yes |
+| float16               | yes          | yes        | yes |
+| float32 and float64   | yes          | yes        | yes |
+| utf8 and binary       | yes          | yes        | yes |
+| large utf8 and binary | no           | yes        | yes |
+| utf8 and binary views | yes          | no         | yes |
+| fixed-size binary     | yes          | yes        | yes |
+| decimal128            | yes          | yes        | yes |
+| decimal256            | no           | no         | yes |
+| date32                | yes          | yes        | yes |
+| time (ms to ns)       | yes          | yes        | yes |
+| timestamp             | yes          | yes        | yes |
+| list                  | yes          | yes        | yes |
+| large list            | no           | yes        | yes |
+| struct                | yes          | yes        | yes |
+| map                   | yes          | yes        | yes |
+| dictionary            | yes          | no         | yes |
+
+- Views and dictionaries come out of Parquet only for flat byte-array fields named in `view_fields` and `dictionary_fields` ([Record batches](Record-Batches#byte-arrays-as-dictionaries-or-views)).
+- Null, duration, interval, union, fixed-size list, run-end encoded, and list view arrays are refused everywhere, as are delta dictionaries in IPC.
+- Arrow date64 and time32 in seconds are refused by `RecordWriter`; Parquet's TIME has no seconds unit.
+- `arrow.importArray` copies one primitive array (booleans, 32 and 64-bit integers, floats, binary, UTF-8, and fixed-size binary) into a `Batch`.
+
+## How it is checked
+
+- **Unit tests** (`zig build test`, in Debug and ReleaseFast) read small files written by PyArrow and DuckDB and compare them with values built by hand or taken from those writers, not from a zarrow round trip. They need no Python, network, or corpus.
+- **Independent readers.** The validation suite in the source repository compares every value, null, and level zarrow reads with PyArrow and with parquet-rs, two decoders that share no code. Parquet files zarrow writes are read back by PyArrow, DuckDB, and parquet-rs, and its Arrow IPC streams and files by PyArrow; all must hold the input's values.
+- **The parquet-testing corpus.** Every file of Apache's parquet-testing repository, at a pinned commit, must keep the outcome recorded for it against parquet-rs: the same values for most files, and for the rest a named refusal, a file parquet-rs cannot read, or a recorded difference with its reason.
+- **Damaged input.** Every byte of each small test file's pages is flipped in turn, and seeded campaigns damage copies of the corpus; every read must end in values or a named error, with no crash and no leaked byte. Every allocation is also failed in turn for the test files, and up to 40 per file for the corpus.
+- **Real-world files.** A pinned corpus of files from different writers is streamed and compared, by value digests, peak memory, and time, with PyArrow, Arrow C++, parquet-rs, DuckDB, Polars, DataFusion, and ClickHouse.
