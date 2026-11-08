@@ -1,7 +1,7 @@
 // Streams the columns of a Parquet file as Arrow batches of 65,536 rows through
 // the reader's RecordBatchReader, and reads every byte of every buffer of every
 // batch. With --digest it prints the per-column digests of the real-data check
-// instead (the lines of stream_common.py): the same bytes as zarrow-stream's
+// instead (the lines of stream_common.py): the same bytes as zparq-stream's
 // --digest output.
 //
 //   arrow-cpp-stream [--digest] [--default-threads] [--columns A,B,...] FILE

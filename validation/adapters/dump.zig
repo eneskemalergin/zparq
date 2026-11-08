@@ -13,7 +13,7 @@
 
 const std = @import("std");
 
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 
 /// `args[0]` is the command name; the operands follow it.
 pub fn run(init: std.process.Init, args: []const []const u8) !void {
@@ -23,9 +23,9 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const streaming = args.len > 3 and std.mem.eql(u8, args[3], "stream");
     const row_streaming = args.len > 3 and std.mem.eql(u8, args[3], "rows");
     const recording = args.len > 3 and std.mem.startsWith(u8, args[3], "record");
-    const record_options: zarrow.RecordBatchReaderOptions = if (recording) try recordOptions(args[3]) else .{};
+    const record_options: zparq.RecordBatchReaderOptions = if (recording) try recordOptions(args[3]) else .{};
     const layout = if (args.len > 3 and !streaming and !row_streaming and !recording)
-        std.meta.stringToEnum(zarrow.Layout, args[3]) orelse return error.InvalidArgument
+        std.meta.stringToEnum(zparq.Layout, args[3]) orelse return error.InvalidArgument
     else
         .dense;
     const allocator = init.gpa;
@@ -38,11 +38,11 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         null;
     defer if (bytes) |owned| allocator.free(owned);
     var reader = if (bytes) |buffer|
-        try zarrow.openBuffer(allocator, buffer, .{})
+        try zparq.openBuffer(allocator, buffer, .{})
     else
-        try zarrow.openFile(allocator, io, file, .{});
+        try zparq.openFile(allocator, io, file, .{});
     defer reader.deinit();
-    var batch: zarrow.Batch = .{};
+    var batch: zparq.Batch = .{};
     defer batch.deinit(allocator);
     var buffer: [8192]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(io, &buffer);
@@ -58,7 +58,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         }
         for (reader.metadata.columns, 0..) |column, index| {
             if (streaming) {
-                var cursor = zarrow.ColumnCursor.init(&reader, group, index, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 }) catch |err| {
+                var cursor = zparq.ColumnCursor.init(&reader, group, index, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 }) catch |err| {
                     try writer.print("{{\"group\":{d},\"column\":{d},\"error\":\"{s}\"}}\n", .{ group, index, @errorName(err) });
                     continue;
                 };
@@ -94,7 +94,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
 /// in row order, then its end object. A top-level field's stream returns all of
 /// its leaves together, so every leaf reads its own stream of one record per
 /// batch, and writes the view of its leaf.
-fn writeRowRecords(allocator: std.mem.Allocator, writer: *std.Io.Writer, reader: *const zarrow.Reader, group: usize) !void {
+fn writeRowRecords(allocator: std.mem.Allocator, writer: *std.Io.Writer, reader: *const zparq.Reader, group: usize) !void {
     const columns = reader.metadata.columns;
     const groups = [_]usize{group};
     var first: usize = 0;
@@ -103,7 +103,7 @@ fn writeRowRecords(allocator: std.mem.Allocator, writer: *std.Io.Writer, reader:
         const end = fieldEnd(columns, first);
         const fields = [_]usize{field};
         for (first..end) |index| {
-            var stream = try zarrow.RecordBatchReader.init(allocator, reader, .{ .fields = &fields, .row_groups = &groups, .max_rows = 1 });
+            var stream = try zparq.RecordBatchReader.init(allocator, reader, .{ .fields = &fields, .row_groups = &groups, .max_rows = 1 });
             defer stream.deinit();
             var row: usize = 0;
             while (try stream.next()) |batch| {
@@ -118,7 +118,7 @@ fn writeRowRecords(allocator: std.mem.Allocator, writer: *std.Io.Writer, reader:
 
 /// Writes one root record of leaf `index`: the batch of a repeated leaf, or the
 /// one entry of a flat leaf's view.
-fn writeRowRecord(writer: *std.Io.Writer, group: usize, index: usize, row: usize, column: zarrow.metadata.Column, view: zarrow.BatchView) !void {
+fn writeRowRecord(writer: *std.Io.Writer, group: usize, index: usize, row: usize, column: zparq.metadata.Column, view: zparq.BatchView) !void {
     try writer.print("{{\"group\":{d},\"column\":{d},\"row\":{d},\"path\":", .{ group, index, row });
     try std.json.Stringify.value(column.path, .{}, writer);
     if (view.batch.max_repetition_level != 0) return writeBatch(writer, view.batch);
@@ -135,8 +135,8 @@ fn writeRowRecord(writer: *std.Io.Writer, group: usize, index: usize, row: usize
 }
 
 /// Parses `record` or `record:MAX_ROWS`.
-fn recordOptions(mode: []const u8) error{InvalidArgument}!zarrow.RecordBatchReaderOptions {
-    var options: zarrow.RecordBatchReaderOptions = .{};
+fn recordOptions(mode: []const u8) error{InvalidArgument}!zparq.RecordBatchReaderOptions {
+    var options: zparq.RecordBatchReaderOptions = .{};
     const rest = mode["record".len..];
     if (rest.len == 0) return options;
     if (rest[0] != ':') return error.InvalidArgument;
@@ -149,7 +149,7 @@ fn recordOptions(mode: []const u8) error{InvalidArgument}!zarrow.RecordBatchRead
 /// for its own leaves only and the other fields still compare. Every batch is
 /// appended to its leaf, so each leaf's object holds the values, levels, and
 /// counts that its whole-column object holds.
-fn writeRecordGroup(allocator: std.mem.Allocator, writer: *std.Io.Writer, reader: *const zarrow.Reader, group: usize, options: zarrow.RecordBatchReaderOptions) !void {
+fn writeRecordGroup(allocator: std.mem.Allocator, writer: *std.Io.Writer, reader: *const zparq.Reader, group: usize, options: zparq.RecordBatchReaderOptions) !void {
     const columns = reader.metadata.columns;
     const leaves = try allocator.alloc(Leaf, columns.len);
     defer allocator.free(leaves);
@@ -175,8 +175,8 @@ fn writeRecordGroup(allocator: std.mem.Allocator, writer: *std.Io.Writer, reader
 }
 
 /// Appends every batch of one top-level field to that field's leaves.
-fn readField(allocator: std.mem.Allocator, reader: *const zarrow.Reader, options: zarrow.RecordBatchReaderOptions, leaves: []Leaf) !void {
-    var stream = try zarrow.RecordBatchReader.init(allocator, reader, options);
+fn readField(allocator: std.mem.Allocator, reader: *const zparq.Reader, options: zparq.RecordBatchReaderOptions, leaves: []Leaf) !void {
+    var stream = try zparq.RecordBatchReader.init(allocator, reader, options);
     defer stream.deinit();
     while (try stream.next()) |batch| {
         if (batch.columns.len != leaves.len) return error.LeafCountMismatch;
@@ -187,13 +187,13 @@ fn readField(allocator: std.mem.Allocator, reader: *const zarrow.Reader, options
 /// The index after the last leaf of the top-level field that starts at leaf
 /// `first`. Leaves are in schema order, and a field's leaves share its first
 /// path name.
-fn fieldEnd(columns: []const zarrow.metadata.Column, first: usize) usize {
+fn fieldEnd(columns: []const zparq.metadata.Column, first: usize) usize {
     var end = first + 1;
     while (end < columns.len and std.mem.eql(u8, columns[end].path[0], columns[first].path[0])) : (end += 1) {}
     return end;
 }
 
-fn writeGroupError(writer: *std.Io.Writer, group: usize, columns: []const zarrow.metadata.Column, first: usize, err: anyerror) !void {
+fn writeGroupError(writer: *std.Io.Writer, group: usize, columns: []const zparq.metadata.Column, first: usize, err: anyerror) !void {
     for (columns, first..) |column, index| {
         try writer.print("{{\"group\":{d},\"column\":{d},\"path\":", .{ group, index });
         try std.json.Stringify.value(column.path, .{}, writer);
@@ -217,7 +217,7 @@ const Leaf = struct {
     definitions: std.ArrayList(u16) = .empty,
     repetitions: std.ArrayList(u16) = .empty,
 
-    fn init(allocator: std.mem.Allocator, column: zarrow.metadata.Column) Leaf {
+    fn init(allocator: std.mem.Allocator, column: zparq.metadata.Column) Leaf {
         return .{
             .nested = column.max_definition_level > 1 or column.max_repetition_level > 0,
             .repeated = column.max_repetition_level > 0,
@@ -234,7 +234,7 @@ const Leaf = struct {
 
     /// A repeated leaf's batch holds its own level entries and rows. A flat
     /// leaf's view is a row range of the batch that holds it.
-    fn append(leaf: *Leaf, allocator: std.mem.Allocator, view: zarrow.BatchView) !void {
+    fn append(leaf: *Leaf, allocator: std.mem.Allocator, view: zparq.BatchView) !void {
         const batch = view.batch;
         if (leaf.repeated) {
             for (0..batch.valueCount()) |i| try leaf.appendSlot(batch, i);
@@ -257,13 +257,13 @@ const Leaf = struct {
         }
     }
 
-    fn appendSlot(leaf: *Leaf, batch: *const zarrow.Batch, index: usize) !void {
+    fn appendSlot(leaf: *Leaf, batch: *const zparq.Batch, index: usize) !void {
         if (leaf.slots != 0) try leaf.values.writer.writeByte(',');
         leaf.slots += 1;
         if (batch.isNull(index)) try leaf.values.writer.writeAll("null") else try writeValue(&leaf.values.writer, batch, index);
     }
 
-    fn write(leaf: *Leaf, writer: *std.Io.Writer, group: usize, index: usize, column: zarrow.metadata.Column) !void {
+    fn write(leaf: *Leaf, writer: *std.Io.Writer, group: usize, index: usize, column: zparq.metadata.Column) !void {
         try writer.print("{{\"group\":{d},\"column\":{d},\"path\":", .{ group, index });
         try std.json.Stringify.value(column.path, .{}, writer);
         try writer.print(",\"physical\":{d},\"rows\":{d},\"entries\":{d},\"nulls\":{d},\"values\":[", .{
@@ -278,7 +278,7 @@ const Leaf = struct {
     }
 };
 
-fn writeBatch(writer: *std.Io.Writer, batch: *const zarrow.Batch) !void {
+fn writeBatch(writer: *std.Io.Writer, batch: *const zparq.Batch) !void {
     try writer.print(",\"physical\":{d},\"rows\":{d},\"entries\":{d},\"nulls\":{d},\"values\":[", .{
         @intFromEnum(batch.physical_type), batch.rowCount(), batch.len, batch.null_count,
     });
@@ -293,7 +293,7 @@ fn writeBatch(writer: *std.Io.Writer, batch: *const zarrow.Batch) !void {
     try writer.writeAll("}\n");
 }
 
-fn writeValue(writer: *std.Io.Writer, batch: *const zarrow.Batch, index: usize) !void {
+fn writeValue(writer: *std.Io.Writer, batch: *const zparq.Batch, index: usize) !void {
     var buffer: [12]u8 = undefined;
     const bytes: []const u8 = switch (batch.physical_type) {
         .boolean => return writer.print("\"{d}\"", .{@intFromBool(batch.boolean(index))}),

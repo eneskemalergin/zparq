@@ -52,13 +52,13 @@ def main():
     args = parser.parse_args()
     args.directory.mkdir(parents=True, exist_ok=True)
     library = c.CDLL(str(args.library.resolve()))
-    library.zarrow_open_reader.argtypes = [c.c_void_p, c.c_size_t]
-    library.zarrow_open_reader.restype = c.c_void_p
-    library.zarrow_close_reader.argtypes = [c.c_void_p]
-    library.zarrow_read_group.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(Array), c.POINTER(Schema)]
-    library.zarrow_read_group.restype = c.c_int
-    library.zarrow_read_columns.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t), c.c_size_t, c.POINTER(Array), c.POINTER(Schema)]
-    library.zarrow_read_columns.restype = c.c_int
+    library.zparq_open_reader.argtypes = [c.c_void_p, c.c_size_t]
+    library.zparq_open_reader.restype = c.c_void_p
+    library.zparq_close_reader.argtypes = [c.c_void_p]
+    library.zparq_read_group.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(Array), c.POINTER(Schema)]
+    library.zparq_read_group.restype = c.c_int
+    library.zparq_read_columns.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t), c.c_size_t, c.POINTER(Array), c.POINTER(Schema)]
+    library.zparq_read_columns.restype = c.c_int
     connection = duckdb.connect()
     connection.execute("SET threads=1")
     checked = 0
@@ -74,7 +74,7 @@ def main():
             reference = pq.ParquetFile(source)
             payload = source.read_bytes()
             buffer = c.create_string_buffer(payload)
-            reader = library.zarrow_open_reader(buffer, len(payload))
+            reader = library.zparq_open_reader(buffer, len(payload))
             if not reader:
                 raise AssertionError("native reader open failed")
             outputs = []
@@ -83,14 +83,14 @@ def main():
                     for selection in (None, list(reversed(range(0, len(table.column_names), 2)))):
                         array, schema = Array(), Schema()
                         if selection is None:
-                            status = library.zarrow_read_group(reader, group, c.byref(array), c.byref(schema))
+                            status = library.zparq_read_group(reader, group, c.byref(array), c.byref(schema))
                         else:
                             indices = (c.c_size_t * len(selection))(*selection)
-                            status = library.zarrow_read_columns(reader, group, indices, len(selection), c.byref(array), c.byref(schema))
+                            status = library.zparq_read_columns(reader, group, indices, len(selection), c.byref(array), c.byref(schema))
                         if status:
                             raise AssertionError(f"native record export failed: {source.name}, group {group}, selection {selection}")
                         outputs.append((group, selection, array, schema))
-                library.zarrow_close_reader(reader)
+                library.zparq_close_reader(reader)
                 reader = None
                 for group, selection, array, schema in reversed(outputs):
                     batch = pa.RecordBatch._import_from_c(c.addressof(array), c.addressof(schema))
@@ -103,7 +103,7 @@ def main():
                     checked += 1
             finally:
                 if reader:
-                    library.zarrow_close_reader(reader)
+                    library.zparq_close_reader(reader)
                 for _, _, array, schema in outputs:
                     release(array)
                     release(schema)

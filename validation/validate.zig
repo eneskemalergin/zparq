@@ -1,4 +1,4 @@
-//! In-process validation of the zarrow module on whole files.
+//! In-process validation of the zparq module on whole files.
 //!
 //!   validate leaks [--max-failures N] [--forced-leak] FILE...
 //!     Reads every column of every row group through each public read path
@@ -37,7 +37,7 @@
 //! the read, not failures: the check is about memory, not coverage.
 
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -119,33 +119,33 @@ const Input = struct {
 /// errors are expected and skipped; only allocation failures propagate, so a
 /// run under a failing allocator stops at the induced failure. Returns the
 /// number of whole-column reads that decoded.
-fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: zarrow.Options) !usize {
+fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: zparq.Options) !usize {
     if (input.forced_leak) _ = try allocator.alloc(u8, 16);
     var decoded: usize = 0;
     var file: ?Io.File = null;
     defer if (file) |f| f.close(input.io);
     var reader = if (from_file) blk: {
         file = try Io.Dir.cwd().openFile(input.io, input.path, .{});
-        break :blk zarrow.openFile(allocator, input.io, file.?, options) catch |err| {
+        break :blk zparq.openFile(allocator, input.io, file.?, options) catch |err| {
             try passOom(err);
             return decoded;
         };
-    } else zarrow.openBuffer(allocator, input.bytes, options) catch |err| {
+    } else zparq.openBuffer(allocator, input.bytes, options) catch |err| {
         try passOom(err);
         return decoded;
     };
     defer reader.deinit();
 
-    var batch: zarrow.Batch = .{};
+    var batch: zparq.Batch = .{};
     defer batch.deinit(allocator);
     for (reader.metadata.row_groups, 0..) |_, group| {
         for (reader.metadata.columns, 0..) |_, column| {
-            inline for (.{ zarrow.Layout.dense, zarrow.Layout.spaced }) |layout| {
+            inline for (.{ zparq.Layout.dense, zparq.Layout.spaced }) |layout| {
                 if (reader.readColumnInto(allocator, group, column, .{ .layout = layout }, &batch)) |_| {
                     if (layout == .spaced) decoded += 1;
                 } else |err| try passOom(err);
             }
-            if (zarrow.ColumnCursor.init(&reader, group, column, .{})) |cursor_value| {
+            if (zparq.ColumnCursor.init(&reader, group, column, .{})) |cursor_value| {
                 var cursor = cursor_value;
                 defer cursor.deinit();
                 while (cursor.next() catch |err| blk: {
@@ -154,13 +154,13 @@ fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: 
                 }) |_| {}
             } else |err| try passOom(err);
         }
-        if (zarrow.readRowGroup(allocator, &reader, group)) |record_value| {
+        if (zparq.readRowGroup(allocator, &reader, group)) |record_value| {
             var record = record_value;
             record.deinit();
         } else |err| try passOom(err);
     }
     for ([_]usize{ default_batch_rows, 1 }) |max_rows| {
-        var stream = zarrow.RecordBatchReader.init(allocator, &reader, streamOptions(options, max_rows)) catch |err| {
+        var stream = zparq.RecordBatchReader.init(allocator, &reader, streamOptions(options, max_rows)) catch |err| {
             try passOom(err);
             continue;
         };
@@ -174,7 +174,7 @@ fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: 
     // stream's Arrow arrays. A field that cannot be one is refused by the reader.
     const top_level = if (reader.metadata.schema.len > 0) reader.metadata.schema[0].num_children else 0;
     for (0..top_level) |field| {
-        var stream = zarrow.RecordBatchReader.init(allocator, &reader, .{ .dictionary_fields = &.{field} }) catch |err| {
+        var stream = zparq.RecordBatchReader.init(allocator, &reader, .{ .dictionary_fields = &.{field} }) catch |err| {
             try passOom(err);
             continue;
         };
@@ -190,7 +190,7 @@ fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: 
     // Each top-level field is also exported as a view array, which a field that
     // cannot be one is refused for.
     for (0..top_level) |field| {
-        var stream = zarrow.RecordBatchReader.init(allocator, &reader, .{ .view_fields = &.{field} }) catch |err| {
+        var stream = zparq.RecordBatchReader.init(allocator, &reader, .{ .view_fields = &.{field} }) catch |err| {
             try passOom(err);
             continue;
         };
@@ -206,13 +206,13 @@ fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: 
     return decoded;
 }
 
-const default_batch_rows = (zarrow.RecordBatchReaderOptions{}).max_rows;
+const default_batch_rows = (zparq.RecordBatchReaderOptions{}).max_rows;
 
 /// The stream's options for one read: its defaults, with the page limit of
 /// `options` where that is smaller. The reader's decode limit caps every stream
 /// as well, so the stream keeps its scaled default decode budget.
-fn streamOptions(options: zarrow.Options, max_rows: usize) zarrow.RecordBatchReaderOptions {
-    const defaults: zarrow.RecordBatchReaderOptions = .{};
+fn streamOptions(options: zparq.Options, max_rows: usize) zparq.RecordBatchReaderOptions {
+    const defaults: zparq.RecordBatchReaderOptions = .{};
     return .{
         .max_rows = max_rows,
         .max_stored_page_bytes = @min(defaults.max_stored_page_bytes, options.max_page_bytes),
@@ -277,7 +277,7 @@ fn corrupt(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []con
     const offsets = @min(span, max_offsets);
     const copy = try gpa.dupe(u8, bytes);
     defer gpa.free(copy);
-    const option_sets = [_]zarrow.Options{
+    const option_sets = [_]zparq.Options{
         .{},
         .{ .verify_checksums = false, .max_decode_bytes = 1024 * 1024, .max_page_bytes = 1024 * 1024 },
     };
@@ -313,14 +313,14 @@ fn refusalAgrees(buffer_error: anyerror, file_error: ?anyerror) bool {
 }
 
 fn sources(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []const u8) !bool {
-    var from_buffer = zarrow.openBuffer(gpa, bytes, .{}) catch |err| {
+    var from_buffer = zparq.openBuffer(gpa, bytes, .{}) catch |err| {
         try passOom(err);
         const file = Io.Dir.cwd().openFile(io, path, .{}) catch |open_err| {
             try w.print("FAIL\t{s}\tbuffer refuses ({t}), file cannot be opened: {t}\n", .{ path, err, open_err });
             return false;
         };
         defer file.close(io);
-        if (zarrow.openFile(gpa, io, file, .{})) |opened| {
+        if (zparq.openFile(gpa, io, file, .{})) |opened| {
             var reopened = opened;
             reopened.deinit();
             try w.print("FAIL\t{s}\tbuffer refuses ({t}), file opens\n", .{ path, err });
@@ -338,19 +338,19 @@ fn sources(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []con
     defer from_buffer.deinit();
     const file = try Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
-    var from_file = zarrow.openFile(gpa, io, file, .{}) catch |err| {
+    var from_file = zparq.openFile(gpa, io, file, .{}) catch |err| {
         try w.print("FAIL\t{s}\tbuffer opens, file fails: {t}\n", .{ path, err });
         return false;
     };
     defer from_file.deinit();
-    var a: zarrow.Batch = .{};
+    var a: zparq.Batch = .{};
     defer a.deinit(gpa);
-    var b: zarrow.Batch = .{};
+    var b: zparq.Batch = .{};
     defer b.deinit(gpa);
     var compared: usize = 0;
     for (from_buffer.metadata.row_groups, 0..) |_, group| {
         for (from_buffer.metadata.columns, 0..) |_, column| {
-            inline for (.{ zarrow.Layout.dense, zarrow.Layout.spaced }) |layout| {
+            inline for (.{ zparq.Layout.dense, zparq.Layout.spaced }) |layout| {
                 const ra = from_buffer.readColumnInto(gpa, group, column, .{ .layout = layout }, &a);
                 const rb = from_file.readColumnInto(gpa, group, column, .{ .layout = layout }, &b);
                 if (ra) |_| {
@@ -384,13 +384,13 @@ fn sources(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []con
 /// Both readers must return the same record batches at each batch size, or
 /// fail with the same error at the same step. Returns the number of batches
 /// compared, or null after printing the difference.
-fn recordsAgree(w: *Io.Writer, gpa: Allocator, path: []const u8, buffer: *const zarrow.Reader, file: *const zarrow.Reader) !?usize {
+fn recordsAgree(w: *Io.Writer, gpa: Allocator, path: []const u8, buffer: *const zparq.Reader, file: *const zparq.Reader) !?usize {
     var batches: usize = 0;
     for ([_]usize{ default_batch_rows, 1 }) |max_rows| {
-        const options: zarrow.RecordBatchReaderOptions = .{ .max_rows = max_rows };
-        var a = zarrow.RecordBatchReader.init(gpa, buffer, options) catch |err| {
+        const options: zparq.RecordBatchReaderOptions = .{ .max_rows = max_rows };
+        var a = zparq.RecordBatchReader.init(gpa, buffer, options) catch |err| {
             try passOom(err);
-            const file_err = if (zarrow.RecordBatchReader.init(gpa, file, options)) |opened| {
+            const file_err = if (zparq.RecordBatchReader.init(gpa, file, options)) |opened| {
                 var stream = opened;
                 stream.deinit();
                 try w.print("FAIL\t{s}\trecords: buffer refuses ({t}), file opens\n", .{ path, err });
@@ -404,7 +404,7 @@ fn recordsAgree(w: *Io.Writer, gpa: Allocator, path: []const u8, buffer: *const 
             continue;
         };
         defer a.deinit();
-        var b = zarrow.RecordBatchReader.init(gpa, file, options) catch |err| {
+        var b = zparq.RecordBatchReader.init(gpa, file, options) catch |err| {
             try passOom(err);
             try w.print("FAIL\t{s}\trecords: buffer opens, file fails with {t}\n", .{ path, err });
             return null;
@@ -447,20 +447,20 @@ fn recordsAgree(w: *Io.Writer, gpa: Allocator, path: []const u8, buffer: *const 
 /// One stream over every top-level field, at the default limits, must read
 /// every row group of a file that every column reads on its own.
 fn singleStream(w: *Io.Writer, gpa: Allocator, path: []const u8, bytes: []const u8) !bool {
-    var reader = zarrow.openBuffer(gpa, bytes, .{}) catch |err| {
+    var reader = zparq.openBuffer(gpa, bytes, .{}) catch |err| {
         try passOom(err);
         try w.print("pass\t{s}\tnot opened: {t}\n", .{ path, err });
         return true;
     };
     defer reader.deinit();
-    var stream = zarrow.RecordBatchReader.init(gpa, &reader, .{}) catch |err| return refusedBySingleStream(w, gpa, path, &reader, err);
+    var stream = zparq.RecordBatchReader.init(gpa, &reader, .{}) catch |err| return refusedBySingleStream(w, gpa, path, &reader, err);
     defer stream.deinit();
     while (stream.next() catch |err| return refusedBySingleStream(w, gpa, path, &reader, err)) |_| {}
     try w.print("pass\t{s}\tone stream over every field reads every row group\n", .{path});
     return true;
 }
 
-fn refusedBySingleStream(w: *Io.Writer, gpa: Allocator, path: []const u8, reader: *zarrow.Reader, err: anyerror) !bool {
+fn refusedBySingleStream(w: *Io.Writer, gpa: Allocator, path: []const u8, reader: *zparq.Reader, err: anyerror) !bool {
     try passOom(err);
     if (!try everyColumnReads(gpa, reader)) {
         try w.print("pass\t{s}\tone stream over every field refuses ({t}); a column refuses on its own too\n", .{ path, err });
@@ -470,8 +470,8 @@ fn refusedBySingleStream(w: *Io.Writer, gpa: Allocator, path: []const u8, reader
     return false;
 }
 
-fn everyColumnReads(gpa: Allocator, reader: *zarrow.Reader) !bool {
-    var batch: zarrow.Batch = .{};
+fn everyColumnReads(gpa: Allocator, reader: *zparq.Reader) !bool {
+    var batch: zparq.Batch = .{};
     defer batch.deinit(gpa);
     for (reader.metadata.row_groups, 0..) |_, group| {
         for (reader.metadata.columns, 0..) |_, column| {
@@ -484,7 +484,7 @@ fn everyColumnReads(gpa: Allocator, reader: *zarrow.Reader) !bool {
     return true;
 }
 
-fn sameRecordBatch(a: *const zarrow.RecordBatch, b: *const zarrow.RecordBatch) bool {
+fn sameRecordBatch(a: *const zparq.RecordBatch, b: *const zparq.RecordBatch) bool {
     if (a.rows != b.rows or a.columns.len != b.columns.len) return false;
     for (a.columns, b.columns) |x, y| if (!sameView(x, y)) return false;
     return true;
@@ -492,7 +492,7 @@ fn sameRecordBatch(a: *const zarrow.RecordBatch, b: *const zarrow.RecordBatch) b
 
 /// A flat view is compared row by row, since its two batches may differ outside
 /// the view. A repeated view holds only its own entries, so it compares whole.
-fn sameView(a: zarrow.BatchView, b: zarrow.BatchView) bool {
+fn sameView(a: zparq.BatchView, b: zparq.BatchView) bool {
     if (a.len != b.len or a.batch.physical_type != b.batch.physical_type) return false;
     if (a.batch.max_repetition_level > 0) return sameBatch(a.batch, b.batch);
     for (0..a.len) |i| {
@@ -502,7 +502,7 @@ fn sameView(a: zarrow.BatchView, b: zarrow.BatchView) bool {
     return true;
 }
 
-fn sameBatch(a: *const zarrow.Batch, b: *const zarrow.Batch) bool {
+fn sameBatch(a: *const zparq.Batch, b: *const zparq.Batch) bool {
     if (a.physical_type != b.physical_type or a.len != b.len or a.null_count != b.null_count) return false;
     if (a.valueCount() != b.valueCount()) return false;
     if (!std.mem.eql(u8, std.mem.sliceAsBytes(a.definitionLevels() orelse &.{}), std.mem.sliceAsBytes(b.definitionLevels() orelse &.{}))) return false;
@@ -516,7 +516,7 @@ fn sameBatch(a: *const zarrow.Batch, b: *const zarrow.Batch) bool {
 }
 
 /// Whether slot `i` of `a` and slot `j` of `b` hold the same value bytes.
-fn sameSlot(a: *const zarrow.Batch, i: usize, b: *const zarrow.Batch, j: usize) bool {
+fn sameSlot(a: *const zparq.Batch, i: usize, b: *const zparq.Batch, j: usize) bool {
     return switch (a.physical_type) {
         .boolean => a.boolean(i) == b.boolean(j),
         .byte_array, .fixed_len_byte_array => std.mem.eql(u8, a.byteArray(i), b.byteArray(j)),
@@ -529,7 +529,7 @@ fn sameSlot(a: *const zarrow.Batch, i: usize, b: *const zarrow.Batch, j: usize) 
     };
 }
 
-fn eqlAt(comptime T: type, a: *const zarrow.Batch, i: usize, b: *const zarrow.Batch, j: usize) bool {
+fn eqlAt(comptime T: type, a: *const zparq.Batch, i: usize, b: *const zparq.Batch, j: usize) bool {
     const va = a.values(T) catch return false;
     const vb = b.values(T) catch return false;
     return std.mem.eql(u8, std.mem.asBytes(&va[i]), std.mem.asBytes(&vb[j]));
@@ -552,9 +552,9 @@ test "[unit] - failurePoint: points are increasing and end on the final allocati
 }
 
 test "[unit] - sameView: an altered value in a flat view is a difference" {
-    var first: zarrow.Batch = .{ .physical_type = .int32, .len = 2, .value_count = 2, .row_count = 2 };
+    var first: zparq.Batch = .{ .physical_type = .int32, .len = 2, .value_count = 2, .row_count = 2 };
     defer first.deinit(std.testing.allocator);
-    var second: zarrow.Batch = .{ .physical_type = .int32, .len = 2, .value_count = 2, .row_count = 2 };
+    var second: zparq.Batch = .{ .physical_type = .int32, .len = 2, .value_count = 2, .row_count = 2 };
     defer second.deinit(std.testing.allocator);
     try first.value_bytes.appendSlice(std.testing.allocator, &.{ 1, 0, 0, 0, 2, 0, 0, 0 });
     try second.value_bytes.appendSlice(std.testing.allocator, &.{ 1, 0, 0, 0, 2, 0, 0, 0 });

@@ -20,7 +20,7 @@ from .constants import (
     STANDARD_CODECS,
     STANDARD_ENCODINGS,
     TOOLS_BIN,
-    ZARROW_LAUNCHER,
+    ZPARQ_LAUNCHER,
 )
 from .model import Capabilities, Case, HarnessError, Tool
 
@@ -110,17 +110,17 @@ def make_tools(args: argparse.Namespace) -> list[Tool]:
 
     def scan_tool(tool_id: str, label: str, output: str, flags: list[str], notes: str,
                   caps: Capabilities = native_caps) -> Tool:
-        """One zarrow mode of bench/scan. All modes share one binary and one build."""
+        """One zparq mode of bench/scan. All modes share one binary and one build."""
         return Tool(
             id=tool_id,
             label=label,
             family="pure Zig",
             output=output,
             capabilities=caps,
-            command_prefix=[*ZARROW_LAUNCHER, str(native_binary), *flags],
+            command_prefix=[*ZPARQ_LAUNCHER, str(native_binary), *flags],
             binary=native_binary,
             build_cmd=native_build,
-            build_key="zarrow",
+            build_key="zparq",
             build_cwd=native_cwd,
             compiler_cmd=["zig", "version"],
             source_paths=native_sources,
@@ -129,42 +129,42 @@ def make_tools(args: argparse.Namespace) -> list[Tool]:
 
     tools: list[Tool] = [
         scan_tool(
-            "zarrow-arrow", "zarrow owned Arrow/file", "arrow_array",
+            "zparq-arrow", "zparq owned Arrow/file", "arrow_array",
             ["--source", "file", "--reader", "arrow"],
             "Primitive physical Arrow arrays with independent release, positional input, reused metadata; strings export as binary.",
         ),
         scan_tool(
-            "zarrow", "zarrow dense/buffer/reopen", "dense_batch", ["--bool-reduce", "packed"],
+            "zparq", "zparq dense/buffer/reopen", "dense_batch", ["--bool-reduce", "packed"],
             "Dense aggregate, preloaded buffer, Reader reopened per scan, packed Boolean reducer.",
         ),
         scan_tool(
-            "zarrow-reuse", "zarrow dense/file/reuse", "dense_batch",
+            "zparq-reuse", "zparq dense/file/reuse", "dense_batch",
             ["--layout", "dense", "--source", "file", "--reader", "reuse", "--bool-reduce", "packed"],
             "Dense aggregate, positional file, Reader and Batch reused, packed Boolean reducer.",
         ),
         scan_tool(
-            "zarrow-spaced", "zarrow spaced/file/reuse", "spaced_leaf",
+            "zparq-spaced", "zparq spaced/file/reuse", "spaced_leaf",
             ["--layout", "spaced", "--source", "file", "--reader", "reuse", "--bool-reduce", "packed"],
             "Spaced physical values, positional file, Reader and Batch reused, packed Boolean reducer.",
         ),
         scan_tool(
-            "zarrow-spaced-buffer", "zarrow spaced/buffer/reuse", "spaced_leaf",
+            "zparq-spaced-buffer", "zparq spaced/buffer/reuse", "spaced_leaf",
             ["--layout", "spaced", "--source", "buffer", "--reader", "reuse", "--bool-reduce", "packed"],
             "Spaced physical values, preloaded buffer, Reader and Batch reused, packed Boolean reducer.",
         ),
         scan_tool(
-            "zarrow-stream", "zarrow spaced/file/page cursor", "spaced_leaf",
+            "zparq-stream", "zparq spaced/file/page cursor", "spaced_leaf",
             ["--source", "file", "--reader", "stream"],
             "Borrowed spaced page slices, positional input, packed Boolean reduction; page buffers reused across groups and scans.",
         ),
         scan_tool(
-            "zarrow-records", "zarrow records/file", "record_batch",
+            "zparq-records", "zparq records/file", "record_batch",
             ["--source", "file", "--reader", "records"],
             "Top-level fields read into one owned Arrow record per row group, positional input.",
             caps=records_native,
         ),
         scan_tool(
-            "zarrow-fields", "zarrow fields/file stream", "record_batch",
+            "zparq-fields", "zparq fields/file stream", "record_batch",
             ["--source", "file", "--reader", "fields"],
             "One record stream over the selected fields per file, exported and fully read; positional input.",
             caps=records_native,
@@ -213,8 +213,8 @@ def make_tools(args: argparse.Namespace) -> list[Tool]:
             "Exec of a program that returns at once. The startup share of every native row.",
         ),
         baseline_tool(
-            "startup-zarrow", "startup: zarrow launcher", Path("/bin/true"), [*ZARROW_LAUNCHER, "/bin/true"],
-            "The launcher that sets zarrow's environment, then an exec of a program that returns at once. The startup share of every zarrow row.",
+            "startup-zparq", "startup: zparq launcher", Path("/bin/true"), [*ZPARQ_LAUNCHER, "/bin/true"],
+            "The launcher that sets zparq's environment, then an exec of a program that returns at once. The startup share of every zparq row.",
         ),
         baseline_tool(
             "startup-pyarrow", "startup: Python with PyArrow", py, [str(py), "-c", "import pyarrow.parquet, pyarrow.compute"],

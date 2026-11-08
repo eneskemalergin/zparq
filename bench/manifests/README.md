@@ -4,7 +4,7 @@ A manifest is an explicit list of benchmark cases. It is the stable way to
 add new datasets, tiers, or requested output modes without editing the
 harness.
 
-The `physical-compare.json` manifest selects physical leaf APIs. zarrow's spaced values and libparquet's dense values with levels remain distinct output groups.
+The `physical-compare.json` manifest selects physical leaf APIs. zparq's spaced values and libparquet's dense values with levels remain distinct output groups.
 
 Use one or more manifests:
 

@@ -1,5 +1,5 @@
 //! Writes one JSON object per leaf column and row group with parquet-rs's
-//! low-level column readers, in the shape `zarrow-dump` writes: present
+//! low-level column readers, in the shape `zparq-dump` writes: present
 //! physical values as hexadecimal bytes (little-endian numbers, booleans as
 //! "0" or "1"), then the definition and repetition levels.
 //!

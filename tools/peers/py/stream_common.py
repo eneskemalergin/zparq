@@ -1,9 +1,9 @@
-"""Shared by the Python stream adapters: Arrow batches in, zarrow-stream's lines out.
+"""Shared by the Python stream adapters: Arrow batches in, zparq-stream's lines out.
 
 A stream adapter reads every column of a Parquet file, or the columns named by
 --columns, as Arrow batches of 65,536 rows, and reads every byte of every
 exported buffer. Without --digest it prints ``pass rows=R batches=B``. With
---digest it also prints one ``FIELD`` line per column, as zarrow-stream does
+--digest it also prints one ``FIELD`` line per column, as zparq-stream does
 (validation/adapters/stream.zig, and the digest definition in
 validation/checks/real_data.py): the validity, length, and value digests of the
 column's rows, so two readers can be compared by their output.
@@ -114,7 +114,7 @@ class FieldDigest:
 
 
 class Consumer:
-    """Takes the batches of one stream and reports them as zarrow-stream does."""
+    """Takes the batches of one stream and reports them as zparq-stream does."""
 
     def __init__(self, names, digest):
         self.digest = digest

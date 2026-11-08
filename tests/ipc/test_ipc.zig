@@ -2,21 +2,21 @@
 //! damaged input through the public API.
 
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 const support = @import("../support.zig");
 const gpa = std.testing.allocator;
 
 /// Writes every batch of a fixture's record stream as an uncompressed IPC stream.
-fn fixtureIpc(allocator: std.mem.Allocator, bytes: []const u8, options: zarrow.RecordBatchReaderOptions) ![]u8 {
+fn fixtureIpc(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.RecordBatchReaderOptions) ![]u8 {
     return fixtureIpcWith(allocator, bytes, options, .{});
 }
 
 /// Writes every batch of a fixture's record stream as an IPC stream with `writer_options`.
-fn fixtureIpcWith(allocator: std.mem.Allocator, bytes: []const u8, options: zarrow.RecordBatchReaderOptions, writer_options: zarrow.ipc.WriterOptions) ![]u8 {
-    var reader = try zarrow.openBuffer(allocator, bytes, .{});
+fn fixtureIpcWith(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.RecordBatchReaderOptions, writer_options: zparq.ipc.WriterOptions) ![]u8 {
+    var reader = try zparq.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
-    var records = try zarrow.RecordBatchReader.init(allocator, &reader, options);
-    var stream = zarrow.arrow.exportRecordStream(records) catch |err| {
+    var records = try zparq.RecordBatchReader.init(allocator, &reader, options);
+    var stream = zparq.arrow.exportRecordStream(records) catch |err| {
         records.deinit();
         return err;
     };
@@ -25,13 +25,13 @@ fn fixtureIpcWith(allocator: std.mem.Allocator, bytes: []const u8, options: zarr
 }
 
 /// Writes an Arrow C stream as an IPC stream and returns its bytes, owned by the caller.
-fn streamIpc(allocator: std.mem.Allocator, stream: *zarrow.arrow.Stream, writer_options: zarrow.ipc.WriterOptions) ![]u8 {
-    var schema: zarrow.arrow.Schema = .{};
+fn streamIpc(allocator: std.mem.Allocator, stream: *zparq.arrow.Stream, writer_options: zparq.ipc.WriterOptions) ![]u8 {
+    var schema: zparq.arrow.Schema = .{};
     if (stream.get_schema.?(stream, &schema) != 0) return error.OutOfMemory;
     defer schema.release.?(&schema);
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    var writer = try zarrow.ipc.StreamWriter.init(allocator, &output.writer, &schema, writer_options);
+    var writer = try zparq.ipc.StreamWriter.init(allocator, &output.writer, &schema, writer_options);
     defer writer.deinit();
     try writer.writeStream(stream);
     try writer.finish();
@@ -39,13 +39,13 @@ fn streamIpc(allocator: std.mem.Allocator, stream: *zarrow.arrow.Stream, writer_
 }
 
 /// Writes an Arrow C stream as an IPC file and returns its bytes, owned by the caller.
-fn streamFile(allocator: std.mem.Allocator, stream: *zarrow.arrow.Stream, writer_options: zarrow.ipc.WriterOptions) ![]u8 {
-    var schema: zarrow.arrow.Schema = .{};
+fn streamFile(allocator: std.mem.Allocator, stream: *zparq.arrow.Stream, writer_options: zparq.ipc.WriterOptions) ![]u8 {
+    var schema: zparq.arrow.Schema = .{};
     if (stream.get_schema.?(stream, &schema) != 0) return error.OutOfMemory;
     defer schema.release.?(&schema);
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    var writer = try zarrow.ipc.FileWriter.init(allocator, &output.writer, &schema, writer_options);
+    var writer = try zparq.ipc.FileWriter.init(allocator, &output.writer, &schema, writer_options);
     defer writer.deinit();
     try writer.writeStream(stream);
     try writer.finish();
@@ -53,11 +53,11 @@ fn streamFile(allocator: std.mem.Allocator, stream: *zarrow.arrow.Stream, writer
 }
 
 /// Writes every batch of a fixture's record stream as an IPC file with `writer_options`.
-fn fixtureFile(allocator: std.mem.Allocator, bytes: []const u8, options: zarrow.RecordBatchReaderOptions, writer_options: zarrow.ipc.WriterOptions) ![]u8 {
-    var reader = try zarrow.openBuffer(allocator, bytes, .{});
+fn fixtureFile(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.RecordBatchReaderOptions, writer_options: zparq.ipc.WriterOptions) ![]u8 {
+    var reader = try zparq.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
-    var records = try zarrow.RecordBatchReader.init(allocator, &reader, options);
-    var stream = zarrow.arrow.exportRecordStream(records) catch |err| {
+    var records = try zparq.RecordBatchReader.init(allocator, &reader, options);
+    var stream = zparq.arrow.exportRecordStream(records) catch |err| {
         records.deinit();
         return err;
     };
@@ -67,8 +67,8 @@ fn fixtureFile(allocator: std.mem.Allocator, bytes: []const u8, options: zarrow.
 
 /// Reads an IPC file held in `bytes` and writes its batches as an uncompressed IPC stream.
 fn rewriteFile(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
-    var reader = try zarrow.ipc.FileReader.openBuffer(allocator, bytes, .{});
-    var stream = zarrow.ipc.exportFileStream(reader) catch |err| {
+    var reader = try zparq.ipc.FileReader.openBuffer(allocator, bytes, .{});
+    var stream = zparq.ipc.exportFileStream(reader) catch |err| {
         reader.deinit();
         return err;
     };
@@ -78,7 +78,7 @@ fn rewriteFile(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
 
 /// Reads every array of an IPC file and returns the rows it holds.
 fn readFileRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
-    var reader = try zarrow.ipc.FileReader.openBuffer(allocator, bytes, .{});
+    var reader = try zparq.ipc.FileReader.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
     var rows: usize = 0;
     while (try reader.nextArray()) |next| {
@@ -92,15 +92,15 @@ fn readFileRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
 /// Reads every array of an IPC stream and returns the rows it holds.
 fn readRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try zarrow.ipc.StreamReader.init(allocator, &source, .{});
-    var stream = zarrow.ipc.exportStream(reader) catch |err| {
+    var reader = try zparq.ipc.StreamReader.init(allocator, &source, .{});
+    var stream = zparq.ipc.exportStream(reader) catch |err| {
         reader.deinit();
         return err;
     };
     defer stream.release.?(&stream);
     var rows: usize = 0;
     while (true) {
-        var array: zarrow.arrow.Array = .{};
+        var array: zparq.arrow.Array = .{};
         if (stream.get_next.?(&stream, &array) != 0) return error.StreamFailed;
         const release = array.release orelse break;
         defer release(&array);
@@ -113,8 +113,8 @@ fn readRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
 /// arrays. The result is the stream's logical content in the writer's layout.
 fn rewriteIpc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try zarrow.ipc.StreamReader.init(allocator, &source, .{});
-    var stream = zarrow.ipc.exportStream(reader) catch |err| {
+    var reader = try zparq.ipc.StreamReader.init(allocator, &source, .{});
+    var stream = zparq.ipc.exportStream(reader) catch |err| {
         reader.deinit();
         return err;
     };
@@ -123,7 +123,7 @@ fn rewriteIpc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
 }
 
 test "[property] - [Arrow IPC]: a stream read back writes the same bytes, compressed or not" {
-    const cases = [_]struct { bytes: []const u8, options: zarrow.RecordBatchReaderOptions }{
+    const cases = [_]struct { bytes: []const u8, options: zparq.RecordBatchReaderOptions }{
         .{ .bytes = support.fixtures.flat_plain, .options = .{} },
         .{ .bytes = support.fixtures.nested, .options = .{} },
         .{ .bytes = support.fixtures.logical_types, .options = .{} },
@@ -131,7 +131,7 @@ test "[property] - [Arrow IPC]: a stream read back writes the same bytes, compre
         .{ .bytes = support.fixtures.dictionary_fallback, .options = .{ .dictionary_fields = &.{0} } },
         .{ .bytes = support.fixtures.dictionary_fallback, .options = .{ .view_fields = &.{1} } },
     };
-    const codecs = [_]?zarrow.ipc.Codec{ null, .zstd, .lz4_frame };
+    const codecs = [_]?zparq.ipc.Codec{ null, .zstd, .lz4_frame };
     for (cases) |case| {
         const plain = try fixtureIpc(gpa, case.bytes, case.options);
         defer gpa.free(plain);
@@ -151,12 +151,12 @@ test "[property] - [Arrow IPC]: a stream read back writes the same bytes, compre
 test "[property] - [Arrow IPC file]: a file reads back to the same stream, compressed or not" {
     // A file holds one dictionary per field, so the dictionary case reads one
     // row group: one batch and one dictionary.
-    const cases = [_]struct { bytes: []const u8, options: zarrow.RecordBatchReaderOptions }{
+    const cases = [_]struct { bytes: []const u8, options: zparq.RecordBatchReaderOptions }{
         .{ .bytes = support.fixtures.flat_plain, .options = .{} },
         .{ .bytes = support.fixtures.nested, .options = .{} },
         .{ .bytes = support.fixtures.dictionary_fallback, .options = .{ .dictionary_fields = &.{0}, .row_groups = &.{0} } },
     };
-    const codecs = [_]?zarrow.ipc.Codec{ null, .zstd, .lz4_frame };
+    const codecs = [_]?zparq.ipc.Codec{ null, .zstd, .lz4_frame };
     for (cases) |case| {
         const plain = try fixtureIpc(gpa, case.bytes, case.options);
         defer gpa.free(plain);
@@ -214,7 +214,7 @@ test "[failure] - [Arrow IPC]: a compressed body whose decoded size passes the l
     const bytes = try fixtureIpcWith(gpa, support.fixtures.nested, .{}, .{ .compression = .zstd });
     defer gpa.free(bytes);
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try zarrow.ipc.StreamReader.init(gpa, &source, .{ .max_body_bytes = 64 });
+    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{ .max_body_bytes = 64 });
     defer reader.deinit();
     try std.testing.expectError(error.BodyTooLarge, reader.nextArray());
 }
@@ -239,33 +239,33 @@ fn columnsIpc(sliced: bool) ![]u8 {
     const flag_offset: i64 = if (sliced) 3 else 0;
 
     var int_buffers = [2]?*const anyopaque{ int_validity.ptr, int_values.ptr };
-    var int_array: zarrow.arrow.Array = .{ .length = 3, .null_count = int_nulls, .offset = int_offset, .n_buffers = 2, .buffers = &int_buffers };
+    var int_array: zparq.arrow.Array = .{ .length = 3, .null_count = int_nulls, .offset = int_offset, .n_buffers = 2, .buffers = &int_buffers };
     var text_buffers = [3]?*const anyopaque{ null, text_offsets.ptr, text.ptr };
-    var text_array: zarrow.arrow.Array = .{ .length = 3, .null_count = 0, .offset = text_offset, .n_buffers = 3, .buffers = &text_buffers };
+    var text_array: zparq.arrow.Array = .{ .length = 3, .null_count = 0, .offset = text_offset, .n_buffers = 3, .buffers = &text_buffers };
     var item_buffers = [2]?*const anyopaque{ null, list_items.ptr };
-    var item_array: zarrow.arrow.Array = .{ .length = @intCast(list_items.len), .null_count = 0, .n_buffers = 2, .buffers = &item_buffers };
+    var item_array: zparq.arrow.Array = .{ .length = @intCast(list_items.len), .null_count = 0, .n_buffers = 2, .buffers = &item_buffers };
     var list_buffers = [2]?*const anyopaque{ null, list_offsets.ptr };
-    var list_children = [1]*zarrow.arrow.Array{&item_array};
-    var list_array: zarrow.arrow.Array = .{ .length = 3, .null_count = 0, .offset = list_offset, .n_buffers = 2, .buffers = &list_buffers, .n_children = 1, .children = &list_children };
+    var list_children = [1]*zparq.arrow.Array{&item_array};
+    var list_array: zparq.arrow.Array = .{ .length = 3, .null_count = 0, .offset = list_offset, .n_buffers = 2, .buffers = &list_buffers, .n_children = 1, .children = &list_children };
     var bool_buffers = [2]?*const anyopaque{ null, flag_bits.ptr };
-    var bool_array: zarrow.arrow.Array = .{ .length = 3, .null_count = 0, .offset = flag_offset, .n_buffers = 2, .buffers = &bool_buffers };
+    var bool_array: zparq.arrow.Array = .{ .length = 3, .null_count = 0, .offset = flag_offset, .n_buffers = 2, .buffers = &bool_buffers };
 
     var root_buffers = [1]?*const anyopaque{null};
-    var root_children = [4]*zarrow.arrow.Array{ &int_array, &text_array, &list_array, &bool_array };
-    const root_array: zarrow.arrow.Array = .{ .length = 3, .n_buffers = 1, .buffers = &root_buffers, .n_children = 4, .children = &root_children };
+    var root_children = [4]*zparq.arrow.Array{ &int_array, &text_array, &list_array, &bool_array };
+    const root_array: zparq.arrow.Array = .{ .length = 3, .n_buffers = 1, .buffers = &root_buffers, .n_children = 4, .children = &root_children };
 
-    var item_schema: zarrow.arrow.Schema = .{ .format = "i", .name = "item", .flags = 2 };
-    var list_schema_children = [1]*zarrow.arrow.Schema{&item_schema};
-    var list_schema: zarrow.arrow.Schema = .{ .format = "+l", .name = "c", .flags = 2, .n_children = 1, .children = &list_schema_children };
-    var int_schema: zarrow.arrow.Schema = .{ .format = "i", .name = "a", .flags = 2 };
-    var text_schema: zarrow.arrow.Schema = .{ .format = "u", .name = "b", .flags = 2 };
-    var bool_schema: zarrow.arrow.Schema = .{ .format = "b", .name = "d", .flags = 2 };
-    var schema_children = [4]*zarrow.arrow.Schema{ &int_schema, &text_schema, &list_schema, &bool_schema };
-    const root_schema: zarrow.arrow.Schema = .{ .format = "+s", .n_children = 4, .children = &schema_children };
+    var item_schema: zparq.arrow.Schema = .{ .format = "i", .name = "item", .flags = 2 };
+    var list_schema_children = [1]*zparq.arrow.Schema{&item_schema};
+    var list_schema: zparq.arrow.Schema = .{ .format = "+l", .name = "c", .flags = 2, .n_children = 1, .children = &list_schema_children };
+    var int_schema: zparq.arrow.Schema = .{ .format = "i", .name = "a", .flags = 2 };
+    var text_schema: zparq.arrow.Schema = .{ .format = "u", .name = "b", .flags = 2 };
+    var bool_schema: zparq.arrow.Schema = .{ .format = "b", .name = "d", .flags = 2 };
+    var schema_children = [4]*zparq.arrow.Schema{ &int_schema, &text_schema, &list_schema, &bool_schema };
+    const root_schema: zparq.arrow.Schema = .{ .format = "+s", .n_children = 4, .children = &schema_children };
 
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var writer = try zarrow.ipc.StreamWriter.init(gpa, &output.writer, &root_schema, .{});
+    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root_schema, .{});
     defer writer.deinit();
     try writer.writeArray(&root_array);
     try writer.finish();
@@ -282,17 +282,17 @@ test "[property] - [Arrow IPC]: sliced and unaligned inputs write the bytes of t
 }
 
 test "[edge] - [Arrow IPC]: a stream with no batches reads as an empty stream" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
-    const records = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .row_groups = &.{} });
-    var stream = try zarrow.arrow.exportRecordStream(records);
+    const records = try zparq.RecordBatchReader.init(gpa, &reader, .{ .row_groups = &.{} });
+    var stream = try zparq.arrow.exportRecordStream(records);
     defer stream.release.?(&stream);
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var schema: zarrow.arrow.Schema = .{};
+    var schema: zparq.arrow.Schema = .{};
     try std.testing.expectEqual(@as(c_int, 0), stream.get_schema.?(&stream, &schema));
     defer schema.release.?(&schema);
-    var writer = try zarrow.ipc.StreamWriter.init(gpa, &output.writer, &schema, .{});
+    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &schema, .{});
     defer writer.deinit();
     try writer.finish();
     try std.testing.expectEqual(@as(usize, 0), try readRows(gpa, output.written()));
@@ -322,7 +322,7 @@ test "[failure] - [Arrow IPC]: a body over the reader's limit is refused before 
     const bytes = try fixtureIpc(gpa, support.fixtures.flat_plain, .{});
     defer gpa.free(bytes);
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try zarrow.ipc.StreamReader.init(gpa, &source, .{ .max_body_bytes = 1 });
+    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{ .max_body_bytes = 1 });
     defer reader.deinit();
     try std.testing.expectError(error.BodyTooLarge, reader.nextArray());
 }
@@ -332,14 +332,14 @@ test "[failure] - [Arrow IPC]: a stream without the continuation marker is refus
     defer gpa.free(bytes);
     const legacy = bytes[4..];
     var source = std.Io.Reader.fixed(legacy);
-    try std.testing.expectError(error.InvalidStream, zarrow.ipc.StreamReader.init(gpa, &source, .{}));
+    try std.testing.expectError(error.InvalidStream, zparq.ipc.StreamReader.init(gpa, &source, .{}));
 }
 
 test "[failure] - [Arrow IPC]: an allocation failure at any point leaks nothing" {
     // Three row groups give three batches, each with a dictionary batch for the
     // string field. The dictionary output's own failures, over a larger
     // fixture, are in the dictionary suite.
-    const options: zarrow.RecordBatchReaderOptions = .{ .dictionary_fields = &.{1} };
+    const options: zparq.RecordBatchReaderOptions = .{ .dictionary_fields = &.{1} };
     var counted: std.heap.DebugAllocator(.{}) = .init;
     var counting = std.testing.FailingAllocator.init(counted.allocator(), .{});
     const bytes = try fixtureIpc(counting.allocator(), support.fixtures.dictionary_v2, options);
@@ -362,9 +362,9 @@ test "[failure] - [Arrow IPC]: an allocation failure at any point leaks nothing"
 /// The first batch of `dictionary_fallback` with its string fields as
 /// dictionaries, written `times` times to one IPC file. Caller frees.
 fn repeatedDictionaryFile(allocator: std.mem.Allocator, times: usize) ![]u8 {
-    var reader = try zarrow.openBuffer(allocator, support.fixtures.dictionary_fallback, .{});
+    var reader = try zparq.openBuffer(allocator, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
-    var records = try zarrow.RecordBatchReader.init(allocator, &reader, .{ .dictionary_fields = &.{ 0, 1 } });
+    var records = try zparq.RecordBatchReader.init(allocator, &reader, .{ .dictionary_fields = &.{ 0, 1 } });
     defer records.deinit();
     var schema = try records.arrowSchema();
     defer schema.release.?(&schema);
@@ -372,7 +372,7 @@ fn repeatedDictionaryFile(allocator: std.mem.Allocator, times: usize) ![]u8 {
     defer array.release.?(&array);
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    var writer = try zarrow.ipc.FileWriter.init(allocator, &output.writer, &schema, .{});
+    var writer = try zparq.ipc.FileWriter.init(allocator, &output.writer, &schema, .{});
     defer writer.deinit();
     for (0..times) |_| try writer.writeArray(&array);
     try writer.finish();
@@ -394,7 +394,7 @@ test "[edge] - [Arrow IPC file]: batches that repeat a dictionary write it once"
 test "[failure] - [Arrow IPC file]: a batch whose dictionary differs from an earlier one is refused" {
     // Each row group of the fixture gives a batch with its own dictionary. The
     // file format holds one dictionary per field, and a stream may replace it.
-    const options: zarrow.RecordBatchReaderOptions = .{ .dictionary_fields = &.{0} };
+    const options: zparq.RecordBatchReaderOptions = .{ .dictionary_fields = &.{0} };
     try std.testing.expectError(error.DictionaryReplacement, fixtureFile(gpa, support.fixtures.dictionary_fallback, options, .{}));
     const stream = try fixtureIpc(gpa, support.fixtures.dictionary_fallback, options);
     defer gpa.free(stream);

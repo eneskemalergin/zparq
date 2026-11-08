@@ -1,12 +1,12 @@
 """Checks that a filtered RecordBatchReader returns every row a filter matches.
 
 For each input file and each variant of it (the file as written, and copies
-rewritten with a page index by PyArrow, DuckDB, and zarrow), random filters
-on flat top-level fields are run through `zarrow-prune`. PyArrow evaluates the
+rewritten with a page index by PyArrow, DuckDB, and zparq), random filters
+on flat top-level fields are run through `zparq-prune`. PyArrow evaluates the
 same filter on the same file. The check requires:
 
-- completeness: every row PyArrow keeps is among the rows zarrow returns;
-- superset: every row zarrow returns is a row of the file, in file order.
+- completeness: every row PyArrow keeps is among the rows zparq returns;
+- superset: every row zparq returns is a row of the file, in file order.
 
 Rows are compared by their values on the selected fields, in file order. Two
 identical rows in one file would match either way, so the check is exact for
@@ -81,7 +81,7 @@ def pick(rng: random.Random, values: list):
 
 
 class Case:
-    """One random filter: its text for zarrow-prune and its mask for PyArrow."""
+    """One random filter: its text for zparq-prune and its mask for PyArrow."""
 
     def __init__(self, rng: random.Random, table: pa.Table, fields: list):
         self.terms = []
@@ -143,20 +143,20 @@ def run_prune(prune: str, path: str, fields: list, terms: list):
 def check_variant(prune: str, path: str, label: str, cases: int, rng: random.Random) -> int:
     table = pq.read_table(path)
     candidates = [i for i, field in enumerate(table.schema) if supported(field.type)]
-    # A field that zarrow refuses on an unfiltered read is a decoder gap, reported
+    # A field that zparq refuses on an unfiltered read is a decoder gap, reported
     # here and left out: the check is about what a filter skips.
     fields = []
     for index in candidates:
         rows, error = run_prune(prune, path, [index], [])
         if rows is None:
-            print(f"SKIP {label} field {index}: zarrow refuses the unfiltered read: {error}")
+            print(f"SKIP {label} field {index}: zparq refuses the unfiltered read: {error}")
         else:
             fields.append(index)
     if not fields:
-        print(f"SKIP {label}: no field that zarrow reads")
+        print(f"SKIP {label}: no field that zparq reads")
         return 0
     if run_prune(prune, path, fields, [])[0] is None:
-        print(f"SKIP {label}: zarrow refuses the unfiltered read of these fields {fields}")
+        print(f"SKIP {label}: zparq refuses the unfiltered read of these fields {fields}")
         return 0
     columns = [[encode(v, table.schema.field(i).type) for v in table.column(i).to_pylist()] for i in fields]
     all_rows = list(zip(*columns))
@@ -165,7 +165,7 @@ def check_variant(prune: str, path: str, label: str, cases: int, rng: random.Ran
         case = Case(rng, table, fields)
         returned, error = run_prune(prune, path, fields, case.terms)
         if returned is None:
-            print(f"FAIL {label} {case.terms}: zarrow-prune: {error}")
+            print(f"FAIL {label} {case.terms}: zparq-prune: {error}")
             failures += 1
             continue
         keep = case.mask().to_pylist()
@@ -190,7 +190,7 @@ def with_index_pyarrow(source: str, destination: str, page_version: str = "1.0")
 
 
 def with_index_duckdb(duckdb, source: str, destination: str) -> None:
-    # Uncompressed: zarrow refuses some SNAPPY pages that DuckDB writes, a decoder
+    # Uncompressed: zparq refuses some SNAPPY pages that DuckDB writes, a decoder
     # finding that the pruning check does not test.
     rows = pq.ParquetFile(source).metadata.num_rows
     connection = duckdb.connect()
@@ -199,10 +199,10 @@ def with_index_duckdb(duckdb, source: str, destination: str) -> None:
     connection.close()
 
 
-def with_index_zarrow(rewrite: str, source: str, destination: str) -> None:
+def with_index_zparq(rewrite: str, source: str, destination: str) -> None:
     done = subprocess.run([rewrite, source, destination], capture_output=True, text=True, timeout=600)
     if done.returncode != 0:
-        raise RuntimeError(done.stderr.strip() or "zarrow-rewrite failed")
+        raise RuntimeError(done.stderr.strip() or "zparq-rewrite failed")
 
 
 TIERS = {"quick": 0, "standard": 1, "full": 2}
@@ -275,7 +275,7 @@ def main() -> int:
             variants = [
                 ("pyarrow-index", with_index_pyarrow),
                 ("pyarrow-v2-index", functools.partial(with_index_pyarrow, page_version="2.0")),
-                ("zarrow-index", functools.partial(with_index_zarrow, args.rewrite)),
+                ("zparq-index", functools.partial(with_index_zparq, args.rewrite)),
             ]
             if duckdb is not None:
                 variants.append(("duckdb-index", functools.partial(with_index_duckdb, duckdb)))

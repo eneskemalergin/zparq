@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Validation of zarrow beyond its unit tests: long, heavy, and peer checks.
+# Validation of zparq beyond its unit tests: long, heavy, and peer checks.
 #
 #   bash validation/run.sh [MODE...] [options] [-- INPUT.parquet...]
 #
@@ -18,7 +18,7 @@
 #                file input, and the package as a dependency; the features
 #                table is checked in selftest
 #   conformance  the pinned parquet-testing corpus against its recorded outcomes
-#                in both zarrow layouts, with leak and source checks on every
+#                in both zparq layouts, with leak and source checks on every
 #                corpus file
 #   mutate       damaged files against parquet-rs and the undamaged original,
 #                read in the spaced layout and through the default reader
@@ -29,11 +29,11 @@
 #                reader, values against PyArrow, peak memory and growth against the
 #                bound of the memory formula, and time against PyArrow; the outcomes
 #                and the ratios are in validation/real/expected.tsv. The corpus is
-#                the installation named by ZARROW_REAL_DATA, or else the one that
+#                the installation named by ZPARQ_REAL_DATA, or else the one that
 #                tools/.local/installs/real-data/current points to when the run starts
 #   peers        the peers of tools/peers on the real-world files of the tier: each one's
-#                digests against zarrow-stream's, its time and peak ratios to zarrow, and
-#                zarrow's time against the fastest peer (the timed runs take the machine-wide
+#                digests against zparq-stream's, its time and peak ratios to zparq, and
+#                zparq's time against the fastest peer (the timed runs take the machine-wide
 #                lock); a default-threads pass reports. Needs the peers installed
 #   release      all of the above, with a five-minute mutation campaign and the
 #                package built in ReleaseFast as well as Debug
@@ -53,7 +53,7 @@
 # tools/install.sh. Each run writes report.json (state, identity, stages) and
 # one log per stage; the exit status is 0 only when every stage passed.
 #
-# Stages that read only zarrow's built binaries and files run side by side, up to
+# Stages that read only zparq's built binaries and files run side by side, up to
 # --jobs at a time. A timing stage, a build, and the stages of a mode run one at a
 # time, after the running ones finish, so no timing shares the machine with another
 # stage of the run; timing runs also take the machine-wide lock. The stage lines
@@ -113,11 +113,11 @@ fixtures=("$root"/tests/data/*.parquet)
 flat_fixtures=("$root"/tests/data/{flat_plain,snappy_v1,gzip_v1,zstd_v1,byte_stream_split,delta_byte_array}.parquet)
 record_fixtures=("$root"/tests/data/{flat_plain,nested,nested_strings,logical_types}.parquet)
 corpus=$(realpath -e "$root/tools/.local/installs/parquet-testing/current" 2>/dev/null || true)
-# The real-world corpus that `real` reads. ZARROW_REAL_DATA names an installation
+# The real-world corpus that `real` reads. ZPARQ_REAL_DATA names an installation
 # directly, so a run does not follow the shared `current` link.
-real_dir=$(realpath -m -- "${ZARROW_REAL_DATA:-$root/tools/.local/installs/real-data/current}")
+real_dir=$(realpath -m -- "${ZPARQ_REAL_DATA:-$root/tools/.local/installs/real-data/current}")
 
-# Stages that do not run zarrow's binaries: they run whatever the build failed.
+# Stages that do not run zparq's binaries: they run whatever the build failed.
 build_free="selftest unit-budget tools-check tools-test coverage consumer"
 build_failed=0
 last_state=""
@@ -204,7 +204,7 @@ declare_stage() {
   argv=("$@")
   order+=("$name")
   if (( build_failed )) && [[ " $build_free " != *" $name "* ]]; then
-    # After a failed build, every stage that runs zarrow's binaries is skipped: the
+    # After a failed build, every stage that runs zparq's binaries is skipped: the
     # binaries left by an earlier build would otherwise pass for this one.
     record "$name" "skipped (build failed)" skipped 0 "build failed"
   else
@@ -242,7 +242,7 @@ fast_build_stage() {
 
 build() {
   # ReleaseSafe: the adapters and the validator keep Zig's bounds and overflow
-  # checks, so undefined behavior in zarrow becomes a crash a check can see.
+  # checks, so undefined behavior in zparq becomes a crash a check can see.
   (cd "$validation" && zig build -j"$jobs" -Doptimize=ReleaseSafe -p "$safe" --cache-dir "$validation/.zig-cache")
 }
 
@@ -269,11 +269,11 @@ unit_budget() {
 }
 
 consumer() {
-  local work="$output/consumer" archive="$output/consumer/zarrow.tar.gz" mode hash package
+  local work="$output/consumer" archive="$output/consumer/zparq.tar.gz" mode hash package
   mkdir -p "$work/project"
   cp -- "$validation/consumer/build.zig" "$validation/consumer/build.zig.zon" "$validation/consumer/main.zig" "$work/project/"
-  (cd "$root" && git ls-files --cached --others --exclude-standard -z | tar --null -czf "$archive" --transform 's,^,zarrow/,' -T -) || return 1
-  (cd "$work/project" && zig fetch --save=zarrow "file://$archive") || return 1
+  (cd "$root" && git ls-files --cached --others --exclude-standard -z | tar --null -czf "$archive" --transform 's,^,zparq/,' -T -) || return 1
+  (cd "$work/project" && zig fetch --save=zparq "file://$archive") || return 1
   hash=$(sed -n 's/.*\.hash = "\(.*\)".*/\1/p' "$work/project/build.zig.zon")
   package="$work/project/zig-pkg/$hash"
   # The fetched package holds exactly the files that build.zig.zon's .paths
@@ -327,8 +327,8 @@ real_setup() {
   real_rounds=3
   [[ $real_tier == quick ]] && real_rounds=1
   real_check=("$python" -I -B "$checks/real_data.py")
-  real_common=(--zarrow "$safe/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir")
-  real_timed=(--zarrow "$fast/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir")
+  real_common=(--zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir")
+  real_timed=(--zparq "$fast/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir")
 }
 
 # timing_lock CMD...: runs CMD holding the machine-wide timing lock, so timing runs
@@ -336,15 +336,15 @@ real_setup() {
 # with the lock named; never run this script itself under the lock, or its timing
 # stages wait on their own parent.
 timing_lock() {
-  flock -w 1200 -E 75 /var/tmp/zarrow-real-time.lock "$@"
+  flock -w 1200 -E 75 /var/tmp/zparq-real-time.lock "$@"
   local status=$?
-  (( status == 75 )) && echo "the timing lock /var/tmp/zarrow-real-time.lock stayed busy for 20 minutes; another timing run holds it (or this run was started under it)" >&2
+  (( status == 75 )) && echo "the timing lock /var/tmp/zparq-real-time.lock stayed busy for 20 minutes; another timing run holds it (or this run was started under it)" >&2
   return "$status"
 }
 
 # The checks that read the checked build's outputs; $1 declares each stage.
 real_checks() {
-  "$1" real-selftest "$safe/bin/zarrow-stream" -- "${real_check[@]}" selftest --zarrow "$safe/bin/zarrow-stream" --fixtures "$root/tests/data"
+  "$1" real-selftest "$safe/bin/zparq-stream" -- "${real_check[@]}" selftest --zparq "$safe/bin/zparq-stream" --fixtures "$root/tests/data"
   "$1" real-values "$real_dir/corpus.tsv" -- "${real_check[@]}" values "${real_common[@]}"
   "$1" real-memory "$real_dir/corpus.tsv" -- "${real_check[@]}" memory "${real_common[@]}"
 }
@@ -352,7 +352,7 @@ real_checks() {
 # Timing runs from every checkout on this machine take one lock, so two runs never
 # load the machine at once and skew each other's ratios. The stage runs alone.
 real_time() {
-  stage real-time "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- timing_lock "${real_check[@]}" time "${real_timed[@]}" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds" "${time_flags[@]}"
+  stage real-time "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- timing_lock "${real_check[@]}" time "${real_timed[@]}" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds" "${time_flags[@]}"
 }
 
 # Dictionary output: byte-array fields as dictionaries, their values against PyArrow's
@@ -360,12 +360,12 @@ real_time() {
 # View output: byte-array fields as binary and utf-8 view arrays, their digests against
 # PyArrow's plain values. The interop check reads the same streams through PyArrow and DuckDB.
 real_view() {
-  parallel_stage real-view-values "$real_dir/corpus.tsv" -- "${real_check[@]}" view-values --zarrow "$safe/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir"
+  parallel_stage real-view-values "$real_dir/corpus.tsv" -- "${real_check[@]}" view-values --zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir"
 }
 
 real_dictionary() {
-  parallel_stage real-dictionary-values "$real_dir/corpus.tsv" -- "${real_check[@]}" dictionary-values --zarrow "$safe/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir"
-  stage real-dictionary-cost "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- timing_lock "${real_check[@]}" dictionary-cost --zarrow "$fast/bin/zarrow-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds"
+  parallel_stage real-dictionary-values "$real_dir/corpus.tsv" -- "${real_check[@]}" dictionary-values --zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir"
+  stage real-dictionary-cost "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- timing_lock "${real_check[@]}" dictionary-cost --zparq "$fast/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds"
 }
 
 # The peers of tools/peers, each full-file streaming every column, over the files of
@@ -373,16 +373,16 @@ real_dictionary() {
 # runs one thread each under a one-core quota, the default-threads pass reports under two.
 peer_setup() {
   real_peers=("$python" -I -B "$checks/real_peers.py")
-  real_peer_args=(--zarrow "$fast/bin/zarrow-stream" --bin "$bin" --real "$real_dir" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --peers-table "$validation/real/peers.tsv")
-  peer_requirements=("$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" "$bin/arrow-cpp-stream" "$bin/parquet-rs-stream" "$bin/clickhouse-local" "$bin/peer-python")
+  real_peer_args=(--zparq "$fast/bin/zparq-stream" --bin "$bin" --real "$real_dir" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --peers-table "$validation/real/peers.tsv")
+  peer_requirements=("$real_dir/corpus.tsv" "$fast/bin/zparq-stream" "$bin/arrow-cpp-stream" "$bin/parquet-rs-stream" "$bin/clickhouse-local" "$bin/peer-python")
 }
 
 # The outcomes against the pinned corpus, in both layouts; $1 declares each stage.
 conformance_outcomes() {
   local bless_flag=()
   (( bless )) && bless_flag=(--bless)
-  "$1" conformance "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" conformance --zarrow "$safe/bin/zarrow-dump" --parquet-rs "$bin/parquet-rs-dump" --corpus "$corpus" --expected "$validation/conformance/expected.tsv" "${bless_flag[@]}"
-  "$1" conformance-record "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" conformance --zarrow "$safe/bin/zarrow-dump" --zarrow-layout record --parquet-rs "$bin/parquet-rs-dump" --corpus "$corpus" --expected "$validation/conformance/expected.tsv" --overrides "$validation/conformance/expected-record.tsv"
+  "$1" conformance "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" conformance --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" --corpus "$corpus" --expected "$validation/conformance/expected.tsv" "${bless_flag[@]}"
+  "$1" conformance-record "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" conformance --zparq "$safe/bin/zparq-dump" --zparq-layout record --parquet-rs "$bin/parquet-rs-dump" --corpus "$corpus" --expected "$validation/conformance/expected.tsv" --overrides "$validation/conformance/expected-record.tsv"
 }
 
 # The development table: each file's time and peak against PyArrow's, from the logs of
@@ -403,7 +403,7 @@ dev_summary() {
       timing[name] = after("median") "\t" after("PyArrow") "\t" after("ratio")
     }
     END {
-      printf "\n%-34s %9s %9s %8s %11s %11s %8s\n", "file", "zarrow s", "PyArrow s", "time x", "zarrow MiB", "PyArrow MiB", "peak x"
+      printf "\n%-34s %9s %9s %8s %11s %11s %8s\n", "file", "zparq s", "PyArrow s", "time x", "zparq MiB", "PyArrow MiB", "peak x"
       for (i = 1; i <= count; i++) {
         name = rows[i]
         split(memory[name], m, "\t")
@@ -426,9 +426,9 @@ for mode in "${modes[@]}"; do
       fast_build_stage
       conformance_outcomes parallel_stage
       real_checks parallel_stage
-      parallel_stage record-writer "$python" "$safe/bin/zarrow-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zarrow-record-write" --directory "$output/record-writer" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zarrow-dump "$safe/bin/zarrow-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
-      parallel_stage ipc "$python" "$safe/bin/zarrow-ipc-write" "$safe/bin/zarrow-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zarrow-ipc-write" --rewrite "$safe/bin/zarrow-ipc-rewrite" --directory "$output/ipc" "${record_fixtures[@]}"
-      parallel_stage prune "$python" "$safe/bin/zarrow-prune" "$safe/bin/zarrow-rewrite" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zarrow-prune" --rewrite "$safe/bin/zarrow-rewrite" --directory "$output/prune" --cases 12 "$root/tests/data/pruning.parquet"
+      parallel_stage record-writer "$python" "$safe/bin/zparq-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zparq-record-write" --directory "$output/record-writer" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zparq-dump "$safe/bin/zparq-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
+      parallel_stage ipc "$python" "$safe/bin/zparq-ipc-write" "$safe/bin/zparq-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zparq-ipc-write" --rewrite "$safe/bin/zparq-ipc-rewrite" --directory "$output/ipc" "${record_fixtures[@]}"
+      parallel_stage prune "$python" "$safe/bin/zparq-prune" "$safe/bin/zparq-rewrite" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zparq-prune" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/prune" --cases 12 "$root/tests/data/pruning.parquet"
       time_flags=(--report-only)
       real_time
       ;;
@@ -439,23 +439,23 @@ for mode in "${modes[@]}"; do
     integration)
       stage unit-budget "$validation/build.zig" -- unit_budget
       parallel_stage selftest "$python" -- bash -c "cd '$checks' && '$python' -B oracles_test.py && '$python' -B compare_test.py && '$python' -B features.py '$root' && '$python' -B prune_check.py --selftest && cd '$validation' && zig build validate-test -j'$jobs' --cache-dir '$validation/.zig-cache'"
-      parallel_stage values "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/oracles.py" compare --zarrow "$safe/bin/zarrow-dump" --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage stream "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --stream --allow-unsupported --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage rows "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --rows --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage record-values "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --record --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage record-tiny "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/compare_pyarrow.py" --record --record-rows 1 --dump "$safe/bin/zarrow-dump" "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage record-identity "$python" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/record_identity.py" --dump "$safe/bin/zarrow-dump" --record-rows 1 "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage record-oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/oracles.py" compare --zarrow "$safe/bin/zarrow-dump" --zarrow-layout record --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage record-oracles-tiny "$python" "$bin/parquet-rs-dump" "$safe/bin/zarrow-dump" -- "$python" -B "$checks/oracles.py" compare --zarrow "$safe/bin/zarrow-dump" --zarrow-layout record:1 --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage values "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/compare_pyarrow.py" --dump "$safe/bin/zparq-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-dump" -- "$python" -B "$checks/oracles.py" compare --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage stream "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/compare_pyarrow.py" --stream --allow-unsupported --dump "$safe/bin/zparq-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage rows "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/compare_pyarrow.py" --rows --dump "$safe/bin/zparq-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage record-values "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/compare_pyarrow.py" --record --dump "$safe/bin/zparq-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage record-tiny "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/compare_pyarrow.py" --record --record-rows 1 --dump "$safe/bin/zparq-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage record-identity "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/record_identity.py" --dump "$safe/bin/zparq-dump" --record-rows 1 "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage record-oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-dump" -- "$python" -B "$checks/oracles.py" compare --zparq "$safe/bin/zparq-dump" --zparq-layout record --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage record-oracles-tiny "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-dump" -- "$python" -B "$checks/oracles.py" compare --zparq "$safe/bin/zparq-dump" --zparq-layout record:1 --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage leak-control "$safe/bin/validate" -- bash -c 'out=$("$1" leaks --forced-leak "$2" 2>&1); status=$?; sed "s/^/control: /" <<<"$out"; [ "$status" -eq 1 ] && grep -q "^FAIL.*leak reading" <<<"$out"' _ "$safe/bin/validate" "$root/tests/data/flat_plain.parquet"
-      parallel_stage interop "$python" "$safe/lib/libzarrow_interop.so" -- "$python" -B "$checks/interop_check.py" "$safe/lib/libzarrow_interop.so"
-      parallel_stage writer "$python" "$bin/parquet-rs-dump" "$safe/bin/zarrow-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zarrow-rewrite" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/writer"
-      parallel_stage records "$python" "$safe/lib/libzarrow_interop.so" -- "$python" -B "$checks/record_check.py" --library "$safe/lib/libzarrow_interop.so" --rewrite "$safe/bin/zarrow-rewrite" --directory "$output/records"
-      parallel_stage ingestion "$python" "$safe/bin/zarrow-ingest" "$bin/arrow-cpp-rewrite" -- "$python" -B "$checks/check_ingestion.py" --ingest "$safe/bin/zarrow-ingest" --rewrite "$safe/bin/zarrow-rewrite" --cpp "$bin/arrow-cpp-rewrite" --directory "$output/ingestion" "${flat_fixtures[@]}"
-      parallel_stage ipc "$python" "$safe/bin/zarrow-ipc-write" "$safe/bin/zarrow-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zarrow-ipc-write" --rewrite "$safe/bin/zarrow-ipc-rewrite" --directory "$output/ipc" "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage record-writer "$python" "$safe/bin/zarrow-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zarrow-record-write" --directory "$output/record-writer" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zarrow-dump "$safe/bin/zarrow-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
-      parallel_stage prune "$python" "$safe/bin/zarrow-prune" "$safe/bin/zarrow-rewrite" "$real_dir/corpus.tsv" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zarrow-prune" --rewrite "$safe/bin/zarrow-rewrite" --directory "$output/prune" --cases 24 --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage interop "$python" "$safe/lib/libzparq_interop.so" -- "$python" -B "$checks/interop_check.py" "$safe/lib/libzparq_interop.so"
+      parallel_stage writer "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zparq-rewrite" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/writer"
+      parallel_stage records "$python" "$safe/lib/libzparq_interop.so" -- "$python" -B "$checks/record_check.py" --library "$safe/lib/libzparq_interop.so" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/records"
+      parallel_stage ingestion "$python" "$safe/bin/zparq-ingest" "$bin/arrow-cpp-rewrite" -- "$python" -B "$checks/check_ingestion.py" --ingest "$safe/bin/zparq-ingest" --rewrite "$safe/bin/zparq-rewrite" --cpp "$bin/arrow-cpp-rewrite" --directory "$output/ingestion" "${flat_fixtures[@]}"
+      parallel_stage ipc "$python" "$safe/bin/zparq-ipc-write" "$safe/bin/zparq-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zparq-ipc-write" --rewrite "$safe/bin/zparq-ipc-rewrite" --directory "$output/ipc" "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage record-writer "$python" "$safe/bin/zparq-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zparq-record-write" --directory "$output/record-writer" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zparq-dump "$safe/bin/zparq-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
+      parallel_stage prune "$python" "$safe/bin/zparq-prune" "$safe/bin/zparq-rewrite" "$real_dir/corpus.tsv" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zparq-prune" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/prune" --cases 24 --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick "${fixtures[@]}" "${inputs[@]}"
       parallel_stage leaks "$safe/bin/validate" -- "$safe/bin/validate" leaks --max-failures 2000 "${fixtures[@]}" "${inputs[@]}"
       parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${inputs[@]}"
       parallel_stage single-stream "$safe/bin/validate" -- "$safe/bin/validate" single-stream "${fixtures[@]}" "${inputs[@]}"
@@ -472,8 +472,8 @@ for mode in "${modes[@]}"; do
       ;;
     mutate)
       mapfile -t mutation_inputs < <(printf '%s\n' "${fixtures[@]}"; corpus_passing)
-      stage mutate "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" mutate --zarrow "$safe/bin/zarrow-dump" --parquet-rs "$bin/parquet-rs-dump" --rules "$validation/mutate/rules.tsv" --output "$output/mutate" --seed "$seed" --duration "$duration" "${mutation_inputs[@]}"
-      stage mutate-record "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" mutate --zarrow "$safe/bin/zarrow-dump" --zarrow-layout record --parquet-rs "$bin/parquet-rs-dump" --rules "$validation/mutate/rules.tsv" --output "$output/mutate-record" --seed "$seed" --duration "$duration" "${mutation_inputs[@]}"
+      stage mutate "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" mutate --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" --rules "$validation/mutate/rules.tsv" --output "$output/mutate" --seed "$seed" --duration "$duration" "${mutation_inputs[@]}"
+      stage mutate-record "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" mutate --zparq "$safe/bin/zparq-dump" --zparq-layout record --parquet-rs "$bin/parquet-rs-dump" --rules "$validation/mutate/rules.tsv" --output "$output/mutate-record" --seed "$seed" --duration "$duration" "${mutation_inputs[@]}"
       ;;
     coverage)
       stage coverage "$bin/kcov" "$python" -- coverage
@@ -487,7 +487,7 @@ for mode in "${modes[@]}"; do
       real_dictionary
       real_view
       if [[ $real_tier == full ]]; then
-        stage real-cold "$real_dir/corpus.tsv" "$fast/bin/zarrow-stream" -- "${real_check[@]}" cold "${real_timed[@]}"
+        stage real-cold "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- "${real_check[@]}" cold "${real_timed[@]}"
       fi
       ;;
     peers)
@@ -518,7 +518,7 @@ if [[ $state == pass ]]; then
   for file in "$output"/writer/*.parquet "$output"/ingestion/*.parquet "$output"/record-writer/*.parquet "$output"/records/*.parquet "$output"/ipc/*.arrow; do
     [[ -f $file ]] && rm -f -- "$file"
   done
-  rm -f -- "$output/consumer/zarrow.tar.gz"
+  rm -f -- "$output/consumer/zparq.tar.gz"
 fi
 python3 -B - "$output" "$root" "$state" "${modes[*]}" "$seed" "$duration" "$jobs" "$memory" "$strict" "$bless" "$tier" "${inputs[@]}" <<'EOF'
 import json, pathlib, re, subprocess, sys

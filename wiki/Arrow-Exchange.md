@@ -1,6 +1,6 @@
 # Arrow exchange
 
-The Arrow C Data interface is two C structs, an `ArrowArray` that points at buffers and an `ArrowSchema` that says what they hold, plus a release callback that the consumer calls when it is done. Any Arrow implementation can import such an array; zarrow's validation suite has PyArrow and DuckDB read the ones zarrow exports. zarrow's `arrow` module defines the structs as `arrow.Array`, `arrow.Schema`, and `arrow.Stream`, and produces and consumes them.
+The Arrow C Data interface is two C structs, an `ArrowArray` that points at buffers and an `ArrowSchema` that says what they hold, plus a release callback that the consumer calls when it is done. Any Arrow implementation can import such an array; zparq's validation suite has PyArrow and DuckDB read the ones zparq exports. zparq's `arrow` module defines the structs as `arrow.Array`, `arrow.Schema`, and `arrow.Stream`, and produces and consumes them.
 
 ## Out of a Parquet file
 
@@ -25,7 +25,7 @@ Three calls produce Arrow arrays from a reader. They differ in how much they hol
 `readRowGroup` rebuilds standard structs, three-level lists, and maps, including null parents, empty containers, and nullable elements, and maps the logical types to Arrow layouts. `logical_types.parquet` holds one column of each, written by PyArrow; the example program prints the Arrow name and format string of each field:
 
 ```zig
-var exported = try zarrow.readRowGroup(gpa, &reader, 0);
+var exported = try zparq.readRowGroup(gpa, &reader, 0);
 defer exported.deinit();
 const schema = exported.schema;
 for (schema.children.?[0..@intCast(schema.n_children)]) |child| {
@@ -55,9 +55,9 @@ struct format=+s rows=4
 - Integers keep their width and sign: a Parquet INT32 annotated as an unsigned 8-bit integer leaves as `C`, not as a 32-bit value.
 - A timestamp adjusted to UTC leaves with the zone `UTC` (`tsu:UTC`); one that is not has no zone (`tsn:`). A file's own zone name is not restored, and neither is arbitrary Arrow schema metadata.
 - Decimals leave as Decimal128 and must fit its precision. FLOAT16 leaves as `e`. INT96 timestamps leave as nanoseconds and must fit an `i64`.
-- An annotation zarrow does not convert, and a list in one of the legacy two-level shapes, fail with a named error (`UnsupportedLogicalType`, `UnsupportedNesting`) instead of returning the raw values as if they were something else.
+- An annotation zparq does not convert, and a list in one of the legacy two-level shapes, fail with a named error (`UnsupportedLogicalType`, `UnsupportedNesting`) instead of returning the raw values as if they were something else.
 
-## Into zarrow
+## Into zparq
 
 - `arrow.importArray(allocator, &array, &schema)` copies a primitive array into a `Batch`: booleans (`b`), 32- and 64-bit integers, signed or unsigned (`i`, `I`, `l`, `L`), floats (`f`, `g`), binary and UTF-8 (`z`, `u`), and fixed-size binary (`w:N`). Sliced and unaligned input is accepted. It does not take the producer's release responsibility, and the caller guarantees the pointers are readable for the call. Integers keep their bits; the `Batch` stores physical values, so an unsigned array comes back as the same bits in a signed type.
 - Struct arrays, nested or flat, go into a Parquet file through `RecordWriter`; [Writing files](Writing-Files#from-arrow) lists the formats it takes and the Parquet types they become.

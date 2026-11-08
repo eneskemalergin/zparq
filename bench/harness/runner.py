@@ -42,7 +42,7 @@ def prepare_tools(
     rebuild = getattr(args, "rebuild", False)
     no_build = getattr(args, "no_build", False)
     build_timeout = getattr(args, "build_timeout", 1800)
-    # Tools that share source paths (the zarrow modes) share one walk of them.
+    # Tools that share source paths (the zparq modes) share one walk of them.
     fingerprints: dict[tuple[str, ...], dict[str, Any]] = {}
     for tool in tools:
         key = tuple(str(path) for path in tool.source_paths)

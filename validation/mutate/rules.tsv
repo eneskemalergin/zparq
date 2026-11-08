@@ -1,32 +1,32 @@
-# Disagreements between zarrow and parquet-rs on damaged files that a known
+# Disagreements between zparq and parquet-rs on damaged files that a known
 # cause explains (validation/checks/oracles.py mutate). A row matches one part
 # of a case's outcome, exactly or by prefix when the pattern ends in *, and,
 # unless the detail is "-", only when that text occurs in the case's details.
 # A row excuses one part of an outcome: a parquet-rs refusal or crash, or a named
-# zarrow refusal of a column. It never excuses a difference or a crash of zarrow.
-# A row applies only when every column zarrow reads equals the undamaged file
+# zparq refusal of a column. It never excuses a difference or a crash of zparq.
+# A row applies only when every column zparq reads equals the undamaged file
 # or agrees with PyArrow (value, null position, and level), and a column that
 # PyArrow refuses equals the undamaged file. PyArrow agreement alone explains
-# a peer part or a differ with no row: parquet-rs disagrees with both zarrow
+# a peer part or a differ with no row: parquet-rs disagrees with both zparq
 # and PyArrow. Columns both readers refuse are agreement.
 #
 # Deprecated BIT_PACKED levels: the format packs them from the most significant
 # bit (parquet-format Encodings, BIT_PACKED: values 1 to 7 at width 3 are
-# 00000101 00111001 01110111). zarrow and PyArrow read them that way; parquet-rs
+# 00000101 00111001 01110111). zparq and PyArrow read them that way; parquet-rs
 # reads the least significant bit first. A damaged level encoding therefore
 # gives a differ that PyArrow agreement explains, with no row here.
 # outcome	detail	reason
-unsupported:*	-	zarrow refuses a damaged column with a named error where parquet-rs returns values; zarrow verifies page CRC32 and footer fields that parquet-rs does not, and a refusal never yields wrong values
-zarrow-reject:*	-	zarrow refuses a damaged footer with a named error where parquet-rs reads it; a refusal never yields wrong values
-peer-reject	invalid utf8	parquet-rs validates UTF-8 in the footer; zarrow returns physical bytes and leaves UTF-8 to the logical layer
-peer-reject	invalid utf-8	parquet-rs validates UTF-8 in the footer; zarrow returns physical bytes and leaves UTF-8 to the logical layer
-peer-reject	cannot skip field type	parquet-rs cannot skip a Thrift map or set field; zarrow skips every Thrift type ([thrift] unit tests)
-peer-reject	Unexpected Encoding	parquet-rs validates the footer's list of encodings; zarrow decodes each page by the encoding in its own header
-peer-column-error	Unexpected Encoding	parquet-rs validates the footer's list of encodings; zarrow decodes each page by the encoding in its own header
-peer-reject	Empty struct has fields	parquet-rs refuses a field inside an empty union member; zarrow skips unknown field ids in every struct so that newer writers' files still read, so a field added to an empty member reads as that member. The footer has no checksum, so this cannot be told from a newer writer's field
-peer-reject	Unexpected CompressionCodec	parquet-rs refuses a footer whose codec is outside the enum; zarrow refuses that column by name (UnsupportedCompression) and reads the others. Footer names have no checksum, so a changed column name in the same file is not detected
-peer-column-error	Unexpected PageType	parquet-rs reads the page header of a chunk that declares no values; zarrow reads no page of such a chunk. The footer has no checksum, so a changed column name in the same file is not detected
-peer-column-error	EOF: Invalid page header	parquet-rs reads to the declared end of a chunk; zarrow also reads the 100-byte padding past it, which only a parquet-mr file before 1.2.9 may use (reader.zig LEGACY_CHUNK_PADDING, as Arrow C++ does). The page has no checksum, so a changed value in it is not detected
-peer-column-error	EOF: Not enough bytes to decode	a footer change turns a required group into an optional one, a valid value; zarrow reads the page under that level encoding and parquet-rs runs out of bytes. The page has no checksum, so the changed level is not detected
-peer-crash	range start must not be greater than end	parquet-rs panics on a damaged DELTA_BYTE_ARRAY page; zarrow refuses or reads the column. The data page has no checksum, so a value changed by a flipped bit in it is not detected
-peer-crash	range end index	parquet-rs panics on a damaged DELTA_BINARY_PACKED page; zarrow refuses or reads the column. The data page has no checksum, so a value changed by a flipped bit in it is not detected
+unsupported:*	-	zparq refuses a damaged column with a named error where parquet-rs returns values; zparq verifies page CRC32 and footer fields that parquet-rs does not, and a refusal never yields wrong values
+zparq-reject:*	-	zparq refuses a damaged footer with a named error where parquet-rs reads it; a refusal never yields wrong values
+peer-reject	invalid utf8	parquet-rs validates UTF-8 in the footer; zparq returns physical bytes and leaves UTF-8 to the logical layer
+peer-reject	invalid utf-8	parquet-rs validates UTF-8 in the footer; zparq returns physical bytes and leaves UTF-8 to the logical layer
+peer-reject	cannot skip field type	parquet-rs cannot skip a Thrift map or set field; zparq skips every Thrift type ([thrift] unit tests)
+peer-reject	Unexpected Encoding	parquet-rs validates the footer's list of encodings; zparq decodes each page by the encoding in its own header
+peer-column-error	Unexpected Encoding	parquet-rs validates the footer's list of encodings; zparq decodes each page by the encoding in its own header
+peer-reject	Empty struct has fields	parquet-rs refuses a field inside an empty union member; zparq skips unknown field ids in every struct so that newer writers' files still read, so a field added to an empty member reads as that member. The footer has no checksum, so this cannot be told from a newer writer's field
+peer-reject	Unexpected CompressionCodec	parquet-rs refuses a footer whose codec is outside the enum; zparq refuses that column by name (UnsupportedCompression) and reads the others. Footer names have no checksum, so a changed column name in the same file is not detected
+peer-column-error	Unexpected PageType	parquet-rs reads the page header of a chunk that declares no values; zparq reads no page of such a chunk. The footer has no checksum, so a changed column name in the same file is not detected
+peer-column-error	EOF: Invalid page header	parquet-rs reads to the declared end of a chunk; zparq also reads the 100-byte padding past it, which only a parquet-mr file before 1.2.9 may use (reader.zig LEGACY_CHUNK_PADDING, as Arrow C++ does). The page has no checksum, so a changed value in it is not detected
+peer-column-error	EOF: Not enough bytes to decode	a footer change turns a required group into an optional one, a valid value; zparq reads the page under that level encoding and parquet-rs runs out of bytes. The page has no checksum, so the changed level is not detected
+peer-crash	range start must not be greater than end	parquet-rs panics on a damaged DELTA_BYTE_ARRAY page; zparq refuses or reads the column. The data page has no checksum, so a value changed by a flipped bit in it is not detected
+peer-crash	range end index	parquet-rs panics on a damaged DELTA_BINARY_PACKED page; zparq refuses or reads the column. The data page has no checksum, so a value changed by a flipped bit in it is not detected

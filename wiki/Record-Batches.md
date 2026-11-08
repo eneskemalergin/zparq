@@ -3,7 +3,7 @@
 Most programs that read Parquet want rows: several columns of the same records, a few thousand at a time, without holding a whole row group. `RecordBatchReader` streams exactly that. It reads the fields you select across pages and row groups, flat and repeated alike, and hands out batches of whole root records.
 
 ```zig
-var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .max_rows = 400 });
+var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .max_rows = 400 });
 defer stream.deinit();
 while (try stream.next()) |batch| {
     const ids = try batch.columns[0].values(i64);

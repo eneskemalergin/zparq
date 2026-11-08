@@ -1,7 +1,7 @@
 //! Streams selected top-level fields through a filtered RecordBatchReader and
 //! prints the rows it returns, for the pruning check (checks/prune_check.py).
 //!
-//!   zarrow-prune [--count] [--fields LIST] [--filter SPEC]... FILE
+//!   zparq-prune [--count] [--fields LIST] [--filter SPEC]... FILE
 //!
 //! SPEC is `FIELD OP ARG...` with FIELD a top-level field index and OP one of
 //! eq, lt, le, gt, ge (one argument), between (two, inclusive), isnull, notnull.
@@ -17,9 +17,9 @@
 //! `refused ERROR`.
 
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 
-const predicate = zarrow.predicate;
+const predicate = zparq.predicate;
 
 const Kind = predicate.Column;
 
@@ -54,7 +54,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const file_path = path orelse return error.Usage;
     const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
     defer file.close(io);
-    var reader = try zarrow.openFile(gpa, io, file, .{});
+    var reader = try zparq.openFile(gpa, io, file, .{});
     defer reader.deinit();
 
     const fields = try topLevelFields(arena, &reader);
@@ -75,7 +75,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(io, &buffer);
     const writer = &output.interface;
-    var stream = zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = selected.items, .filter = terms.items }) catch |err| {
+    var stream = zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = selected.items, .filter = terms.items }) catch |err| {
         try writer.print("refused {s}\n", .{@errorName(err)});
         return writer.flush();
     };
@@ -126,7 +126,7 @@ fn readBytes(init: std.process.Init) !u64 {
 }
 
 /// The top-level fields in order. A leaf has its kind and column; a group has neither.
-fn topLevelFields(arena: std.mem.Allocator, reader: *const zarrow.Reader) ![]Field {
+fn topLevelFields(arena: std.mem.Allocator, reader: *const zparq.Reader) ![]Field {
     const schema = reader.metadata.schema;
     const fields = try arena.alloc(Field, schema[0].num_children);
     var node: usize = 1;
@@ -145,7 +145,7 @@ fn topLevelFields(arena: std.mem.Allocator, reader: *const zarrow.Reader) ![]Fie
     return fields;
 }
 
-fn skipSubtree(schema: []const zarrow.metadata.SchemaNode, index: usize) usize {
+fn skipSubtree(schema: []const zparq.metadata.SchemaNode, index: usize) usize {
     if (!schema[index].isGroup()) return index + 1;
     var next = index + 1;
     for (0..schema[index].num_children) |_| next = skipSubtree(schema, next);
@@ -194,7 +194,7 @@ fn literal(arena: std.mem.Allocator, kind: Kind, token: []const u8) !predicate.V
     };
 }
 
-fn writeValue(writer: *std.Io.Writer, view: zarrow.BatchView, row: usize, kind: Kind) !void {
+fn writeValue(writer: *std.Io.Writer, view: zparq.BatchView, row: usize, kind: Kind) !void {
     if (view.isNull(row)) return writer.writeByte('-');
     switch (kind.physical) {
         .int32 => {

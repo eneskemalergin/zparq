@@ -4,11 +4,11 @@
 //! refuse a field.
 
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 const support = @import("../support.zig");
 const gpa = std.testing.allocator;
 
-const Arrow = zarrow.arrow;
+const Arrow = zparq.arrow;
 
 /// Column `s` of the test file: a nullable UTF-8 column. Its values cover the
 /// empty string, the inline limit (12 bytes) and one byte past it, multi-byte
@@ -32,8 +32,8 @@ const strings = [_]?[]const u8{
 const blob = [_]u8{ 0, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
 const rows = strings.len;
 
-fn stringColumn(allocator: std.mem.Allocator) !zarrow.Batch {
-    var batch: zarrow.Batch = .{ .physical_type = .byte_array, .max_definition_level = 1, .len = rows, .value_count = rows, .row_count = rows };
+fn stringColumn(allocator: std.mem.Allocator) !zparq.Batch {
+    var batch: zparq.Batch = .{ .physical_type = .byte_array, .max_definition_level = 1, .len = rows, .value_count = rows, .row_count = rows };
     errdefer batch.deinit(allocator);
     try batch.validity_bits.appendNTimes(allocator, 0, (rows + 7) / 8);
     try batch.offsets.append(allocator, 0);
@@ -52,8 +52,8 @@ fn stringColumn(allocator: std.mem.Allocator) !zarrow.Batch {
     return batch;
 }
 
-fn binaryColumn(allocator: std.mem.Allocator) !zarrow.Batch {
-    var batch: zarrow.Batch = .{ .physical_type = .byte_array, .len = rows, .value_count = rows, .row_count = rows };
+fn binaryColumn(allocator: std.mem.Allocator) !zparq.Batch {
+    var batch: zparq.Batch = .{ .physical_type = .byte_array, .len = rows, .value_count = rows, .row_count = rows };
     errdefer batch.deinit(allocator);
     try batch.offsets.append(allocator, 0);
     for (0..rows) |i| {
@@ -69,13 +69,13 @@ fn writeFile(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating) !v
     defer text.deinit(allocator);
     var blobs = try binaryColumn(allocator);
     defer blobs.deinit(allocator);
-    const fields = [_]zarrow.writer.Field{
+    const fields = [_]zparq.writer.Field{
         .{ .name = "s", .physical_type = .byte_array, .utf8 = true },
         .{ .name = "b", .physical_type = .byte_array, .nullable = false },
     };
-    var writer = try zarrow.writer.BufferedWriter.init(allocator, &output.writer, &fields, .{ .max_group_rows = 4 });
+    var writer = try zparq.writer.BufferedWriter.init(allocator, &output.writer, &fields, .{ .max_group_rows = 4 });
     defer writer.deinit();
-    var views = [_]zarrow.BatchView{ .{ .batch = &text, .offset = 0, .len = rows }, .{ .batch = &blobs, .offset = 0, .len = rows } };
+    var views = [_]zparq.BatchView{ .{ .batch = &text, .offset = 0, .len = rows }, .{ .batch = &blobs, .offset = 0, .len = rows } };
     try writer.append(&views);
     try writer.finish();
 }
@@ -132,8 +132,8 @@ fn appendExported(list: *std.ArrayList(u8), allocator: std.mem.Allocator, array:
 
 /// Exports every batch of `reader` under `options` and appends the canonical
 /// rows of each of the two fields to `lists`.
-fn collect(allocator: std.mem.Allocator, reader: *zarrow.Reader, options: zarrow.RecordBatchReaderOptions, lists: *[2]std.ArrayList(u8)) !void {
-    var stream = try zarrow.RecordBatchReader.init(allocator, reader, options);
+fn collect(allocator: std.mem.Allocator, reader: *zparq.Reader, options: zparq.RecordBatchReaderOptions, lists: *[2]std.ArrayList(u8)) !void {
+    var stream = try zparq.RecordBatchReader.init(allocator, reader, options);
     defer stream.deinit();
     var schema = try stream.arrowSchema();
     defer schema.release.?(&schema);
@@ -148,7 +148,7 @@ test "[unit] - [view output]: view arrays carry the plain values in row order" {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
     try writeFile(gpa, &output);
-    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
     const limits = [_]struct { rows: usize, bytes: usize }{
         .{ .rows = 65_536, .bytes = 8 * 1024 * 1024 },
@@ -171,9 +171,9 @@ test "[unit] - [view output]: the exported schema is a view of the value type" {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
     try writeFile(gpa, &output);
-    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
-    var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .view_fields = &.{ 0, 1 } });
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .view_fields = &.{ 0, 1 } });
     defer stream.deinit();
     var schema = try stream.arrowSchema();
     defer schema.release.?(&schema);
@@ -185,17 +185,17 @@ test "[unit] - [view output]: the exported schema is a view of the value type" {
 }
 
 test "[unit] - [view output]: a field refused by the options is a named error" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
-    try std.testing.expectError(error.InvalidOptions, zarrow.RecordBatchReader.init(gpa, &reader, .{ .view_fields = &.{ 0, 0 } }));
-    try std.testing.expectError(error.InvalidOptions, zarrow.RecordBatchReader.init(gpa, &reader, .{ .view_fields = &.{9} }));
-    try std.testing.expectError(error.InvalidOptions, zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{1}, .view_fields = &.{0} }));
-    try std.testing.expectError(error.InvalidOptions, zarrow.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{0}, .view_fields = &.{0} }));
+    try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .view_fields = &.{ 0, 0 } }));
+    try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .view_fields = &.{9} }));
+    try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{1}, .view_fields = &.{0} }));
+    try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{0}, .view_fields = &.{0} }));
     // An int32 field and a nested field are not view-capable.
-    try std.testing.expectError(error.ViewUnsupported, zarrow.RecordBatchReader.init(gpa, &reader, .{ .view_fields = &.{3} }));
-    var nested = try zarrow.openBuffer(gpa, support.fixtures.nested_strings, .{});
+    try std.testing.expectError(error.ViewUnsupported, zparq.RecordBatchReader.init(gpa, &reader, .{ .view_fields = &.{3} }));
+    var nested = try zparq.openBuffer(gpa, support.fixtures.nested_strings, .{});
     defer nested.deinit();
-    try std.testing.expectError(error.ViewUnsupported, zarrow.RecordBatchReader.init(gpa, &nested, .{ .view_fields = &.{0} }));
+    try std.testing.expectError(error.ViewUnsupported, zparq.RecordBatchReader.init(gpa, &nested, .{ .view_fields = &.{0} }));
 }
 
 test "[unit] - [view output]: held arrays keep their views after the stream and reader are destroyed" {
@@ -204,7 +204,7 @@ test "[unit] - [view output]: held arrays keep their views after the stream and 
     try writeFile(gpa, &output);
     var expected: [2]std.ArrayList(u8) = @splat(.empty);
     defer for (&expected) |*list| list.deinit(gpa);
-    var reader = try zarrow.openBuffer(gpa, output.written(), .{});
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
     try collect(gpa, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 5 }, &expected);
 
@@ -215,7 +215,7 @@ test "[unit] - [view output]: held arrays keep their views after the stream and 
     }
     var schema: Arrow.Schema = undefined;
     {
-        var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 5, .view_fields = &.{ 0, 1 } });
+        var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 5, .view_fields = &.{ 0, 1 } });
         defer stream.deinit();
         schema = try stream.arrowSchema();
         while (try stream.nextArray()) |array| try held.append(gpa, array);
@@ -234,9 +234,9 @@ test "[unit] - [view output]: held arrays keep their views after the stream and 
 /// Streams the fixture in view form through `allocator`: one batch of each
 /// selected field, released after export.
 fn streamViewFixture(allocator: std.mem.Allocator) !void {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
-    var stream = try zarrow.RecordBatchReader.init(allocator, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 700, .view_fields = &.{ 0, 1 } });
+    var stream = try zparq.RecordBatchReader.init(allocator, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 700, .view_fields = &.{ 0, 1 } });
     defer stream.deinit();
     while (try stream.nextArray()) |array| {
         var owned = array;

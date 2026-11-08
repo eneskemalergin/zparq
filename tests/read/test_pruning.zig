@@ -2,11 +2,11 @@
 //! in file order, and whole row groups and pages that cannot match are skipped.
 
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 const support = @import("../support.zig");
 const gpa = std.testing.allocator;
 
-const predicate = zarrow.predicate;
+const predicate = zparq.predicate;
 
 // The rows of support.fixtures.pruning (tools/fixtures.py, pruning_table).
 const rows: i64 = 3000;
@@ -26,8 +26,8 @@ fn tagsOf(id: i64) ?Tags {
 }
 
 /// Reads the ids of field 0 for every row the stream returns, in order.
-fn readIds(allocator: std.mem.Allocator, reader: *const zarrow.Reader, filter: []const predicate.Term) ![]i64 {
-    var stream = try zarrow.RecordBatchReader.init(allocator, reader, .{ .fields = &.{0}, .filter = filter, .max_rows = 500 });
+fn readIds(allocator: std.mem.Allocator, reader: *const zparq.Reader, filter: []const predicate.Term) ![]i64 {
+    var stream = try zparq.RecordBatchReader.init(allocator, reader, .{ .fields = &.{0}, .filter = filter, .max_rows = 500 });
     defer stream.deinit();
     var ids: std.ArrayList(i64) = .empty;
     errdefer ids.deinit(allocator);
@@ -58,7 +58,7 @@ fn idsWhere(allocator: std.mem.Allocator, comptime keep: fn (i64) bool) ![]i64 {
 }
 
 test "[integration] - [record batch]: a range on a sorted column returns every match and skips most pages" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{});
     defer reader.deinit();
     const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .between = .{ .lo = .{ .signed = 250 }, .hi = .{ .signed = 349 } } } }};
     const returned = try readIds(gpa, &reader, &filter);
@@ -74,7 +74,7 @@ test "[integration] - [record batch]: a range on a sorted column returns every m
 }
 
 test "[integration] - [record batch]: a filter that no row group can satisfy reads nothing" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{});
     defer reader.deinit();
     const none = [_]predicate.Term{.{ .field = 0, .op = .{ .eq = .{ .signed = 5000 } } }};
     const returned = try readIds(gpa, &reader, &none);
@@ -87,7 +87,7 @@ test "[integration] - [record batch]: a filter that no row group can satisfy rea
 }
 
 test "[integration] - [record batch]: a row group the statistics rule out is not read" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{});
     defer reader.deinit();
     const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .between = .{ .lo = .{ .signed = 2500 }, .hi = .{ .signed = 2600 } } } }};
     const returned = try readIds(gpa, &reader, &filter);
@@ -105,7 +105,7 @@ test "[integration] - [record batch]: a row group the statistics rule out is not
 }
 
 test "[integration] - [record batch]: an equality on a column with nulls returns every match" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{});
     defer reader.deinit();
     const filter = [_]predicate.Term{.{ .field = 1, .op = .{ .eq = .{ .signed = 5 } } }};
     const returned = try readIds(gpa, &reader, &filter);
@@ -122,7 +122,7 @@ test "[integration] - [record batch]: an equality on a column with nulls returns
 }
 
 test "[integration] - [record batch]: is_null keeps the all-null run of a column" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{});
     defer reader.deinit();
     const filter = [_]predicate.Term{.{ .field = 1, .op = .is_null }};
     const returned = try readIds(gpa, &reader, &filter);
@@ -137,7 +137,7 @@ test "[integration] - [record batch]: is_null keeps the all-null run of a column
 }
 
 test "[integration] - [record batch]: a conjunction returns every row that all of its terms allow" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{});
     defer reader.deinit();
     const filter = [_]predicate.Term{
         .{ .field = 0, .op = .{ .ge = .{ .signed = 1500 } } },
@@ -157,10 +157,10 @@ test "[integration] - [record batch]: a conjunction returns every row that all o
 }
 
 test "[integration] - [record batch]: flat and nested columns stay aligned with the filtered rows" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{});
     defer reader.deinit();
     const filter = [_]predicate.Term{.{ .field = 1, .op = .{ .eq = .{ .signed = 12 } } }};
-    var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 2, 3 }, .filter = &filter, .max_rows = 300 });
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 2, 3 }, .filter = &filter, .max_rows = 300 });
     defer stream.deinit();
     var returned: std.ArrayList(i64) = .empty;
     defer returned.deinit(gpa);
@@ -195,10 +195,10 @@ test "[integration] - [record batch]: flat and nested columns stay aligned with 
 }
 
 test "[integration] - [record batch]: a column the filter does not select is still pruned" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{});
     defer reader.deinit();
     const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .between = .{ .lo = .{ .signed = 250 }, .hi = .{ .signed = 349 } } } }};
-    var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{2}, .filter = &filter, .max_rows = 500 });
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{2}, .filter = &filter, .max_rows = 500 });
     defer stream.deinit();
     var names: std.ArrayList(i64) = .empty;
     defer names.deinit(gpa);
@@ -214,10 +214,10 @@ test "[integration] - [record batch]: a column the filter does not select is sti
 
 test "[integration] - [record batch]: a file without statistics keeps every row" {
     // plain_crc.parquet has no statistics, so no predicate may skip its rows.
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.plain_crc, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.plain_crc, .{});
     defer reader.deinit();
     const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .eq = .{ .signed = 2 } } }};
-    var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .filter = &filter });
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .filter = &filter });
     defer stream.deinit();
     var total: usize = 0;
     while (try stream.next()) |batch| total += batch.rows;
@@ -225,28 +225,28 @@ test "[integration] - [record batch]: a file without statistics keeps every row"
 }
 
 test "[failure] - [record batch]: rejects filters the leaf type or the schema cannot evaluate" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
     // flat_plain fields: b (bool), i32, i64, f32, f64, s (string), flba.
     const boolean_eq = [_]predicate.Term{.{ .field = 0, .op = .{ .eq = .{ .signed = 1 } } }};
-    try std.testing.expectError(error.UnsupportedPredicate, zarrow.RecordBatchReader.init(gpa, &reader, .{ .filter = &boolean_eq }));
+    try std.testing.expectError(error.UnsupportedPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &boolean_eq }));
     const kind = [_]predicate.Term{.{ .field = 1, .op = .{ .eq = .{ .unsigned = 1 } } }};
-    try std.testing.expectError(error.InvalidPredicate, zarrow.RecordBatchReader.init(gpa, &reader, .{ .filter = &kind }));
+    try std.testing.expectError(error.InvalidPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &kind }));
     const nan = [_]predicate.Term{.{ .field = 4, .op = .{ .lt = .{ .float = std.math.nan(f64) } } }};
-    try std.testing.expectError(error.UnsupportedPredicate, zarrow.RecordBatchReader.init(gpa, &reader, .{ .filter = &nan }));
+    try std.testing.expectError(error.UnsupportedPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &nan }));
     const missing = [_]predicate.Term{.{ .field = 99, .op = .is_null }};
-    try std.testing.expectError(error.InvalidOptions, zarrow.RecordBatchReader.init(gpa, &reader, .{ .filter = &missing }));
+    try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &missing }));
     // is_not_null has no literal, so it is accepted on any leaf type, including booleans.
     const boolean_null = [_]predicate.Term{.{ .field = 0, .op = .is_not_null }};
-    var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .filter = &boolean_null });
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &boolean_null });
     stream.deinit();
 }
 
 test "[failure] - [record batch]: a repeated field cannot be filtered" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.pruning, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{});
     defer reader.deinit();
     const tags = [_]predicate.Term{.{ .field = 3, .op = .is_null }};
-    try std.testing.expectError(error.UnsupportedPredicate, zarrow.RecordBatchReader.init(gpa, &reader, .{ .filter = &tags }));
+    try std.testing.expectError(error.UnsupportedPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &tags }));
 }
 
 /// Reads a zigzag varint of the compact protocol at `bytes[at.*]` and moves past it.
@@ -265,10 +265,10 @@ fn readZigzag(bytes: []const u8, at: *usize) !i64 {
 }
 
 /// The OffsetIndex locations of leaf `column` in row group 0.
-fn locationsOf(reader: *const zarrow.Reader, buffer: *std.ArrayList(u8), column: usize) ![]zarrow.metadata.PageLocation {
+fn locationsOf(reader: *const zparq.Reader, buffer: *std.ArrayList(u8), column: usize) ![]zparq.metadata.PageLocation {
     const chunk = reader.metadata.row_groups[0].columns[column];
     const bytes = try reader.indexBytes(buffer, chunk.offset_index.?);
-    return zarrow.metadata.parseOffsetIndex(gpa, bytes);
+    return zparq.metadata.parseOffsetIndex(gpa, bytes);
 }
 
 test "[failure] - [record batch]: a filtered range refuses a nested page that begins inside a record" {
@@ -280,7 +280,7 @@ test "[failure] - [record batch]: a filtered range refuses a nested page that be
     // Find a page k of `tags` (leaf 3) whose rows hold the first row of an `id`
     // page (leaf 0) after their own first row, so a range from that `id` page
     // seeks into page k and drops rows of it.
-    var original = try zarrow.openBuffer(gpa, file, .{});
+    var original = try zparq.openBuffer(gpa, file, .{});
     const tags = try locationsOf(&original, &buffer, 3);
     defer gpa.free(tags);
     const ids = try locationsOf(&original, &buffer, 0);
@@ -324,11 +324,11 @@ test "[failure] - [record batch]: a filtered range refuses a nested page that be
     // byte holds the first level in its low bit (bit width 1).
     if (header & 1 == 0) page[levels] = 1 else page[levels] |= 1;
 
-    var reader = try zarrow.openBuffer(gpa, file, .{});
+    var reader = try zparq.openBuffer(gpa, file, .{});
     defer reader.deinit();
     const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .ge = .{ .signed = found.start } } }};
     const result = blk: {
-        var stream = zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 3 }, .filter = &filter }) catch |err| break :blk err;
+        var stream = zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 3 }, .filter = &filter }) catch |err| break :blk err;
         defer stream.deinit();
         while (stream.next() catch |err| break :blk err) |_| {}
         break :blk error.TestUnexpectedResult;

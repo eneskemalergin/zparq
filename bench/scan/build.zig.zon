@@ -9,6 +9,6 @@
         "src",
     },
     .dependencies = .{
-        .zarrow = .{ .path = "../.." },
+        .zparq = .{ .path = "../.." },
     },
 }

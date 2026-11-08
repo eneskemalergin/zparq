@@ -2,16 +2,16 @@
 //! first row group, its path, row count, and null count.
 
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 2) return error.InvalidArgument;
     const file = try std.Io.Dir.cwd().openFile(init.io, args[1], .{});
     defer file.close(init.io);
-    var reader = try zarrow.openFile(init.gpa, init.io, file, .{});
+    var reader = try zparq.openFile(init.gpa, init.io, file, .{});
     defer reader.deinit();
-    var batch: zarrow.Batch = .{};
+    var batch: zparq.Batch = .{};
     defer batch.deinit(init.gpa);
     var buffer: [1024]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);

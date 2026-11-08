@@ -1,4 +1,4 @@
-"""Runs a zarrow or peer dump under a time limit, whole or line by line.
+"""Runs a zparq or peer dump under a time limit, whole or line by line.
 
 A whole run returns its output once it exits. A streamed run is read one JSON
 record at a time, so a stream of a large file is never held in memory; a run

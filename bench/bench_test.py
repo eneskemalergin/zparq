@@ -51,7 +51,7 @@ from harness.constants import (
     SCHEMA_VERSION,
     STANDARD_CODECS,
     STANDARD_ENCODINGS,
-    ZARROW_LAUNCHER,
+    ZPARQ_LAUNCHER,
 )
 from harness.environment import bench_env, build_env
 from harness.model import Case, DataStamp, HarnessError, HostInfo, Measurement, Tool
@@ -786,12 +786,12 @@ class HarnessTests(unittest.TestCase):
             stale = {"case": "c", "checker_version": CHECKER_VERSION - 1}
             cache.write_result("c", "t", current, {"parsed": {"rows": 1, "nulls": 0, "acc": 1}})
             cache.write_result("c", "t", stale, {"parsed": {"rows": 1, "nulls": 0, "acc": 1}})
-            cache.write_build("zarrow", {"tool": "zarrow"}, None)
+            cache.write_build("zparq", {"tool": "zparq"}, None)
             cache.write_build("retired", {"tool": "retired"}, None)
-            self.assertEqual(cache.prune_stale({"zarrow"}), 2)
+            self.assertEqual(cache.prune_stale({"zparq"}), 2)
             self.assertIsNotNone(cache.read_result("c", "t", current))
             self.assertIsNone(cache.read_result("c", "t", stale))
-            self.assertIsNotNone(cache.read_build("zarrow"))
+            self.assertIsNotNone(cache.read_build("zparq"))
             self.assertIsNone(cache.read_build("retired"))
 
     def test_measured_environment_is_fixed(self):
@@ -808,7 +808,7 @@ class HarnessTests(unittest.TestCase):
         parser = build_parser()
         with contextlib.redirect_stderr(io.StringIO()):
             for argv in (
-                ["gc", "--tool", "zarrow"],
+                ["gc", "--tool", "zparq"],
                 ["clean", "--case", "x"],
                 ["run", "--no-lock"],
                 ["build"],
@@ -817,16 +817,16 @@ class HarnessTests(unittest.TestCase):
                     parser.parse_args(argv)
         self.assertTrue(parser.parse_args(["run", "--build-only"]).build_only)
 
-    def test_zarrow_modes_share_one_build(self):
+    def test_zparq_modes_share_one_build(self):
         tools = make_tools(argparse.Namespace(python=DEFAULT_PYTHON))
-        modes = [tool for tool in tools if tool.build_key == "zarrow"]
+        modes = [tool for tool in tools if tool.build_key == "zparq"]
         self.assertEqual(len(modes), 8)
         self.assertEqual({tool.binary for tool in modes}, {modes[0].binary})
         self.assertEqual(len({tuple(tool.command_prefix) for tool in modes}), 8)
 
-    def test_headline_zarrow_row_counts_booleans_packed(self):
+    def test_headline_zparq_row_counts_booleans_packed(self):
         by_id = {tool.id: tool for tool in make_tools(argparse.Namespace(python=DEFAULT_PYTHON))}
-        flags = by_id["zarrow"].command_prefix
+        flags = by_id["zparq"].command_prefix
         self.assertEqual(flags[flags.index("--bool-reduce") + 1], "packed")
 
     def test_record_cases_are_served_by_record_tools_only(self):
@@ -837,13 +837,13 @@ class HarnessTests(unittest.TestCase):
             physical_type="INT64,BYTE_ARRAY",
             required_encodings=("PLAIN",),
         )
-        self.assertEqual(tool_supports(by_id["zarrow-records"], record_case), [])
+        self.assertEqual(tool_supports(by_id["zparq-records"], record_case), [])
         self.assertEqual(tool_supports(by_id["arrow-cpp-batches-records"], record_case), [])
-        self.assertTrue(tool_supports(by_id["zarrow"], record_case))
-        self.assertTrue(tool_supports(by_id["zarrow-records"], sample_case()))
+        self.assertTrue(tool_supports(by_id["zparq"], record_case))
+        self.assertTrue(tool_supports(by_id["zparq-records"], sample_case()))
         self.assertIn(
             "scanner column string requires BYTE_ARRAY",
-            tool_supports(by_id["zarrow-records"], sample_case(column="int64,string", reduction="record_fields", physical_type="INT64,INT64")),
+            tool_supports(by_id["zparq-records"], sample_case(column="int64,string", reduction="record_fields", physical_type="INT64,INT64")),
         )
 
     def test_record_reference_sums_fields_like_the_scanners(self):
@@ -967,30 +967,30 @@ class HarnessTests(unittest.TestCase):
         by_id = {tool.id: tool for tool in make_tools(argparse.Namespace(python=DEFAULT_PYTHON))}
         bytes_case = sample_case(column="Title", reduction="bytes_sum_mod64", physical_type="BYTE_ARRAY")
         self.assertEqual(
-            by_id["zarrow"].command_for(bytes_case, 3)[-5:],
+            by_id["zparq"].command_for(bytes_case, 3)[-5:],
             ["--reduction", "bytes_sum_mod64", str(bytes_case.file), "Title", "3"],
         )
         plain = sample_case()
-        self.assertEqual(by_id["zarrow"].command_for(plain, 3), [*by_id["zarrow"].command_prefix, str(plain.file), "int64", "3"])
+        self.assertEqual(by_id["zparq"].command_for(plain, 3), [*by_id["zparq"].command_prefix, str(plain.file), "int64", "3"])
 
     def test_bytes_reduction_is_offered_by_every_reader_with_a_byte_path(self):
         by_id = {tool.id: tool for tool in make_tools(argparse.Namespace(python=DEFAULT_PYTHON))}
         bytes_case = sample_case(column="Title", reduction="bytes_sum_mod64", physical_type="BYTE_ARRAY")
-        for tool_id in ("zarrow", "zarrow-arrow", "arrow-cpp", "arrow-cpp-batches", "parquet-rs", "parquet-glib", "zig-parquet", "pyarrow"):
+        for tool_id in ("zparq", "zparq-arrow", "arrow-cpp", "arrow-cpp-batches", "parquet-rs", "parquet-glib", "zig-parquet", "pyarrow"):
             self.assertEqual(tool_supports(by_id[tool_id], bytes_case), [], tool_id)
         self.assertIn("reduction bytes_sum_mod64 is not supported", " ".join(tool_supports(by_id["duckdb"], bytes_case)))
 
     def test_columns_outside_the_standard_four_are_read_by_type(self):
         by_id = {tool.id: tool for tool in make_tools(argparse.Namespace(python=DEFAULT_PYTHON))}
         fare = sample_case(column="fare_amount", reduction="sum_f64_bit_patterns", physical_type="DOUBLE")
-        self.assertEqual(tool_supports(by_id["zarrow"], fare), [])
+        self.assertEqual(tool_supports(by_id["zparq"], fare), [])
         self.assertEqual(tool_supports(by_id["parquet-glib"], fare), [])
         # DuckDB's SQL names the four standard columns, so it stays limited to them.
         self.assertIn("column fare_amount is outside the scanner", tool_supports(by_id["duckdb"], fare))
 
-    def test_zarrow_fields_mode_is_a_record_reader(self):
+    def test_zparq_fields_mode_is_a_record_reader(self):
         by_id = {tool.id: tool for tool in make_tools(argparse.Namespace(python=DEFAULT_PYTHON))}
-        tool = by_id["zarrow-fields"]
+        tool = by_id["zparq-fields"]
         self.assertEqual(tool.output, "record_batch")
         self.assertEqual(tool.command_prefix[-2:], ["--reader", "fields"])
         record_case = sample_case(column="int64,string", reduction="record_fields", physical_type="INT64,BYTE_ARRAY", required_encodings=("PLAIN",))
@@ -1017,12 +1017,12 @@ class HarnessTests(unittest.TestCase):
         self.assertIn("| Baseline | ms | median | min | cv % | n | state |", text)
         self.assertIn("| startup-native | 10.0 |", text)
 
-    def test_zarrow_rows_subtract_the_launcher_baseline(self):
+    def test_zparq_rows_subtract_the_launcher_baseline(self):
         def reader(command_prefix):
             return Tool(id="r", label="r", family="x", output="dense_batch", capabilities=capabilities(),
                         command_prefix=command_prefix, binary=None, source_paths=[])
 
-        self.assertEqual(per_scan_baseline_id(reader([*ZARROW_LAUNCHER, "/bin/parquet_scan"])), "startup-zarrow")
+        self.assertEqual(per_scan_baseline_id(reader([*ZPARQ_LAUNCHER, "/bin/parquet_scan"])), "startup-zparq")
         self.assertEqual(per_scan_baseline_id(reader(["/bin/parquet_scan"])), "startup-native")
         self.assertEqual(per_scan_baseline_id(None), "startup-native")
 

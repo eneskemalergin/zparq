@@ -1,13 +1,13 @@
 # Each peer on each file of the full tier (the quick, standard, and full corpus tiers):
-# the outcome of its digests against zarrow-stream's (values); the bounds of its time
-# ratio to zarrow (time_ratio_min, time_ratio_max) and of its peak ratio (peak_ratio_max).
+# the outcome of its digests against zparq-stream's (values); the bounds of its time
+# ratio to zparq (time_ratio_min, time_ratio_max) and of its peak ratio (peak_ratio_max).
 # validation/checks/real_peers.py reads this table.
 #
-# values: pass (digests equal zarrow-stream's), differs (the peer's values differ, for a
-# documented reason), refused:NAME (zarrow-stream refuses the file under the default
-# options, so there is no zarrow digest or time), unsupported:nested (the file has nested
+# values: pass (digests equal zparq-stream's), differs (the peer's values differ, for a
+# documented reason), refused:NAME (zparq-stream refuses the file under the default
+# options, so there is no zparq digest or time), unsupported:nested (the file has nested
 # fields, which have no digest). A '-' bound: the file is not timed, because its time is
-# under the noise of the startup (below 0.1 s for zarrow) or it has no zarrow time.
+# under the noise of the startup (below 0.1 s for zparq) or it has no zparq time.
 # A timed file's bounds come from two batches of runs (three rounds each, one thread each):
 # the lower and the higher measured ratio, each moved out by a quarter; the peak bound is the
 # higher measured peak ratio, moved up by a quarter.

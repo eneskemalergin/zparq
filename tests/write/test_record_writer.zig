@@ -2,11 +2,11 @@
 //! from a reader's Arrow stream, and from an Arrow stream of a fixture.
 
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 const support = @import("../support.zig");
 const gpa = std.testing.allocator;
 
-const Arrow = zarrow.arrow;
+const Arrow = zparq.arrow;
 
 /// The fields of a nested struct in raw Arrow buffers: lists with null and empty
 /// rows, nullable elements, a map with a null value, and a nullable struct with a
@@ -226,10 +226,10 @@ fn dumpAll(allocator: std.mem.Allocator, schema: *const Arrow.Schema, array: *co
 
 /// Writes `array` (after the optional row slice in `first`..`first+count`) to a
 /// Parquet file in memory with the given options, and returns the file bytes.
-fn writeRows(allocator: std.mem.Allocator, schema: *const Arrow.Schema, slices: []const Arrow.Array, options: zarrow.RecordWriterOptions) !std.Io.Writer.Allocating {
+fn writeRows(allocator: std.mem.Allocator, schema: *const Arrow.Schema, slices: []const Arrow.Array, options: zparq.RecordWriterOptions) !std.Io.Writer.Allocating {
     var output: std.Io.Writer.Allocating = .init(allocator);
     errdefer output.deinit();
-    var writer = try zarrow.RecordWriter.init(allocator, &output.writer, schema, options);
+    var writer = try zparq.RecordWriter.init(allocator, &output.writer, schema, options);
     defer writer.deinit();
     for (slices) |*slice| try writer.writeArray(slice);
     try writer.finish();
@@ -238,12 +238,12 @@ fn writeRows(allocator: std.mem.Allocator, schema: *const Arrow.Schema, slices: 
 
 /// Reads every row group of `bytes` as record arrays, and returns their rows as text.
 fn readBack(allocator: std.mem.Allocator, bytes: []const u8, groups: *std.ArrayList(usize)) ![]u8 {
-    var reader = try zarrow.openBuffer(allocator, bytes, .{});
+    var reader = try zparq.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     for (0..reader.metadata.row_groups.len) |group| {
-        var result = try zarrow.readRowGroup(allocator, &reader, group);
+        var result = try zparq.readRowGroup(allocator, &reader, group);
         defer result.deinit();
         try groups.append(allocator, @intCast(reader.metadata.row_groups[group].num_rows));
         try dumpRows(&result.schema, &result.array, &out.writer);
@@ -315,7 +315,7 @@ test "[failure] - [record writer]: a record larger than the group limit fails th
     built.build(&input);
     var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
     defer sink_bytes.deinit();
-    var writer = try zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{ .max_group_bytes = 8 });
+    var writer = try zparq.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{ .max_group_bytes = 8 });
     defer writer.deinit();
     try std.testing.expectError(error.GroupTooLarge, writer.writeArray(&built.root_array));
     try std.testing.expectError(error.InvalidState, writer.finish());
@@ -331,7 +331,7 @@ test "[failure] - [record writer]: a null in a required field is refused" {
     built.point_y_array.null_count = 1;
     var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
     defer sink_bytes.deinit();
-    var writer = try zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{});
+    var writer = try zparq.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{});
     defer writer.deinit();
     try std.testing.expectError(error.InvalidArray, writer.writeArray(&built.root_array));
 }
@@ -383,7 +383,7 @@ test "[failure] - [record writer]: a string that is not UTF-8 is refused" {
     var root_array: Arrow.Array = .{ .length = 1, .n_buffers = 1, .n_children = 1, .children = &child_arrays };
     var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
     defer sink_bytes.deinit();
-    var writer = try zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{});
+    var writer = try zparq.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{});
     defer writer.deinit();
     try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
 }
@@ -395,7 +395,7 @@ test "[failure] - [record writer]: a dictionary-encoded field is refused" {
     var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
     var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
     defer sink_bytes.deinit();
-    try std.testing.expectError(error.UnsupportedFormat, zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{}));
+    try std.testing.expectError(error.UnsupportedFormat, zparq.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{}));
 }
 
 test "[failure] - [record writer]: unsupported Arrow formats are refused by name" {
@@ -406,7 +406,7 @@ test "[failure] - [record writer]: unsupported Arrow formats are refused by name
         var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
         var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
         defer sink_bytes.deinit();
-        try std.testing.expectError(error.UnsupportedFormat, zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{}));
+        try std.testing.expectError(error.UnsupportedFormat, zparq.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{}));
     }
 }
 
@@ -420,14 +420,14 @@ test "[unit] - [record writer]: an allocation failure at every point leaves no l
 fn writeOnce(allocator: std.mem.Allocator, schema: *const Arrow.Schema, array: *const Arrow.Array) !void {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var writer = try zarrow.RecordWriter.init(allocator, &output.writer, schema, .{ .max_group_rows = 2 });
+    var writer = try zparq.RecordWriter.init(allocator, &output.writer, schema, .{ .max_group_rows = 2 });
     defer writer.deinit();
     try writer.writeArray(array);
     try writer.finish();
 }
 
 test "[unit] - [record writer]: a reader's Arrow stream round trips through writeStream" {
-    var source = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    var source = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer source.deinit();
     const expected = try streamText(gpa, &source);
     defer gpa.free(expected);
@@ -438,7 +438,7 @@ test "[unit] - [record writer]: a reader's Arrow stream round trips through writ
     defer if (schema.release) |release| release(&schema);
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var writer = try zarrow.RecordWriter.init(gpa, &output.writer, &schema, .{});
+    var writer = try zparq.RecordWriter.init(gpa, &output.writer, &schema, .{});
     defer writer.deinit();
     try writer.writeStream(&stream);
     try writer.finish();
@@ -450,13 +450,13 @@ test "[unit] - [record writer]: a reader's Arrow stream round trips through writ
 }
 
 /// A stream of the reader's batches over every field, as the reader exports them.
-fn streamOf(source: *zarrow.Reader) !Arrow.Stream {
-    const records = try zarrow.RecordBatchReader.init(gpa, source, .{});
+fn streamOf(source: *zparq.Reader) !Arrow.Stream {
+    const records = try zparq.RecordBatchReader.init(gpa, source, .{});
     return Arrow.exportRecordStream(records);
 }
 
 /// The text of every row of every batch of `source`, read through its own stream.
-fn streamText(allocator: std.mem.Allocator, source: *zarrow.Reader) ![]u8 {
+fn streamText(allocator: std.mem.Allocator, source: *zparq.Reader) ![]u8 {
     var stream = try streamOf(source);
     defer if (stream.release) |release| release(&stream);
     var schema: Arrow.Schema = .{};
@@ -475,19 +475,19 @@ fn streamText(allocator: std.mem.Allocator, source: *zarrow.Reader) ![]u8 {
 }
 
 test "[failure] - [record writer]: a stream of another shape is refused" {
-    var other = try zarrow.openBuffer(gpa, support.fixtures.nested_strings, .{});
+    var other = try zparq.openBuffer(gpa, support.fixtures.nested_strings, .{});
     defer other.deinit();
     var stream = try streamOf(&other);
     defer if (stream.release) |release| release(&stream);
-    var source = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    var source = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer source.deinit();
-    var records = try zarrow.RecordBatchReader.init(gpa, &source, .{});
+    var records = try zparq.RecordBatchReader.init(gpa, &source, .{});
     defer records.deinit();
     var schema = try records.arrowSchema();
     defer if (schema.release) |release| release(&schema);
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var writer = try zarrow.RecordWriter.init(gpa, &output.writer, &schema, .{});
+    var writer = try zparq.RecordWriter.init(gpa, &output.writer, &schema, .{});
     defer writer.deinit();
     try std.testing.expectError(error.InvalidSchema, writer.writeStream(&stream));
 }
@@ -589,7 +589,7 @@ test "[failure] - [record writer]: a flat record over the byte limit fails the w
     built.build(&input);
     var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
     defer sink_bytes.deinit();
-    var writer = try zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{ .max_group_bytes = 16 });
+    var writer = try zparq.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{ .max_group_bytes = 16 });
     defer writer.deinit();
     try std.testing.expectError(error.GroupTooLarge, writer.writeArray(&built.root_array));
     try std.testing.expectError(error.InvalidState, writer.finish());
@@ -601,7 +601,7 @@ test "[failure] - [record writer]: a null in a required flat field is refused" {
     built.build(&input);
     var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
     defer sink_bytes.deinit();
-    var writer = try zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{});
+    var writer = try zparq.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{});
     defer writer.deinit();
     try std.testing.expectError(error.InvalidArray, writer.writeArray(&built.root_array));
 }
@@ -613,7 +613,7 @@ test "[failure] - [record writer]: a flat string that is not UTF-8 is refused" {
     built.build(&input);
     var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
     defer sink_bytes.deinit();
-    var writer = try zarrow.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{});
+    var writer = try zparq.RecordWriter.init(gpa, &sink_bytes.writer, &built.root, .{});
     defer writer.deinit();
     try std.testing.expectError(error.InvalidArray, writer.writeArray(&built.root_array));
 }

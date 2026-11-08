@@ -20,14 +20,14 @@ work_create tools-test scratch
 # Builds that fail on purpose keep their work directories; every installer run
 # below puts them under the scratch root, which is removed at the end.
 mkdir -p "$scratch/work"
-export ZARROW_WORK_ROOT="$scratch/work"
+export ZPARQ_WORK_ROOT="$scratch/work"
 failures=0
 check() {
   local name=$1
   shift
   if "$@"; then printf 'pass\t%s\n' "$name"; else printf 'FAIL\t%s\n' "$name"; failures=$((failures + 1)); fi
 }
-install() { ZARROW_TOOLS_LOCAL="$scratch/$1/local" ZARROW_TOOLS_BIN="$scratch/$1/bin" bash "$root/tools/install.sh" "${@:2}"; }
+install() { ZPARQ_TOOLS_LOCAL="$scratch/$1/local" ZPARQ_TOOLS_BIN="$scratch/$1/bin" bash "$root/tools/install.sh" "${@:2}"; }
 seed() { mkdir -p "$scratch/$1/local/sources" && cp -- "$archive" "$scratch/$1/local/sources/"; }
 
 seed a
@@ -97,7 +97,7 @@ python_scanners_are_checked() {
   install a build python 2>"$scratch/out" || return 1
   copy_tools "$scratch/broken"
   printf 'print("rows=0 nulls=0 acc=0")\n' >"$scratch/broken/tools/peers/py/duckdb_scan.py"
-  ! ZARROW_TOOLS_LOCAL="$scratch/a/local" ZARROW_TOOLS_BIN="$scratch/a/bin" bash "$scratch/broken/tools/install.sh" check python >"$scratch/out" 2>&1 \
+  ! ZPARQ_TOOLS_LOCAL="$scratch/a/local" ZPARQ_TOOLS_BIN="$scratch/a/bin" bash "$scratch/broken/tools/install.sh" check python >"$scratch/out" 2>&1 \
     && grep -q 'python *smoke check failed' "$scratch/out"
 }
 check 'a python scanner that misreads its file fails the python check' python_scanners_are_checked
@@ -119,7 +119,7 @@ arrow_scanners_are_checked() {
   install a build arrow-cpp 2>"$scratch/out" || return 1
   copy_tools "$scratch/broken"
   sed -i 's/rows += batch->num_rows();/rows += batch->num_rows() + 1;/' "$scratch/broken/tools/peers/arrow-cpp/arrow_scan.cpp"
-  ! ZARROW_TOOLS_LOCAL="$scratch/a/local" ZARROW_TOOLS_BIN="$scratch/a/bin" bash "$scratch/broken/tools/install.sh" build arrow-cpp >/dev/null 2>"$scratch/out" \
+  ! ZPARQ_TOOLS_LOCAL="$scratch/a/local" ZPARQ_TOOLS_BIN="$scratch/a/bin" bash "$scratch/broken/tools/install.sh" build arrow-cpp >/dev/null 2>"$scratch/out" \
     && grep -q 'smoke check failed' "$scratch/out"
 }
 check 'an arrow-cpp batches record scan that miscounts fails the arrow-cpp build' arrow_scanners_are_checked
@@ -206,7 +206,7 @@ check 'an interrupted build is moved aside and built again' interrupted_build
 # held and release signals are fifos, so the test waits on events, not time.
 lock_held() {
   local lock="$scratch/a/local/install.lock" holder result=1
-  local -a run=(env ZARROW_TOOLS_LOCAL="$scratch/a/local" ZARROW_TOOLS_BIN="$scratch/a/bin" timeout 30 bash "$root/tools/install.sh")
+  local -a run=(env ZPARQ_TOOLS_LOCAL="$scratch/a/local" ZPARQ_TOOLS_BIN="$scratch/a/bin" timeout 30 bash "$root/tools/install.sh")
   mkfifo "$scratch/held" "$scratch/release" || return 1
   flock "$lock" sh -c 'echo held >"$1"; read -r _ <"$2"' sh "$scratch/held" "$scratch/release" &
   holder=$!

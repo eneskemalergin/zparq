@@ -1,12 +1,12 @@
 """Verify Arrow IPC streams and files with PyArrow, in both directions.
 
-Each Parquet input is written by zarrow as an IPC stream and as an IPC file, each
+Each Parquet input is written by zparq as an IPC stream and as an IPC file, each
 uncompressed, with zstd, and with LZ4 frames. PyArrow reads every output, and its
 schema and values must equal the Parquet file's. The string fields are written
 again as dictionary arrays and as view arrays, and PyArrow decodes those before
 the comparison.
 
-PyArrow writes the same kinds with each codec, and zarrow reads and rewrites each
+PyArrow writes the same kinds with each codec, and zparq reads and rewrites each
 output. PyArrow must read every rewrite with the same schema and values.
 
 The explicit output directory keeps every file. Existing outputs are never
@@ -97,18 +97,18 @@ def main():
         strings = [i for i, field in enumerate(table.schema) if pa.types.is_string(field.type) or pa.types.is_binary(field.type)]
         for kind in KINDS:
             for label, codec in CODECS:
-                target = fresh(args.directory / f"{number}-zarrow-{kind}-{label}.arrow")
+                target = fresh(args.directory / f"{number}-zparq-{kind}-{label}.arrow")
                 command = [args.write.resolve(), source, target, kind, codec or "none"]
                 subprocess.run([str(part) for part in command], check=True, capture_output=True, timeout=600)
-                check(f"{source.name} zarrow {kind} {label}", table, read_ipc(target, kind))
+                check(f"{source.name} zparq {kind} {label}", table, read_ipc(target, kind))
             if strings:
                 for mode, flag in (("dictionary", "--dictionary"), ("views", "--views")):
-                    target = fresh(args.directory / f"{number}-zarrow-{kind}-{mode}.arrow")
+                    target = fresh(args.directory / f"{number}-zparq-{kind}-{mode}.arrow")
                     command = [args.write.resolve(), source, target, kind, "none", flag, *map(str, strings)]
-                    name = f"{source.name} zarrow {kind} {mode}"
-                    if kind == "file" and mode == "dictionary" and not pyarrow_files(args.directory / f"{number}-zarrow-stream-{mode}.arrow"):
+                    name = f"{source.name} zparq {kind} {mode}"
+                    if kind == "file" and mode == "dictionary" and not pyarrow_files(args.directory / f"{number}-zparq-stream-{mode}.arrow"):
                         # A file holds one dictionary per field. PyArrow refuses these
-                        # batches as a file, so zarrow must refuse them by name.
+                        # batches as a file, so zparq must refuse them by name.
                         run = subprocess.run([str(part) for part in command], capture_output=True, timeout=600)
                         refused = run.returncode != 0 and b"DictionaryReplacement" in run.stderr
                         results.append({"case": name, "status": "pass" if refused else "fail"})
@@ -129,7 +129,7 @@ def main():
                 rewritten = fresh(args.directory / f"{number}-rewrite-{kind}-{label}.arrow")
                 command = [args.rewrite.resolve(), made, rewritten, kind, "none"]
                 subprocess.run([str(part) for part in command], check=True, capture_output=True, timeout=600)
-                check(f"{source.name} pyarrow {kind} {label} through zarrow", table, read_ipc(rewritten, kind))
+                check(f"{source.name} pyarrow {kind} {label} through zparq", table, read_ipc(rewritten, kind))
         print(f"PASS {source.name}: {len(KINDS) * len(CODECS) * 2 + len(KINDS) * 2} IPC cases", flush=True)
 
     print(json.dumps({"cases": len(results), "failures": failures}))

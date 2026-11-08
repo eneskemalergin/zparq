@@ -35,10 +35,10 @@ def main():
     parser.add_argument("library")
     args = parser.parse_args()
     library = c.CDLL(args.library)
-    library.zarrow_roundtrip.argtypes = [c.POINTER(Array), c.POINTER(Schema), c.POINTER(Array), c.POINTER(Schema)]
-    library.zarrow_roundtrip.restype = c.c_int
-    library.zarrow_write_array.argtypes = [c.POINTER(Array), c.POINTER(Schema), c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t)]
-    library.zarrow_write_array.restype = c.c_int
+    library.zparq_roundtrip.argtypes = [c.POINTER(Array), c.POINTER(Schema), c.POINTER(Array), c.POINTER(Schema)]
+    library.zparq_roundtrip.restype = c.c_int
+    library.zparq_write_array.argtypes = [c.POINTER(Array), c.POINTER(Schema), c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t)]
+    library.zparq_write_array.restype = c.c_int
     cases = [
         pa.array([1, None, -2, 3], pa.int32()),
         pa.array([-(1 << 63), None, (1 << 63) - 1, 0], pa.int64()),
@@ -57,12 +57,12 @@ def main():
                 array.null_count = -1
                 parquet = c.create_string_buffer(65_536)
                 written = c.c_size_t()
-                if library.zarrow_write_array(c.byref(array), c.byref(schema), parquet, len(parquet), c.byref(written)):
+                if library.zparq_write_array(c.byref(array), c.byref(schema), parquet, len(parquet), c.byref(written)):
                     raise AssertionError("Arrow input to native writer failed")
                 readback = pq.read_table(pa.BufferReader(parquet.raw[:written.value]), page_checksum_verification=True).column(0).combine_chunks()
                 if not equal_array(source, readback):
                     raise AssertionError("independent native writer readback differs")
-                if library.zarrow_roundtrip(c.byref(array), c.byref(schema), c.byref(output), c.byref(output_schema)):
+                if library.zparq_roundtrip(c.byref(array), c.byref(schema), c.byref(output), c.byref(output_schema)):
                     raise AssertionError(f"native import/export failed: {source.type}")
                 release(array)
                 release(schema)
@@ -75,16 +75,16 @@ def main():
                 for value in (array, schema, output, output_schema):
                     release(value)
     print(f"PASS {checked} independent Arrow C Data exchanges and native writer readbacks")
-    library.zarrow_open_reader.argtypes = [c.c_void_p, c.c_size_t]
-    library.zarrow_open_reader.restype = c.c_void_p
-    library.zarrow_close_reader.argtypes = [c.c_void_p]
-    library.zarrow_open_stream.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(Stream)]
+    library.zparq_open_reader.argtypes = [c.c_void_p, c.c_size_t]
+    library.zparq_open_reader.restype = c.c_void_p
+    library.zparq_close_reader.argtypes = [c.c_void_p]
+    library.zparq_open_stream.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(Stream)]
     payload = (Path(__file__).resolve().parents[2] / "tests/data/flat_plain.parquet").read_bytes()
     buffer = c.create_string_buffer(payload)
-    reader = library.zarrow_open_reader(buffer, len(payload))
+    reader = library.zparq_open_reader(buffer, len(payload))
     assert reader
     stream = Stream()
-    assert library.zarrow_open_stream(reader, 1, c.byref(stream)) == 0
+    assert library.zparq_open_stream(reader, 1, c.byref(stream)) == 0
     arrays, schemas = [], []
     try:
         for _ in range(2):
@@ -94,14 +94,14 @@ def main():
             arrays.append(array)
             schemas.append(schema)
         release(stream)
-        library.zarrow_close_reader(reader)
+        library.zparq_close_reader(reader)
         reader = None
         received = [pa.Array._import_from_c(c.addressof(a), c.addressof(s)).field(0).to_pylist() for a, s in zip(arrays, schemas)]
         assert received == [[1, -2, 3], [-4, 5, -6]], received
     finally:
         release(stream)
         if reader:
-            library.zarrow_close_reader(reader)
+            library.zparq_close_reader(reader)
         for value in arrays + schemas:
             release(value)
     print("PASS Arrow stream arrays remain valid after stream and reader release")
@@ -114,15 +114,15 @@ def check_dictionary_stream(library):
     path = Path(__file__).resolve().parents[2] / "tests/data/dictionary_fallback.parquet"
     payload = path.read_bytes()
     expected = pq.read_table(path).column("url").to_pylist()
-    library.zarrow_open_dictionary_stream.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(Stream)]
+    library.zparq_open_dictionary_stream.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(Stream)]
     for consumer in ("pyarrow", "duckdb"):
         buffer = c.create_string_buffer(payload)
-        reader = library.zarrow_open_reader(buffer, len(payload))
+        reader = library.zparq_open_reader(buffer, len(payload))
         assert reader
         stream = Stream()
         records = None
         try:
-            assert library.zarrow_open_dictionary_stream(reader, 0, c.byref(stream)) == 0
+            assert library.zparq_open_dictionary_stream(reader, 0, c.byref(stream)) == 0
             records = pa.RecordBatchReader._import_from_c(c.addressof(stream))
             if consumer == "pyarrow":
                 table = records.read_all()
@@ -143,7 +143,7 @@ def check_dictionary_stream(library):
             records = None
             gc.collect()
             release(stream)
-            library.zarrow_close_reader(reader)
+            library.zparq_close_reader(reader)
     print(f"PASS dictionary stream of {len(expected)} rows read by PyArrow and DuckDB, equal to the plain column")
     check_view_stream(library)
 
@@ -154,15 +154,15 @@ def check_view_stream(library):
     path = Path(__file__).resolve().parents[2] / "tests/data/dictionary_fallback.parquet"
     payload = path.read_bytes()
     expected = pq.read_table(path).column("url").to_pylist()
-    library.zarrow_open_view_stream.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(Stream)]
+    library.zparq_open_view_stream.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(Stream)]
     for consumer in ("pyarrow", "duckdb"):
         buffer = c.create_string_buffer(payload)
-        reader = library.zarrow_open_reader(buffer, len(payload))
+        reader = library.zparq_open_reader(buffer, len(payload))
         assert reader
         stream = Stream()
         records = None
         try:
-            assert library.zarrow_open_view_stream(reader, 0, c.byref(stream)) == 0
+            assert library.zparq_open_view_stream(reader, 0, c.byref(stream)) == 0
             records = pa.RecordBatchReader._import_from_c(c.addressof(stream))
             if consumer == "pyarrow":
                 table = records.read_all()
@@ -183,7 +183,7 @@ def check_view_stream(library):
             records = None
             gc.collect()
             release(stream)
-            library.zarrow_close_reader(reader)
+            library.zparq_close_reader(reader)
     print(f"PASS view stream of {len(expected)} rows read by PyArrow and DuckDB, equal to the plain column")
     check_file_stream(library)
 
@@ -197,15 +197,15 @@ def check_file_stream(library):
     expected = pq.read_table(path, columns=names)
     rows = list(zip(expected.column("n").to_pylist(), expected.column("url").to_pylist()))
     fields = (c.c_size_t * 2)(3, 0)
-    library.zarrow_open_file_stream.argtypes = [c.c_char_p, c.POINTER(c.c_size_t), c.c_size_t, c.POINTER(Stream)]
-    library.zarrow_open_file_stream.restype = c.c_int
+    library.zparq_open_file_stream.argtypes = [c.c_char_p, c.POINTER(c.c_size_t), c.c_size_t, c.POINTER(Stream)]
+    library.zparq_open_file_stream.restype = c.c_int
     missing = Stream()
-    assert library.zarrow_open_file_stream(str(path.with_name("missing.parquet")).encode(), fields, 2, c.byref(missing)) != 0
+    assert library.zparq_open_file_stream(str(path.with_name("missing.parquet")).encode(), fields, 2, c.byref(missing)) != 0
     for consumer in ("pyarrow", "duckdb", "polars"):
         stream = Stream()
         records = None
         try:
-            assert library.zarrow_open_file_stream(str(path).encode(), fields, 2, c.byref(stream)) == 0
+            assert library.zparq_open_file_stream(str(path).encode(), fields, 2, c.byref(stream)) == 0
             records = pa.RecordBatchReader._import_from_c(c.addressof(stream))
             if consumer == "pyarrow":
                 table = records.read_all()

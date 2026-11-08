@@ -3,15 +3,15 @@
 //! and the options that refuse a field.
 
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 const support = @import("../support.zig");
 const gpa = std.testing.allocator;
 
-const Arrow = zarrow.arrow;
+const Arrow = zparq.arrow;
 
 /// Appends the canonical form of every row of `view`: a 0 byte for a null, or
 /// a 1 byte, the u32 length, and the bytes of the value.
-fn appendRows(list: *std.ArrayList(u8), allocator: std.mem.Allocator, view: zarrow.BatchView) !void {
+fn appendRows(list: *std.ArrayList(u8), allocator: std.mem.Allocator, view: zparq.BatchView) !void {
     for (0..view.len) |index| {
         if (view.isNull(index)) {
             try list.append(allocator, 0);
@@ -27,7 +27,7 @@ fn appendRows(list: *std.ArrayList(u8), allocator: std.mem.Allocator, view: zarr
 /// Checks the dictionary contract of one view: every index names an entry, and
 /// every entry is named by a value of the view, so the dictionary holds what
 /// the view references and nothing else.
-fn expectDictionaryView(view: zarrow.BatchView) !void {
+fn expectDictionaryView(view: zparq.BatchView) !void {
     const indices = view.indices() orelse return error.TestExpectedEqual;
     const dictionary = view.dictionary() orelse return error.TestExpectedEqual;
     const entries = dictionary.offsets.len - 1;
@@ -53,7 +53,7 @@ fn expectDictionaryView(view: zarrow.BatchView) !void {
 /// byte-array leaf: per row 4 bytes for the entry, 5 for the slot (offset and
 /// validity), and 4 for the index, plus the length of each value. The stream
 /// adds 4 bytes per byte-array leaf to every batch.
-fn dictionaryCharge(view: zarrow.BatchView) usize {
+fn dictionaryCharge(view: zparq.BatchView) usize {
     var cost: usize = 0;
     for (0..view.len) |row| {
         cost += 13;
@@ -63,7 +63,7 @@ fn dictionaryCharge(view: zarrow.BatchView) usize {
 }
 
 test "[unit] - [dictionary output]: dictionary views carry the plain values in row order" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
     const fields = [_]usize{ 0, 1, 2 };
     const dictionary_fields = [_]usize{ 0, 1, 2 };
@@ -79,12 +79,12 @@ test "[unit] - [dictionary output]: dictionary views carry the plain values in r
             p.deinit(gpa);
             d.deinit(gpa);
         };
-        var plain_stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &fields, .max_rows = limit.rows, .max_output_bytes = limit.bytes });
+        var plain_stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &fields, .max_rows = limit.rows, .max_output_bytes = limit.bytes });
         defer plain_stream.deinit();
         while (try plain_stream.next()) |batch| {
             for (batch.columns, &plain) |view, *list| try appendRows(list, gpa, view);
         }
-        var dict_stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &fields, .max_rows = limit.rows, .max_output_bytes = limit.bytes, .dictionary_fields = &dictionary_fields });
+        var dict_stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &fields, .max_rows = limit.rows, .max_output_bytes = limit.bytes, .dictionary_fields = &dictionary_fields });
         defer dict_stream.deinit();
         while (try dict_stream.next()) |batch| {
             var charge: usize = 4 * dictionary_fields.len;
@@ -101,23 +101,23 @@ test "[unit] - [dictionary output]: dictionary views carry the plain values in r
 }
 
 test "[unit] - [dictionary output]: a field refused by the options is a named error" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
-    try std.testing.expectError(error.InvalidOptions, zarrow.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{ 0, 0 } }));
-    try std.testing.expectError(error.InvalidOptions, zarrow.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{9} }));
-    try std.testing.expectError(error.InvalidOptions, zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{1}, .dictionary_fields = &.{0} }));
-    try std.testing.expectError(error.InvalidOptions, zarrow.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{0}, .max_rows = std.math.maxInt(i32) + 1 }));
+    try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{ 0, 0 } }));
+    try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{9} }));
+    try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{1}, .dictionary_fields = &.{0} }));
+    try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{0}, .max_rows = std.math.maxInt(i32) + 1 }));
     // An int32 field and a list of strings are not dictionary-capable.
-    try std.testing.expectError(error.DictionaryUnsupported, zarrow.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{3} }));
-    var nested = try zarrow.openBuffer(gpa, support.fixtures.nested_strings, .{});
+    try std.testing.expectError(error.DictionaryUnsupported, zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{3} }));
+    var nested = try zparq.openBuffer(gpa, support.fixtures.nested_strings, .{});
     defer nested.deinit();
-    try std.testing.expectError(error.DictionaryUnsupported, zarrow.RecordBatchReader.init(gpa, &nested, .{ .dictionary_fields = &.{0} }));
+    try std.testing.expectError(error.DictionaryUnsupported, zparq.RecordBatchReader.init(gpa, &nested, .{ .dictionary_fields = &.{0} }));
 }
 
 test "[unit] - [dictionary output]: the exported schema is an int32 index over the value type" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
-    var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{ 0, 2 } });
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{ 0, 2 } });
     defer stream.deinit();
     var schema = try stream.arrowSchema();
     defer schema.release.?(&schema);
@@ -162,11 +162,11 @@ fn appendExported(list: *std.ArrayList(u8), allocator: std.mem.Allocator, schema
 
 test "[unit] - [dictionary output]: exported dictionary arrays keep their values after the stream moves on" {
     const dictionary_fields = [_]usize{ 0, 1, 2 };
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
-    var plain = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &dictionary_fields, .max_rows = 500 });
+    var plain = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &dictionary_fields, .max_rows = 500 });
     defer plain.deinit();
-    var dict = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &dictionary_fields, .max_rows = 500, .dictionary_fields = &dictionary_fields });
+    var dict = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &dictionary_fields, .max_rows = 500, .dictionary_fields = &dictionary_fields });
     defer dict.deinit();
     var plain_schema = try plain.arrowSchema();
     defer plain_schema.release.?(&plain_schema);
@@ -205,9 +205,9 @@ test "[unit] - [dictionary output]: exported dictionary arrays keep their values
 
 test "[unit] - [dictionary output]: a rewound stream exports the same dictionary batches" {
     const dictionary_fields = [_]usize{ 0, 1, 2 };
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
-    var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &dictionary_fields, .max_rows = 700, .dictionary_fields = &dictionary_fields });
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &dictionary_fields, .max_rows = 700, .dictionary_fields = &dictionary_fields });
     defer stream.deinit();
     var schema = try stream.arrowSchema();
     defer schema.release.?(&schema);
@@ -229,12 +229,12 @@ test "[unit] - [dictionary output]: a rewound stream exports the same dictionary
 
 /// Streams every batch of the fallback fixture in dictionary form through `allocator`.
 fn streamDictionaryFixture(allocator: std.mem.Allocator) !void {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
     // One dictionary field in one batch: each allocation of the dictionary path
     // fails once. The sweep over every field and batch boundary runs in
     // validation's leaks stage.
-    var stream = try zarrow.RecordBatchReader.init(allocator, &reader, .{ .fields = &.{0}, .dictionary_fields = &.{0} });
+    var stream = try zparq.RecordBatchReader.init(allocator, &reader, .{ .fields = &.{0}, .dictionary_fields = &.{0} });
     defer stream.deinit();
     while (try stream.nextArray()) |array| {
         var owned = array;

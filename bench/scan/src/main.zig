@@ -1,4 +1,4 @@
-//! zarrow reader for the column-scan and record-batch cases.
+//! zparq reader for the column-scan and record-batch cases.
 //!
 //! Scan modes:
 //!   --layout dense|spaced
@@ -21,7 +21,7 @@
 
 const std = @import("std");
 
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 
 const Column = enum { int64, float64, string, bool, int16, uint16, int32 };
 const Source = enum { buffer, file };
@@ -33,7 +33,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
-    var layout: zarrow.Layout = .dense;
+    var layout: zparq.Layout = .dense;
     var source: Source = .buffer;
     var reader_mode: ReaderMode = .reopen;
     var bool_reduce: BoolReduce = .@"packed";
@@ -44,7 +44,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, flag, "--layout")) {
             index += 1;
             if (index == args.len) return usage();
-            layout = std.meta.stringToEnum(zarrow.Layout, args[index]) orelse return usage();
+            layout = std.meta.stringToEnum(zparq.Layout, args[index]) orelse return usage();
         } else if (std.mem.eql(u8, flag, "--source")) {
             index += 1;
             if (index == args.len) return usage();
@@ -72,14 +72,14 @@ pub fn main(init: std.process.Init) !void {
     const column_name = args[index + 1];
     const repeats = try std.fmt.parseInt(usize, args[index + 2], 10);
 
-    var batch: zarrow.Batch = .{};
+    var batch: zparq.Batch = .{};
     defer batch.deinit(allocator);
     var result: Reduced = .{};
     if (reader_mode == .records or reader_mode == .fields or reader_mode == .arrow or reader_mode == .stream) {
         if (source != .file) return error.InvalidArgument;
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
-        var reader = try zarrow.openFile(allocator, io, file, .{});
+        var reader = try zparq.openFile(allocator, io, file, .{});
         defer reader.deinit();
         switch (reader_mode) {
             .records => result = try scanRecords(allocator, &reader, column_name, repeats),
@@ -99,12 +99,12 @@ pub fn main(init: std.process.Init) !void {
             const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
             defer allocator.free(bytes);
             if (reader_mode == .reuse) {
-                var reader = try zarrow.openBuffer(allocator, bytes, .{});
+                var reader = try zparq.openBuffer(allocator, bytes, .{});
                 defer reader.deinit();
                 result = try runRepeated(allocator, &reader, column_name, layout, bool_reduce, bytes_sum, repeats, &batch);
             } else {
                 for (0..repeats) |_| {
-                    var reader = try zarrow.openBuffer(allocator, bytes, .{});
+                    var reader = try zparq.openBuffer(allocator, bytes, .{});
                     defer reader.deinit();
                     result = try scanReader(allocator, &reader, column_name, layout, bool_reduce, bytes_sum, &batch);
                 }
@@ -114,12 +114,12 @@ pub fn main(init: std.process.Init) !void {
             const file = try std.Io.Dir.cwd().openFile(io, path, .{});
             defer file.close(io);
             if (reader_mode == .reuse) {
-                var reader = try zarrow.openFile(allocator, io, file, .{});
+                var reader = try zparq.openFile(allocator, io, file, .{});
                 defer reader.deinit();
                 result = try runRepeated(allocator, &reader, column_name, layout, bool_reduce, bytes_sum, repeats, &batch);
             } else {
                 for (0..repeats) |_| {
-                    var reader = try zarrow.openFile(allocator, io, file, .{});
+                    var reader = try zparq.openFile(allocator, io, file, .{});
                     defer reader.deinit();
                     result = try scanReader(allocator, &reader, column_name, layout, bool_reduce, bytes_sum, &batch);
                 }
@@ -133,23 +133,23 @@ pub fn main(init: std.process.Init) !void {
     try stdout.interface.flush();
 }
 
-fn scanArrow(allocator: std.mem.Allocator, reader: *zarrow.Reader, index: usize, column: Column, bytes_sum: bool, repeats: usize) !Reduced {
+fn scanArrow(allocator: std.mem.Allocator, reader: *zparq.Reader, index: usize, column: Column, bytes_sum: bool, repeats: usize) !Reduced {
     var out: Reduced = .{};
     for (0..repeats) |_| {
         out = .{};
         for (0..reader.metadata.row_groups.len) |group| {
-            const records = try zarrow.RecordBatchReader.init(allocator, reader, .{ .fields = &.{index}, .row_groups = &.{group} });
-            var stream = zarrow.arrow.exportRecordStream(records) catch |err| {
+            const records = try zparq.RecordBatchReader.init(allocator, reader, .{ .fields = &.{index}, .row_groups = &.{group} });
+            var stream = zparq.arrow.exportRecordStream(records) catch |err| {
                 var failed = records;
                 failed.deinit();
                 return err;
             };
             defer stream.release.?(&stream);
-            var schema: zarrow.arrow.Schema = .{};
+            var schema: zparq.arrow.Schema = .{};
             if (stream.get_schema.?(&stream, &schema) != 0) return error.ArrowExportFailed;
             defer schema.release.?(&schema);
             while (true) {
-                var array: zarrow.arrow.Array = .{};
+                var array: zparq.arrow.Array = .{};
                 if (stream.get_next.?(&stream, &array) != 0) return error.ArrowExportFailed;
                 const release = array.release orelse break;
                 defer release(&array);
@@ -165,7 +165,7 @@ fn scanArrow(allocator: std.mem.Allocator, reader: *zarrow.Reader, index: usize,
 const Fields = struct {
     indices: std.ArrayList(usize) = .empty,
 
-    fn parse(allocator: std.mem.Allocator, reader: *const zarrow.Reader, names: []const u8) !Fields {
+    fn parse(allocator: std.mem.Allocator, reader: *const zparq.Reader, names: []const u8) !Fields {
         for (reader.metadata.columns) |leaf| if (leaf.path.len != 1) return error.UnsupportedNesting;
         var fields: Fields = .{};
         errdefer fields.deinit(allocator);
@@ -183,7 +183,7 @@ const Fields = struct {
 };
 
 /// The reduction of each exported child, from its Arrow format.
-fn kindsOf(allocator: std.mem.Allocator, schema: *const zarrow.arrow.Schema, count: usize) ![]Column {
+fn kindsOf(allocator: std.mem.Allocator, schema: *const zparq.arrow.Schema, count: usize) ![]Column {
     if (@as(usize, @intCast(schema.n_children)) != count) return error.InvalidMetadata;
     const kinds = try allocator.alloc(Column, count);
     errdefer allocator.free(kinds);
@@ -202,14 +202,14 @@ fn kindOfFormat(format: []const u8) !Column {
     return error.UnsupportedColumnType;
 }
 
-fn scanRecords(allocator: std.mem.Allocator, reader: *zarrow.Reader, names: []const u8, repeats: usize) !Reduced {
+fn scanRecords(allocator: std.mem.Allocator, reader: *zparq.Reader, names: []const u8, repeats: usize) !Reduced {
     var fields = try Fields.parse(allocator, reader, names);
     defer fields.deinit(allocator);
     var result: Reduced = .{};
     for (0..repeats) |_| {
         result = .{};
         for (0..reader.metadata.row_groups.len) |group| {
-            var record = try zarrow.readRowGroupColumns(allocator, reader, group, fields.indices.items);
+            var record = try zparq.readRowGroupColumns(allocator, reader, group, fields.indices.items);
             defer record.deinit();
             result.rows += @intCast(record.array.length);
             const kinds = try kindsOf(allocator, &record.schema, fields.indices.items.len);
@@ -225,29 +225,29 @@ fn scanRecords(allocator: std.mem.Allocator, reader: *zarrow.Reader, names: []co
 const fields_decode_bytes: usize = 1 << 30;
 
 /// Streams the selected fields as one record stream per file, and reads every batch of it.
-fn scanFields(allocator: std.mem.Allocator, reader: *zarrow.Reader, names: []const u8, repeats: usize) !Reduced {
+fn scanFields(allocator: std.mem.Allocator, reader: *zparq.Reader, names: []const u8, repeats: usize) !Reduced {
     var fields = try Fields.parse(allocator, reader, names);
     defer fields.deinit(allocator);
     var out: Reduced = .{};
     for (0..repeats) |_| {
         out = .{};
-        const records = try zarrow.RecordBatchReader.init(allocator, reader, .{
+        const records = try zparq.RecordBatchReader.init(allocator, reader, .{
             .fields = fields.indices.items,
             .max_decode_bytes = fields_decode_bytes,
         });
-        var stream = zarrow.arrow.exportRecordStream(records) catch |err| {
+        var stream = zparq.arrow.exportRecordStream(records) catch |err| {
             var failed = records;
             failed.deinit();
             return err;
         };
         defer stream.release.?(&stream);
-        var schema: zarrow.arrow.Schema = .{};
+        var schema: zparq.arrow.Schema = .{};
         if (stream.get_schema.?(&stream, &schema) != 0) return error.ArrowExportFailed;
         defer schema.release.?(&schema);
         const kinds = try kindsOf(allocator, &schema, fields.indices.items.len);
         defer allocator.free(kinds);
         while (true) {
-            var array: zarrow.arrow.Array = .{};
+            var array: zparq.arrow.Array = .{};
             if (stream.get_next.?(&stream, &array) != 0) return error.ArrowExportFailed;
             const release = array.release orelse break;
             defer release(&array);
@@ -263,7 +263,7 @@ fn isValid(bitmap: ?[*]const u8, i: usize) bool {
     return (bits[i / 8] >> @intCast(i % 8)) & 1 == 1;
 }
 
-fn reduceArray(out: *Reduced, array: *const zarrow.arrow.Array, column: Column, bytes_sum: bool) void {
+fn reduceArray(out: *Reduced, array: *const zparq.arrow.Array, column: Column, bytes_sum: bool) void {
     out.nulls += @intCast(array.null_count);
     const buffers = array.buffers.?;
     const validity: ?[*]const u8 = if (buffers[0]) |ptr| @ptrCast(ptr) else null;
@@ -325,10 +325,10 @@ fn reduceArray(out: *Reduced, array: *const zarrow.arrow.Array, column: Column, 
     }
 }
 
-fn scanStream(reader: *zarrow.Reader, index: usize, column: Column, bytes_sum: bool, repeats: usize) !Reduced {
+fn scanStream(reader: *zparq.Reader, index: usize, column: Column, bytes_sum: bool, repeats: usize) !Reduced {
     var out: Reduced = .{};
     if (reader.metadata.row_groups.len == 0) return out;
-    var cursor = try zarrow.ColumnCursor.init(reader, 0, index, .{});
+    var cursor = try zparq.ColumnCursor.init(reader, 0, index, .{});
     defer cursor.deinit();
     for (0..repeats) |_| {
         out = .{};
@@ -377,13 +377,13 @@ const Reduced = struct { rows: u64 = 0, nulls: u64 = 0, acc: u64 = 0 };
 
 fn runRepeated(
     allocator: std.mem.Allocator,
-    reader: *zarrow.Reader,
+    reader: *zparq.Reader,
     column_name: []const u8,
-    layout: zarrow.Layout,
+    layout: zparq.Layout,
     bool_reduce: BoolReduce,
     bytes_sum: bool,
     repeats: usize,
-    batch: *zarrow.Batch,
+    batch: *zparq.Batch,
 ) !Reduced {
     const index = reader.findColumn(column_name) orelse return error.MissingColumn;
     const column = try scalarKind(reader, index);
@@ -396,12 +396,12 @@ fn runRepeated(
 
 fn scanReader(
     allocator: std.mem.Allocator,
-    reader: *zarrow.Reader,
+    reader: *zparq.Reader,
     column_name: []const u8,
-    layout: zarrow.Layout,
+    layout: zparq.Layout,
     bool_reduce: BoolReduce,
     bytes_sum: bool,
-    batch: *zarrow.Batch,
+    batch: *zparq.Batch,
 ) !Reduced {
     const index = reader.findColumn(column_name) orelse return error.MissingColumn;
     const column = try scalarKind(reader, index);
@@ -409,7 +409,7 @@ fn scanReader(
 }
 
 /// The scalar reduction of a flat leaf, from its physical type.
-fn scalarKind(reader: *const zarrow.Reader, index: usize) !Column {
+fn scalarKind(reader: *const zparq.Reader, index: usize) !Column {
     const leaf = reader.metadata.columns[index];
     if (leaf.max_repetition_level != 0) return error.UnsupportedNesting;
     return switch (leaf.physical_type) {
@@ -423,13 +423,13 @@ fn scalarKind(reader: *const zarrow.Reader, index: usize) !Column {
 
 fn scanColumn(
     allocator: std.mem.Allocator,
-    reader: *zarrow.Reader,
+    reader: *zparq.Reader,
     index: usize,
     column: Column,
-    layout: zarrow.Layout,
+    layout: zparq.Layout,
     bool_reduce: BoolReduce,
     bytes_sum: bool,
-    batch: *zarrow.Batch,
+    batch: *zparq.Batch,
 ) !Reduced {
     var out: Reduced = .{};
     for (0..reader.metadata.row_groups.len) |group| {

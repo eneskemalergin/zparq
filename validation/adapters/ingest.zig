@@ -3,30 +3,30 @@
 //! input grouping and append size. Existing destinations are refused.
 
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 const annotation = @import("annotation.zig");
 
 /// `args[0]` is the command name; the operands follow it.
 pub fn run(init: std.process.Init, args: []const []const u8) !void {
     if (args.len != 6) return error.InvalidArgument;
-    const compression = std.meta.stringToEnum(zarrow.Codec, args[3]) orelse return error.InvalidArgument;
+    const compression = std.meta.stringToEnum(zparq.Codec, args[3]) orelse return error.InvalidArgument;
     if (compression != .uncompressed and compression != .gzip) return error.UnsupportedCompression;
     const batch_rows = try std.fmt.parseInt(usize, args[4], 10);
     const group_rows = try std.fmt.parseInt(usize, args[5], 10);
     if (batch_rows == 0 or group_rows == 0 or group_rows > std.math.maxInt(u32)) return error.InvalidArgument;
     const file = try std.Io.Dir.cwd().openFile(init.io, args[1], .{});
     defer file.close(init.io);
-    var reader = try zarrow.openFile(init.gpa, init.io, file, .{});
+    var reader = try zparq.openFile(init.gpa, init.io, file, .{});
     defer reader.deinit();
-    const fields = try init.gpa.alloc(zarrow.writer.Field, reader.metadata.columns.len);
+    const fields = try init.gpa.alloc(zparq.writer.Field, reader.metadata.columns.len);
     defer init.gpa.free(fields);
-    const batches = try init.gpa.alloc(zarrow.Batch, fields.len);
+    const batches = try init.gpa.alloc(zparq.Batch, fields.len);
     @memset(batches, .{});
     defer {
         for (batches) |*batch| batch.deinit(init.gpa);
         init.gpa.free(batches);
     }
-    const views = try init.gpa.alloc(zarrow.BatchView, fields.len);
+    const views = try init.gpa.alloc(zparq.BatchView, fields.len);
     defer init.gpa.free(views);
     for (fields, reader.metadata.columns) |*field, column| {
         if (column.path.len != 1 or column.max_repetition_level != 0) return error.UnsupportedNesting;
@@ -41,7 +41,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     var sink: std.Io.File.Writer = undefined;
     var counting = std.Io.Writer.Discarding.init(&buffer);
     if (destination) |output| sink = output.writerStreaming(init.io, &buffer);
-    var writer = try zarrow.writer.BufferedWriter.init(init.gpa, if (discard) &counting.writer else &sink.interface, fields, .{ .max_group_rows = group_rows, .writer = .{ .compression = compression } });
+    var writer = try zparq.writer.BufferedWriter.init(init.gpa, if (discard) &counting.writer else &sink.interface, fields, .{ .max_group_rows = group_rows, .writer = .{ .compression = compression } });
     defer writer.deinit();
     for (reader.metadata.row_groups, 0..) |group, index| {
         for (batches, 0..) |*batch, column| try reader.readColumnInto(init.gpa, index, column, .{}, batch);

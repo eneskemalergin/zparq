@@ -1,6 +1,6 @@
 # Writing files
 
-zarrow writes standard Parquet; its validation suite reads the files back with PyArrow, DuckDB, and parquet-rs and checks the values. Which writer you use depends on what you already hold:
+zparq writes standard Parquet; its validation suite reads the files back with PyArrow, DuckDB, and parquet-rs and checks the values. Which writer you use depends on what you already hold:
 
 | Writer           | Takes                | Row group ends   |
 | ---------------- | -------------------- | ---------------- |
@@ -15,13 +15,13 @@ zarrow writes standard Parquet; its validation suite reads the files back with P
 The example program reads three columns of `flat_plain.parquet` and writes them to a new file with Zstd pages in data page v2 format:
 
 ```zig
-const fields = [_]zarrow.writer.Field{
+const fields = [_]zparq.writer.Field{
     .{ .name = "i32", .physical_type = .int32 },
     .{ .name = "i64", .physical_type = .int64 },
     .{ .name = "s", .physical_type = .byte_array, .utf8 = true },
 };
 // views: one BatchView per column, each covering the batch read with readColumnInto
-var writer = try zarrow.writer.Writer.init(gpa, &sink.interface, &fields, .{ .compression = .zstd, .page_version = .v2 });
+var writer = try zparq.writer.Writer.init(gpa, &sink.interface, &fields, .{ .compression = .zstd, .page_version = .v2 });
 defer writer.deinit();
 try writer.writeBatch(&views);
 try writer.finish();
@@ -32,7 +32,7 @@ PyArrow 25.0.1 then reads the new file: `read_copy.py` prints the footer's `crea
 ```console
 $ ./zig-out/bin/examples copy flat_plain.parquet copy.parquet
 $ python3 read_copy.py copy.parquet flat_plain.parquet
-created_by: zarrow version 0.0.0
+created_by: zparq version 0.0.0
 i32 ZSTD PLAIN/RLE min -8 max 7 nulls 0
 i64 ZSTD PLAIN/RLE min -9223372036854775808 max 4611686018427387904 nulls 2
 s ZSTD PLAIN/RLE/RLE_DICTIONARY min  max été nulls 2
@@ -40,7 +40,7 @@ s ZSTD PLAIN/RLE/RLE_DICTIONARY min  max été nulls 2
 same as the source columns: True
 ```
 
-- `created_by` names the release that wrote the file. Apart from that standard field, the file holds no zarrow-specific metadata.
+- `created_by` names the release that wrote the file. Apart from that standard field, the file holds no zparq-specific metadata.
 - The string column is dictionary encoded (`RLE_DICTIONARY`) and the integers are PLAIN, because the default dictionary setting covers byte arrays only. `RLE` is the encoding of the levels.
 - The string column's minimum is the empty string and its maximum is `été`, not the run of `x`: byte arrays compare as unsigned bytes, and `é` starts with the byte `0xC3`, above `x` (`0x78`).
 
@@ -126,7 +126,7 @@ The `writer.Options` of `Writer` apply to every writer; `RecordWriter` and `Buff
 
 With the defaults, every column chunk carries its null count, for floats its NaN count, and its minimum and maximum when the column has an order and both bounds fit `max_bound_bytes`. Bounds follow the logical type: signed or unsigned integers; floats with NaN left out, a zero minimum written as -0.0 and a zero maximum as +0.0; bytes compared unsigned; decimals as signed big-endian numbers. INT96 columns carry null counts only.
 
-Each flat column chunk of an ordered type also gets a ColumnIndex and an OffsetIndex, written after the last row group; INT96 chunks get neither. Repeated leaves get statistics but no page index, because their pages may begin inside a record. These are what let a reader, zarrow's own [filters](Filters-and-Pruning) included, skip row groups and pages.
+Each flat column chunk of an ordered type also gets a ColumnIndex and an OffsetIndex, written after the last row group; INT96 chunks get neither. Repeated leaves get statistics but no page index, because their pages may begin inside a record. These are what let a reader, zparq's own [filters](Filters-and-Pruning) included, skip row groups and pages.
 
 `truncate_bounds` cuts byte-array bounds longer than that many bytes: the minimum keeps a prefix, the maximum keeps a prefix with its last byte raised, and both are marked inexact. A maximum whose prefix is all `0xff` bytes has no shorter upper bound, so it is kept whole and exact. A bound still longer than `max_bound_bytes` is left out, and its chunk then has no ColumnIndex.
 
@@ -138,4 +138,4 @@ Each flat column chunk of an ordered type also gets a ColumnIndex and an OffsetI
 - `BufferedWriter`: a rejected shape, a null in a required column, or invalid UTF-8 keeps the rows already buffered. An allocation failure, a row too large for its group, or an emission error leaves it failed.
 - `RecordWriter`: any error leaves it failed, and the file has no footer.
 
-Before 1.0, a minor version may change the bytes zarrow writes (its encodings or defaults), but never so that other readers stop reading back the same values.
+Before 1.0, a minor version may change the bytes zparq writes (its encodings or defaults), but never so that other readers stop reading back the same values.

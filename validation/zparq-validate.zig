@@ -1,14 +1,14 @@
-//! The validation program: the adapters that drive the zarrow module and the
+//! The validation program: the adapters that drive the zparq module and the
 //! whole-file validator, compiled once. The program runs as one of its commands
 //! by its own name, so each name is a copy of this program:
 //!
-//!   zarrow-dump, zarrow-rewrite, zarrow-record-write, zarrow-ingest, zarrow-stream,
-//!   zarrow-ipc-write, zarrow-ipc-rewrite, zarrow-prune           the adapters
+//!   zparq-dump, zparq-rewrite, zparq-record-write, zparq-ingest, zparq-stream,
+//!   zparq-ipc-write, zparq-ipc-rewrite, zparq-prune           the adapters
 //!   validate                                                     leaks, corrupt, sources, single-stream
 //!
-//! Also `zarrow-validate COMMAND OPERANDS...` runs any of them. A command reads
-//! its operands as its own program did: `zarrow-dump FILE file spaced` and
-//! `zarrow-validate dump FILE file spaced` are the same run.
+//! Also `zparq-validate COMMAND OPERANDS...` runs any of them. A command reads
+//! its operands as its own program did: `zparq-dump FILE file spaced` and
+//! `zparq-validate dump FILE file spaced` are the same run.
 
 const std = @import("std");
 const dump = @import("adapters/dump.zig");
@@ -71,7 +71,7 @@ pub fn main(init: std.process.Init) !u8 {
 /// The adapter that a program of this name runs as, or null for any other name.
 fn adapterName(program: []const u8) ?[]const u8 {
     inline for (.{ "dump", "rewrite", "record-write", "ingest", "stream", "ipc-write", "ipc-rewrite", "prune" }) |name| {
-        if (std.mem.eql(u8, program, "zarrow-" ++ name)) return name;
+        if (std.mem.eql(u8, program, "zparq-" ++ name)) return name;
     }
     return null;
 }

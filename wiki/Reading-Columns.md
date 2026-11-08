@@ -64,7 +64,7 @@ Six level entries, one per row for the first three rows and three for the last, 
 `ColumnCursor` reads a flat leaf one stored page at a time and hands out borrowed views of at most `max_rows` rows:
 
 ```zig
-var column = try zarrow.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 300 });
+var column = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 300 });
 defer column.deinit();
 while (try column.next()) |view| {
     const ids = try view.values(i64);
@@ -94,7 +94,7 @@ Each view here is one page: 300 rows were allowed, but every view stopped at its
 A repeated leaf is read one root record at a time through a `RecordBatchReader` with `max_rows = 1`. Each `next()` returns a batch of one record: `columns[0].batch` holds all of that record's entries, even when they cross a page boundary. The batch is borrowed and valid until the next call:
 
 ```zig
-var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .max_rows = 1 });
+var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .max_rows = 1 });
 defer stream.deinit();
 while (try stream.next()) |batch| {
     const record = batch.columns[0].batch; // one root record

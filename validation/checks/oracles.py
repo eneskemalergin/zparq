@@ -1,21 +1,21 @@
-"""Compare zarrow with parquet-rs, an independent decoder, file by file.
+"""Compare zparq with parquet-rs, an independent decoder, file by file.
 
-  oracles.py compare     --zarrow DUMP --parquet-rs DUMP [--allow-unsupported] FILE...
-  oracles.py conformance --zarrow DUMP --parquet-rs DUMP --corpus DIR --expected TSV [--overrides TSV] [--bless]
-  oracles.py mutate      --zarrow DUMP --parquet-rs DUMP --rules TSV --output DIR
+  oracles.py compare     --zparq DUMP --parquet-rs DUMP [--allow-unsupported] FILE...
+  oracles.py conformance --zparq DUMP --parquet-rs DUMP --corpus DIR --expected TSV [--overrides TSV] [--bless]
+  oracles.py mutate      --zparq DUMP --parquet-rs DUMP --rules TSV --output DIR
                          [--seed N] [--duration SECONDS | --cases N | --case K] FILE...
 
 Both dumps write one JSON object per row group and leaf column (validation
-adapters/dump.zig and tools/peers/parquet-rs). zarrow runs in its spaced
-layout unless --zarrow-layout names another dump mode, such as record for the
+adapters/dump.zig and tools/peers/parquet-rs). zparq runs in its spaced
+layout unless --zparq-layout names another dump mode, such as record for the
 default reader. A column agrees when the physical type, row count, null positions or
 levels, and every present value's bytes are equal.
 
-Outcomes of a file, from worst to best: crash (zarrow died or hung, never
+Outcomes of a file, from worst to best: crash (zparq died or hung, never
 excused), differ (both decoded a column to different values), peer-crash
 (parquet-rs died or hung, never agreement), peer-reject or peer-column-error
-(parquet-rs failed where zarrow read), zarrow-reject or unsupported:NAME
-(zarrow returned a named error where parquet-rs read), both-reject,
+(parquet-rs failed where zparq read), zparq-reject or unsupported:NAME
+(zparq returned a named error where parquet-rs read), both-reject,
 both-column-error, and pass.
 """
 
@@ -36,7 +36,7 @@ import time
 from dumps import capture
 
 # Both readers run with 1 GiB of address space and no core files. A reader
-# that needs more fails fast (zarrow with OutOfMemory, parquet-rs with an
+# that needs more fails fast (zparq with OutOfMemory, parquet-rs with an
 # abort), and a failure costs no core-dump processing, which takes seconds per
 # crash; the case file reproduces any failure. prlimit applies the limits and
 # then execs the reader, so the reader's exit status or signal is its own.
@@ -84,7 +84,7 @@ class Run:
             self.columns = {}
 
 
-def dump_zarrow(binary, path, timeout, layout="spaced"):
+def dump_zparq(binary, path, timeout, layout="spaced"):
     return Run([str(binary), str(path), "file", layout], timeout)
 
 
@@ -109,7 +109,7 @@ def compare_column(z, r):
             return "repetition levels differ"
     else:
         if r["max_repetition_level"] != 0:
-            return "zarrow reports no levels for a repeated column"
+            return "zparq reports no levels for a repeated column"
         expected = [level == max_def for level in r["definition_levels"]] if max_def else [True] * r["rows"]
         if [value is not None for value in z["values"]] != expected:
             return "null positions differ"
@@ -124,15 +124,15 @@ def compare_column(z, r):
 class FileResult:
     def __init__(self, path, z, r):
         self.path = path
-        self.zarrow = z
+        self.zparq = z
         self.peer = r
         self.details = []
         self.outcome = self._classify()
 
     def _classify(self):
-        z, r = self.zarrow, self.peer
+        z, r = self.zparq, self.peer
         if z.status in ("crash", "timeout"):
-            self.details.append(f"zarrow {z.status}: {z.error}")
+            self.details.append(f"zparq {z.status}: {z.error}")
             return "crash"
         if r.status in ("crash", "timeout"):
             self.details.append(f"parquet-rs {r.status}: {r.error}")
@@ -143,8 +143,8 @@ class FileResult:
         if z.status == "reject":
             if r.status == "reject":
                 return "both-reject"
-            self.details.append(f"zarrow: {z.error}")
-            return f"zarrow-reject:{z.error.split(':')[0].split()[0]}"
+            self.details.append(f"zparq: {z.error}")
+            return f"zparq-reject:{z.error.split(':')[0].split()[0]}"
         if r.status == "reject":
             self.details.append(f"parquet-rs: {r.error}")
             refused = sorted({c["error"] for c in z.columns.values() if "error" in c})
@@ -159,7 +159,7 @@ class FileResult:
                 outcomes.add("both-column-error")
             elif "error" in zc:
                 outcomes.add(f"unsupported:{zc['error']}")
-                self.details.append(f"group {key[0]} column {key[1]}: zarrow {zc['error']}")
+                self.details.append(f"group {key[0]} column {key[1]}: zparq {zc['error']}")
             elif "error" in rc:
                 outcomes.add("peer-column-error")
                 self.details.append(f"group {key[0]} column {key[1]}: parquet-rs {rc['error']}")
@@ -174,7 +174,7 @@ class FileResult:
 
 
 def check_file(args, path):
-    return FileResult(path, dump_zarrow(args.zarrow, path, args.timeout, args.zarrow_layout), dump_parquet_rs(args.parquet_rs, path, args.timeout))
+    return FileResult(path, dump_zparq(args.zparq, path, args.timeout, args.zparq_layout), dump_parquet_rs(args.parquet_rs, path, args.timeout))
 
 
 def cmd_compare(args):
@@ -201,9 +201,9 @@ def read_tsv(path):
     return rows
 
 
-def zarrow_output(result):
-    """zarrow's dump of a file on one canonical line, the form differ.tsv records."""
-    columns = result.zarrow.columns
+def zparq_output(result):
+    """zparq's dump of a file on one canonical line, the form differ.tsv records."""
+    columns = result.zparq.columns
     return json.dumps([columns[key] for key in sorted(columns)], sort_keys=True, separators=(",", ":"))
 
 
@@ -214,8 +214,8 @@ def cmd_conformance(args):
     # An override replaces the recorded outcome of its file for this run only;
     # a stale override fails like any other changed outcome.
     overrides = read_tsv(args.overrides) if args.overrides else {}
-    # A recorded differ fixes zarrow's values too: differ.tsv holds them, so a
-    # change in zarrow's output fails even though the outcome stays differ.
+    # A recorded differ fixes zparq's values too: differ.tsv holds them, so a
+    # change in zparq's output fails even though the outcome stays differ.
     differences = read_tsv(args.expected.with_name("differ.tsv"))
     failures, blessed, seen = 0, [], set()
     for path in files:
@@ -236,10 +236,10 @@ def cmd_conformance(args):
         elif recorded[0] != result.outcome:
             failures += 1
             print(f"FAIL\t{result.outcome} (recorded {recorded[0]})\t{name}")
-        elif recorded[0] == "differ" and differences.get(name, [None])[0] != zarrow_output(result):
+        elif recorded[0] == "differ" and differences.get(name, [None])[0] != zparq_output(result):
             failures += 1
-            print(f"FAIL\tdiffer, zarrow's output is not the recorded output\t{name}")
-            print(f"\trecord this line in differ.tsv if the change is intended: {zarrow_output(result)}")
+            print(f"FAIL\tdiffer, zparq's output is not the recorded output\t{name}")
+            print(f"\trecord this line in differ.tsv if the change is intended: {zparq_output(result)}")
         else:
             print(f"pass\t{result.outcome}\t{name}")
             continue
@@ -322,25 +322,25 @@ def rule_matches(part, details, rule):
 
 
 def matches_original(result, original):
-    """zarrow read every column it could exactly as it reads the undamaged file;
+    """zparq read every column it could exactly as it reads the undamaged file;
     reading none, it refused the file as parquet-rs did."""
-    readable = {key: column for key, column in result.zarrow.columns.items() if "error" not in column}
+    readable = {key: column for key, column in result.zparq.columns.items() if "error" not in column}
     return all(original.columns.get(key) == column for key, column in readable.items())
 
 
 def explained(result, rules, original, peer=None):
     """Whether a case's outcome is a known difference, not a defect.
 
-    `peer(result)` gives PyArrow's verdict per column zarrow read: a dict from
+    `peer(result)` gives PyArrow's verdict per column zparq read: a dict from
     (group, column) to "agree", "differ", or "refused", or None when PyArrow
-    crashed or timed out. A crash of zarrow is never excused. A column of
-    zarrow's that equals the undamaged file, or that PyArrow reads the same
-    way, is zarrow's reading; a rule only excuses a peer part when every
-    column zarrow read is one of those.
+    crashed or timed out. A crash of zparq is never excused. A column of
+    zparq's that equals the undamaged file, or that PyArrow reads the same
+    way, is zparq's reading; a rule only excuses a peer part when every
+    column zparq read is one of those.
     """
     if result.outcome == "crash":
         return False
-    readable = {key: column for key, column in result.zarrow.columns.items() if "error" not in column}
+    readable = {key: column for key, column in result.zparq.columns.items() if "error" not in column}
     matched = original is not None and matches_original(result, original)
     cache = {}
 
@@ -400,8 +400,8 @@ class PyArrowChild:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
 
-    def verdicts(self, path, zarrow_columns):
-        readable = [[key[0], key[1], column] for key, column in zarrow_columns.items() if "error" not in column]
+    def verdicts(self, path, zparq_columns):
+        readable = [[key[0], key[1], column] for key, column in zparq_columns.items() if "error" not in column]
         if self.process is None or self.process.poll() is not None:
             self.start()
         line = ""
@@ -546,7 +546,7 @@ def cmd_mutate(args):
     args.output.mkdir(parents=True, exist_ok=False)
     work = args.output / "cases"
     work.mkdir()
-    originals = {path: dump_zarrow(args.zarrow, path, args.timeout, args.zarrow_layout) for path, _ in inputs}
+    originals = {path: dump_zparq(args.zparq, path, args.timeout, args.zparq_layout) for path, _ in inputs}
     counts, regions, unexplained, kept = {}, {}, 0, {}
     pyarrow = PyArrowChild(args.timeout)
     deadline = time.monotonic() + args.duration if args.duration else None
@@ -575,7 +575,7 @@ def cmd_mutate(args):
             tally = regions.setdefault(region, {"cases": 0, "outcomes": {}})
             tally["cases"] += 1
             tally["outcomes"][outcome] = tally["outcomes"].get(outcome, 0) + 1
-            bad = not explained(result, rules, originals[source], peer=lambda found: pyarrow.verdicts(case, found.zarrow.columns))
+            bad = not explained(result, rules, originals[source], peer=lambda found: pyarrow.verdicts(case, found.zparq.columns))
             if bad:
                 unexplained += 1
                 kind = outcome.split(":")[0]
@@ -613,10 +613,10 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
 
     def common(sub):
-        sub.add_argument("--zarrow", type=Path, required=True)
+        sub.add_argument("--zparq", type=Path, required=True)
         sub.add_argument("--parquet-rs", type=Path, required=True)
-        sub.add_argument("--zarrow-layout", default="spaced",
-                         help="zarrow's dump mode: spaced (whole column), record, or record:N (default reader)")
+        sub.add_argument("--zparq-layout", default="spaced",
+                         help="zparq's dump mode: spaced (whole column), record, or record:N (default reader)")
         sub.add_argument("--timeout", type=float, default=60)
 
     compare = commands.add_parser("compare")

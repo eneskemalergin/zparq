@@ -4,14 +4,14 @@
 
 const std = @import("std");
 
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 const support = @import("../support.zig");
 
 const flat_plain = support.fixtures.flat_plain;
 const nested = support.fixtures.nested;
 
 test "[integration] - [footer]: reads the schema and chunk metadata PyArrow wrote" {
-    var reader = try zarrow.openBuffer(std.testing.allocator, flat_plain, .{});
+    var reader = try zparq.openBuffer(std.testing.allocator, flat_plain, .{});
     defer reader.deinit();
     const meta = reader.metadata;
 
@@ -22,7 +22,7 @@ test "[integration] - [footer]: reads the schema and chunk metadata PyArrow wrot
 
     const Expected = struct {
         name: []const u8,
-        physical_type: zarrow.PhysicalType,
+        physical_type: zparq.PhysicalType,
         data_page_offset: i64,
         total_compressed_size: i64,
         null_count: i64,
@@ -45,7 +45,7 @@ test "[integration] - [footer]: reads the schema and chunk metadata PyArrow wrot
         try std.testing.expectEqual(@as(u16, 0), column.max_repetition_level);
         try std.testing.expect(chunk.has_metadata);
         try std.testing.expectEqual(want.physical_type, chunk.physical_type);
-        try std.testing.expectEqual(zarrow.Codec.uncompressed, chunk.codec);
+        try std.testing.expectEqual(zparq.Codec.uncompressed, chunk.codec);
         try std.testing.expectEqual(@as(i64, 8), chunk.num_values);
         try std.testing.expectEqual(want.data_page_offset, chunk.data_page_offset);
         try std.testing.expectEqual(want.total_compressed_size, chunk.total_compressed_size);
@@ -58,14 +58,14 @@ test "[integration] - [footer]: reads the schema and chunk metadata PyArrow wrot
     const flba = meta.columns[6];
     try std.testing.expectEqual(@as(i32, 4), flba.type_length);
     const string_node = meta.schema[meta.columns[5].node];
-    try std.testing.expectEqual(zarrow.LogicalType.string, string_node.logical_type.?);
+    try std.testing.expectEqual(zparq.LogicalType.string, string_node.logical_type.?);
     try std.testing.expectEqualStrings("été", meta.row_groups[0].columns[5].statistics.?.max_value.?);
     try std.testing.expectEqual(@as(?usize, 3), reader.findColumn("f32"));
     try std.testing.expectEqual(@as(?usize, null), reader.findColumn("f3"));
 }
 
 test "[integration] - [footer]: derives nested paths and level maxima" {
-    var reader = try zarrow.openBuffer(std.testing.allocator, nested, .{});
+    var reader = try zparq.openBuffer(std.testing.allocator, nested, .{});
     defer reader.deinit();
     const columns = reader.metadata.columns;
 
@@ -81,11 +81,11 @@ test "[integration] - [footer]: derives nested paths and level maxima" {
     try std.testing.expectEqual(@as(u16, 2), columns[1].max_definition_level);
     try std.testing.expectEqual(@as(u16, 0), columns[1].max_repetition_level);
     try std.testing.expectEqual(@as(i64, 7), reader.metadata.row_groups[0].columns[0].num_values);
-    try std.testing.expectEqual(zarrow.LogicalType.list, reader.metadata.schema[1].logical_type.?);
+    try std.testing.expectEqual(zparq.LogicalType.list, reader.metadata.schema[1].logical_type.?);
 }
 
 test "[unit] - [footer]: finds top-level fields by name and skips nested names" {
-    var reader = try zarrow.openBuffer(std.testing.allocator, nested, .{});
+    var reader = try zparq.openBuffer(std.testing.allocator, nested, .{});
     defer reader.deinit();
     // Top-level fields `list_i32` (a three-level list: group, repeated `list`,
     // leaf `element`) and `point` (a struct of `x` and `y`).
@@ -98,31 +98,31 @@ test "[unit] - [footer]: finds top-level fields by name and skips nested names" 
 
 test "[failure] - [footer]: rejects missing or wrong magic and impossible footer lengths" {
     const gpa = std.testing.allocator;
-    try std.testing.expectError(error.Truncated, zarrow.openBuffer(gpa, "", .{}));
-    try std.testing.expectError(error.Truncated, zarrow.openBuffer(gpa, "PAR1", .{}));
-    try std.testing.expectError(error.Truncated, zarrow.openBuffer(gpa, "PAR1PAR1", .{}));
+    try std.testing.expectError(error.Truncated, zparq.openBuffer(gpa, "", .{}));
+    try std.testing.expectError(error.Truncated, zparq.openBuffer(gpa, "PAR1", .{}));
+    try std.testing.expectError(error.Truncated, zparq.openBuffer(gpa, "PAR1PAR1", .{}));
 
     var copy: [flat_plain.len]u8 = flat_plain.*;
     copy[copy.len - 1] = 'X';
-    try std.testing.expectError(error.InvalidMagic, zarrow.openBuffer(gpa, &copy, .{}));
+    try std.testing.expectError(error.InvalidMagic, zparq.openBuffer(gpa, &copy, .{}));
     @memcpy(copy[copy.len - 4 ..], "PARE");
-    try std.testing.expectError(error.Encrypted, zarrow.openBuffer(gpa, &copy, .{}));
+    try std.testing.expectError(error.Encrypted, zparq.openBuffer(gpa, &copy, .{}));
 
     copy = flat_plain.*;
     copy[0] = 'Q';
-    try std.testing.expectError(error.InvalidMagic, zarrow.openBuffer(gpa, &copy, .{}));
+    try std.testing.expectError(error.InvalidMagic, zparq.openBuffer(gpa, &copy, .{}));
 
     copy = flat_plain.*;
     const footer_len = std.mem.readInt(u32, copy[copy.len - 8 ..][0..4], .little);
     std.mem.writeInt(u32, copy[copy.len - 8 ..][0..4], @intCast(copy.len - 11), .little);
-    try std.testing.expectError(error.Truncated, zarrow.openBuffer(gpa, &copy, .{}));
+    try std.testing.expectError(error.Truncated, zparq.openBuffer(gpa, &copy, .{}));
     // The longest legal footer starts at the first page header. Its field 2 is
     // an i32 where FileMetaData's schema list belongs, which is malformed.
     std.mem.writeInt(u32, copy[copy.len - 8 ..][0..4], @intCast(copy.len - 12), .little);
-    try std.testing.expectError(error.InvalidThrift, zarrow.openBuffer(gpa, &copy, .{}));
+    try std.testing.expectError(error.InvalidThrift, zparq.openBuffer(gpa, &copy, .{}));
     std.mem.writeInt(u32, copy[copy.len - 8 ..][0..4], footer_len, .little);
-    try std.testing.expectError(error.FooterTooLarge, zarrow.openBuffer(gpa, &copy, .{ .max_footer_bytes = footer_len - 1 }));
-    var reader = try zarrow.openBuffer(gpa, &copy, .{ .max_footer_bytes = footer_len });
+    try std.testing.expectError(error.FooterTooLarge, zparq.openBuffer(gpa, &copy, .{ .max_footer_bytes = footer_len - 1 }));
+    var reader = try zparq.openBuffer(gpa, &copy, .{ .max_footer_bytes = footer_len });
     reader.deinit();
 }
 
@@ -135,7 +135,7 @@ test "[failure] - [footer]: every truncation of the footer bytes returns an erro
     for (1..footer_len) |cut| {
         buffer = flat_plain.*;
         std.mem.writeInt(u32, buffer[buffer.len - 8 ..][0..4], @intCast(footer_len - cut), .little);
-        if (zarrow.openBuffer(std.testing.allocator, &buffer, .{})) |opened| {
+        if (zparq.openBuffer(std.testing.allocator, &buffer, .{})) |opened| {
             var reader = opened;
             reader.deinit();
             return error.TestUnexpectedResult;
@@ -146,7 +146,7 @@ test "[failure] - [footer]: every truncation of the footer bytes returns an erro
         @memcpy(shortened[0..tail_cut], flat_plain[0..tail_cut]);
         std.mem.writeInt(u32, shortened[tail_cut..][0..4], @intCast(footer_len - cut), .little);
         @memcpy(shortened[tail_cut + 4 ..][0..4], "PAR1");
-        if (zarrow.openBuffer(std.testing.allocator, shortened[0 .. tail_cut + 8], .{})) |opened| {
+        if (zparq.openBuffer(std.testing.allocator, shortened[0 .. tail_cut + 8], .{})) |opened| {
             var reader = opened;
             reader.deinit();
             return error.TestUnexpectedResult;
@@ -155,7 +155,7 @@ test "[failure] - [footer]: every truncation of the footer bytes returns an erro
 }
 
 fn openAndClose(gpa: std.mem.Allocator, bytes: []const u8) !void {
-    var reader = try zarrow.openBuffer(gpa, bytes, .{});
+    var reader = try zparq.openBuffer(gpa, bytes, .{});
     reader.deinit();
 }
 
@@ -167,7 +167,7 @@ test "[integration] - [footer]: openFile reads the same metadata with positional
     const file = try tmp.dir.openFile(io, "nested.parquet", .{});
     defer file.close(io);
 
-    var reader = try zarrow.openFile(std.testing.allocator, io, file, .{});
+    var reader = try zparq.openFile(std.testing.allocator, io, file, .{});
     defer reader.deinit();
     try std.testing.expectEqual(@as(usize, 3), reader.metadata.columns.len);
     try std.testing.expectEqual(@as(i64, 4), reader.metadata.num_rows);
@@ -187,7 +187,7 @@ test "[integration] - [footer]: accepts row groups before the schema" {
     @memcpy(bytes[4..][0..footer.len], &footer);
     std.mem.writeInt(u32, bytes[4 + footer.len ..][0..4], footer.len, .little);
     @memcpy(bytes[8 + footer.len ..], "PAR1");
-    var reader = try zarrow.openBuffer(std.testing.allocator, &bytes, .{});
+    var reader = try zparq.openBuffer(std.testing.allocator, &bytes, .{});
     defer reader.deinit();
     try std.testing.expectEqual(@as(i64, 0), reader.metadata.num_rows);
     try std.testing.expectEqual(@as(usize, 0), reader.metadata.row_groups.len);
@@ -198,25 +198,25 @@ test "[integration] - [footer]: accepts row groups before the schema" {
 test "[failure] - [footer]: rejects a column chunk with values and a zero declared size" {
     // Byte 729 of snappy_v1.parquet is column `b`'s total_compressed_size (49).
     // Zeroed, the footer declares an empty chunk for 8 values. parquet-rs and
-    // PyArrow read no rows of `b`; zarrow refuses the file at open.
+    // PyArrow read no rows of `b`; zparq refuses the file at open.
     var bytes: [support.fixtures.snappy_v1.len]u8 = support.fixtures.snappy_v1.*;
     try std.testing.expectEqual(@as(u8, 0x62), bytes[729]);
     bytes[729] = 0;
-    try std.testing.expectError(error.InvalidMetadata, zarrow.openBuffer(std.testing.allocator, &bytes, .{}));
+    try std.testing.expectError(error.InvalidMetadata, zparq.openBuffer(std.testing.allocator, &bytes, .{}));
 }
 
 test "[failure] - [schema]: refuses a nesting depth past the limit" {
     // A chain of one-child groups above one leaf. The leaf sits at depth 63 in the
     // first schema and at depth 64 in the second, and the limit is 64 levels.
-    const root: zarrow.metadata.SchemaNode = .{ .name = "schema", .num_children = 1 };
-    const group: zarrow.metadata.SchemaNode = .{ .name = "g", .num_children = 1, .repetition = .required };
-    const leaf: zarrow.metadata.SchemaNode = .{ .name = "x", .physical_type = .int32, .repetition = .required };
+    const root: zparq.metadata.SchemaNode = .{ .name = "schema", .num_children = 1 };
+    const group: zparq.metadata.SchemaNode = .{ .name = "g", .num_children = 1, .repetition = .required };
+    const leaf: zparq.metadata.SchemaNode = .{ .name = "x", .physical_type = .int32, .repetition = .required };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var shallow = [_]zarrow.metadata.SchemaNode{root} ++ [_]zarrow.metadata.SchemaNode{group} ** 63 ++ [_]zarrow.metadata.SchemaNode{leaf};
-    _ = try zarrow.metadata.buildColumns(arena.allocator(), &shallow, .{});
-    var deep = [_]zarrow.metadata.SchemaNode{root} ++ [_]zarrow.metadata.SchemaNode{group} ** 64 ++ [_]zarrow.metadata.SchemaNode{leaf};
-    try std.testing.expectError(error.SchemaTooDeep, zarrow.metadata.buildColumns(arena.allocator(), &deep, .{}));
+    var shallow = [_]zparq.metadata.SchemaNode{root} ++ [_]zparq.metadata.SchemaNode{group} ** 63 ++ [_]zparq.metadata.SchemaNode{leaf};
+    _ = try zparq.metadata.buildColumns(arena.allocator(), &shallow, .{});
+    var deep = [_]zparq.metadata.SchemaNode{root} ++ [_]zparq.metadata.SchemaNode{group} ** 64 ++ [_]zparq.metadata.SchemaNode{leaf};
+    try std.testing.expectError(error.SchemaTooDeep, zparq.metadata.buildColumns(arena.allocator(), &deep, .{}));
 }
 
 test "[failure] - [footer]: frees partial state on every allocation failure" {

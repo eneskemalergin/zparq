@@ -1,10 +1,10 @@
 .{
-    .name = .zarrow_validation,
+    .name = .zparq_validation,
     .version = "0.0.0",
-    .fingerprint = 0xcab49dbe299da1c2,
+    .fingerprint = 0xabc7e83d012b4cce,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        .zarrow = .{ .path = ".." },
+        .zparq = .{ .path = ".." },
     },
     .paths = .{""},
 }

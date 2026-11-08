@@ -1,26 +1,26 @@
 """Peers on the real-world corpus, for `validation/run.sh peers`.
 
 Each file of the chosen tier is read as full-file Arrow batches of every column,
-by zarrow-stream and by each peer of tools/peers: Arrow C++, parquet-rs, PyArrow,
+by zparq-stream and by each peer of tools/peers: Arrow C++, parquet-rs, PyArrow,
 DuckDB, Polars, DataFusion, and ClickHouse. The peers are the programs and
-scripts that tools/install.sh checks. A file that zarrow-stream refuses (nested
+scripts that tools/install.sh checks. A file that zparq-stream refuses (nested
 fields have no digest) is recorded as refused for every peer and is not timed.
 
-    peer-python -I -B real_peers.py values --zarrow BIN --bin DIR --real DIR \\
+    peer-python -I -B real_peers.py values --zparq BIN --bin DIR --real DIR \\
                     --corpus TSV --tier TIER --expected TSV --peers-table TSV
-    peer-python -I -B real_peers.py time   --zarrow BIN --bin DIR --real DIR \\
+    peer-python -I -B real_peers.py time   --zparq BIN --bin DIR --real DIR \\
                     --corpus TSV --tier TIER --expected TSV --peers-table TSV [--rounds N]
     peer-python -I -B real_peers.py time   ... --default-threads
 
-values: each peer's digests, per file, against zarrow-stream's: the row count
+values: each peer's digests, per file, against zparq-stream's: the row count
 and every FIELD line must be equal. Each peer's outcome is recorded in
 validation/real/peers.tsv, and a refusal is recorded as the refusal's text.
 
 time: one thread each. The readers run in an order that rotates from round to
 round, in one batch, so their ratios compare within the batch. Each run's
 startup, measured on a small generated file, is subtracted. Gated: each peer's
-time ratio to zarrow lies between its recorded bounds, its peak memory stays
-under its recorded ratio, and zarrow's time stays under the recorded ratio to the
+time ratio to zparq lies between its recorded bounds, its peak memory stays
+under its recorded ratio, and zparq's time stays under the recorded ratio to the
 fastest peer (validation/real/expected.tsv, fastest_ratio_max).
 
 time --default-threads: the same runs with each tool's own thread count. Report
@@ -40,7 +40,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from real_data import ZARROW_ENV, Failure, sampled  # noqa: E402
+from real_data import ZPARQ_ENV, Failure, sampled  # noqa: E402
 
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
@@ -70,7 +70,7 @@ class Peer:
         return not self.prints or any(line.startswith("pass ") for line in run.output.splitlines())
 
 
-def peer_table(bin_dir, zarrow):
+def peer_table(bin_dir, zparq):
     bin_dir = Path(bin_dir)
     python = sys.executable
     clickhouse = str(bin_dir / "clickhouse-local")
@@ -93,10 +93,10 @@ def peer_table(bin_dir, zarrow):
 
     return [
         Peer(
-            "zarrow",
-            lambda path: [str(zarrow), str(path)],
-            lambda path: [str(zarrow), "--digest", str(path)],
-            env=ZARROW_ENV,
+            "zparq",
+            lambda path: [str(zparq), str(path)],
+            lambda path: [str(zparq), "--digest", str(path)],
+            env=ZPARQ_ENV,
         ),
         Peer(
             "arrow-cpp",
@@ -184,8 +184,8 @@ def recorded_outcomes(path):
 
 
 def stage_values(args, peers):
-    """Each peer's outcome against zarrow-stream's digests; the outcome must be the recorded one."""
-    zarrow, others = peers[0], peers[1:]
+    """Each peer's outcome against zparq-stream's digests; the outcome must be the recorded one."""
+    zparq, others = peers[0], peers[1:]
     recorded = recorded_outcomes(args.peers_table)
     problems = checks = 0
     for name in tier_files(args.corpus, args.tier):
@@ -201,12 +201,12 @@ def stage_values(args, peers):
                     print(f"FAIL {key}: outcome {NESTED}, recorded {recorded.get((name, peer.name))}")
             continue
         try:
-            zarrow_outcome, reference = digest_outcome(zarrow, path)
+            zparq_outcome, reference = digest_outcome(zparq, path)
         except Failure as error:
             problems += 1
-            print(f"FAIL {name} zarrow: {error}")
+            print(f"FAIL {name} zparq: {error}")
             continue
-        if zarrow_outcome == "refused":
+        if zparq_outcome == "refused":
             outcome = f"refused:{reference}"
             for peer in others:
                 key = f"{name} {peer.name}"
@@ -228,7 +228,7 @@ def stage_values(args, peers):
                     raise Failure(f"not recorded in peers.tsv (measured {outcome})")
                 if outcome != recorded[(name, peer.name)]:
                     raise Failure(f"outcome {outcome}, recorded {recorded[(name, peer.name)]}")
-                print(f"PASS {key}: {outcome}, {len(lines) - 1} FIELD lines against zarrow-stream's")
+                print(f"PASS {key}: {outcome}, {len(lines) - 1} FIELD lines against zparq-stream's")
                 checks += 1
             except Failure as error:
                 problems += 1
@@ -287,25 +287,25 @@ def time_file(peers, path, rounds, startup, default):
 
 
 def report(path, summary, names):
-    """Prints the table of one file; returns zarrow's time over the fastest peer's."""
-    zarrow_time, zarrow_peak = summary["zarrow"]
+    """Prints the table of one file; returns zparq's time over the fastest peer's."""
+    zparq_time, zparq_peak = summary["zparq"]
     print(path.name)
     print(f"  {'reader':<12}{'time s':>9}{'ratio':>8}{'peak MiB':>10}{'peak ratio':>12}")
     for name in names:
         seconds, peak = summary[name]
         print(
-            f"  {name:<12}{seconds:>9.3f}{seconds / zarrow_time:>8.2f}"
-            f"{peak // 1024:>10}{peak / zarrow_peak:>12.2f}"
+            f"  {name:<12}{seconds:>9.3f}{seconds / zparq_time:>8.2f}"
+            f"{peak // 1024:>10}{peak / zparq_peak:>12.2f}"
         )
-    fastest = min(summary[name][0] for name in names if name != "zarrow")
-    print(f"  zarrow over the fastest peer: {zarrow_time / fastest:.2f}")
-    return zarrow_time / fastest
+    fastest = min(summary[name][0] for name in names if name != "zparq")
+    print(f"  zparq over the fastest peer: {zparq_time / fastest:.2f}")
+    return zparq_time / fastest
 
 
 def stage_time(args, peers):
     recorded = recorded_outcomes(args.peers_table)
     names = [peer.name for peer in peers]
-    scratch = Path(tempfile.mkdtemp(prefix="zarrow-real-peers.", dir="/var/tmp"))
+    scratch = Path(tempfile.mkdtemp(prefix="zparq-real-peers.", dir="/var/tmp"))
     try:
         fixture = startup_fixture(scratch)
         startup = {peer.name: startup_of(peer, fixture, args.default_threads) for peer in peers}
@@ -354,8 +354,8 @@ def measure(args, peers, startup, recorded, names):
             if bound == "-":
                 raise Failure("no fastest-peer bound in expected.tsv")
             if fastest_ratio > float(bound):
-                raise Failure(f"zarrow {fastest_ratio:.2f} times the fastest peer, over {bound}")
-            print(f"PASS {name}: zarrow {fastest_ratio:.2f} times the fastest peer (max {bound})")
+                raise Failure(f"zparq {fastest_ratio:.2f} times the fastest peer, over {bound}")
+            print(f"PASS {name}: zparq {fastest_ratio:.2f} times the fastest peer (max {bound})")
             checks += 1
         except Failure as error:
             problems += 1
@@ -363,7 +363,7 @@ def measure(args, peers, startup, recorded, names):
             continue
         # Each peer is checked on its own, so one peer out of its bounds does not
         # hide another's.
-        zarrow_time, zarrow_peak = summary["zarrow"]
+        zparq_time, zparq_peak = summary["zparq"]
         for peer in peers[1:]:
             key = f"{name} {peer.name}"
             if peer_bounds.get((name, peer.name), ["-"])[0] == "-":
@@ -372,8 +372,8 @@ def measure(args, peers, startup, recorded, names):
                 continue
             low, high, peak_max = peer_bounds[(name, peer.name)]
             seconds, peak = summary[peer.name]
-            ratio = seconds / zarrow_time
-            peak_ratio = peak / zarrow_peak
+            ratio = seconds / zparq_time
+            peak_ratio = peak / zparq_peak
             wrong = []
             if not float(low) <= ratio <= float(high):
                 wrong.append(f"time ratio {ratio:.2f} outside the recorded {low} to {high}")
@@ -395,7 +395,7 @@ def main():
     values = commands.add_parser("values")
     timed = commands.add_parser("time")
     for sub in (values, timed):
-        sub.add_argument("--zarrow", type=Path, required=True, help="zarrow-stream, ReleaseFast")
+        sub.add_argument("--zparq", type=Path, required=True, help="zparq-stream, ReleaseFast")
         sub.add_argument("--bin", type=Path, required=True, help="tools/bin, where the peers are published")
         sub.add_argument("--real", type=Path, required=True, help="the corpus directory")
         sub.add_argument("--corpus", type=Path, required=True, help="the corpus table, corpus.tsv")
@@ -405,7 +405,7 @@ def main():
     timed.add_argument("--rounds", type=int, default=3)
     timed.add_argument("--default-threads", action="store_true", help="each tool's own threads; report only")
     args = parser.parse_args()
-    peers = peer_table(args.bin, args.zarrow)
+    peers = peer_table(args.bin, args.zparq)
     if args.stage == "values":
         return stage_values(args, peers)
     return stage_time(args, peers)

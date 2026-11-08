@@ -20,7 +20,7 @@ A Parquet file stores a table one column at a time. The rows are cut into row gr
 - A column chunk holds one leaf column for one row group. Here every row group has four chunks, one per leaf, in schema order.
 - The page index (a ColumnIndex and an OffsetIndex per chunk) sits between the last row group and the footer. It records each page's minimum, maximum, and null count, and where each page starts and which row it starts at.
 
-zarrow's `openBuffer` and `openFile` check the magic at both ends, read the footer's length from the last eight bytes, and read and parse the footer, which `max_footer_bytes` (64 MiB by default) bounds. Nothing else is read until a column is asked for.
+zparq's `openBuffer` and `openFile` check the magic at both ends, read the footer's length from the last eight bytes, and read and parse the footer, which `max_footer_bytes` (64 MiB by default) bounds. Nothing else is read until a column is asked for.
 
 ## Pages
 
@@ -30,7 +30,7 @@ A page is a header followed by a body. The header gives the page's type, its com
 - A **data page v1** stores the levels and the values together, and compresses them together.
 - A **data page v2** stores the levels uncompressed in front of the values and compresses only the values. Its header also records the null count and the row count.
 
-When a page header carries a CRC, zarrow checks it against the stored bytes before decoding and fails with `PageChecksumMismatch` when it differs; `verify_checksums` in the reader options turns the check off. The encodings and codecs zarrow decodes are listed on [Coverage](Coverage#encodings-and-codecs).
+When a page header carries a CRC, zparq checks it against the stored bytes before decoding and fails with `PageChecksumMismatch` when it differs; `verify_checksums` in the reader options turns the check off. The encodings and codecs zparq decodes are listed on [Coverage](Coverage#encodings-and-codecs).
 
 ## Levels
 
@@ -51,8 +51,8 @@ The `items` column of `nested_strings.parquet` is an optional list of optional s
 - **Repetition level** says where an entry continues. 0 starts a new row; 1 adds another element to the current row's list.
 - A flat optional column has a maximum definition level of 1 and no repetition levels: one entry per row, 0 for null and 1 for a value. A required flat column stores no levels at all.
 
-zarrow hands these levels back unchanged, and from them also builds the layout Arrow uses for lists: one value slot per list element, null elements included, and each row's range of slots. [Reading columns](Reading-Columns#lists-and-nesting) shows both for this file.
+zparq hands these levels back unchanged, and from them also builds the layout Arrow uses for lists: one value slot per list element, null elements included, and each row's range of slots. [Reading columns](Reading-Columns#lists-and-nesting) shows both for this file.
 
 ## Statistics and the page index
 
-The footer can give every column chunk a null count and, when the column's type has an order, its minimum and maximum. The page index, when the writer adds one, gives the same per page, with the row each page starts at. A reader that knows it needs only `id` 2500 to 2600 can skip whole row groups by their statistics and whole pages by their index; [Filters and pruning](Filters-and-Pruning) shows which ones zarrow skips in this file.
+The footer can give every column chunk a null count and, when the column's type has an order, its minimum and maximum. The page index, when the writer adds one, gives the same per page, with the row each page starts at. A reader that knows it needs only `id` 2500 to 2600 can skip whole row groups by their statistics and whole pages by their index; [Filters and pruning](Filters-and-Pruning) shows which ones zparq skips in this file.

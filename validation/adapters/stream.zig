@@ -1,8 +1,8 @@
 //! Streams every top-level field of a Parquet file through the default
 //! RecordBatchReader and its Arrow C Stream export, as a consumer reads it.
 //!
-//!   zarrow-stream [--digest] [--decode-budget BYTES] [--repeat N] [--dictionary LIST] [--views LIST] FILE
-//!   zarrow-stream --footer FILE
+//!   zparq-stream [--digest] [--decode-budget BYTES] [--repeat N] [--dictionary LIST] [--views LIST] FILE
+//!   zparq-stream --footer FILE
 //!
 //! With --dictionary, the listed top-level fields are exported in dictionary
 //! form, LIST being comma-separated field indices. Their digests and bytes are
@@ -32,8 +32,8 @@
 //! are cut.
 
 const std = @import("std");
-const zarrow = @import("zarrow");
-const arrow = zarrow.arrow;
+const zparq = @import("zparq");
+const arrow = zparq.arrow;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 /// A digest stream: bytes are buffered and hashed in blocks, in call order.
@@ -328,10 +328,10 @@ fn walk(schema: *const arrow.Schema, array: *const arrow.Array, totals: *Totals)
 
 const Summary = struct { rows: u64 = 0, batches: u64 = 0, bytes: u64 = 0, largest: u64 = 0, sum: u64 = 0 };
 
-fn stream(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, options: zarrow.RecordBatchReaderOptions, digest: bool, writer: *std.Io.Writer) !void {
-    var reader = try zarrow.openFile(allocator, io, file, .{});
+fn stream(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, options: zparq.RecordBatchReaderOptions, digest: bool, writer: *std.Io.Writer) !void {
+    var reader = try zparq.openFile(allocator, io, file, .{});
     defer reader.deinit();
-    const records = try zarrow.RecordBatchReader.init(allocator, &reader, options);
+    const records = try zparq.RecordBatchReader.init(allocator, &reader, options);
     var exported = arrow.exportRecordStream(records) catch |err| {
         var failed = records;
         failed.deinit();
@@ -403,7 +403,7 @@ fn footerReport(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, wri
     const memory = try allocator.alloc(u8, 4 * footer_len + (1 << 20));
     defer allocator.free(memory);
     var bump = std.heap.FixedBufferAllocator.init(memory);
-    _ = try zarrow.metadata.parse(bump.allocator(), footer, .{});
+    _ = try zparq.metadata.parse(bump.allocator(), footer, .{});
     try writer.print("footer_bytes={d} parsed_bytes={d}\n", .{ footer_len, bump.end_index });
 }
 
@@ -452,7 +452,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         }
     }
     const file_path = path orelse return error.Usage;
-    var options: zarrow.RecordBatchReaderOptions = .{ .dictionary_fields = dictionary, .view_fields = views };
+    var options: zparq.RecordBatchReaderOptions = .{ .dictionary_fields = dictionary, .view_fields = views };
     if (decode_budget) |budget| options.max_decode_bytes = budget;
 
     const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});

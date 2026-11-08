@@ -1,7 +1,7 @@
 .{
-    .name = .zarrow,
+    .name = .zparq,
     .version = "0.0.0",
-    .fingerprint = 0x56e962715069c96,
+    .fingerprint = 0x6d615426e1ff7a26,
     .minimum_zig_version = "0.16.0",
     .paths = .{
         "LICENSE",

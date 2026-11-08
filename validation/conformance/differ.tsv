@@ -1,7 +1,7 @@
-# zarrow's output for each recorded differ in expected.tsv, as validation/checks/oracles.py
+# zparq's output for each recorded differ in expected.tsv, as validation/checks/oracles.py
 # prints it on one line: every column's dump, sorted by group and column. A run fails
-# when zarrow's output on the file changes, even though the outcome stays differ. Write
+# when zparq's output on the file changes, even though the outcome stays differ. Write
 # a new line here by hand, with the reason in expected.tsv, when the change is intended.
-# file	zarrow output
+# file	zparq output
 data/empty_data_pages_v1.parquet	[{"column":0,"definition_levels":null,"entries":3,"group":0,"nulls":0,"path":["int64"],"physical":2,"repetition_levels":null,"rows":3,"values":["0100000000000000","0200000000000000","0300000000000000"]}]
 data/empty_data_pages_v2.parquet	[{"column":0,"definition_levels":null,"entries":3,"group":0,"nulls":0,"path":["int64"],"physical":2,"repetition_levels":null,"rows":3,"values":["0100000000000000","0200000000000000","0300000000000000"]}]

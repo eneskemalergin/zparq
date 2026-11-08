@@ -3,7 +3,7 @@
 //! `tools/fixtures.py`, embedded once.
 
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 
 pub const fixtures = struct {
     pub const byte_stream_split = @embedFile("data/byte_stream_split.parquet");
@@ -33,7 +33,7 @@ pub const fixtures = struct {
 /// Checks that `actual` holds the rows of `expected` for a flat column: the
 /// length, each row's null flag, and each present value through the accessor
 /// of its physical type. Byte layouts are checked by the suites that own them.
-pub fn expectSameBatch(expected: *const zarrow.Batch, actual: *const zarrow.Batch) !void {
+pub fn expectSameBatch(expected: *const zparq.Batch, actual: *const zparq.Batch) !void {
     try std.testing.expectEqual(expected.physical_type, actual.physical_type);
     try std.testing.expectEqual(expected.len, actual.len);
     try std.testing.expectEqual(expected.null_count, actual.null_count);

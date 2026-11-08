@@ -1,7 +1,7 @@
 """Verify files written by the record writer: nested rows from the reader's Arrow stream.
 
 Each input is read through the default reader as an Arrow stream over every
-field, written back by `zarrow-record-write`, and the output is compared with
+field, written back by `zparq-record-write`, and the output is compared with
 the input by PyArrow (schema, null positions, and values, floats by their
 bits) and by DuckDB (rows, both directions). The explicit output directory
 keeps the files and a JSON report; existing outputs are never overwritten.
@@ -68,8 +68,8 @@ def main():
     parser.add_argument("--corpus", type=Path, help="real-world corpus table; its files of --tier are checked too")
     parser.add_argument("--real", type=Path, help="directory of the corpus files")
     parser.add_argument("--tier", choices=sorted(TIERS), default="quick")
-    parser.add_argument("--oracles", type=Path, help="checks/oracles.py, which compares parquet-rs with zarrow on the outputs")
-    parser.add_argument("--zarrow-dump", type=Path)
+    parser.add_argument("--oracles", type=Path, help="checks/oracles.py, which compares parquet-rs with zparq on the outputs")
+    parser.add_argument("--zparq-dump", type=Path)
     parser.add_argument("--parquet-rs-dump", type=Path)
     parser.add_argument("inputs", nargs="*", type=Path)
     args = parser.parse_args()
@@ -109,10 +109,10 @@ def main():
     connection.close()
     outputs = [result["output"] for result in results]
     if args.oracles:
-        if args.zarrow_dump is None or args.parquet_rs_dump is None:
-            parser.error("--oracles needs --zarrow-dump and --parquet-rs-dump")
-        subprocess.run([sys.executable, "-B", str(args.oracles.resolve()), "compare", "--zarrow", str(args.zarrow_dump.resolve()),
-                        "--zarrow-layout", "record", "--parquet-rs", str(args.parquet_rs_dump.resolve()), *outputs],
+        if args.zparq_dump is None or args.parquet_rs_dump is None:
+            parser.error("--oracles needs --zparq-dump and --parquet-rs-dump")
+        subprocess.run([sys.executable, "-B", str(args.oracles.resolve()), "compare", "--zparq", str(args.zparq_dump.resolve()),
+                        "--zparq-layout", "record", "--parquet-rs", str(args.parquet_rs_dump.resolve()), *outputs],
                        check=True, timeout=1800)
     report = args.directory / "record-writer.json"
     with report.open("x") as output:

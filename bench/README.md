@@ -1,10 +1,10 @@
 # Benchmarks
 
-Times zarrow against other Parquet readers on selected columns, after checking that every compared reader produces the same reduction. A result is cached by its data, reader, measurement settings, and host, so a run measures only what changed. Timing uses zebrac; correctness beyond one reduction per case belongs to [validation](../validation/README.md).
+Times zparq against other Parquet readers on selected columns, after checking that every compared reader produces the same reduction. A result is cached by its data, reader, measurement settings, and host, so a run measures only what changed. Timing uses zebrac; correctness beyond one reduction per case belongs to [validation](../validation/README.md).
 
 ## Setup
 
-The compared readers are installed and checked by [tools](../tools/README.md); the benchmark builds only zarrow's own scanner, `bench/scan`.
+The compared readers are installed and checked by [tools](../tools/README.md); the benchmark builds only zparq's own scanner, `bench/scan`.
 
 ```bash
 bash tools/install.sh build python parquet-rs arrow-cpp parquet-glib zig-parquet real-data
@@ -23,8 +23,8 @@ python3 bench/bench.py run --build-only            # build bench/scan and report
 python3 bench/bench.py run --dry-run               # what a run would build, reuse, and time
 python3 bench/bench.py run                         # check, then time what changed
 python3 bench/bench.py run --check-only            # reductions only, no timing
-python3 bench/bench.py run --case dict-benches_1048576-string --tool zarrow --tool parquet-rs
-python3 bench/bench.py run --force-tool zarrow     # retime one reader
+python3 bench/bench.py run --case dict-benches_1048576-string --tool zparq --tool parquet-rs
+python3 bench/bench.py run --force-tool zparq     # retime one reader
 python3 bench/bench.py run --manifest bench/manifests/physical-compare.json
 python3 bench/bench.py run --manifest bench/manifests/real-data.json --tier zstd
 python3 bench/bench.py run --manifest bench/manifests/real-data.json --tier wide --tier bytes
@@ -53,15 +53,15 @@ Settings come from the environment for `run`, and from the options of the same n
 
 ## Readers
 
-- `zarrow`: dense values, preloaded input, reader reopened per scan.
-- `zarrow-reuse`: dense values, positional file input, reader and batch reused.
-- `zarrow-spaced`: spaced leaf values, positional file input, reader and batch reused.
-- `zarrow-spaced-buffer`: spaced leaf values, preloaded input, reader and batch reused.
-- `zarrow-stream`: spaced page views from the column cursor, buffers reused across groups and scans.
-- `zarrow-arrow`: independently owned primitive Arrow arrays; strings export as binary.
+- `zparq`: dense values, preloaded input, reader reopened per scan.
+- `zparq-reuse`: dense values, positional file input, reader and batch reused.
+- `zparq-spaced`: spaced leaf values, positional file input, reader and batch reused.
+- `zparq-spaced-buffer`: spaced leaf values, preloaded input, reader and batch reused.
+- `zparq-stream`: spaced page views from the column cursor, buffers reused across groups and scans.
+- `zparq-arrow`: independently owned primitive Arrow arrays; strings export as binary.
 - `arrow-cpp-batches`: owned Arrow batches from Arrow C++, 65,536-row requests, page checksums on.
-- `zarrow-records` and `arrow-cpp-batches-records`: the top-level fields of a record case, as one owned Arrow record batch per row group. Only record cases select them.
-- `zarrow-fields`: the same fields as one record stream per file. One `RecordBatchReader` covers all selected fields, and every batch of its Arrow export is read. Compare it with the two record readers above.
+- `zparq-records` and `arrow-cpp-batches-records`: the top-level fields of a record case, as one owned Arrow record batch per row group. Only record cases select them.
+- `zparq-fields`: the same fields as one record stream per file. One `RecordBatchReader` covers all selected fields, and every batch of its Arrow export is read. Compare it with the two record readers above.
 - `arrow-cpp`: dense values and definition levels from the libparquet column reader, from C++.
 - `parquet-rs`: Arrow record batches from parquet-rs.
 - `zig-parquet` and `zig-parquet-c`: Arrow arrays from zig-parquet with its Zig or its C codecs.
@@ -98,8 +98,8 @@ Each row shows the mean, the median, the minimum, and the coefficient of variati
 
 - Compiled readers are release builds: Zig ReleaseFast, Cargo `--release`, `-O3` for C and C++. They are single-threaded. DuckDB sets `threads=1`. PyArrow runs with one CPU thread and one I/O thread (`pyarrow.set_cpu_count(1)` and `pyarrow.set_io_thread_count(1)`) and reads with `use_threads=False`.
 - Measured processes get a fixed environment: `PATH` is `/usr/local/bin:/usr/bin:/bin`, and the locale and the OpenMP, OpenBLAS, and MKL thread counts are set to 1. No other variable is passed on, so the shell's `PATH`, `HOME`, `TMPDIR`, user names, `PYTHONPATH`, `LD_PRELOAD`, and compiler flags do not change a result or its identity. The build keeps the caller's `PATH`, because `zig` may live outside the fixed one.
-- zarrow's readers run through `/usr/bin/env GLIBC_TUNABLES=glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=33554432`, because their large page bodies are fresh allocations: huge pages fault them in more cheaply, and a 32 MiB mmap threshold keeps freed bodies below it in the heap for reuse. zebrac gives a whole batch one environment, so the setting reaches zarrow's rows only, and the peers keep theirs. The launcher adds one exec to each zarrow process; the `startup-zarrow` baseline runs the same launcher, and zarrow's rows subtract it per scan.
-- Input modes differ. DuckDB, `arrow-cpp-batches`, and the zarrow file variants open the path and read it positionally. The other tools read the whole file into memory first, and their RSS includes it.
+- zparq's readers run through `/usr/bin/env GLIBC_TUNABLES=glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=33554432`, because their large page bodies are fresh allocations: huge pages fault them in more cheaply, and a 32 MiB mmap threshold keeps freed bodies below it in the heap for reuse. zebrac gives a whole batch one environment, so the setting reaches zparq's rows only, and the peers keep theirs. The launcher adds one exec to each zparq process; the `startup-zparq` baseline runs the same launcher, and zparq's rows subtract it per scan.
+- Input modes differ. DuckDB, `arrow-cpp-batches`, and the zparq file variants open the path and read it positionally. The other tools read the whole file into memory first, and their RSS includes it.
 - Every report records the host, kernel, governor, CPU, memory, compiler, and reader versions. The load is read before and after each timed batch, and both values are printed. The harness installs nothing, pins no CPU, and drops no cache.
 - A tool that fails during timing fails only its own row. Its samples are marked failed, and the other tools in the batch still complete.
 - A lock prevents overlapping runs; commands have timeouts and are killed with their process group.
@@ -144,5 +144,5 @@ bench/
   generate.py               writes the Kikkon column-scan inputs (also run on demand)
   harness/                  catalog, cases, caches, runner, reports, command line
   manifests/                case selections
-  scan/                     zarrow's scanner
+  scan/                     zparq's scanner
 ```

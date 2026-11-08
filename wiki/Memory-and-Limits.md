@@ -1,6 +1,6 @@
 # Memory and limits
 
-Every buffer zarrow keeps has an owner and a limit of its own: the footer, a stored page, a page header, the decoded values, the output handed back, and a buffered row group. Each limit says what it counts and what it leaves out. A limit on how much one call returns or one page holds ends that batch, view, or page early, and the next one carries on; a limit on something that must be held whole is a named error, never a silent truncation. None of them is a limit on the process: allocator overhead, the stack, the codec libraries' own state, and RSS are outside all of them.
+Every buffer zparq keeps has an owner and a limit of its own: the footer, a stored page, a page header, the decoded values, the output handed back, and a buffered row group. Each limit says what it counts and what it leaves out. A limit on how much one call returns or one page holds ends that batch, view, or page early, and the next one carries on; a limit on something that must be held whole is a named error, never a silent truncation. None of them is a limit on the process: allocator overhead, the stack, the codec libraries' own state, and RSS are outside all of them.
 
 ## Opening and whole-column reads
 

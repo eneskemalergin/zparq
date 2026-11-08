@@ -1,6 +1,6 @@
 # Coverage
 
-What zarrow reads it is meant to write too, apart from the deprecated forms (PLAIN_DICTIONARY, BIT_PACKED, Hadoop LZ4) whose successors it writes. The tables below show where that holds today. A "no" is a named error when zarrow meets the feature, never values read as something else ([Errors](Errors#zarrow-does-not-support-it)); for an annotation the error comes when the column becomes Arrow arrays, since a plain column read returns the physical values. Bloom filters are the one exception: zarrow ignores them.
+What zparq reads it is meant to write too, apart from the deprecated forms (PLAIN_DICTIONARY, BIT_PACKED, Hadoop LZ4) whose successors it writes. The tables below show where that holds today. A "no" is a named error when zparq meets the feature, never values read as something else ([Errors](Errors#zparq-does-not-support-it)); for an annotation the error comes when the column becomes Arrow arrays, since a plain column read returns the physical values. Bloom filters are the one exception: zparq ignores them.
 
 ## Physical types
 
@@ -61,7 +61,7 @@ Reading a column gives physical values whatever the annotation. The annotation m
 | DELTA_BYTE_ARRAY         | yes         | yes   |
 | BYTE_STREAM_SPLIT        | yes         | yes   |
 
-- PLAIN_DICTIONARY is the deprecated name of the same dictionary scheme; zarrow writes RLE_DICTIONARY pages after a PLAIN dictionary page.
+- PLAIN_DICTIONARY is the deprecated name of the same dictionary scheme; zparq writes RLE_DICTIONARY pages after a PLAIN dictionary page.
 - BIT_PACKED is read only as the deprecated level encoding; as a value encoding it is refused.
 - BYTE_STREAM_SPLIT is written for FLOAT and DOUBLE, and the delta encodings for the integer and byte-array types they are defined for.
 
@@ -127,8 +127,8 @@ How each Arrow type moves: out of a Parquet file (through the record stream or `
 
 ## How it is checked
 
-- **Unit tests** (`zig build test`, in Debug and ReleaseFast) read small files written by PyArrow and DuckDB and compare them with values built by hand or taken from those writers, not from a zarrow round trip. They need no Python, network, or corpus.
-- **Independent readers.** The validation suite in the source repository compares every value, null, and level zarrow reads with PyArrow and with parquet-rs, two decoders that share no code. Parquet files zarrow writes are read back by PyArrow, DuckDB, and parquet-rs, and its Arrow IPC streams and files by PyArrow; all must hold the input's values.
+- **Unit tests** (`zig build test`, in Debug and ReleaseFast) read small files written by PyArrow and DuckDB and compare them with values built by hand or taken from those writers, not from a zparq round trip. They need no Python, network, or corpus.
+- **Independent readers.** The validation suite in the source repository compares every value, null, and level zparq reads with PyArrow and with parquet-rs, two decoders that share no code. Parquet files zparq writes are read back by PyArrow, DuckDB, and parquet-rs, and its Arrow IPC streams and files by PyArrow; all must hold the input's values.
 - **The parquet-testing corpus.** Every file of Apache's parquet-testing repository, at a pinned commit, must keep the outcome recorded for it against parquet-rs: the same values for most files, and for the rest a named refusal, a file parquet-rs cannot read, or a recorded difference with its reason.
 - **Damaged input.** Every byte of each small test file's pages is flipped in turn, and seeded campaigns damage copies of the corpus; every read must end in values or a named error, with no crash and no leaked byte. Every allocation is also failed in turn for the test files, and up to 40 per file for the corpus.
 - **Real-world files.** A pinned corpus of files from different writers is streamed and compared, by value digests, peak memory, and time, with PyArrow, Arrow C++, parquet-rs, DuckDB, Polars, DataFusion, and ClickHouse.

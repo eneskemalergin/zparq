@@ -1,4 +1,4 @@
-//! Public-behavior suites for `zarrow`, one folder per surface: reading,
+//! Public-behavior suites for `zparq`, one folder per surface: reading,
 //! Arrow exchange, and writing.
 
 test {

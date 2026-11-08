@@ -1,6 +1,6 @@
-# zarrow
+# zparq
 
-zarrow is a Zig library that reads and writes Apache Parquet files and hands their columns to anything that speaks Arrow. It runs in the caller's thread, allocates through the caller's allocator (the codec libraries keep their own small state), and reads from the buffer or open file the caller gives it; it opens nothing and starts no threads of its own.
+zparq is a Zig library that reads and writes Apache Parquet files and hands their columns to anything that speaks Arrow. It runs in the caller's thread, allocates through the caller's allocator (the codec libraries keep their own small state), and reads from the buffer or open file the caller gives it; it opens nothing and starts no threads of its own.
 
 ```mermaid
 flowchart TB
@@ -22,7 +22,7 @@ flowchart TB
 
 ## Start here
 
-- [Getting started](Getting-Started): add zarrow to a Zig project and read your first file.
+- [Getting started](Getting-Started): add zparq to a Zig project and read your first file.
 
 ## The file
 
@@ -45,6 +45,6 @@ flowchart TB
 
 ## Running it
 
-- [Memory and limits](Memory-and-Limits): every buffer zarrow keeps, its limit, and what the limit leaves out.
+- [Memory and limits](Memory-and-Limits): every buffer zparq keeps, its limit, and what the limit leaves out.
 - [Errors](Errors): the named errors, whose fault each one is, and what state a failure leaves.
-- [Coverage](Coverage): the types, encodings, codecs, and Arrow formats zarrow reads and writes, and how that is checked.
+- [Coverage](Coverage): the types, encodings, codecs, and Arrow formats zparq reads and writes, and how that is checked.

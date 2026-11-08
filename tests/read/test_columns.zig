@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 const support = @import("../support.zig");
 
 const flat_plain = support.fixtures.flat_plain;
@@ -17,7 +17,7 @@ const snappy_v2 = support.fixtures.snappy_v2;
 
 const gpa = std.testing.allocator;
 
-fn expectValidity(batch: *const zarrow.Batch, expected: []const bool) !void {
+fn expectValidity(batch: *const zparq.Batch, expected: []const bool) !void {
     try std.testing.expectEqual(expected.len, batch.len);
     var nulls: usize = 0;
     for (expected, 0..) |present, i| {
@@ -28,7 +28,7 @@ fn expectValidity(batch: *const zarrow.Batch, expected: []const bool) !void {
 }
 
 fn expectFlatColumns(bytes: []const u8) !void {
-    var reader = try zarrow.openBuffer(gpa, bytes, .{});
+    var reader = try zparq.openBuffer(gpa, bytes, .{});
     defer reader.deinit();
 
     {
@@ -104,7 +104,7 @@ test "[regression] - [columns]: DuckDB-written copies read every value" {
     // DuckDB writes FIXED_LEN_BYTE_ARRAY as BYTE_ARRAY, whose null slots are
     // empty, so the copy's binary column is not compared with the flat helper.
     {
-        var reader = try zarrow.openBuffer(gpa, duckdb_flat_plain, .{});
+        var reader = try zparq.openBuffer(gpa, duckdb_flat_plain, .{});
         defer reader.deinit();
         {
             var batch = try reader.readColumn(gpa, 0, 0, .{});
@@ -128,7 +128,7 @@ test "[regression] - [columns]: DuckDB-written copies read every value" {
         }
     }
 
-    var reader = try zarrow.openBuffer(gpa, duckdb_nullable, .{});
+    var reader = try zparq.openBuffer(gpa, duckdb_nullable, .{});
     defer reader.deinit();
 
     {
@@ -179,7 +179,7 @@ test "[regression] - [columns]: DuckDB-written copies read every value" {
 }
 
 test "[integration] - [plain columns]: dense layout keeps only present values" {
-    var reader = try zarrow.openBuffer(gpa, flat_plain, .{});
+    var reader = try zparq.openBuffer(gpa, flat_plain, .{});
     defer reader.deinit();
 
     var batch = try reader.readColumn(gpa, 0, 2, .{ .layout = .dense });
@@ -195,7 +195,7 @@ test "[integration] - [plain columns]: dense layout keeps only present values" {
 }
 
 test "[integration] - [nested columns]: lists get one slot per element and row offsets" {
-    var reader = try zarrow.openBuffer(gpa, nested, .{});
+    var reader = try zparq.openBuffer(gpa, nested, .{});
     defer reader.deinit();
 
     // [[1, 2], null, [], [3, null, 4]]
@@ -221,7 +221,7 @@ test "[integration] - [nested columns]: lists get one slot per element and row o
 }
 
 test "[integration] - [nested columns]: dense lists keep only present elements" {
-    var reader = try zarrow.openBuffer(gpa, nested, .{});
+    var reader = try zparq.openBuffer(gpa, nested, .{});
     defer reader.deinit();
 
     var batch = try reader.readColumn(gpa, 0, 0, .{ .layout = .dense });
@@ -237,7 +237,7 @@ test "[integration] - [nested columns]: dense lists keep only present elements" 
 }
 
 test "[integration] - [nested columns]: struct fields keep definition levels with spaced values" {
-    var reader = try zarrow.openBuffer(gpa, nested, .{});
+    var reader = try zparq.openBuffer(gpa, nested, .{});
     defer reader.deinit();
 
     // point: [{x: 1, y: null}, null, {x: 3, y: 4}, {x: null, y: 6}]
@@ -255,14 +255,14 @@ test "[integration] - [nested columns]: struct fields keep definition levels wit
 }
 
 test "[failure] - [columns]: rejects out-of-range row groups and columns" {
-    var reader = try zarrow.openBuffer(gpa, flat_plain, .{});
+    var reader = try zparq.openBuffer(gpa, flat_plain, .{});
     defer reader.deinit();
     try std.testing.expectError(error.RowGroupOutOfRange, reader.readColumn(gpa, 1, 0, .{}));
     try std.testing.expectError(error.ColumnOutOfRange, reader.readColumn(gpa, 0, 7, .{}));
 }
 
 test "[failure] - [columns]: rejects inconsistent row counts before reserving flat values" {
-    var reader = try zarrow.openBuffer(gpa, flat_plain, .{});
+    var reader = try zparq.openBuffer(gpa, flat_plain, .{});
     defer reader.deinit();
     for ([_]i64{ 0, 7, 9, 1_000_000_000 }) |count| {
         reader.metadata.row_groups[0].columns[2].num_values = count;
@@ -273,7 +273,7 @@ test "[failure] - [columns]: rejects inconsistent row counts before reserving fl
     defer batch.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 8), batch.rowCount());
 
-    var lists = try zarrow.openBuffer(gpa, nested, .{});
+    var lists = try zparq.openBuffer(gpa, nested, .{});
     defer lists.deinit();
     lists.metadata.row_groups[0].num_rows = 5;
     try std.testing.expectError(error.InvalidMetadata, lists.readColumnInto(gpa, 0, 0, .{}, &batch));
@@ -283,7 +283,7 @@ test "[failure] - [columns]: rejects inconsistent row counts before reserving fl
 }
 
 test "[failure] - [columns]: enforces byte budgets and permits reuse after failure" {
-    var reader = try zarrow.openBuffer(gpa, flat_plain, .{ .max_chunk_bytes = 84 });
+    var reader = try zparq.openBuffer(gpa, flat_plain, .{ .max_chunk_bytes = 84 });
     defer reader.deinit();
     try std.testing.expectError(error.ChunkTooLarge, reader.readColumn(std.testing.failing_allocator, 0, 1, .{}));
     reader.options.max_chunk_bytes = 85;
@@ -315,7 +315,7 @@ test "[integration] - [columns]: file reads obey chunk limits without padding al
     try tmp.dir.writeFile(io, .{ .sub_path = "flat.parquet", .data = flat_plain });
     const file = try tmp.dir.openFile(io, "flat.parquet", .{});
     defer file.close(io);
-    var reader = try zarrow.openFile(gpa, io, file, .{ .max_chunk_bytes = 85, .max_decode_bytes = 4096 });
+    var reader = try zparq.openFile(gpa, io, file, .{ .max_chunk_bytes = 85, .max_decode_bytes = 4096 });
     defer reader.deinit();
     var batch = try reader.readColumn(gpa, 0, 1, .{});
     defer batch.deinit(gpa);
@@ -331,7 +331,7 @@ test "[failure] - [columns]: a file shortened after open fails reads past its ne
     try tmp.dir.writeFile(io, .{ .sub_path = "flat.parquet", .data = flat_plain });
     const file = try tmp.dir.openFile(io, "flat.parquet", .{ .mode = .read_write });
     defer file.close(io);
-    var reader = try zarrow.openFile(gpa, io, file, .{});
+    var reader = try zparq.openFile(gpa, io, file, .{});
     defer reader.deinit();
     // A chunk is read up to its declared end. Column 0 ends at byte 46, so it
     // still reads from a file cut there; column 1 starts past the new end.
@@ -346,12 +346,12 @@ test "[failure] - [columns]: a page that ends past its declared chunk end is ref
     // payload, so its page ends at byte 166. A declared size of 74 ends the
     // chunk at 154, inside the payload. This writer's pages never end past
     // their chunks, so every read path refuses the page.
-    var reader = try zarrow.openBuffer(gpa, nested, .{});
+    var reader = try zparq.openBuffer(gpa, nested, .{});
     defer reader.deinit();
     reader.metadata.row_groups[0].columns[1].total_compressed_size = 74;
     try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 1, .{}));
     try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 1, .{ .layout = .dense }));
-    var cursor = try zarrow.ColumnCursor.init(&reader, 0, 1, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 });
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 1, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 });
     defer cursor.deinit();
     try std.testing.expectError(error.Truncated, cursor.next());
 }
@@ -361,11 +361,11 @@ test "[failure] - [columns]: a chunk whose declared size holds another page is r
     // Declared up to the end of column i32's chunk (byte 131), the chunk holds b's
     // page and then a page of 8 values. The pages must fill the declared size, so
     // every path refuses.
-    var reader = try zarrow.openBuffer(gpa, flat_plain, .{});
+    var reader = try zparq.openBuffer(gpa, flat_plain, .{});
     defer reader.deinit();
     reader.metadata.row_groups[0].columns[0].total_compressed_size = 127;
     try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{}));
-    var cursor = try zarrow.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 });
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 });
     defer cursor.deinit();
     try std.testing.expectError(error.CorruptPage, cursor.next());
 }
@@ -373,7 +373,7 @@ test "[failure] - [columns]: a chunk whose declared size holds another page is r
 test "[integration] - [columns]: a parquet-mr 1.2.8 file may end a page in its padding" {
     // The same chunk, declared 74 bytes, read from a file that names a writer
     // whose chunks can run past the declared end.
-    var reader = try zarrow.openBuffer(gpa, nested, .{});
+    var reader = try zparq.openBuffer(gpa, nested, .{});
     defer reader.deinit();
     reader.metadata.created_by = "parquet-mr version 1.2.8 (build 0fda28af84b9746396014ad6a415b90592a98b3b)";
     reader.metadata.row_groups[0].columns[1].total_compressed_size = 74;
@@ -385,10 +385,10 @@ test "[integration] - [columns]: a parquet-mr 1.2.8 file may end a page in its p
 
 /// Opens `bytes` with `options` and reads every column of every row group
 /// into one reused batch.
-fn readEveryColumn(allocator: std.mem.Allocator, bytes: []const u8, options: zarrow.Options) !void {
-    var reader = try zarrow.openBuffer(allocator, bytes, options);
+fn readEveryColumn(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.Options) !void {
+    var reader = try zparq.openBuffer(allocator, bytes, options);
     defer reader.deinit();
-    var batch: zarrow.Batch = .{};
+    var batch: zparq.Batch = .{};
     defer batch.deinit(allocator);
     for (0..reader.metadata.row_groups.len) |group| {
         for (0..reader.metadata.columns.len) |column| {
@@ -398,7 +398,7 @@ fn readEveryColumn(allocator: std.mem.Allocator, bytes: []const u8, options: zar
 }
 
 test "[failure] - [columns]: budgeted decoding preserves allocation errors and cleanup" {
-    const budget: zarrow.Options = .{ .max_decode_bytes = 16 * 1024 };
+    const budget: zparq.Options = .{ .max_decode_bytes = 16 * 1024 };
     try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, flat_plain), budget });
     try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, dictionary_v2), budget });
     try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, snappy_v1), budget });
@@ -407,7 +407,7 @@ test "[failure] - [columns]: budgeted decoding preserves allocation errors and c
 
 test "[failure] - [Snappy columns]: honors page and decode limits" {
     // Six INT64 values occupy 48 bytes; the prefixed definition levels occupy six.
-    var reader = try zarrow.openBuffer(gpa, snappy_v1, .{ .max_page_bytes = 53 });
+    var reader = try zparq.openBuffer(gpa, snappy_v1, .{ .max_page_bytes = 53 });
     defer reader.deinit();
     try std.testing.expectError(error.PageTooLarge, reader.readColumn(gpa, 0, 2, .{}));
     reader.options.max_page_bytes = 54;
@@ -420,9 +420,9 @@ test "[failure] - [Snappy columns]: honors page and decode limits" {
 }
 
 test "[integration] - [columns]: dictionary v2 pages preserve nulls across row groups" {
-    var reader = try zarrow.openBuffer(gpa, dictionary_v2, .{ .max_decode_bytes = 16 * 1024 });
+    var reader = try zparq.openBuffer(gpa, dictionary_v2, .{ .max_decode_bytes = 16 * 1024 });
     defer reader.deinit();
-    var batch: zarrow.Batch = .{};
+    var batch: zparq.Batch = .{};
     defer batch.deinit(gpa);
     const expected = [_][]const i64{ &.{ 1, 0, 2, 1 }, &.{ 2, 0, 1, 2 }, &.{1} };
     const dense = [_][]const i64{ &.{ 1, 2, 1 }, &.{ 2, 1, 2 }, &.{1} };
@@ -450,10 +450,10 @@ test "[integration] - [columns]: dictionary v2 pages preserve nulls across row g
 
 test "[integration] - [columns]: preserves PLAIN bits and verifies page checksums" {
     var bytes = plain_crc.*;
-    var batch: zarrow.Batch = .{};
+    var batch: zparq.Batch = .{};
     defer batch.deinit(gpa);
     const last: usize = blk: {
-        var reader = try zarrow.openBuffer(gpa, &bytes, .{});
+        var reader = try zparq.openBuffer(gpa, &bytes, .{});
         defer reader.deinit();
         const chunk = reader.metadata.row_groups[0].columns[0];
         try reader.readColumnInto(gpa, 0, 0, .{}, &batch);
@@ -469,7 +469,7 @@ test "[integration] - [columns]: preserves PLAIN bits and verifies page checksum
     };
 
     bytes[last] ^= 0xff;
-    var corrupt = try zarrow.openBuffer(gpa, &bytes, .{});
+    var corrupt = try zparq.openBuffer(gpa, &bytes, .{});
     defer corrupt.deinit();
     try std.testing.expectError(error.PageChecksumMismatch, corrupt.readColumnInto(gpa, 0, 0, .{}, &batch));
     corrupt.options.verify_checksums = false;
@@ -480,12 +480,12 @@ test "[integration] - [columns]: preserves PLAIN bits and verifies page checksum
 }
 
 test "[failure] - [columns]: frees partial state on every allocation failure" {
-    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, flat_plain), zarrow.Options{} });
-    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, nested), zarrow.Options{} });
+    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, flat_plain), zparq.Options{} });
+    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, nested), zparq.Options{} });
 }
 
 test "[failure] - [columns]: refuses encrypted, external, unsupported, and mismatched chunks" {
-    var reader = try zarrow.openBuffer(gpa, flat_plain, .{});
+    var reader = try zparq.openBuffer(gpa, flat_plain, .{});
     defer reader.deinit();
     const chunk = &reader.metadata.row_groups[0].columns[2];
 
@@ -513,13 +513,13 @@ test "[failure] - [columns]: refuses encrypted, external, unsupported, and misma
 }
 
 test "[integration] - [plain columns]: countTrue counts true Boolean values in a batch and its views" {
-    var reader = try zarrow.openBuffer(gpa, flat_plain, .{});
+    var reader = try zparq.openBuffer(gpa, flat_plain, .{});
     defer reader.deinit();
     var batch = try reader.readColumn(gpa, 0, 0, .{});
     defer batch.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 4), batch.countTrue());
 
-    var cursor = try zarrow.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 3 });
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 3 });
     defer cursor.deinit();
     var total: usize = 0;
     while (try cursor.next()) |view| total += view.countTrue();
@@ -532,7 +532,7 @@ test "[failure] - [columns]: refuses unknown page types, encodings, and physical
     var page_type = flat_plain.*;
     try std.testing.expectEqual(@as(u8, 0), page_type[5]);
     page_type[5] = 0x08;
-    var bad_page = try zarrow.openBuffer(gpa, &page_type, .{});
+    var bad_page = try zparq.openBuffer(gpa, &page_type, .{});
     defer bad_page.deinit();
     try std.testing.expectError(error.UnsupportedPage, bad_page.readColumn(gpa, 0, 0, .{}));
 
@@ -542,13 +542,13 @@ test "[failure] - [columns]: refuses unknown page types, encodings, and physical
     var encoding = flat_plain.*;
     const at = std.mem.indexOf(u8, &encoding, &header) orelse return error.TestUnexpectedResult;
     encoding[at + 3] = 0x08;
-    var bad_encoding = try zarrow.openBuffer(gpa, &encoding, .{});
+    var bad_encoding = try zparq.openBuffer(gpa, &encoding, .{});
     defer bad_encoding.deinit();
     try std.testing.expectError(error.UnsupportedEncoding, bad_encoding.readColumn(gpa, 0, 0, .{}));
 
-    var physical = try zarrow.openBuffer(gpa, flat_plain, .{});
+    var physical = try zparq.openBuffer(gpa, flat_plain, .{});
     defer physical.deinit();
-    const unknown: zarrow.PhysicalType = @enumFromInt(9);
+    const unknown: zparq.PhysicalType = @enumFromInt(9);
     physical.metadata.columns[0].physical_type = unknown;
     physical.metadata.row_groups[0].columns[0].physical_type = unknown;
     try std.testing.expectError(error.UnsupportedPhysicalType, physical.readColumn(gpa, 0, 0, .{}));

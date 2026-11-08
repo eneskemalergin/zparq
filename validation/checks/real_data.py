@@ -1,19 +1,19 @@
 """Checks of real-world files, for `validation/run.sh real`.
 
 Each file is streamed with the default options of the default reader, through
-`zarrow-stream` (validation/adapters/stream.zig), and compared with PyArrow.
+`zparq-stream` (validation/adapters/stream.zig), and compared with PyArrow.
 The expected outcome of each file, and the bounds that apply once it streams,
 are in validation/real/expected.tsv.
 
-    peer-python -I -B real_data.py values   --zarrow BIN --corpus TSV --tier T --expected TSV --real DIR
-    peer-python -I -B real_data.py memory   --zarrow BIN --corpus TSV --tier T --expected TSV --real DIR
-    peer-python -I -B real_data.py time     --zarrow BIN --corpus TSV --tier T --expected TSV --real DIR --fixture FILE [--rounds N]
-    peer-python -I -B real_data.py selftest --zarrow BIN --fixtures DIR
+    peer-python -I -B real_data.py values   --zparq BIN --corpus TSV --tier T --expected TSV --real DIR
+    peer-python -I -B real_data.py memory   --zparq BIN --corpus TSV --tier T --expected TSV --real DIR
+    peer-python -I -B real_data.py time     --zparq BIN --corpus TSV --tier T --expected TSV --real DIR --fixture FILE [--rounds N]
+    peer-python -I -B real_data.py selftest --zparq BIN --fixtures DIR
     peer-python -I -B real_data.py pyarrow-stream [--repeat N] FILE
-    peer-python -I -B real_data.py dictionary-values --zarrow BIN --corpus TSV --tier T --expected TSV --real DIR
-    peer-python -I -B real_data.py dictionary-cost   --zarrow BIN --corpus TSV --tier T --expected TSV --real DIR --fixture FILE [--rounds N]
+    peer-python -I -B real_data.py dictionary-values --zparq BIN --corpus TSV --tier T --expected TSV --real DIR
+    peer-python -I -B real_data.py dictionary-cost   --zparq BIN --corpus TSV --tier T --expected TSV --real DIR --fixture FILE [--rounds N]
     peer-python -I -B real_data.py pyarrow-dictionary-stream [--indices LIST] FILE
-    peer-python -I -B real_data.py view-values --zarrow BIN --corpus TSV --tier T --expected TSV --real DIR
+    peer-python -I -B real_data.py view-values --zparq BIN --corpus TSV --tier T --expected TSV --real DIR
 
 `pyarrow-stream` is the PyArrow side of the memory and time stages: one
 thread, iter_batches at 65,536 rows, every exported buffer read. With
@@ -98,9 +98,9 @@ class Failure(Exception):
     pass
 
 
-# --- zarrow: the adapter's outcome and digests -------------------------------
+# --- zparq: the adapter's outcome and digests -------------------------------
 
-# Every zarrow process this module starts runs with two glibc tunables: its large
+# Every zparq process this module starts runs with two glibc tunables: its large
 # page bodies are fresh allocations, so huge pages cut their fault cost, and a
 # 32 MiB mmap threshold serves bodies below it from the heap, which keeps freed
 # memory for the next page instead of unmapping it (validation/README.md). The
@@ -108,22 +108,22 @@ class Failure(Exception):
 ALLOCATOR_TUNABLES = "glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=33554432"
 
 
-def zarrow_env():
-    """The environment of a zarrow process: this one's, with the allocator tunables
+def zparq_env():
+    """The environment of a zparq process: this one's, with the allocator tunables
     appended to any GLIBC_TUNABLES already set."""
     tunables = os.environ.get("GLIBC_TUNABLES")
     value = f"{tunables}:{ALLOCATOR_TUNABLES}" if tunables else ALLOCATOR_TUNABLES
     return {**os.environ, "GLIBC_TUNABLES": value}
 
 
-ZARROW_ENV = zarrow_env()
+ZPARQ_ENV = zparq_env()
 
 
-def zarrow_run(binary, path, digest=False):
+def zparq_run(binary, path, digest=False):
     argv = [str(binary)] + (["--digest"] if digest else []) + [str(path)]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=ZARROW_ENV)
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=ZPARQ_ENV)
     if proc.returncode != 0:
-        raise Failure(f"zarrow-stream exited {proc.returncode}: {proc.stderr.strip()[-300:]}")
+        raise Failure(f"zparq-stream exited {proc.returncode}: {proc.stderr.strip()[-300:]}")
     lines = proc.stdout.splitlines()
     head = lines[0] if lines else ""
     if head.startswith("refused "):
@@ -136,9 +136,9 @@ def zarrow_run(binary, path, digest=False):
     return "pass", fields
 
 
-def zarrow_rows(binary, path):
+def zparq_rows(binary, path):
     """The row count of a stream that passes, from its outcome line."""
-    proc = subprocess.run([str(binary), str(path)], capture_output=True, text=True, timeout=TIMEOUT, env=ZARROW_ENV)
+    proc = subprocess.run([str(binary), str(path)], capture_output=True, text=True, timeout=TIMEOUT, env=ZPARQ_ENV)
     head = proc.stdout.splitlines()[0] if proc.stdout else ""
     for field in head.split():
         if field.startswith("rows="):
@@ -222,7 +222,7 @@ class Column:
                 canonical(value, self.values)
             return
         present = pc.filter(array, valid)
-        # Large offsets carry the same values; zarrow reads 32-bit offsets.
+        # Large offsets carry the same values; zparq reads 32-bit offsets.
         if pa.types.is_large_string(present.type):
             present = present.cast(pa.string())
         elif pa.types.is_large_binary(present.type):
@@ -254,12 +254,12 @@ def pyarrow_fields(path):
     return [column.key(index) for index, column in enumerate(columns)]
 
 
-def compare_fields(zarrow, pyarrow):
-    if len(zarrow) != len(pyarrow):
-        return f"{len(zarrow)} fields, PyArrow has {len(pyarrow)}"
-    for ours, theirs in zip(zarrow, pyarrow):
+def compare_fields(zparq, pyarrow):
+    if len(zparq) != len(pyarrow):
+        return f"{len(zparq)} fields, PyArrow has {len(pyarrow)}"
+    for ours, theirs in zip(zparq, pyarrow):
         if ours != theirs:
-            return f"field {theirs[1]!r}: zarrow {ours[2:]}, PyArrow {theirs[2:]}"
+            return f"field {theirs[1]!r}: zparq {ours[2:]}, PyArrow {theirs[2:]}"
     return None
 
 
@@ -350,9 +350,9 @@ class Layout:
         self.groups = metadata.num_row_groups
         self.leaves = metadata.num_columns
         self.largest = [0] * self.leaves
-        # F is the parsed footer, which zarrow-stream reports; its bytes are smaller.
+        # F is the parsed footer, which zparq-stream reports; its bytes are smaller.
         report = subprocess.run(
-            [str(binary), "--footer", str(path)], capture_output=True, text=True, timeout=TIMEOUT, env=ZARROW_ENV
+            [str(binary), "--footer", str(path)], capture_output=True, text=True, timeout=TIMEOUT, env=ZPARQ_ENV
         )
         fields = dict(part.split("=") for part in report.stdout.split())
         if report.returncode or "parsed_bytes" not in fields:
@@ -498,17 +498,17 @@ def stage_values(args):
             if expected == "pass-rows":
                 # The stream reads, but the digests cover flat fields only: the
                 # row count is compared, and the nested values are not yet.
-                outcome, _ = zarrow_run(args.zarrow, path)
+                outcome, _ = zparq_run(args.zparq, path)
                 if outcome != "pass":
                     raise Failure(f"outcome {outcome}, recorded {expected}")
-                ours = zarrow_rows(args.zarrow, path)
+                ours = zparq_rows(args.zparq, path)
                 theirs = pq.ParquetFile(path).metadata.num_rows
                 if ours != theirs:
                     raise Failure(f"{ours} rows, PyArrow {theirs}")
                 print(f"PASS {name}: {ours} rows equal to PyArrow's; nested values not digested")
                 checks += 1
                 continue
-            outcome, fields = zarrow_run(args.zarrow, path, digest=True)
+            outcome, fields = zparq_run(args.zparq, path, digest=True)
             if outcome != expected:
                 raise Failure(f"outcome {outcome}, recorded {expected}")
             if outcome == "pass":
@@ -535,19 +535,19 @@ def stage_memory(args):
     for name, (expected, peak_ratio, _) in rows.items():
         path = Path(args.real, name)
         try:
-            outcome, _ = zarrow_run(args.zarrow, path)
+            outcome, _ = zparq_run(args.zparq, path)
             if outcome != ("pass" if expected.startswith("pass") else expected):
                 raise Failure(f"outcome {outcome}, recorded {expected}")
             if outcome != "pass":
                 print(f"PASS {name}: {outcome} as recorded; memory not measured")
                 checks += 1
                 continue
-            layout = Layout(path, args.zarrow)
+            layout = Layout(path, args.zparq)
             bound = layout.bound()
-            ours = sampled([args.zarrow, str(path)], env=ZARROW_ENV)
+            ours = sampled([args.zparq, str(path)], env=ZPARQ_ENV)
             theirs = sampled([sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(path)])
             if ours.returncode or theirs.returncode:
-                raise Failure(f"exit {ours.returncode} zarrow, {theirs.returncode} PyArrow")
+                raise Failure(f"exit {ours.returncode} zparq, {theirs.returncode} PyArrow")
             if not ours.rss_kib or not theirs.rss_kib:
                 # A run that ends before its first sample has no peak to compare; the table
                 # records "-" for such a file, and only then does it pass.
@@ -582,12 +582,12 @@ def startup_seconds(argv, env=None):
     return statistics.median(timed(argv, env)[0] for _ in range(STARTUP_RUNS))
 
 
-def repeat_count(zarrow, path, zarrow_startup, python_startup):
+def repeat_count(zparq, path, zparq_startup, python_startup):
     """The streams per timed sample, the same for both readers. One stream of
     each reader, with its startup removed, is timed; the faster one sets the
     count, so that both readers' samples last about SAMPLE_SECONDS. The count
     only sets the length of a sample: the per-stream ratio does not depend on it."""
-    ours = timed([str(zarrow), str(path)], ZARROW_ENV)[0] - zarrow_startup
+    ours = timed([str(zparq), str(path)], ZPARQ_ENV)[0] - zparq_startup
     theirs = timed([sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(path)])[0] - python_startup
     single = max(min(ours, theirs), MIN_SINGLE_SECONDS)
     return min(MAX_REPEAT, max(1, round(SAMPLE_SECONDS / single)))
@@ -595,7 +595,7 @@ def repeat_count(zarrow, path, zarrow_startup, python_startup):
 
 def stage_time(args):
     problems = checks = 0
-    zarrow_startup = startup_seconds([str(args.zarrow), str(args.fixture)], ZARROW_ENV)
+    zparq_startup = startup_seconds([str(args.zparq), str(args.fixture)], ZPARQ_ENV)
     python_startup = startup_seconds([sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(args.fixture)])
     rows, missing = selected_rows(args)
     for name in missing:
@@ -604,7 +604,7 @@ def stage_time(args):
     for name, (expected, _, seconds_ratio) in rows.items():
         path = Path(args.real, name)
         try:
-            outcome, _ = zarrow_run(args.zarrow, path)
+            outcome, _ = zparq_run(args.zparq, path)
             if outcome != ("pass" if expected.startswith("pass") else expected):
                 raise Failure(f"outcome {outcome}, recorded {expected}")
             if outcome != "pass":
@@ -615,16 +615,16 @@ def stage_time(args):
                 print(f"PASS {name}: no time bound; not timed")
                 checks += 1
                 continue
-            repeats = repeat_count(args.zarrow, path, zarrow_startup, python_startup)
+            repeats = repeat_count(args.zparq, path, zparq_startup, python_startup)
             ours, theirs = [], []
             for round_ in range(args.rounds):
-                order = ["zarrow", "pyarrow"] if round_ % 2 == 0 else ["pyarrow", "zarrow"]
+                order = ["zparq", "pyarrow"] if round_ % 2 == 0 else ["pyarrow", "zparq"]
                 for reader in order:
-                    if reader == "zarrow":
-                        wall, proc = timed([str(args.zarrow), "--repeat", str(repeats), str(path)], ZARROW_ENV)
+                    if reader == "zparq":
+                        wall, proc = timed([str(args.zparq), "--repeat", str(repeats), str(path)], ZPARQ_ENV)
                         if proc.returncode or not proc.stdout.startswith("pass "):
-                            raise Failure(f"zarrow-stream failed in round {round_}")
-                        ours.append((wall - zarrow_startup) / repeats)
+                            raise Failure(f"zparq-stream failed in round {round_}")
+                        ours.append((wall - zparq_startup) / repeats)
                     else:
                         wall, proc = timed(
                             [sys.executable, "-I", "-B", __file__, "pyarrow-stream", "--repeat", str(repeats), str(path)]
@@ -715,31 +715,31 @@ def stage_cold(args):
     for name, bound in bounds.items():
         path = Path(args.real, name)
         try:
-            outcome, _ = zarrow_run(args.zarrow, path)
+            outcome, _ = zparq_run(args.zparq, path)
             if outcome != "pass":
                 print(f"PASS {name}: {outcome} under the default options; cold not measured")
                 checks += 1
                 continue
             ours, theirs = [], []
             for round_ in range(args.rounds):
-                order = ["zarrow", "pyarrow"] if round_ % 2 == 0 else ["pyarrow", "zarrow"]
+                order = ["zparq", "pyarrow"] if round_ % 2 == 0 else ["pyarrow", "zparq"]
                 for reader in order:
                     drop_cache(path)
                     cold_pages, total = residency(path)
                     if cold_pages * 100 > total:
                         raise Failure(f"{cold_pages} of {total} pages still resident after the drop")
                     argv = (
-                        [str(args.zarrow), str(path)]
-                        if reader == "zarrow"
+                        [str(args.zparq), str(path)]
+                        if reader == "zparq"
                         else [sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(path)]
                     )
-                    wall, proc = timed(argv, ZARROW_ENV if reader == "zarrow" else None)
-                    if proc.returncode or (reader == "zarrow" and not proc.stdout.startswith("pass ")):
+                    wall, proc = timed(argv, ZPARQ_ENV if reader == "zparq" else None)
+                    if proc.returncode or (reader == "zparq" and not proc.stdout.startswith("pass ")):
                         raise Failure(f"{reader} failed in round {round_}")
                     warm_pages = residency(path)[0]
                     if warm_pages * 2 < total:
                         raise Failure(f"only {warm_pages} of {total} pages resident after {reader}")
-                    (ours if reader == "zarrow" else theirs).append(wall)
+                    (ours if reader == "zparq" else theirs).append(wall)
             ratio = statistics.median(ours) / statistics.median(theirs)
             if ratio > bound:
                 raise Failure(f"cold time ratio {ratio:.2f} over the recorded {bound:.2f}")
@@ -764,14 +764,14 @@ def stage_selftest(args):
     for name in FIXTURES:
         path = Path(args.fixtures, name + ".parquet")
         try:
-            outcome, fields = zarrow_run(args.zarrow, path, digest=True)
+            outcome, fields = zparq_run(args.zparq, path, digest=True)
             if outcome != "pass":
                 raise Failure(f"outcome {outcome}")
             theirs = pyarrow_fields(path)
             problem = compare_fields(fields, theirs)
             if problem:
                 raise Failure(problem)
-            if not Layout(path, args.zarrow).leaves:
+            if not Layout(path, args.zparq).leaves:
                 raise Failure("layout found no leaves")
             tampered = list(theirs)
             index, field_name, rows, nulls, validity, lengths, values = tampered[-1]
@@ -805,7 +805,7 @@ def _read_stream(path):
 def stage_pyarrow_stream(args):
     pa.set_cpu_count(1)
     pa.set_io_thread_count(1)
-    # As with zarrow-stream --repeat: earlier streams of the same file are read and dropped.
+    # As with zparq-stream --repeat: earlier streams of the same file are read and dropped.
     for _ in range(args.repeat - 1):
         _read_stream(args.path)
     rows, batches, total, digest = _read_stream(args.path)
@@ -829,14 +829,14 @@ def byte_array_fields(path):
     return [index for index, field in enumerate(schema) if any(check(field.type) for check in byte_array)]
 
 
-def zarrow_dictionary_fields(binary, path, indices):
-    """The digests of every field of PATH from zarrow's stream, with the fields
+def zparq_dictionary_fields(binary, path, indices):
+    """The digests of every field of PATH from zparq's stream, with the fields
     INDICES exported as dictionary arrays."""
     argv = [str(binary), "--digest", "--dictionary", ",".join(str(index) for index in indices), str(path)]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=ZARROW_ENV)
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=ZPARQ_ENV)
     lines = proc.stdout.splitlines()
     if proc.returncode != 0 or not lines or not lines[0].startswith("pass "):
-        raise Failure(f"zarrow-stream with dictionary fields: {(lines[0] if lines else proc.stderr.strip())[:200]!r}")
+        raise Failure(f"zparq-stream with dictionary fields: {(lines[0] if lines else proc.stderr.strip())[:200]!r}")
     return [parse_field(line) for line in lines[1:]]
 
 
@@ -872,7 +872,7 @@ def stage_dictionary_values(args):
                 print(f"PASS {name}: no byte-array field")
                 checks += 1
                 continue
-            problem = compare_fields(zarrow_dictionary_fields(args.zarrow, path, indices), pyarrow_dictionary_fields(path, indices))
+            problem = compare_fields(zparq_dictionary_fields(args.zparq, path, indices), pyarrow_dictionary_fields(path, indices))
             if problem:
                 raise Failure(problem)
             print(f"PASS {name}: {len(indices)} dictionary fields, digests equal to PyArrow's read_dictionary")
@@ -889,7 +889,7 @@ def stage_dictionary_cost(args):
     python_startup = statistics.median(
         timed([sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(args.fixture)])[0] for _ in range(3)
     )
-    zarrow_startup = statistics.median(timed([str(args.zarrow), str(args.fixture)], ZARROW_ENV)[0] for _ in range(3))
+    zparq_startup = statistics.median(timed([str(args.zparq), str(args.fixture)], ZPARQ_ENV)[0] for _ in range(3))
     rows, missing = selected_rows(args)
     for name in missing:
         problems += 1
@@ -907,13 +907,13 @@ def stage_dictionary_cost(args):
                 checks += 1
                 continue
             listed = ",".join(str(index) for index in indices)
-            zarrow_argv = [str(args.zarrow), "--dictionary", listed, str(path)]
+            zparq_argv = [str(args.zparq), "--dictionary", listed, str(path)]
             pyarrow_argv = [sys.executable, "-I", "-B", __file__, "pyarrow-dictionary-stream", "--indices", listed, str(path)]
-            ours = sampled(zarrow_argv, env=ZARROW_ENV)
+            ours = sampled(zparq_argv, env=ZPARQ_ENV)
             theirs = sampled(pyarrow_argv)
             if ours.returncode or theirs.returncode or not ours.output.startswith("pass ") or not theirs.output.startswith("pass "):
-                raise Failure(f"exit {ours.returncode} zarrow, {theirs.returncode} PyArrow")
-            layout = Layout(path, args.zarrow)
+                raise Failure(f"exit {ours.returncode} zparq, {theirs.returncode} PyArrow")
+            layout = Layout(path, args.zparq)
             bound = layout.bound()
             if ours.peak_kib * 1024 > bound:
                 raise Failure(f"peak {ours.peak_kib // 1024} MiB over the bound {bound // MIB} MiB")
@@ -924,13 +924,13 @@ def stage_dictionary_cost(args):
                 raise Failure(f"peak ratio {ratio_peak:.2f} over the recorded {peak_ratio:.2f}")
             ours_times, theirs_times = [], []
             for round_ in range(args.rounds):
-                order = ["zarrow", "pyarrow"] if round_ % 2 == 0 else ["pyarrow", "zarrow"]
+                order = ["zparq", "pyarrow"] if round_ % 2 == 0 else ["pyarrow", "zparq"]
                 for reader in order:
-                    if reader == "zarrow":
-                        wall, proc = timed(zarrow_argv, ZARROW_ENV)
+                    if reader == "zparq":
+                        wall, proc = timed(zparq_argv, ZPARQ_ENV)
                         if proc.returncode:
-                            raise Failure(f"zarrow-stream failed in round {round_}")
-                        ours_times.append(wall - zarrow_startup)
+                            raise Failure(f"zparq-stream failed in round {round_}")
+                        ours_times.append(wall - zparq_startup)
                     else:
                         wall, proc = timed(pyarrow_argv)
                         if proc.returncode:
@@ -959,14 +959,14 @@ def stage_dictionary_cost(args):
 # --- view output: the view arrays against PyArrow's plain values ---
 
 
-def zarrow_view_fields(binary, path, indices):
-    """The digests of every field of PATH from zarrow's stream, with the fields
+def zparq_view_fields(binary, path, indices):
+    """The digests of every field of PATH from zparq's stream, with the fields
     INDICES exported as binary or utf-8 view arrays."""
     argv = [str(binary), "--digest", "--views", ",".join(str(index) for index in indices), str(path)]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=ZARROW_ENV)
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=ZPARQ_ENV)
     lines = proc.stdout.splitlines()
     if proc.returncode != 0 or not lines or not lines[0].startswith("pass "):
-        raise Failure(f"zarrow-stream with view fields: {(lines[0] if lines else proc.stderr.strip())[:200]!r}")
+        raise Failure(f"zparq-stream with view fields: {(lines[0] if lines else proc.stderr.strip())[:200]!r}")
     return [parse_field(line) for line in lines[1:]]
 
 
@@ -998,7 +998,7 @@ def stage_view_values(args):
                 print(f"PASS {name}: no byte-array field")
                 checks += 1
                 continue
-            problem = compare_fields(zarrow_view_fields(args.zarrow, path, indices), pyarrow_plain_fields(path))
+            problem = compare_fields(zparq_view_fields(args.zparq, path, indices), pyarrow_plain_fields(path))
             if problem:
                 raise Failure(problem)
             print(f"PASS {name}: {len(indices)} view fields, digests equal to PyArrow's plain values")
@@ -1036,7 +1036,7 @@ def main():
     commands = parser.add_subparsers(dest="stage", required=True)
     for name in ("values", "memory", "time", "cold", "selftest", "dictionary-values", "dictionary-cost", "view-values"):
         sub = commands.add_parser(name)
-        sub.add_argument("--zarrow", type=Path, required=True)
+        sub.add_argument("--zparq", type=Path, required=True)
         if name == "selftest":
             sub.add_argument("--fixtures", type=Path, required=True)
             continue

@@ -6,8 +6,8 @@ TOOLS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 PEERS_DIR="$TOOLS_DIR/peers"
 # Resolved, so a link published from a checkout whose .local or bin is a symlink
 # names the real directory and keeps working when that checkout goes away.
-LOCAL_DIR=$(realpath -m -- "${ZARROW_TOOLS_LOCAL:-$TOOLS_DIR/.local}")
-BIN_DIR=$(realpath -m -- "${ZARROW_TOOLS_BIN:-$TOOLS_DIR/bin}")
+LOCAL_DIR=$(realpath -m -- "${ZPARQ_TOOLS_LOCAL:-$TOOLS_DIR/.local}")
+BIN_DIR=$(realpath -m -- "${ZPARQ_TOOLS_BIN:-$TOOLS_DIR/bin}")
 SOURCES_DIR="$LOCAL_DIR/sources"
 INSTALLS_DIR="$LOCAL_DIR/installs"
 
@@ -26,7 +26,7 @@ require() { local c; for c in "$@"; do command -v "$c" >/dev/null || fail "requi
 # the directory's identity is recorded for work_remove.
 work_create() {
   local created
-  created=$(mktemp -d "${ZARROW_WORK_ROOT:-/var/tmp}/zarrow-$1.XXXXXX") || return
+  created=$(mktemp -d "${ZPARQ_WORK_ROOT:-/var/tmp}/zparq-$1.XXXXXX") || return
   WORK_DIRECTORIES["$created"]=$(stat -c '%d:%i' -- "$created") || return
   printf -v "$2" '%s' "$created"
 }

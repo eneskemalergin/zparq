@@ -7,7 +7,7 @@
 //! options set the dictionary encoding (see `parseOption`).
 
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 const annotation = @import("annotation.zig");
 const Buffering = enum { immediate, buffered };
 
@@ -15,22 +15,22 @@ const Buffering = enum { immediate, buffered };
 /// all; `dictionary-bytes` takes the dictionary page bound in bytes; `integer`,
 /// `byte-array`, `float`, and `boolean` take the value encodings of the writer's
 /// `Encodings`, spelled as their enum names.
-fn parseOption(options: *zarrow.writer.Options, arg: []const u8) !void {
+fn parseOption(options: *zparq.writer.Options, arg: []const u8) !void {
     const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return error.InvalidArgument;
     const name = arg[2..eq];
     const value = arg[eq + 1 ..];
     if (std.mem.eql(u8, name, "dictionary")) {
-        options.dictionary = std.meta.stringToEnum(zarrow.writer.Dictionary, value) orelse return error.InvalidArgument;
+        options.dictionary = std.meta.stringToEnum(zparq.writer.Dictionary, value) orelse return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "dictionary-bytes")) {
         options.dictionary_page_bytes = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "integer")) {
-        options.encodings.integer = std.meta.stringToEnum(zarrow.writer.IntegerEncoding, value) orelse return error.InvalidArgument;
+        options.encodings.integer = std.meta.stringToEnum(zparq.writer.IntegerEncoding, value) orelse return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "byte-array")) {
-        options.encodings.byte_array = std.meta.stringToEnum(zarrow.writer.ByteArrayEncoding, value) orelse return error.InvalidArgument;
+        options.encodings.byte_array = std.meta.stringToEnum(zparq.writer.ByteArrayEncoding, value) orelse return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "float")) {
-        options.encodings.float = std.meta.stringToEnum(zarrow.writer.FloatEncoding, value) orelse return error.InvalidArgument;
+        options.encodings.float = std.meta.stringToEnum(zparq.writer.FloatEncoding, value) orelse return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "boolean")) {
-        options.encodings.boolean = std.meta.stringToEnum(zarrow.writer.BooleanEncoding, value) orelse return error.InvalidArgument;
+        options.encodings.boolean = std.meta.stringToEnum(zparq.writer.BooleanEncoding, value) orelse return error.InvalidArgument;
     } else return error.InvalidArgument;
 }
 
@@ -38,7 +38,7 @@ fn parseOption(options: *zarrow.writer.Options, arg: []const u8) !void {
 pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
     var operands: std.ArrayList([]const u8) = .empty;
     defer operands.deinit(init.gpa);
-    var options: zarrow.writer.Options = .{};
+    var options: zparq.writer.Options = .{};
     var level: ?i32 = null;
     var expect_level = false;
     try operands.append(init.gpa, raw_args[0]);
@@ -59,11 +59,11 @@ pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
     if (expect_level) return error.InvalidArgument;
     const args = operands.items;
     if (args.len < 3) return error.InvalidArgument;
-    const compression = if (args.len >= 4) std.meta.stringToEnum(zarrow.Codec, args[3]) orelse return error.InvalidArgument else .uncompressed;
+    const compression = if (args.len >= 4) std.meta.stringToEnum(zparq.Codec, args[3]) orelse return error.InvalidArgument else .uncompressed;
     const buffering: Buffering = if (args.len >= 5) std.meta.stringToEnum(Buffering, args[4]) orelse return error.InvalidArgument else if (compression != .uncompressed) .buffered else .immediate;
     const file = try std.Io.Dir.cwd().openFile(init.io, args[1], .{});
     defer file.close(init.io);
-    var reader = try zarrow.openFile(init.gpa, init.io, file, .{});
+    var reader = try zparq.openFile(init.gpa, init.io, file, .{});
     defer reader.deinit();
     const projected = args.len > 5;
     const indices = try init.gpa.alloc(usize, if (projected) args.len - 5 else reader.metadata.columns.len);
@@ -72,7 +72,7 @@ pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
         index.* = if (projected) reader.findColumn(args[i + 5]) orelse return error.MissingColumn else i;
         for (indices[0..i]) |previous| if (previous == index.*) return error.InvalidArgument;
     }
-    const fields = try init.gpa.alloc(zarrow.writer.Field, indices.len);
+    const fields = try init.gpa.alloc(zparq.writer.Field, indices.len);
     defer init.gpa.free(fields);
     var schema_mode = false;
     for (fields, indices) |*field, index| {
@@ -95,9 +95,9 @@ pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
     options.coalesce_pages = buffering == .buffered;
     const destination_writer = if (discard) &counting.writer else &sink.interface;
     var writer = if (schema_mode)
-        try zarrow.writer.Writer.initSchema(init.gpa, destination_writer, reader.metadata.schema, options)
+        try zparq.writer.Writer.initSchema(init.gpa, destination_writer, reader.metadata.schema, options)
     else
-        try zarrow.writer.Writer.init(init.gpa, destination_writer, fields, options);
+        try zparq.writer.Writer.init(init.gpa, destination_writer, fields, options);
     defer writer.deinit();
     for (reader.metadata.row_groups, 0..) |group, index| {
         if (group.num_rows == 0) continue;
@@ -108,7 +108,7 @@ pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
                 defer batch.deinit(init.gpa);
                 try writer.appendLeaf(&batch);
             } else {
-                var cursor = try zarrow.ColumnCursor.init(&reader, index, column, .{});
+                var cursor = try zparq.ColumnCursor.init(&reader, index, column, .{});
                 defer cursor.deinit();
                 while (try cursor.next()) |view| try writer.appendColumn(view);
             }

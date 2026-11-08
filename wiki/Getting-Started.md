@@ -1,10 +1,10 @@
 # Getting started
 
-The shortest useful zarrow program opens a Parquet file and reads each of its columns. This walk-through builds that program, runs it on two small files from the repository's `tests/data`, and shows what it prints.
+The shortest useful zparq program opens a Parquet file and reads each of its columns. This walk-through builds that program, runs it on two small files from the repository's `tests/data`, and shows what it prints.
 
 ## 1. Install Zig and the codec libraries
 
-zarrow needs Zig 0.16.0. Its page codecs are the reference C and C++ libraries. All but Snappy are linked from the system; on Fedora they are these packages:
+zparq needs Zig 0.16.0. Its page codecs are the reference C and C++ libraries. All but Snappy are linked from the system; on Fedora they are these packages:
 
 ```sh
 sudo dnf install libzstd-devel brotli-devel lz4-devel libdeflate-devel
@@ -19,11 +19,11 @@ Snappy 1.2.2 needs no package: the build fetches its source and compiles it into
 
 ## 2. Add the dependency
 
-Point your `build.zig.zon` at a copy of the zarrow repository:
+Point your `build.zig.zon` at a copy of the zparq repository:
 
 ```zig
 .dependencies = .{
-    .zarrow = .{ .path = "../zarrow" },
+    .zparq = .{ .path = "../zparq" },
 },
 ```
 
@@ -35,14 +35,14 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const zarrow = b.dependency("zarrow", .{ .target = target, .optimize = optimize });
+    const zparq = b.dependency("zparq", .{ .target = target, .optimize = optimize });
     const exe = b.addExecutable(.{
         .name = "consumer",
         .root_module = b.createModule(.{
             .root_source_file = b.path("main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "zarrow", .module = zarrow.module("zarrow") }},
+            .imports = &.{.{ .name = "zparq", .module = zparq.module("zparq") }},
         }),
     });
     b.installArtifact(exe);
@@ -57,16 +57,16 @@ The module links libc and the codec libraries itself, so a program that imports 
 
 ```zig
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 2) return error.InvalidArgument;
     const file = try std.Io.Dir.cwd().openFile(init.io, args[1], .{});
     defer file.close(init.io);
-    var reader = try zarrow.openFile(init.gpa, init.io, file, .{});
+    var reader = try zparq.openFile(init.gpa, init.io, file, .{});
     defer reader.deinit();
-    var batch: zarrow.Batch = .{};
+    var batch: zparq.Batch = .{};
     defer batch.deinit(init.gpa);
     var buffer: [1024]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
@@ -96,7 +96,7 @@ s rows=8 nulls=2
 flba rows=8 nulls=2
 ```
 
-Each column has one value slot per row, and the null count is the number of rows without a value. The `f64` column holds a NaN and the `f32` column an infinity and a negative zero; those are values, not nulls, and zarrow keeps their bits as the file stores them.
+Each column has one value slot per row, and the null count is the number of rows without a value. The `f64` column holds a NaN and the `f32` column an infinity and a negative zero; those are values, not nulls, and zparq keeps their bits as the file stores them.
 
 `nested_strings.parquet` holds one column of four lists of strings: `null`, `[]`, `[null]`, and `["a", null, "bb"]`.
 

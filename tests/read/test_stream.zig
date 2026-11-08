@@ -1,7 +1,7 @@
 //! Incremental column reads, borrowed ranges, and cursor failure cleanup.
 
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 const support = @import("../support.zig");
 const gpa = std.testing.allocator;
 const fixtures = .{
@@ -21,14 +21,14 @@ const fixtures = .{
 
 /// Streams one column in every row size of `row_sizes` and compares each
 /// stream with the column read whole, which is read once for all sizes.
-fn compare(reader: *zarrow.Reader, group: usize, column: usize, row_sizes: []const usize) !void {
+fn compare(reader: *zparq.Reader, group: usize, column: usize, row_sizes: []const usize) !void {
     var expected = try reader.readColumn(gpa, group, column, .{});
     defer expected.deinit(gpa);
     for (row_sizes) |rows| try compareRows(reader, &expected, group, column, rows);
 }
 
-fn compareRows(reader: *zarrow.Reader, expected: *const zarrow.Batch, group: usize, column: usize, rows: usize) !void {
-    var cursor = try zarrow.ColumnCursor.init(reader, group, column, .{ .max_rows = rows });
+fn compareRows(reader: *zparq.Reader, expected: *const zparq.Batch, group: usize, column: usize, rows: usize) !void {
+    var cursor = try zparq.ColumnCursor.init(reader, group, column, .{ .max_rows = rows });
     defer cursor.deinit();
     var offset: usize = 0;
     var nulls: usize = 0;
@@ -51,14 +51,14 @@ fn compareRows(reader: *zarrow.Reader, expected: *const zarrow.Batch, group: usi
     }
     try std.testing.expectEqual(expected.rowCount(), offset);
     try std.testing.expectEqual(expected.null_count, nulls);
-    try std.testing.expectEqual(@as(?zarrow.BatchView, null), try cursor.next());
+    try std.testing.expectEqual(@as(?zparq.BatchView, null), try cursor.next());
 }
 
 fn readStreaming(allocator: std.mem.Allocator, bytes: []const u8) !void {
-    var reader = try zarrow.openBuffer(allocator, bytes, .{ .max_decode_bytes = 512 * 1024 });
+    var reader = try zparq.openBuffer(allocator, bytes, .{ .max_decode_bytes = 512 * 1024 });
     defer reader.deinit();
     for (0..reader.metadata.columns.len) |column| {
-        var cursor = try zarrow.ColumnCursor.init(&reader, 0, column, .{ .max_rows = 3 });
+        var cursor = try zparq.ColumnCursor.init(&reader, 0, column, .{ .max_rows = 3 });
         defer cursor.deinit();
         while (try cursor.next()) |_| {}
     }
@@ -66,7 +66,7 @@ fn readStreaming(allocator: std.mem.Allocator, bytes: []const u8) !void {
 
 test "[integration] - [column cursor]: page slices preserve values and null positions through both sources" {
     inline for (fixtures) |bytes| {
-        var reader = try zarrow.openBuffer(gpa, bytes, .{});
+        var reader = try zparq.openBuffer(gpa, bytes, .{});
         defer reader.deinit();
         for (0..reader.metadata.row_groups.len) |group| {
             for (0..reader.metadata.columns.len) |column| try compare(&reader, group, column, &.{ 1, 3, 8, 65_536 });
@@ -76,7 +76,7 @@ test "[integration] - [column cursor]: page slices preserve values and null posi
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input.parquet", .data = bytes });
         const file = try tmp.dir.openFile(std.testing.io, "input.parquet", .{});
         defer file.close(std.testing.io);
-        var file_reader = try zarrow.openFile(gpa, std.testing.io, file, .{});
+        var file_reader = try zparq.openFile(gpa, std.testing.io, file, .{});
         defer file_reader.deinit();
         for (0..file_reader.metadata.columns.len) |column| try compare(&file_reader, 0, column, &.{3});
     }
@@ -91,10 +91,10 @@ test "[failure] - [column cursor]: releases partial state on allocation failures
 }
 
 test "[failure] - [column cursor]: limits output, stored pages, and decode allocations" {
-    var reader = try zarrow.openBuffer(gpa, fixtures[0], .{});
+    var reader = try zparq.openBuffer(gpa, fixtures[0], .{});
     defer reader.deinit();
-    try std.testing.expectError(error.InvalidOptions, zarrow.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 0 }));
-    var cursor = try zarrow.ColumnCursor.init(&reader, 0, 1, .{ .max_output_bytes = 9 });
+    try std.testing.expectError(error.InvalidOptions, zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 0 }));
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 1, .{ .max_output_bytes = 9 });
     defer cursor.deinit();
     var rows: usize = 0;
     while (try cursor.next()) |view| {
@@ -102,25 +102,25 @@ test "[failure] - [column cursor]: limits output, stored pages, and decode alloc
         rows += view.len;
     }
     try std.testing.expectEqual(@as(usize, 8), rows);
-    var large_value = try zarrow.ColumnCursor.init(&reader, 0, 5, .{ .max_output_bytes = 16 });
+    var large_value = try zparq.ColumnCursor.init(&reader, 0, 5, .{ .max_output_bytes = 16 });
     defer large_value.deinit();
     while (large_value.next()) |view| {
         if (view == null) return error.TestUnexpectedResult;
     } else |err| try std.testing.expectEqual(error.OutputTooLarge, err);
     try std.testing.expectError(error.CursorFailed, large_value.next());
-    var page_limit = try zarrow.ColumnCursor.init(&reader, 0, 1, .{ .max_stored_page_bytes = 0 });
+    var page_limit = try zparq.ColumnCursor.init(&reader, 0, 1, .{ .max_stored_page_bytes = 0 });
     defer page_limit.deinit();
     try std.testing.expectError(error.PageTooLarge, page_limit.next());
     reader.options.max_decode_bytes = 0;
-    var decode_limit = try zarrow.ColumnCursor.init(&reader, 0, 1, .{});
+    var decode_limit = try zparq.ColumnCursor.init(&reader, 0, 1, .{});
     defer decode_limit.deinit();
     try std.testing.expectError(error.DecodeTooLarge, decode_limit.next());
 }
 
 test "[integration] - [column cursor]: reuses page storage across selections and rewind" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.dictionary_v2, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_v2, .{});
     defer reader.deinit();
-    var cursor = try zarrow.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 2 });
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 2 });
     defer cursor.deinit();
     for (0..3) |_| {
         try cursor.select(1, 1);
@@ -140,9 +140,9 @@ test "[integration] - [column cursor]: reuses page storage across selections and
 }
 
 test "[failure] - [column cursor]: failed selection preserves views and rewind clears errors" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.dictionary_v2, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_v2, .{});
     defer reader.deinit();
-    var cursor = try zarrow.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 2 });
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 2 });
     defer cursor.deinit();
     const first = (try cursor.next()).?;
     try std.testing.expectError(error.RowGroupOutOfRange, cursor.select(99, 0));
@@ -168,9 +168,9 @@ test "[failure] - [column cursor]: failed selection preserves views and rewind c
 }
 
 test "[edge] - [column cursor]: exact string output budget and declared-size truncation" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
-    var cursor = try zarrow.ColumnCursor.init(&reader, 0, 5, .{ .max_rows = 1, .max_output_bytes = 10 });
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 5, .{ .max_rows = 1, .max_output_bytes = 10 });
     defer cursor.deinit();
     const view = (try cursor.next()).?;
     try std.testing.expectEqualStrings("a", view.byteArray(0));
@@ -188,12 +188,12 @@ test "[edge] - [column cursor]: exact string output budget and declared-size tru
 }
 
 test "[failure] - [column cursor]: refuses repeated leaves and external chunks at selection" {
-    var nested = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    var nested = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer nested.deinit();
-    try std.testing.expectError(error.UnsupportedNesting, zarrow.ColumnCursor.init(&nested, 0, 0, .{}));
+    try std.testing.expectError(error.UnsupportedNesting, zparq.ColumnCursor.init(&nested, 0, 0, .{}));
 
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
     reader.metadata.row_groups[0].columns[1].file_path = "other.parquet";
-    try std.testing.expectError(error.ExternalColumnChunk, zarrow.ColumnCursor.init(&reader, 0, 1, .{}));
+    try std.testing.expectError(error.ExternalColumnChunk, zparq.ColumnCursor.init(&reader, 0, 1, .{}));
 }

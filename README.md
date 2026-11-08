@@ -4,7 +4,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-readme-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/logo-readme-light.svg">
-    <img src="assets/logo-readme-light.svg" alt="zarrow" width="180">
+    <img src="assets/logo-readme-light.svg" alt="zparq" width="180">
   </picture>
 </p>
 
@@ -32,7 +32,7 @@
   </picture>
 </p>
 
-zarrow is a Zig library that reads and writes Apache Parquet and exchanges Arrow data. You give it the allocator, the file or buffer, and the sink; it opens nothing on its own, starts no threads, and gives every buffer it keeps its own limit. A file it cannot read correctly gets a named error, never plausible values.
+zparq is a Zig library that reads and writes Apache Parquet and exchanges Arrow data. You give it the allocator, the file or buffer, and the sink; it opens nothing on its own, starts no threads, and gives every buffer it keeps its own limit. A file it cannot read correctly gets a named error, never plausible values.
 
 ## What it does
 
@@ -55,16 +55,16 @@ Print the path, row count, and null count of each leaf column in the first row g
 
 ```zig
 const std = @import("std");
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 2) return error.InvalidArgument;
     const file = try std.Io.Dir.cwd().openFile(init.io, args[1], .{});
     defer file.close(init.io);
-    var reader = try zarrow.openFile(init.gpa, init.io, file, .{});
+    var reader = try zparq.openFile(init.gpa, init.io, file, .{});
     defer reader.deinit();
-    var batch: zarrow.Batch = .{};
+    var batch: zparq.Batch = .{};
     defer batch.deinit(init.gpa);
     var buffer: [1024]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
@@ -95,32 +95,32 @@ zig build test --summary all
 zig build test -Doptimize=ReleaseFast --summary all
 ```
 
-To use zarrow from another Zig project, add it as a dependency in `build.zig.zon` and import its module in `build.zig`:
+To use zparq from another Zig project, add it as a dependency in `build.zig.zon` and import its module in `build.zig`:
 
 ```zig
-const zarrow = b.dependency("zarrow", .{ .target = target, .optimize = optimize });
+const zparq = b.dependency("zparq", .{ .target = target, .optimize = optimize });
 const exe = b.addExecutable(.{
     .name = "app",
     .root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "zarrow", .module = zarrow.module("zarrow") }},
+        .imports = &.{.{ .name = "zparq", .module = zparq.module("zparq") }},
     }),
 });
 ```
 
 ## Checks
 
-`tests/` holds the unit tests that `zig build test` runs. In the source repository, `validation/` checks whole files against PyArrow and parquet-rs, the Apache parquet-testing corpus, a pinned corpus of real-world files (values, peak memory, and time against PyArrow, Arrow C++, parquet-rs, DuckDB, Polars, DataFusion, and ClickHouse), damaged input, leaks, and coverage; `bench/` times zarrow against other Parquet readers; `tools/` installs the readers and the corpus they compare with. Each folder has its own README there.
+`tests/` holds the unit tests that `zig build test` runs. In the source repository, `validation/` checks whole files against PyArrow and parquet-rs, the Apache parquet-testing corpus, a pinned corpus of real-world files (values, peak memory, and time against PyArrow, Arrow C++, parquet-rs, DuckDB, Polars, DataFusion, and ClickHouse), damaged input, leaks, and coverage; `bench/` times zparq against other Parquet readers; `tools/` installs the readers and the corpus they compare with. Each folder has its own README there.
 
 ## Status
 
-zarrow is in early development: version 0.0.0, no stable API yet, single-threaded, and checked on Linux x86_64 only. Files it writes are standard Parquet with no zarrow-specific metadata; their `created_by` names the release as `zarrow version X.Y.Z`. Before 1.0, a minor version may change the bytes zarrow writes, but never so that other readers stop reading back the same values. Not supported: Parquet modular encryption (refused with a named error), bloom filters, remote object stores, and query or compute features.
+zparq is in early development: version 0.0.0, no stable API yet, single-threaded, and checked on Linux x86_64 only. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. Before 1.0, a minor version may change the bytes zparq writes, but never so that other readers stop reading back the same values. Not supported: Parquet modular encryption (refused with a named error), bloom filters, remote object stores, and query or compute features.
 
 ## License
 
-zarrow is licensed under the [Apache License, Version 2.0](LICENSE). The logo and section strips in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0; [`NOTICE`](NOTICE) has the details.
+zparq is licensed under the [Apache License, Version 2.0](LICENSE). The logo and section strips in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0; [`NOTICE`](NOTICE) has the details.
 
 <p align="center">
   <picture>

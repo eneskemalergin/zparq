@@ -1,4 +1,4 @@
-"""Write the small Parquet fixtures that the zarrow unit tests embed.
+"""Write the small Parquet fixtures that the zparq unit tests embed.
 
 Run with the pinned peer Python (PyArrow 25.0.1 and DuckDB 1.5.5) from the
 repository root:
@@ -8,7 +8,7 @@ repository root:
 The fixtures go to tests/data unless DIRECTORY is given. Each fixture is
 written with fixed writer options so the bytes are stable for a given writer
 version. The tests assert values that the named writer produced, not values a
-zarrow writer produced.
+zparq writer produced.
 """
 
 import os

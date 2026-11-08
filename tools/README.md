@@ -1,6 +1,6 @@
 # Comparison tools
 
-Installs the pinned peers that [validation](../validation/README.md) and the [benchmarks](../bench/README.md) compare zarrow with. Using zarrow needs none of them.
+Installs the pinned peers that [validation](../validation/README.md) and the [benchmarks](../bench/README.md) compare zparq with. Using zparq needs none of them.
 
 ```bash
 bash tools/install.sh status                 # pinned version and state of each peer
@@ -22,7 +22,7 @@ bash tools/install.sh check all              # receipts, links, and smoke checks
 
 Every scanner prints `rows=N nulls=N acc=N` for `FILE COLUMN REPEATS`. None of them uses more than one thread. The column-scan cases of the benchmarks follow the Kikkon/parquet-benchmark suite, a public comparison of Parquet readers: its row pattern, page-size split, and directory layout come from [write_parquet.py](https://github.com/Kikkon/parquet-benchmark/blob/main/write_parquet.py).
 
-The stream adapters read every column (or `--columns A,B`) as Arrow batches of 65,536 rows, and read every byte of every buffer. They print `pass rows=N batches=N`; with `--digest` they also print one `FIELD` line per column, the digests that validation's real-data check defines, so their output can be compared with `zarrow-stream`'s. `--default-threads` keeps the tool's own thread count; without it each runs on one thread. `stream_smoke.py` checks each adapter against PyArrow's digests on a fixture of three row groups.
+The stream adapters read every column (or `--columns A,B`) as Arrow batches of 65,536 rows, and read every byte of every buffer. They print `pass rows=N batches=N`; with `--digest` they also print one `FIELD` line per column, the digests that validation's real-data check defines, so their output can be compared with `zparq-stream`'s. `--default-threads` keeps the tool's own thread count; without it each runs on one thread. `stream_smoke.py` checks each adapter against PyArrow's digests on a fixture of three row groups.
 
 ## How an installation works
 

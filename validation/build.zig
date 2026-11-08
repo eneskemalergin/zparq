@@ -1,4 +1,4 @@
-//! Builds what validation runs: the adapters that drive the zarrow public
+//! Builds what validation runs: the adapters that drive the zparq public
 //! module for the checks in `checks/`, the in-process validator, and the unit
 //! tests again, timed or for coverage. The root build knows nothing of this.
 
@@ -7,17 +7,17 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const dependency = b.dependency("zarrow", .{ .target = target, .optimize = optimize });
-    const zarrow = dependency.module("zarrow");
-    const imports: []const std.Build.Module.Import = &.{.{ .name = "zarrow", .module = zarrow }};
+    const dependency = b.dependency("zparq", .{ .target = target, .optimize = optimize });
+    const zparq = dependency.module("zparq");
+    const imports: []const std.Build.Module.Import = &.{.{ .name = "zparq", .module = zparq }};
 
-    // One program, compiled once (zarrow is compiled once per program otherwise), and
+    // One program, compiled once (zparq is compiled once per program otherwise), and
     // installed under each name it runs as: the adapters and the validator. See
-    // zarrow-validate.zig.
+    // zparq-validate.zig.
     const program = b.addExecutable(.{
-        .name = "zarrow-validate",
+        .name = "zparq-validate",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("zarrow-validate.zig"),
+            .root_source_file = b.path("zparq-validate.zig"),
             .target = target,
             .optimize = optimize,
             .strip = optimize == .ReleaseFast,
@@ -25,11 +25,11 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(program);
-    for ([_][]const u8{ "zarrow-dump", "zarrow-rewrite", "zarrow-record-write", "zarrow-ingest", "zarrow-stream", "zarrow-ipc-write", "zarrow-ipc-rewrite", "zarrow-prune", "validate" }) |name| {
+    for ([_][]const u8{ "zparq-dump", "zparq-rewrite", "zparq-record-write", "zparq-ingest", "zparq-stream", "zparq-ipc-write", "zparq-ipc-rewrite", "zparq-prune", "validate" }) |name| {
         b.getInstallStep().dependOn(&b.addInstallBinFile(program.getEmittedBin(), name).step);
     }
     b.installArtifact(b.addLibrary(.{
-        .name = "zarrow_interop",
+        .name = "zparq_interop",
         .linkage = .dynamic,
         .root_module = b.createModule(.{
             .root_source_file = b.path("adapters/arrow_bridge.zig"),
@@ -53,8 +53,8 @@ pub fn build(b: *std.Build) void {
     for ([_]bool{ false, true }) |for_coverage| {
         const internal = b.addTest(.{
             .name = "internal",
-            // The zarrow module itself, so its tests link what the root build links.
-            .root_module = zarrow,
+            // The zparq module itself, so its tests link what the root build links.
+            .root_module = zparq,
             .test_runner = if (for_coverage) null else runner,
             .use_llvm = for_coverage,
         });

@@ -1,6 +1,6 @@
 # Errors
 
-What should a reader do with bytes it does not understand? zarrow's answer is to stop: an encoding, codec, page type, or physical type it does not handle returns a named error and no values from that column. An annotation it does not convert fails when the column becomes Arrow arrays; a plain column read still returns the physical values, which are what the file stores. Plausible values from unknown bytes are worse than a refusal.
+What should a reader do with bytes it does not understand? zparq's answer is to stop: an encoding, codec, page type, or physical type it does not handle returns a named error and no values from that column. An annotation it does not convert fails when the column becomes Arrow arrays; a plain column read still returns the physical values, which are what the file stores. Plausible values from unknown bytes are worse than a refusal.
 
 Every failure is a Zig error from an explicit error set, so a `switch` over one is checked by the compiler. The names fall into three groups, by whose fault the failure is.
 
@@ -17,14 +17,14 @@ The bytes break the Parquet or Arrow format, or contradict themselves.
 - `TimestampOutOfRange`, `DecimalOutOfRange`: an INT96 timestamp does not fit nanoseconds in an `i64`, or a decimal does not fit Decimal128, when converting to Arrow.
 - In Arrow IPC: `InvalidStream`, `TruncatedStream`, `InvalidFlatbuffer`, and `InvalidBody`.
 
-## zarrow does not support it
+## zparq does not support it
 
-The file is valid, but uses something zarrow does not read or write. [Coverage](Coverage) lists what is supported.
+The file is valid, but uses something zparq does not read or write. [Coverage](Coverage) lists what is supported.
 
 - `Encrypted`: Parquet modular encryption, whether the whole file is encrypted (it ends in `PARE`) or only some column chunks.
 - `ExternalColumnChunk`: a column chunk stored in another file.
-- `UnsupportedEncoding`, `UnsupportedCompression`, `UnsupportedPage`, `UnsupportedPhysicalType`: an encoding, codec, page type, or physical type zarrow does not decode. LZO pages, and BIT_PACKED as a value encoding, end here.
-- `UnsupportedLogicalType`, `UnsupportedNesting`: an annotation zarrow does not convert, a legacy list shape, or a repeated leaf given to a call that takes only flat ones.
+- `UnsupportedEncoding`, `UnsupportedCompression`, `UnsupportedPage`, `UnsupportedPhysicalType`: an encoding, codec, page type, or physical type zparq does not decode. LZO pages, and BIT_PACKED as a value encoding, end here.
+- `UnsupportedLogicalType`, `UnsupportedNesting`: an annotation zparq does not convert, a legacy list shape, or a repeated leaf given to a call that takes only flat ones.
 - `DictionaryUnsupported`, `ViewUnsupported`, `UnsupportedPredicate`: a `RecordBatchReader` option asked for something its field cannot give ([Record batches](Record-Batches#byte-arrays-as-dictionaries-or-views), [Filters and pruning](Filters-and-Pruning#terms)).
 - `UnsupportedFormat`, `UnsupportedType`: an Arrow format the record writer, or a type the IPC reader and writer, does not handle.
 - `DictionaryReplacement`: an IPC file asked to hold a second, different dictionary for a field.

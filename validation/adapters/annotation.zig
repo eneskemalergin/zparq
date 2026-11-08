@@ -2,7 +2,7 @@
 //! Parquet columns back out. A byte-array column is UTF-8 when its logical
 //! type (or, without one, its converted type) is a string.
 
-const zarrow = @import("zarrow");
+const zparq = @import("zparq");
 
 pub const Annotation = enum {
     /// No logical or converted type.
@@ -13,7 +13,7 @@ pub const Annotation = enum {
     other,
 };
 
-pub fn annotation(node: zarrow.metadata.SchemaNode) Annotation {
+pub fn annotation(node: zparq.metadata.SchemaNode) Annotation {
     if (node.logical_type) |logical| return if (logical == .string) .text else .other;
     if (node.converted_type) |converted| return if (converted == .utf8) .text else .other;
     return .none;

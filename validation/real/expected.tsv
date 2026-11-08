@@ -1,12 +1,12 @@
 # The real-world corpus (tools/peers/real-data/corpus.tsv): one row per file.
 # values: pass, or refused:ERROR under the default options.
-# peak_ratio_max: zarrow peak RSS over PyArrow's, measured at the checked build.
+# peak_ratio_max: zparq peak RSS over PyArrow's, measured at the checked build.
 # time_ratio_max: median time over PyArrow's, ReleaseFast build, startup removed;
 # - when the file has no time bound: it is not timed.
 # A refused file's bounds were measured at a raised decode budget.
 # file	values	peak_ratio_max	time_ratio_max	cold_time_ratio_max	fastest_ratio_max
 #
-# fastest_ratio_max bounds zarrow's time over the fastest peer's time in the same
+# fastest_ratio_max bounds zparq's time over the fastest peer's time in the same
 # batch of runs, one thread each, for the files that validation/real/peers.tsv times
 # (a dash: not timed). Bound: the higher of two measured batches, times a quarter over.
 yellow_tripdata_2024-01.parquet	pass	0.32	0.85	-	1.16

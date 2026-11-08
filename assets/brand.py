@@ -1,4 +1,4 @@
-"""The zarrow logo files: icon, README logos, section strips and the social card.
+"""The zparq logo files: icon, README logos, section strips and the social card.
 
 The icon is a 160 x 160 near-black tile with an amber border. On it stand
 three columns of a Parquet file, each a stack of page cells. The middle
@@ -7,7 +7,7 @@ column is the one being read: it is lifted out of the file, amber, under a
 Below the columns is a foot with the Z of the Zig logo seated in it.
 
 The name is set in outlined JetBrains Mono Bold; its z is amber, so the name
-reads as Zig plus Arrow. On a light page the amber deepens to burnt amber,
+carries the family's Zig signal. On a light page the amber deepens to burnt amber,
 which keeps 3:1 contrast on white.
 
 The section strip is 480 x 28: columns of page cells either side of the Zig
@@ -30,6 +30,8 @@ from __future__ import annotations
 import argparse
 import io
 from pathlib import Path
+
+NAME = "zparq"
 
 # Colours: the near-black tile, cream, Zig amber, and the text greys on dark.
 INK = "#151515"
@@ -173,8 +175,8 @@ class Face:
 
 
 def name(mono: Face, cx: float, base: float, cap: float, ink: str, signal: str) -> str:
-    """'zarrow' with cap height `cap`, centred on cx; the z in the signal colour."""
-    return mono.set("zarrow", cap * mono.upem / mono.cap, cx, base, [signal] + [ink] * 5, align="center")[0]
+    """'zparq' with cap height `cap`, centred on cx; the z in the signal colour."""
+    return mono.set(NAME, cap * mono.upem / mono.cap, cx, base, [signal] + [ink] * (len(NAME) - 1), align="center")[0]
 
 
 # ----------------------------------------------------------------- strip --
@@ -242,14 +244,14 @@ def card(mono: Face, mono_r: Face, inter: Face, inter_label: Face, address: str 
     tw = right - x0
     rec, y = [], 0.0
     rec.append(inter_label.set(CARD_LABEL, 20, x0, y + 15, TAGLINE, track=0.18)[0])
-    size = min(108, tw / (6 * 0.6))
+    size = min(108, tw / (len(NAME) * 0.6))
     cap = size * mono.cap / mono.upem
     y += 15 + 26 + cap
-    rec.append(mono.set("zarrow", size, x0, y, [AMBER] + [CREAM] * 5)[0])
+    rec.append(mono.set(NAME, size, x0, y, [AMBER] + [CREAM] * (len(NAME) - 1))[0])
     lines = wrap(inter, CARD_SENTENCE, 30, tw)
     if len(lines) > 2:
         raise SystemExit(f"the card sentence takes {len(lines)} lines; it must fit in two")
-    y += 22
+    y += 22 + 0.25 * cap  # room for the p and q below the baseline
     for line in lines:
         y += 40
         rec.append(inter.set(line, 30, x0, y, CREAM)[0])
@@ -273,8 +275,8 @@ def card(mono: Face, mono_r: Face, inter: Face, inter_label: Face, address: str 
     record = f'<g transform="translate(0 {fmt(dy)})">{"".join(rec)}</g>'
     strip = (f'<g transform="translate({fmt((CARD_W - 2 * STRIP_W) / 2)} {fmt(CARD_H - CARD_M - 2 * STRIP_H)}) '
              f'scale(2)">{strip_body(CREAM, AMBER)}</g>')
-    desc = (f"The zarrow icon beside the name zarrow, the sentence: {CARD_SENTENCE} The facts "
-            f"{', '.join(CARD_FACTS)}, and the zarrow section strip along the foot.")
+    desc = (f"The zparq icon beside the name zparq, the sentence: {CARD_SENTENCE} The facts "
+            f"{', '.join(CARD_FACTS)}, and the zparq section strip along the foot.")
     return svg_doc(CARD_W, CARD_H, f'<rect width="{CARD_W}" height="{CARD_H}" fill="{INK}"/>'
                    + icon + rule + record + strip, desc)
 
@@ -284,7 +286,7 @@ def card(mono: Face, mono_r: Face, inter: Face, inter_label: Face, address: str 
 
 def svg_doc(w: int, h: int, body: str, desc: str) -> str:
     return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
-            f'aria-labelledby="title description">\n  <title id="title">zarrow</title>\n'
+            f'aria-labelledby="title description">\n  <title id="title">zparq</title>\n'
             f'  <desc id="description">{desc}</desc>\n  {body}\n</svg>\n')
 
 
@@ -298,9 +300,9 @@ def main() -> None:
     mono, mono_r = Face(a.mono, 700), Face(a.mono, 400)
     inter, inter_label = Face(a.inter, 400), Face(a.inter, 600)
     body = TILE + mark() + FOOT
-    named = " Below it the name zarrow, its z in amber."
+    named = " Below it the name zparq, its z in amber."
     files = {
-        "zarrow-icon.svg": svg_doc(160, 160, body, ICON_DESC),
+        "zparq-icon.svg": svg_doc(160, 160, body, ICON_DESC),
         "logo-readme-dark.svg": svg_doc(160, 200, body + name(mono, 80, 192, 26, CREAM, AMBER), ICON_DESC + named),
         "logo-readme-light.svg": svg_doc(160, 200, body + name(mono, 80, 192, 26, INK, BURNT), ICON_DESC + named),
         "footer-dark.svg": svg_doc(STRIP_W, STRIP_H, strip_body(CREAM, AMBER), STRIP_DESC),

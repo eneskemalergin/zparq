@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from oracles import AGREEMENT, FOOTER_SHARE, FileResult, Run, cmd_conformance, compare_column, explained, mutate_bytes, pyarrow_verdicts, zarrow_output
+from oracles import AGREEMENT, FOOTER_SHARE, FileResult, Run, cmd_conformance, compare_column, explained, mutate_bytes, pyarrow_verdicts, zparq_output
 
 import random
 import sys
@@ -101,7 +101,7 @@ class PeerCrash(unittest.TestCase):
 
 class PyArrowTieBreak(unittest.TestCase):
     """PyArrow's verdict decides a difference, and a rule only excuses a peer part
-    when every column zarrow read equals the undamaged file or agrees with PyArrow."""
+    when every column zparq read equals the undamaged file or agrees with PyArrow."""
 
     def result(self, z, r):
         return FileResult("f", z, r)
@@ -221,11 +221,11 @@ class Limits(unittest.TestCase):
 
 
 class Differ(unittest.TestCase):
-    def test_recorded_difference_covers_every_zarrow_value(self):
+    def test_recorded_difference_covers_every_zparq_value(self):
         changed = {**FLAT_Z, "values": ["1", None, "1", "1"]}
         original = FileResult("f", Fake(columns={(0, 0): FLAT_Z}), Fake())
-        self.assertEqual(zarrow_output(original), zarrow_output(original))
-        self.assertNotEqual(zarrow_output(original), zarrow_output(FileResult("f", Fake(columns={(0, 0): changed}), Fake())))
+        self.assertEqual(zparq_output(original), zparq_output(original))
+        self.assertNotEqual(zparq_output(original), zparq_output(FileResult("f", Fake(columns={(0, 0): changed}), Fake())))
 
 
 class Mutate(unittest.TestCase):
@@ -247,7 +247,7 @@ class Mutate(unittest.TestCase):
         rules = [("*", "-", "everything")]
         for outcome in ("crash", "differ"):
             result = FileResult.__new__(FileResult)
-            result.outcome, result.details, result.zarrow = outcome, [], Fake(columns={})
+            result.outcome, result.details, result.zparq = outcome, [], Fake(columns={})
             self.assertFalse(explained(result, rules, None))
 
 

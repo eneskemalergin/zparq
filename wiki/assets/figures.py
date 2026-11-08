@@ -12,7 +12,7 @@ Every number drawn here was read from a file in tests/data:
   row groups of 1000 rows, four columns, uncompressed v1 pages. The chunk offsets and sizes come
   from its footer; the page sizes and first rows from the page headers of each chunk. The id
   column holds the row number, so a page's ids are its rows.
-- nested_strings.parquet: the four rows of `items` and the levels zarrow reads from them.
+- nested_strings.parquet: the four rows of `items` and the levels zparq reads from them.
 """
 
 import sys
@@ -93,7 +93,7 @@ def file_layout(t):
     return f
 
 
-# nested_strings.parquet, column items: the rows and the level entries zarrow reads.
+# nested_strings.parquet, column items: the rows and the level entries zparq reads.
 ROWS = ["null", "[]", "[null]", '["a", null, "bb"]']
 ENTRIES = [(0, "", 0, 0), (1, "", 1, 0), (2, "null", 2, 0), (3, '"a"', 3, 0), (3, "null", 2, 1), (3, '"bb"', 3, 1)]
 

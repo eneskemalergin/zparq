@@ -1,4 +1,4 @@
-//! Builds the `zarrow` module, runs its unit tests, and checks the formatting of
+//! Builds the `zparq` module, runs its unit tests, and checks the formatting of
 //! the shipped sources and build files.
 
 const std = @import("std");
@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) void {
     const filter = b.option([]const u8, "test-filter", "Run only the unit tests whose names contain this text");
     const filters: []const []const u8 = if (filter) |text| &.{text} else &.{};
 
-    const module = b.addModule("zarrow", .{
+    const module = b.addModule("zparq", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -80,7 +80,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("tests/root.zig"),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "zarrow", .module = module }},
+                .imports = &.{.{ .name = "zparq", .module = module }},
             }),
             .filters = filters,
         });

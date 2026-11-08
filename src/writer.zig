@@ -870,7 +870,7 @@ pub const Writer = struct {
             if (writer.header.written().len > writer.options.max_footer_bytes) return error.MetadataTooLarge;
         }
         // `created_by`: readers parse "<name> version X.Y.Z" to recognise the writer's release.
-        try compact.binary(6, "zarrow version " ++ @import("build_options").version);
+        try compact.binary(6, "zparq version " ++ @import("build_options").version);
         if (writer.options.statistics and writer.ordersDefined()) {
             // TYPE_ORDER for every leaf: a union whose member 1 is an empty struct.
             try compact.field(7, 9);

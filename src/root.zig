@@ -14,7 +14,7 @@ const rle = @import("rle.zig");
 const thrift = @import("thrift.zig");
 
 /// The package version, from build.zig.zon. Written files name it in
-/// `created_by` as `zarrow version X.Y.Z`.
+/// `created_by` as `zparq version X.Y.Z`.
 pub const version: []const u8 = @import("build_options").version;
 
 pub const metadata = @import("metadata.zig");

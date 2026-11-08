@@ -1,4 +1,4 @@
-# Every feature zarrow claims, with the checks that back it. checks/features.py
+# Every feature zparq claims, with the checks that back it. checks/features.py
 # fails when a feature has no reference or a reference does not resolve:
 #   unit:NAME        NAME is the full name of exactly one test in src/ or tests/;
 #                    an existence check, not proof that the test fails without the feature

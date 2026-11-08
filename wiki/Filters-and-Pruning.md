@@ -1,13 +1,13 @@
 # Filters and pruning
 
-A filter on a `RecordBatchReader` decides what the stream reads, not which rows it returns. zarrow skips every row group whose statistics rule the filter out and every page whose page index rules it out, then returns all the rows of what is left. Rows that do not match can come back with the ones that do, and dropping them is the caller's job.
+A filter on a `RecordBatchReader` decides what the stream reads, not which rows it returns. zparq skips every row group whose statistics rule the filter out and every page whose page index rules it out, then returns all the rows of what is left. Rows that do not match can come back with the ones that do, and dropping them is the caller's job.
 
 ```zig
-const terms = [_]zarrow.predicate.Term{.{ .field = 0, .op = .{ .between = .{
+const terms = [_]zparq.predicate.Term{.{ .field = 0, .op = .{ .between = .{
     .lo = .{ .signed = 2500 },
     .hi = .{ .signed = 2600 },
 } } }};
-var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .filter = &terms });
+var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .filter = &terms });
 ```
 
 ## What a filter skips
@@ -56,7 +56,7 @@ Values are physical. An integer (`.signed` or `.unsigned`, by the leaf's annotat
 
 ## When nothing is skipped
 
-Pruning only ever leaves out data that cannot match. Where the file does not say enough, zarrow reads:
+Pruning only ever leaves out data that cannot match. Where the file does not say enough, zparq reads:
 
 - A minimum and maximum decide only when the footer gives the column's order as TYPE_DEFINED. Null counts decide `is_null`, `is_not_null`, and a span that holds only nulls, whatever the order.
 - Each missing piece only stops its own kind of pruning. Without statistics a row group is read; without a ColumnIndex and an OffsetIndex for the filtered field, every page of the row groups that remain is read. A file with neither is read in full.
@@ -66,4 +66,4 @@ Pruning only ever leaves out data that cannot match. Where the file does not say
 ## Where next
 
 - [Record batches](Record-Batches): the batch rules a filtered stream keeps, such as never spanning two row ranges.
-- [Writing files](Writing-Files#statistics-and-the-page-index): the statistics and page index zarrow writes, which make its own files prunable.
+- [Writing files](Writing-Files#statistics-and-the-page-index): the statistics and page index zparq writes, which make its own files prunable.
