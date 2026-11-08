@@ -1013,8 +1013,9 @@ fn fixedStep(step: Step, counts: Counts, validity: ?BitRange) Error!void {
         },
         .delta_binary_packed => {
             switch (batch.physical_type) {
-                .int32 => try cursor.values.next(i32, @as([*]i32, @ptrCast(@alignCast(region.ptr)))[0..present]),
-                .int64 => try cursor.values.next(i64, @as([*]i64, @ptrCast(@alignCast(region.ptr)))[0..present]),
+                // A step with no present values may have an empty region with no allocation behind it, so the cast is skipped.
+                .int32 => if (present > 0) try cursor.values.next(i32, @as([*]i32, @ptrCast(@alignCast(region.ptr)))[0..present]),
+                .int64 => if (present > 0) try cursor.values.next(i64, @as([*]i64, @ptrCast(@alignCast(region.ptr)))[0..present]),
                 else => return error.UnsupportedEncoding,
             }
             if (validity) |valid| expandDense(region, width, present, slots, valid);

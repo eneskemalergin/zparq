@@ -708,7 +708,8 @@ fn fill(plan: *Plan, root: *Node, rows: usize) Error!void {
 /// has one slot per instance of its context, so its slots are copied as runs.
 fn fillNested(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: usize) Error!void {
     node.len = rows;
-    node.nulls = 0;
+    // A leaf's null count comes from its values: `carve` clears it, and an adopted leaf keeps its own.
+    if (node.kind != .primitive) node.nulls = 0;
     switch (node.kind) {
         .structure => {
             if (node.first_leaf == node.leaf_end) {
@@ -822,6 +823,12 @@ fn listRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: 
 fn primitiveRows(plan: *Plan, node: *Node, rows: usize) Error!void {
     const column = &plan.columns[node.first_leaf];
     if (column.slot_end - column.slot != rows) return error.InvalidMetadata;
+    if (adopts(plan, node)) {
+        // An adopted leaf's buffers are its window's own, set up by `carve`; copying would copy them onto themselves.
+        column.entry = column.entry_end;
+        column.slot = column.slot_end;
+        return;
+    }
     if (rows == 0) {
         // Nothing to copy; a byte array still needs its single zero offset.
         node.offsets_used = if (isByteArray(node)) 1 else 0;

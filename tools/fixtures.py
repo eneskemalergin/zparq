@@ -113,6 +113,16 @@ def main() -> None:
     if duckdb.__version__ != "1.5.5":
         sys.exit(f"expected duckdb 1.5.5, found {duckdb.__version__}")
     write_duckdb_nullable("duckdb_nullable.parquet")
+    write("struct_list.parquet", pa.table({
+        "s": pa.array([
+            {"a": 1, "l": [1, 2]},
+            {"a": None, "l": []},
+            None,
+            {"a": 4, "l": None},
+            {"a": 5, "l": [None, 7]},
+            {"a": 6, "l": [8]},
+        ], pa.struct([("a", pa.int64()), ("l", pa.list_(pa.int32()))])),
+    }), use_dictionary=False, store_schema=False)
     write("nested_strings.parquet", pa.table({
         "items": pa.array([None, [], [None], ["a", None, "bb"]], pa.list_(pa.string())),
     }), compression="zstd", use_dictionary=False, store_schema=False)

@@ -150,6 +150,15 @@ fn expectStreamMatchesRecords(allocator: std.mem.Allocator, reader: *zarrow.Read
     try std.testing.expectEqual(@as(usize, @intCast(expected.array.length)), start);
 }
 
+test "[regression] - [record stream]: a flat leaf beside a list in one struct streams the record tree's rows" {
+    // `s` is a struct of `a: int64` and `l: list<int32>`, with a null struct, a
+    // null `a`, a null list, an empty list, and a null element: the flat leaf
+    // `a` is adopted from its window while its parent also holds a list.
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.struct_list, .{});
+    defer reader.deinit();
+    try expectStreamMatchesRecords(gpa, &reader, 0, &.{0});
+}
+
 fn foreignArrayRelease(array: *zarrow.arrow.Array) callconv(.c) void {
     array.release = null;
 }

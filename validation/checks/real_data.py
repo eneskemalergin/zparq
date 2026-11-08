@@ -100,17 +100,19 @@ class Failure(Exception):
 
 # --- zarrow: the adapter's outcome and digests -------------------------------
 
-# Every zarrow process this module starts runs with glibc's huge-page tunable:
-# its large page bodies are fresh allocations, and huge pages cut their fault
-# cost (validation/README.md). The peers' environments are not changed.
-HUGETLB_TUNABLE = "glibc.malloc.hugetlb=1"
+# Every zarrow process this module starts runs with two glibc tunables: its large
+# page bodies are fresh allocations, so huge pages cut their fault cost, and a
+# 32 MiB mmap threshold serves bodies below it from the heap, which keeps freed
+# memory for the next page instead of unmapping it (validation/README.md). The
+# peers' environments are not changed.
+ALLOCATOR_TUNABLES = "glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=33554432"
 
 
 def zarrow_env():
-    """The environment of a zarrow process: this one's, with the huge-page tunable
+    """The environment of a zarrow process: this one's, with the allocator tunables
     appended to any GLIBC_TUNABLES already set."""
     tunables = os.environ.get("GLIBC_TUNABLES")
-    value = f"{tunables}:{HUGETLB_TUNABLE}" if tunables else HUGETLB_TUNABLE
+    value = f"{tunables}:{ALLOCATOR_TUNABLES}" if tunables else ALLOCATOR_TUNABLES
     return {**os.environ, "GLIBC_TUNABLES": value}
 
 

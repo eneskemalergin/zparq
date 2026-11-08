@@ -70,7 +70,7 @@ Each stage writes its own log. Stages that only read zarrow's built binaries and
 
 The adapters and the validator are built ReleaseSafe, so undefined behavior in zarrow becomes a crash a check sees. `real-time` alone uses a ReleaseFast build of the stream adapter (`real-build`), so its ratios measure the build users run. Builds go to `validation/zig-out/`.
 
-The real-world checks (`checks/real_data.py` and `checks/real_peers.py`) run zarrow with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` (`ZARROW_ENV` in `checks/real_data.py`), because zarrow's large page bodies are fresh allocations that huge pages fault in more cheaply. The peers keep their own allocators and environment, and a value already in `GLIBC_TUNABLES` stays, with this setting appended.
+The real-world checks (`checks/real_data.py` and `checks/real_peers.py`) run zarrow with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=33554432` (`zarrow_env` in `checks/real_data.py`), because zarrow's large page bodies are fresh allocations: huge pages fault them in more cheaply, and with a 32 MiB mmap threshold glibc serves bodies below it from the heap and reuses freed memory instead of unmapping it. The peers keep their own allocators and environment, and a value already in `GLIBC_TUNABLES` stays, with this setting appended.
 
 ## Outcomes against parquet-rs
 
