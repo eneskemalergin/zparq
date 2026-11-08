@@ -19,7 +19,7 @@ The reader's options apply to everything read through it, cursors and streams in
 
 ## Cursors
 
-`ColumnCursor` and `RowCursor` take their own limits, and the reader's smaller ones still apply.
+`ColumnCursor` takes its own limits, and the reader's smaller ones still apply.
 
 | Option                  | Default | At the limit       |
 | ----------------------- | ------- | ------------------ |
@@ -29,7 +29,7 @@ The reader's options apply to everything read through it, cursors and streams in
 | `max_header_bytes`      | 64 KiB  | `HeaderTooLarge`   |
 | `max_decode_bytes`      | 64 MiB  | `DecodeTooLarge`   |
 
-A cursor keeps the largest page, dictionary, and scratch it has seen, so its memory follows the page size rather than the row group size. It decompresses each page whole, and decodes its values a view at a time. `max_output_bytes` counts validity and offsets with the values; a single value, or for `RowCursor` a single record, that cannot fit fails rather than being split.
+A cursor keeps the largest page, dictionary, and scratch it has seen, so its memory follows the page size rather than the row group size. It decompresses each page whole, and decodes its values a view at a time. `max_output_bytes` counts validity and offsets with the values; a single value that cannot fit fails rather than being split.
 
 ## Record batches
 
@@ -53,6 +53,18 @@ For a stream over a file, the peak of requested live bytes is bounded by:
 The leaves share one stored-page buffer for compressed v1 pages and for dictionaries they do not keep, so the sum over $`S_l`$ overstates that part. Flat rows an Arrow array takes over add nothing to $`O`$: they belong to the array until it is released, outside the stream's limits.
 
 A dictionary field is charged its plain output plus 4 bytes per row, and a view field its plain output plus 12 bytes per row, so $`O`$ bounds both.
+
+## Whole row groups
+
+`readRowGroup` and `readRowGroupColumns` return one row group as one Arrow struct array. They read the group as a single record batch under a fixed budget of 1 GiB, which is part of the library and not an option:
+
+| Budget covers              | At the limit     |
+| -------------------------- | ---------------- |
+| the group's logical output | `OutputTooLarge` |
+| one stored page            | `PageTooLarge`   |
+| the decode state (2 GiB)   | `DecodeTooLarge` |
+
+A group over the budget fails with that error and returns none of its rows. Read such a group with a `RecordBatchReader`, which returns it in batches. The array a call returns holds the whole group, so the budget also bounds that array.
 
 ## Writers
 

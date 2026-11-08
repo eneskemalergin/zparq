@@ -64,47 +64,6 @@ fn readStreaming(allocator: std.mem.Allocator, bytes: []const u8) !void {
     }
 }
 
-fn readRows(allocator: std.mem.Allocator) !void {
-    var reader = try zarrow.openBuffer(allocator, support.fixtures.nested, .{});
-    defer reader.deinit();
-    var cursor = try zarrow.RowCursor.init(&reader, 0, 0, .{ .max_output_bytes = 16 });
-    defer cursor.deinit();
-    if (cursor.next()) |_| return error.TestUnexpectedResult else |err| {
-        if (err == error.OutOfMemory) return err;
-        try std.testing.expectEqual(error.OutputTooLarge, err);
-    }
-    try std.testing.expectError(error.CursorFailed, cursor.next());
-    cursor.rewind();
-    try std.testing.expectError(error.OutputTooLarge, cursor.next());
-    cursor.deinit();
-    cursor = try zarrow.RowCursor.init(&reader, 0, 0, .{ .max_output_bytes = 1024 });
-    var rows: usize = 0;
-    while (try cursor.next()) |_| rows += 1;
-    try std.testing.expectEqual(@as(usize, 4), rows);
-}
-
-fn readStringRows(allocator: std.mem.Allocator) !void {
-    var reader = try zarrow.openBuffer(allocator, support.fixtures.nested_strings, .{});
-    defer reader.deinit();
-    var cursor = try zarrow.RowCursor.init(&reader, 0, 0, .{});
-    defer cursor.deinit();
-    var row: usize = 0;
-    while (try cursor.next()) |batch| {
-        try std.testing.expectEqual(batch.valueCount() + 1, batch.byteArrayOffsets().len);
-        var lists = try batch.listView(allocator);
-        defer lists.deinit(allocator);
-        try std.testing.expectEqual(row == 0, lists.isNull(0));
-        if (row == 2) try std.testing.expect(batch.isNull(0));
-        if (row == 3) {
-            try std.testing.expectEqualStrings("a", batch.byteArray(0));
-            try std.testing.expect(batch.isNull(1));
-            try std.testing.expectEqualStrings("bb", batch.byteArray(2));
-        }
-        row += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 4), row);
-}
-
 test "[integration] - [column cursor]: page slices preserve values and null positions through both sources" {
     inline for (fixtures) |bytes| {
         var reader = try zarrow.openBuffer(gpa, bytes, .{});
@@ -226,36 +185,6 @@ test "[edge] - [column cursor]: exact string output budget and declared-size tru
     reader.metadata.row_groups[0].columns[5].total_compressed_size = 1;
     try cursor.select(0, 5);
     try std.testing.expectError(error.InvalidThrift, cursor.next());
-}
-
-test "[integration] - [row cursor]: preserves complete repeated records and null containers" {
-    var reader = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
-    defer reader.deinit();
-    var cursor = try zarrow.RowCursor.init(&reader, 0, 0, .{});
-    defer cursor.deinit();
-    const expected = [_][]const i32{ &.{ 1, 2 }, &.{}, &.{}, &.{ 3, 0, 4 } };
-    for (0..2) |_| {
-        for (expected, 0..) |values, row| {
-            const batch = (try cursor.next()).?;
-            try std.testing.expectEqual(@as(usize, 1), batch.rowCount());
-            try std.testing.expectEqualSlices(i32, values, try batch.values(i32));
-            var lists = try batch.listView(gpa);
-            defer lists.deinit(gpa);
-            try std.testing.expectEqual(row == 1, lists.isNull(0));
-        }
-        try std.testing.expectEqual(@as(?*const zarrow.Batch, null), try cursor.next());
-        cursor.rewind();
-    }
-}
-
-test "[failure] - [row cursor]: bounds oversized records and cleans up partial output" {
-    try readRows(gpa);
-    try std.testing.checkAllAllocationFailures(gpa, readRows, .{});
-}
-
-test "[integration] - [row cursor]: retains binary offset sentinels for empty and null lists" {
-    try readStringRows(gpa);
-    try std.testing.checkAllAllocationFailures(gpa, readStringRows, .{});
 }
 
 test "[failure] - [column cursor]: refuses repeated leaves and external chunks at selection" {

@@ -75,11 +75,11 @@ fn nestedRoundtrip(allocator: std.mem.Allocator, options: zarrow.writer.Options)
             else => return error.TestUnexpectedResult,
         }
     }
-    var cursor = try zarrow.RowCursor.init(&reader, 0, 0, .{});
-    defer cursor.deinit();
+    var stream = try zarrow.RecordBatchReader.init(allocator, &reader, .{ .fields = &.{0}, .max_rows = 1 });
+    defer stream.deinit();
     var count: usize = 0;
-    while (try cursor.next()) |row| {
-        if (count == 3) try std.testing.expectEqualSlices(i32, &.{ 3, 0, 4 }, try row.values(i32));
+    while (try stream.next()) |batch| {
+        if (count == 3) try std.testing.expectEqualSlices(i32, &.{ 3, 0, 4 }, try batch.columns[0].batch.values(i32));
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 4), count);

@@ -62,8 +62,8 @@ fn encodeRange(list: *std.ArrayList(u8), allocator: std.mem.Allocator, batch: *c
     }
 }
 
-/// Logical output of a batch under the per-entry accounting that `RowCursor`
-/// documents, plus the first offset of each byte-array leaf.
+/// Logical output of a batch under the per-entry accounting that
+/// `max_output_bytes` documents, plus the first offset of each byte-array leaf.
 fn batchCost(batch: *const zarrow.RecordBatch) usize {
     var cost: usize = 0;
     for (batch.columns) |view| {
@@ -93,8 +93,7 @@ fn batchCost(batch: *const zarrow.RecordBatch) usize {
 }
 
 /// Compares every leaf of every row group, read as one stream with `rows` records
-/// per batch and `budget` output bytes per batch, against `readColumn` (flat
-/// leaves) or `RowCursor` (repeated leaves).
+/// per batch and `budget` output bytes per batch, against `readColumn`.
 fn compareWithReads(allocator: std.mem.Allocator, bytes: []const u8, rows: usize, budget: usize) !void {
     var reader = try zarrow.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
@@ -107,15 +106,11 @@ fn compareWithReads(allocator: std.mem.Allocator, bytes: []const u8, rows: usize
     for (expected) |*list| list.* = .empty;
     for (0..reader.metadata.row_groups.len) |group| {
         for (0..leaves) |column| {
-            if (reader.metadata.columns[column].max_repetition_level == 0) {
-                var batch = try reader.readColumn(allocator, group, column, .{});
-                defer batch.deinit(allocator);
-                try encodeRange(&expected[column], allocator, &batch, 0, batch.len, 0);
-            } else {
-                var cursor = try zarrow.RowCursor.init(&reader, group, column, .{});
-                defer cursor.deinit();
-                while (try cursor.next()) |record| try encodeRange(&expected[column], allocator, record, 0, record.len, 0);
-            }
+            // The whole chunk's entries and slots encode the same as its records
+            // one after another, so a whole-column read is the oracle for both kinds.
+            var batch = try reader.readColumn(allocator, group, column, .{});
+            defer batch.deinit(allocator);
+            try encodeRange(&expected[column], allocator, &batch, 0, batch.len, 0);
         }
     }
 
@@ -758,4 +753,83 @@ test "[property] - [record batch reader]: peak live bytes follow the batch, not 
     // Each larger group size may not exceed the one before by more than 1/8.
     try std.testing.expect(peaks[1] <= peaks[0] + peaks[0] / 8);
     try std.testing.expect(peaks[2] <= peaks[1] + peaks[1] / 8);
+}
+
+/// Reads the nested fixture's first field one record per batch with a budget of
+/// `max_output_bytes`. The first record alone exceeds 16 bytes, so the first
+/// batch fails and nothing else is returned.
+fn readRecordsWithin(allocator: std.mem.Allocator) !void {
+    var reader = try zarrow.openBuffer(allocator, support.fixtures.nested, .{});
+    defer reader.deinit();
+    {
+        var stream = try zarrow.RecordBatchReader.init(allocator, &reader, .{ .fields = &.{0}, .max_rows = 1, .max_output_bytes = 16 });
+        defer stream.deinit();
+        if (stream.next()) |_| return error.TestUnexpectedResult else |err| {
+            if (err == error.OutOfMemory) return err;
+            try std.testing.expectEqual(error.OutputTooLarge, err);
+        }
+        try std.testing.expectError(error.CursorFailed, stream.next());
+        stream.rewind();
+        try std.testing.expectError(error.OutputTooLarge, stream.next());
+    }
+    var stream = try zarrow.RecordBatchReader.init(allocator, &reader, .{ .fields = &.{0}, .max_rows = 1, .max_output_bytes = 1024 });
+    defer stream.deinit();
+    var rows: usize = 0;
+    while (try stream.next()) |_| rows += 1;
+    try std.testing.expectEqual(@as(usize, 4), rows);
+}
+
+test "[failure] - [record batch reader]: bounds oversized records and cleans up partial output" {
+    try readRecordsWithin(gpa);
+    try std.testing.checkAllAllocationFailures(gpa, readRecordsWithin, .{});
+}
+
+test "[integration] - [record batch reader]: one-record batches keep complete repeated records and null containers" {
+    var reader = try zarrow.openBuffer(gpa, support.fixtures.nested, .{});
+    defer reader.deinit();
+    var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .max_rows = 1 });
+    defer stream.deinit();
+    const expected = [_][]const i32{ &.{ 1, 2 }, &.{}, &.{}, &.{ 3, 0, 4 } };
+    for (0..2) |_| {
+        for (expected, 0..) |values, row| {
+            const batch = (try stream.next()).?;
+            try std.testing.expectEqual(@as(usize, 1), batch.rows);
+            const record = batch.columns[0].batch;
+            try std.testing.expectEqual(@as(usize, 1), record.rowCount());
+            try std.testing.expectEqualSlices(i32, values, try record.values(i32));
+            var lists = try record.listView(gpa);
+            defer lists.deinit(gpa);
+            try std.testing.expectEqual(row == 1, lists.isNull(0));
+        }
+        try std.testing.expectEqual(@as(?*const zarrow.RecordBatch, null), try stream.next());
+        stream.rewind();
+    }
+}
+
+fn readStringRecords(allocator: std.mem.Allocator) !void {
+    var reader = try zarrow.openBuffer(allocator, support.fixtures.nested_strings, .{});
+    defer reader.deinit();
+    var stream = try zarrow.RecordBatchReader.init(allocator, &reader, .{ .fields = &.{0}, .max_rows = 1 });
+    defer stream.deinit();
+    var row: usize = 0;
+    while (try stream.next()) |batch| {
+        const record = batch.columns[0].batch;
+        try std.testing.expectEqual(record.valueCount() + 1, record.byteArrayOffsets().len);
+        var lists = try record.listView(allocator);
+        defer lists.deinit(allocator);
+        try std.testing.expectEqual(row == 0, lists.isNull(0));
+        if (row == 2) try std.testing.expect(record.isNull(0));
+        if (row == 3) {
+            try std.testing.expectEqualStrings("a", record.byteArray(0));
+            try std.testing.expect(record.isNull(1));
+            try std.testing.expectEqualStrings("bb", record.byteArray(2));
+        }
+        row += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), row);
+}
+
+test "[integration] - [record batch reader]: retains binary offset sentinels for empty and null lists" {
+    try readStringRecords(gpa);
+    try std.testing.checkAllAllocationFailures(gpa, readStringRecords, .{});
 }

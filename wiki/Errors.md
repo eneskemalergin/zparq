@@ -35,9 +35,9 @@ The arguments, the options, or the order of calls break the contract.
 
 - `InvalidOptions`, `ColumnOutOfRange`, `RowGroupOutOfRange`, `InvalidPredicate`: options or indices that cannot apply to this file.
 - `TypeMismatch`: `values(T)` with a `T` that is not the column's physical type. `NotRepeated`: `listView` on a flat column.
-- `InvalidArray`, `InvalidBatch`, `InvalidSchema`: input to a writer that does not match its schema, such as a null in a required column or a string that is not UTF-8.
+- `InvalidArray`, `InvalidBatch`, `InvalidSchema`: input to a writer that does not match its schema, such as a null in a required column or a string that is not UTF-8. `readRowGroupColumns` also returns `InvalidSchema` when a field index is listed twice.
 - `InvalidState`, `RowCountMismatch`: writer calls out of order, or a column ended after the wrong number of rows.
-- The limit errors: `OutputTooLarge`, `DecodeTooLarge`, `PageTooLarge`, `ChunkTooLarge`, `HeaderTooLarge`, `FooterTooLarge`, `MetadataTooLarge`, `BodyTooLarge`, and `GroupTooLarge`. Each one names the kind of limit that was reached; [Memory and limits](Memory-and-Limits) gives the defaults.
+- The limit errors: `OutputTooLarge`, `DecodeTooLarge`, `PageTooLarge`, `ChunkTooLarge`, `HeaderTooLarge`, `FooterTooLarge`, `MetadataTooLarge`, `BodyTooLarge`, and `GroupTooLarge`. Each one names the kind of limit that was reached; [Memory and limits](Memory-and-Limits) gives the defaults. `readRowGroup` and `readRowGroupColumns` return `OutputTooLarge`, `PageTooLarge`, or `DecodeTooLarge` for a row group over their 1 GiB budget, and return none of its rows.
 
 `OutOfMemory` and the `std.Io` errors of the file or sink you passed in pass through unchanged.
 

@@ -7,7 +7,7 @@ A leaf column of one row group can be read in three sizes: the whole column chun
 | `readColumn`                 | owned `Batch`        | yes             | the decoded chunk      |
 | `readColumnInto`             | into your `Batch`     | yes             | the decoded chunk      |
 | `ColumnCursor.next`          | borrowed view         | no              | the largest page       |
-| `RowCursor.next`             | borrowed record       | yes             | page and record        |
+| `RecordBatchReader.next`     | borrowed batch        | yes             | one batch of records   |
 
 The runs on this page come from one small program that opens the file as [Getting started](Getting-Started) does and then calls the code shown; the files are from the repository's `tests/data`.
 
@@ -86,12 +86,23 @@ Each view here is one page: 300 rows were allowed, but every view stopped at its
 
 - A view expires at the cursor's next call. `view.copy(allocator)` returns an independent `Batch` to keep.
 - `rewind()` restarts the same chunk; `select(group, column)` moves the cursor to another chunk of the same reader and keeps its buffers.
-- A repeated leaf fails with `error.UnsupportedNesting`; read it with `RowCursor` or as a whole chunk.
+- A repeated leaf fails with `error.UnsupportedNesting`; read it with a `RecordBatchReader` or as a whole chunk.
 - After an error, rewind, reselect, or destroy the cursor; every other call fails with `error.CursorFailed`.
 
 ## Record by record
 
-`RowCursor` accepts repeated leaves. Each `next()` returns a borrowed `*const Batch` that holds exactly one root record, with all of its entries, even when they cross a page boundary:
+A repeated leaf is read one root record at a time through a `RecordBatchReader` with `max_rows = 1`. Each `next()` returns a batch of one record: `columns[0].batch` holds all of that record's entries, even when they cross a page boundary. The batch is borrowed and valid until the next call:
+
+```zig
+var stream = try zarrow.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .max_rows = 1 });
+defer stream.deinit();
+while (try stream.next()) |batch| {
+    const record = batch.columns[0].batch; // one root record
+    consume(record);
+}
+```
+
+The example program prints each record's entries and definition levels:
 
 ```console
 $ ./zig-out/bin/examples records nested_strings.parquet

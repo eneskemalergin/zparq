@@ -366,7 +366,7 @@ def main():
     parser.add_argument("--dump", required=True, type=Path)
     parser.add_argument("--allow-unsupported", action="store_true")
     parser.add_argument("--stream", action="store_true", help="compare bounded flat-leaf batches, including null positions")
-    parser.add_argument("--rows", action="store_true", help="compare complete root records and nested levels through RowCursor")
+    parser.add_argument("--rows", action="store_true", help="compare complete root records and nested levels, one record per batch")
     parser.add_argument("--record", action="store_true", help="compare whole columns read through RecordBatchReader, the default reader")
     parser.add_argument("--record-rows", type=int, help="with --record, at most this many root records per batch")
     parser.add_argument("--timeout", type=float, default=30)

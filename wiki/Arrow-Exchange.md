@@ -16,7 +16,7 @@ Three calls produce Arrow arrays from a reader. They differ in how much they hol
 
 **`arrow.exportRecordStream(records)`** wraps a `RecordBatchReader` as an Arrow C stream and takes ownership of it. Each `get_next` returns one owned struct array, `get_schema` the struct schema, and the end is an array whose `release` is null, which is distinct from an empty array. Calls on one stream must be serialized.
 
-**`readRowGroup(allocator, &reader, group)`** builds a whole row group as one struct array, and `readRowGroupColumns` builds only the top-level fields you list, in your order, decoding only their leaves. It is not incremental: the row group's leaves and the rebuilt arrays are all in memory at once. The reader's decode budget applies to each leaf as it is decoded, not to the leaves together or to the returned arrays.
+**`readRowGroup(allocator, &reader, group)`** builds a whole row group as one struct array, and `readRowGroupColumns` builds only the top-level fields you list, in your order, decoding only their leaves. It is not incremental: the row group's leaves and the rebuilt arrays are all in memory at once. The group is read as one batch under a fixed budget of 1 GiB, and a larger group fails with `OutputTooLarge` rather than returning part of it; [Memory and limits](Memory-and-Limits#whole-row-groups) gives the budget.
 
 **`arrow.exportBatch(allocator, &batch, name)`** hands one flat spaced `Batch` over as an array without copying its payload. On success the batch is left empty; on failure it is unchanged.
 

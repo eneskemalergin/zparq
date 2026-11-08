@@ -1304,20 +1304,11 @@ fn checkUtf8(column: Column) Error!void {
     }
 }
 
-/// Reads one complete row group as an Arrow struct array. The returned
-/// descriptors outlive the reader and release independently.
-pub fn readRowGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize) Error!arrow.Export {
-    return readSelected(allocator, reader, group, null);
-}
-
-/// Selects top-level fields in the requested order. Indices must be distinct.
-/// Only the selected fields' physical leaves are decoded. Schema annotations
-/// are validated before projection, including annotations on excluded fields.
-pub fn readRowGroupColumns(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, columns: []const usize) Error!arrow.Export {
-    return readSelected(allocator, reader, group, columns);
-}
-
-fn readSelected(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, selection: ?[]const usize) Error!arrow.Export {
+/// Builds the struct array of a row group that has no rows or no selected
+/// fields, which a record stream does not return. Each selected leaf is read
+/// whole; a group without rows has only empty chunks. `selection` null selects
+/// every field. The descriptors release independently of the reader.
+pub fn readEmptyGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, selection: ?[]const usize) Error!arrow.Export {
     if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
     var plan = try Plan.init(allocator, reader.metadata.schema, reader.metadata.columns.len, selection, &.{}, &.{});
     defer plan.deinit();

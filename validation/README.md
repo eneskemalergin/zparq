@@ -37,7 +37,7 @@ Each stage writes its own log. Stages that only read zarrow's built binaries and
   - `record-values`, `record-tiny`: the same values read through `RecordBatchReader`, the default reader, against PyArrow, at its default batch size and at one record per batch.
   - `single-stream`: one `RecordBatchReader` over every field, at the default limits, must read every fixture that every column reads.
   - `record-identity`: the default reader's objects equal the spaced whole-column objects byte for byte, at both batch sizes. This is the mapping from batches to one object per leaf and row group.
-  - `stream`, `rows`: bounded batches, and complete repeated records through the row cursor, against PyArrow.
+  - `stream`, `rows`: bounded batches, and complete repeated records read one record per batch, against PyArrow.
   - `oracles`: the same values against parquet-rs, a decoder that shares no code with PyArrow. `record-oracles` and `record-oracles-tiny` run the default reader through the same comparison.
   - `leak-control`: `validate leaks --forced-leak` must fail on a fixture, so the leak check is shown to see a leak.
   - `interop`, `records`: Arrow C Data exchange, record trees, and their lifetimes, read back by PyArrow and DuckDB.

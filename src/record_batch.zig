@@ -14,7 +14,7 @@
 //! `deinit`. The stream borrows the reader, which must outlive it. Its storage,
 //! including the windows that exported arrays adopt, uses the allocator given
 //! to `init`. Limits: `max_rows` and `max_output_bytes` bound
-//! each batch (output counted per entry as `RowCursor` does), `max_decode_bytes`
+//! each batch (output counted per level entry and value slot), `max_decode_bytes`
 //! is one budget for every leaf's windows, pages, and scratch, and the stored
 //! page and header limits apply to each leaf. A window holds about one batch of
 //! decoded values, so memory follows the batch rather than the page size.
@@ -73,7 +73,9 @@ pub const RecordBatchReaderOptions = struct {
     filter: []const predicate.Term = &.{},
     /// Root records in one batch.
     max_rows: usize = 65_536,
-    /// Logical output bytes of one batch, counted per entry as `RowCursor` does.
+    /// Logical output bytes of one batch. Each level entry costs 4 bytes, and each
+    /// value slot its width plus one validity byte; a byte-array slot costs its
+    /// length in place of the width. Each byte-array leaf also costs 4 bytes per batch.
     max_output_bytes: usize = 8 * 1024 * 1024,
     /// Compressed bytes of one stored page, per selected leaf.
     max_stored_page_bytes: usize = 64 * 1024 * 1024,
@@ -159,8 +161,6 @@ const RecordSpan = struct { entries: usize, slots: usize, cost: usize };
 
 /// The entries and slots of the first `records` records of a repeated leaf.
 const Cursor = struct { records: usize = 0, entries: usize = 0, slots: usize = 0 };
-
-const Entry = struct { cost: usize, has_slot: bool };
 
 pub const RecordBatchReader = struct {
     allocator: std.mem.Allocator,
@@ -859,6 +859,57 @@ pub const RecordBatchReader = struct {
     }
 };
 
+/// Budget of `readRowGroup` and `readRowGroupColumns`, in bytes: the logical
+/// output of the group, one stored page, and the decode state are each bounded
+/// by it (the decode state by twice it). The group is read as one batch, so
+/// a larger group fails rather than being returned in parts.
+const group_bytes = 1 << 30;
+
+/// Reads one row group as an Arrow struct array with one child per top-level
+/// field, in schema order. The result releases independently of the reader,
+/// and `allocator` must outlive it. A group over the group budget fails with
+/// `OutputTooLarge`; see `readRowGroupColumns`.
+pub fn readRowGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize) !arrow.Export {
+    return readGroup(allocator, reader, group, null, group_bytes);
+}
+
+/// Reads one row group with the top-level fields `columns`, in the order given.
+/// Indices must be distinct, and only their physical leaves are decoded. An
+/// empty selection returns the row count with no fields. Schema annotations are
+/// validated before projection, including annotations on excluded fields. The
+/// group is one batch: when its logical output exceeds the group budget, the
+/// call fails with `OutputTooLarge` and returns no part of the group.
+pub fn readRowGroupColumns(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, columns: []const usize) !arrow.Export {
+    for (columns, 0..) |field, i| {
+        if (std.mem.indexOfScalar(usize, columns[0..i], field) != null) return error.InvalidSchema;
+    }
+    return readGroup(allocator, reader, group, columns, group_bytes);
+}
+
+/// Reads group `group` as one batch under `budget`. `fields` null selects every
+/// field. A group without rows, or an empty selection, has no batch to return.
+fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: ?[]const usize, budget: usize) !arrow.Export {
+    if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
+    const rows = std.math.cast(usize, reader.metadata.row_groups[group].num_rows) orelse return error.OffsetOverflow;
+    if (rows == 0 or (fields != null and fields.?.len == 0)) return record.readEmptyGroup(allocator, reader, group, fields);
+    const groups = [_]usize{group};
+    var records = try RecordBatchReader.init(allocator, reader, .{
+        .fields = fields orelse &.{},
+        .row_groups = &groups,
+        .max_rows = rows,
+        .max_output_bytes = budget,
+        .max_stored_page_bytes = budget,
+        .max_decode_bytes = 2 * budget,
+    });
+    defer records.deinit();
+    var result = (try records.nextArrow()) orelse return error.InvalidMetadata;
+    errdefer result.deinit();
+    // A batch that stopped at the output limit holds fewer records than the group.
+    if (std.math.cast(usize, result.array.length) != rows) return error.OutputTooLarge;
+    if (try records.next()) |_| return error.InvalidMetadata;
+    return result;
+}
+
 /// Checks the filter terms and returns the leaf of each term's field. A field
 /// must be a top-level flat leaf, so that its row count and its positions are
 /// the row group's.
@@ -1069,9 +1120,9 @@ fn recordSpan(leaf: *const Leaf, records: usize) Error!RecordSpan {
     return .{ .entries = entries, .slots = records, .cost = try spanCost(leaf, entries, records) };
 }
 
-/// Output cost of a span of `entries` level entries holding `slots` slots, as
-/// `RowCursor` charges it: 4 bytes per entry, and for each slot a value of its
-/// width and one byte of validity. A byte-array slot costs its length, and a
+/// Output cost of a span of `entries` level entries holding `slots` slots: 4
+/// bytes per entry, and for each slot a value of its width and one byte of
+/// validity. A byte-array slot costs its length, and a
 /// span's slots are contiguous, so their lengths come from two offsets.
 fn spanCost(leaf: *const Leaf, entries: usize, slots: usize) Error!usize {
     const batch = &leaf.pages.batch;
@@ -1119,17 +1170,6 @@ fn stepRecord(leaf: *const Leaf, from: Cursor) Error!Cursor {
         entry += 1;
     }
     return .{ .records = from.records + 1, .entries = entry - leaf.entry, .slots = slot - leaf.slot };
-}
-
-/// Output cost of one level entry, as `RowCursor` charges it.
-fn entryCost(batch: *const Batch, entry: usize, slot: usize) Error!Entry {
-    const definition: u16 = if (batch.definitionLevels()) |levels| levels[entry] else if (batch.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(slot));
-    const has_slot = definition >= batch.element_definition_level;
-    const width: usize = switch (batch.physical_type) {
-        .byte_array => if (has_slot) batch.byteArray(slot).len + 4 else 0,
-        else => try fixedWidth(batch),
-    };
-    return .{ .cost = 4 + (if (has_slot) width + 1 else 0), .has_slot = has_slot };
 }
 
 fn fixedWidth(batch: *const Batch) Error!usize {
@@ -1352,4 +1392,31 @@ test "[unit] - [record batch]: a pooled window keeps only the buffers its column
     try std.testing.expect(window.offsets.capacity >= 16);
     try std.testing.expect(window.bytes.capacity >= 16);
     try std.testing.expect(window.dict_offsets.capacity >= 8);
+}
+
+test "[failure] - [record batch]: a row group over the group budget fails and returns no part of it" {
+    const gpa = std.testing.allocator;
+    const writer = @import("writer.zig");
+    var values: [1000]i64 = undefined;
+    for (&values, 0..) |*value, i| value.* = @intCast(i);
+    var batch: Batch = .{ .physical_type = .int64, .len = values.len, .value_count = values.len, .row_count = values.len };
+    defer batch.deinit(gpa);
+    try batch.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&values));
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var file = try writer.Writer.init(gpa, &output.writer, &.{.{ .name = "x", .physical_type = .int64, .nullable = false }}, .{});
+    defer file.deinit();
+    try file.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = values.len }});
+    try file.finish();
+
+    var reader = try reader_mod.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    // A required int64 record costs 13 bytes: 4 for its entry, and 8 for the value and 1 for its validity byte.
+    const group_cost = 13 * values.len;
+    try std.testing.expectError(error.OutputTooLarge, readGroup(gpa, &reader, 0, null, group_cost - 1));
+    // The stored page fits this budget, but 769 of the 1,000 records do, so the batch stops early and the call still fails.
+    try std.testing.expectError(error.OutputTooLarge, readGroup(gpa, &reader, 0, null, 10_000));
+    var whole = try readGroup(gpa, &reader, 0, null, group_cost);
+    defer whole.deinit();
+    try std.testing.expectEqual(@as(i64, values.len), whole.array.length);
 }

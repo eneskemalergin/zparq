@@ -3,7 +3,8 @@
 //! booleans are "0" or "1". Column errors are reported in their JSON objects.
 //!
 //! The mode is the optional third argument: a layout (`spaced` or `dense`),
-//! `stream` (bounded column batches), `rows` (complete repeated records), or
+//! `stream` (bounded column batches), `rows` (one complete root record per
+//! object, read as one record per batch), or
 //! `record[:MAX_ROWS]`, which reads through the default `RecordBatchReader`
 //! with at most MAX_ROWS root records per batch. A `record` object joins every
 //! batch of its leaf within the row group, so it has the bytes of the `spaced`
@@ -51,20 +52,11 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
             try writeRecordGroup(allocator, writer, &reader, group, record_options);
             continue;
         }
+        if (row_streaming) {
+            try writeRowRecords(allocator, writer, &reader, group);
+            continue;
+        }
         for (reader.metadata.columns, 0..) |column, index| {
-            if (row_streaming) {
-                var cursor = try zarrow.RowCursor.init(&reader, group, index, .{ .max_output_bytes = 1024 * 1024 });
-                defer cursor.deinit();
-                var row: usize = 0;
-                while (try cursor.next()) |record| {
-                    try writer.print("{{\"group\":{d},\"column\":{d},\"row\":{d},\"path\":", .{ group, index, row });
-                    try std.json.Stringify.value(column.path, .{}, writer);
-                    try writeBatch(writer, record);
-                    row += 1;
-                }
-                try writer.print("{{\"group\":{d},\"column\":{d},\"end\":{d}}}\n", .{ group, index, row });
-                continue;
-            }
             if (streaming) {
                 var cursor = zarrow.ColumnCursor.init(&reader, group, index, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 }) catch |err| {
                     try writer.print("{{\"group\":{d},\"column\":{d},\"error\":\"{s}\"}}\n", .{ group, index, @errorName(err) });
@@ -96,6 +88,50 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         }
     }
     try writer.flush();
+}
+
+/// Writes the root records of one row group, leaf by leaf: each leaf's objects
+/// in row order, then its end object. A top-level field's stream returns all of
+/// its leaves together, so every leaf reads its own stream of one record per
+/// batch, and writes the view of its leaf.
+fn writeRowRecords(allocator: std.mem.Allocator, writer: *std.Io.Writer, reader: *const zarrow.Reader, group: usize) !void {
+    const columns = reader.metadata.columns;
+    const groups = [_]usize{group};
+    var first: usize = 0;
+    var field: usize = 0;
+    while (first < columns.len) : (field += 1) {
+        const end = fieldEnd(columns, first);
+        const fields = [_]usize{field};
+        for (first..end) |index| {
+            var stream = try zarrow.RecordBatchReader.init(allocator, reader, .{ .fields = &fields, .row_groups = &groups, .max_rows = 1 });
+            defer stream.deinit();
+            var row: usize = 0;
+            while (try stream.next()) |batch| {
+                try writeRowRecord(writer, group, index, row, columns[index], batch.columns[index - first]);
+                row += 1;
+            }
+            try writer.print("{{\"group\":{d},\"column\":{d},\"end\":{d}}}\n", .{ group, index, row });
+        }
+        first = end;
+    }
+}
+
+/// Writes one root record of leaf `index`: the batch of a repeated leaf, or the
+/// one entry of a flat leaf's view.
+fn writeRowRecord(writer: *std.Io.Writer, group: usize, index: usize, row: usize, column: zarrow.metadata.Column, view: zarrow.BatchView) !void {
+    try writer.print("{{\"group\":{d},\"column\":{d},\"row\":{d},\"path\":", .{ group, index, row });
+    try std.json.Stringify.value(column.path, .{}, writer);
+    if (view.batch.max_repetition_level != 0) return writeBatch(writer, view.batch);
+    // A flat leaf has one value slot per entry, so the entry's value is its slot.
+    const batch = view.batch;
+    const definition: u16 = if (batch.definitionLevels()) |levels| levels[view.offset] else if (batch.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(view.offset));
+    try writer.print(",\"physical\":{d},\"rows\":1,\"entries\":1,\"nulls\":{d},\"values\":[", .{
+        @intFromEnum(batch.physical_type), @intFromBool(definition != batch.max_definition_level),
+    });
+    if (batch.isNull(view.offset)) try writer.writeAll("null") else try writeValue(writer, batch, view.offset);
+    try writer.writeAll("],\"definition_levels\":");
+    if (batch.max_definition_level > 1) try writer.print("[{d}]", .{definition}) else try writer.writeAll("null");
+    try writer.writeAll(",\"repetition_levels\":null}\n");
 }
 
 /// Parses `record` or `record:MAX_ROWS`.

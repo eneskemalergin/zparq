@@ -2,8 +2,8 @@
 //!
 //!   validate leaks [--max-failures N] [--forced-leak] FILE...
 //!     Reads every column of every row group through each public read path
-//!     (whole columns in both layouts, the column and row cursors, record
-//!     export, and the default `RecordBatchReader` at its default batch size
+//!     (whole columns in both layouts, the column cursor, record export, and
+//!     the default `RecordBatchReader` at its default batch size
 //!     and at one record per batch) from a buffer and from a file, and requires
 //!     no leaked bytes. With --forced-leak, each read keeps one allocation, a
 //!     negative control that the check must fail.
@@ -146,14 +146,6 @@ fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: 
                 } else |err| try passOom(err);
             }
             if (zarrow.ColumnCursor.init(&reader, group, column, .{})) |cursor_value| {
-                var cursor = cursor_value;
-                defer cursor.deinit();
-                while (cursor.next() catch |err| blk: {
-                    try passOom(err);
-                    break :blk null;
-                }) |_| {}
-            } else |err| try passOom(err);
-            if (zarrow.RowCursor.init(&reader, group, column, .{})) |cursor_value| {
                 var cursor = cursor_value;
                 defer cursor.deinit();
                 while (cursor.next() catch |err| blk: {
