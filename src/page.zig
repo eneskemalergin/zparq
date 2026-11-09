@@ -111,27 +111,6 @@ pub fn parseHeader(bytes: []const u8) Error!struct { header: Header, len: usize 
     return .{ .header = header, .len = r.pos };
 }
 
-/// Iterates the pages stored in one column chunk's bytes.
-pub const Iterator = struct {
-    bytes: []const u8,
-    pos: usize = 0,
-    /// A page must start before this offset: the chunk's declared end. Bytes
-    /// past it are read only for a legacy file, where a page that starts inside
-    /// the chunk may finish past its end.
-    start_limit: usize = std.math.maxInt(usize),
-
-    pub fn next(it: *Iterator) Error!?Page {
-        if (it.pos == it.bytes.len or it.pos >= it.start_limit) return null;
-        const start = it.pos;
-        const parsed = try parseHeader(it.bytes[start..]);
-        const payload_start = start + parsed.len;
-        if (parsed.header.compressed_size > it.bytes.len - payload_start) return error.Truncated;
-        const payload = it.bytes[payload_start..][0..parsed.header.compressed_size];
-        it.pos = payload_start + payload.len;
-        return .{ .header = parsed.header, .payload = payload, .offset = start };
-    }
-};
-
 /// Returns whether `payload` matches the header's CRC-32 (the gzip
 /// polynomial over the stored page bytes). A header without a CRC matches.
 pub fn checksumMatches(header: Header, payload: []const u8) bool {
@@ -248,31 +227,18 @@ fn parseDictionaryPage(r: *thrift.Reader) thrift.Error!DictionaryPage {
     return page;
 }
 
-test "[unit] - [page header]: parses a v1 data page header and its payload bounds" {
+test "[unit] - [page header]: parses a v1 data page header and leaves its payload after it" {
     // type 0, uncompressed 3, compressed 3, crc -1, data_page_header
     // { num_values 2, encoding PLAIN, def RLE, rep RLE }, then the payload.
     const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15, 0x01, 0x1c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 'a', 'b', 'c' };
-    var it: Iterator = .{ .bytes = &bytes };
-    const page = (try it.next()).?;
-    try std.testing.expectEqual(PageType.data_page, page.header.page_type);
-    try std.testing.expectEqual(@as(u32, 3), page.header.compressed_size);
-    try std.testing.expectEqual(@as(?u32, 0xffffffff), page.header.crc);
-    try std.testing.expectEqual(@as(u32, 2), page.header.data.?.num_values);
-    try std.testing.expectEqual(Encoding.plain, page.header.data.?.encoding);
-    try std.testing.expectEqual(Encoding.rle, page.header.data.?.definition_level_encoding);
-    try std.testing.expectEqualStrings("abc", page.payload);
-    try std.testing.expectEqual(@as(?Page, null), try it.next());
-
-    var short: Iterator = .{ .bytes = bytes[0 .. bytes.len - 1] };
-    try std.testing.expectError(error.Truncated, short.next());
-}
-
-test "[failure] - [page iterator]: returns no page that starts past the declared end" {
-    // A complete v1 data page, but the chunk declares zero bytes: the page
-    // starts at the declared end and is not returned.
-    const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15, 0x01, 0x1c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 'a', 'b', 'c' };
-    var it: Iterator = .{ .bytes = &bytes, .start_limit = 0 };
-    try std.testing.expectEqual(@as(?Page, null), try it.next());
+    const parsed = try parseHeader(&bytes);
+    try std.testing.expectEqual(PageType.data_page, parsed.header.page_type);
+    try std.testing.expectEqual(@as(u32, 3), parsed.header.compressed_size);
+    try std.testing.expectEqual(@as(?u32, 0xffffffff), parsed.header.crc);
+    try std.testing.expectEqual(@as(u32, 2), parsed.header.data.?.num_values);
+    try std.testing.expectEqual(Encoding.plain, parsed.header.data.?.encoding);
+    try std.testing.expectEqual(Encoding.rle, parsed.header.data.?.definition_level_encoding);
+    try std.testing.expectEqualStrings("abc", bytes[parsed.len..]);
 }
 
 test "[failure] - [page header]: rejects negative sizes and oversized v2 level lengths" {

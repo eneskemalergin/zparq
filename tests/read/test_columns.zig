@@ -595,3 +595,151 @@ test "[failure] - [columns]: refuses a footer count past the default decode budg
     reader.metadata.row_groups[0].columns[5].num_values = 1 << 31;
     try std.testing.expectError(error.DecodeTooLarge, reader.readColumn(std.testing.failing_allocator, 0, 5, .{ .layout = .dense }));
 }
+
+const int32_column: zparq.metadata.Column = .{
+    .node = 0,
+    .path = &.{"x"},
+    .physical_type = .int32,
+    .type_length = 0,
+    .max_definition_level = 0,
+    .max_repetition_level = 0,
+    .element_definition_level = 0,
+};
+
+/// Opens a reader whose one row group has one chunk of `column`, made of `chunk`
+/// bytes that the writer would not produce. Eight zero bytes follow the chunk,
+/// where a footer tail would be.
+fn openChunk(
+    allocator: std.mem.Allocator,
+    chunk: []const u8,
+    column: zparq.metadata.Column,
+    num_values: i64,
+    codec: zparq.Codec,
+    options: zparq.Options,
+) !zparq.Reader {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const memory = arena.allocator();
+    const bytes = try memory.alloc(u8, chunk.len + 8);
+    @memcpy(bytes[0..chunk.len], chunk);
+    @memset(bytes[chunk.len..], 0);
+    const columns = try memory.dupe(zparq.metadata.Column, &.{column});
+    const chunks = try memory.dupe(zparq.metadata.ColumnChunk, &.{.{
+        .has_metadata = true,
+        .physical_type = column.physical_type,
+        .codec = codec,
+        .num_values = num_values,
+        .total_compressed_size = @intCast(chunk.len),
+    }});
+    const groups = try memory.dupe(zparq.metadata.RowGroup, &.{.{ .num_rows = num_values, .total_byte_size = 0, .columns = chunks }});
+    return .{
+        .gpa = allocator,
+        .arena = arena,
+        .source = .{ .buffer = bytes },
+        .footer_len = 0,
+        .metadata = .{
+            .version = 1,
+            .num_rows = num_values,
+            .schema = &.{},
+            .columns = columns,
+            .row_groups = groups,
+            .key_value_metadata = &.{},
+            .created_by = null,
+            .column_orders = &.{},
+            .encrypted = false,
+        },
+        .options = options,
+    };
+}
+
+test "[unit] - [compression]: decodes a Brotli page under a small decode budget" {
+    // V1 data page: one required INT32 whose 4-byte value is a 13-byte Brotli stream of "abab".
+    const stream = [_]u8{ 0x62, 0x00, 0x00, 0x00, 0x54, 0x98, 0x58, 0x01, 0x02, 0x49, 0x01, 0x50, 0x07 };
+    const header = [_]u8{ 0x15, 0, 0x15, 8, 0x15, 26, 0x2c, 0x15, 2, 0x15, 0, 0x15, 6, 0x15, 6, 0, 0 };
+    const bytes = header ++ stream;
+    // libbrotlidec allocates the stream's prefix tables outside the budget,
+    // so a 2 KiB budget covers the page's own buffers.
+    var reader = try openChunk(gpa, &bytes, int32_column, 1, .brotli, .{ .max_decode_bytes = 2048 });
+    defer reader.deinit();
+    var batch = try reader.readColumn(gpa, 0, 0, .{ .layout = .dense });
+    defer batch.deinit(gpa);
+    try std.testing.expectEqualSlices(u8, "abab", batch.value_bytes.items);
+}
+
+test "[unit] - [compression]: a Snappy page body keeps capacity for the page alone" {
+    // V1 data page: one required INT32 whose 4-byte value is a 6-byte Snappy block of "abab".
+    const stream = [_]u8{ 4, 0x0c, 'a', 'b', 'a', 'b' };
+    const header = [_]u8{ 0x15, 0, 0x15, 8, 0x15, 12, 0x2c, 0x15, 2, 0x15, 0, 0x15, 6, 0x15, 6, 0, 0 };
+    const bytes = header ++ stream;
+    var reader = try openChunk(gpa, &bytes, int32_column, 1, .snappy, .{});
+    defer reader.deinit();
+    var batch = try reader.readColumn(gpa, 0, 0, .{ .layout = .dense });
+    defer batch.deinit(gpa);
+    try std.testing.expectEqualSlices(u8, "abab", batch.value_bytes.items);
+    // The body is sized to its page, not to the growth `resize` would allow.
+    try std.testing.expectEqual(@as(usize, 4), reader.scratch.decompressed.capacity);
+}
+
+test "[failure] - [data page]: a PLAIN value section with bytes past its values is corrupt" {
+    // A required INT32 v1 page of two values with one byte past them: type
+    // DATA_PAGE, sizes 9, num_values 2, PLAIN values, RLE levels.
+    const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x12, 0x15, 0x12, 0x2c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 1, 0, 0, 0, 2, 0, 0, 0, 9 };
+    var reader = try openChunk(gpa, &bytes, int32_column, 2, .uncompressed, .{});
+    defer reader.deinit();
+    try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{ .layout = .dense }));
+}
+
+test "[failure] - [columns]: refuses a page header past the header limit on every path" {
+    // The data page's statistics carry a 70000-byte binary, so its header is
+    // larger than the 64 KiB header limit. Whole-column reads and cursors apply the same limit.
+    var chunk: std.ArrayList(u8) = .empty;
+    defer chunk.deinit(gpa);
+    // type DATA_PAGE, sizes 4 and 4, data_page_header { num_values 1, PLAIN, RLE, RLE,
+    // statistics { max: binary of 70000 bytes } }; the 70000-byte length is varint f0 a2 04.
+    // The payload is one INT32 value, 1.
+    try chunk.appendSlice(gpa, &.{ 0x15, 0x00, 0x15, 0x08, 0x15, 0x08, 0x2c, 0x15, 0x02, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x1c, 0x18, 0xf0, 0xa2, 0x04 });
+    try chunk.appendNTimes(gpa, 'x', 70_000);
+    try chunk.appendSlice(gpa, &.{ 0x00, 0x00, 0x00, 1, 0, 0, 0 });
+    var reader = try openChunk(gpa, chunk.items, int32_column, 1, .uncompressed, .{});
+    defer reader.deinit();
+    try std.testing.expectError(error.HeaderTooLarge, reader.readColumn(gpa, 0, 0, .{}));
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 });
+    defer cursor.deinit();
+    try std.testing.expectError(error.HeaderTooLarge, cursor.next());
+    reader.options.max_header_bytes = 80 * 1024;
+    var batch = try reader.readColumn(gpa, 0, 0, .{});
+    defer batch.deinit(gpa);
+    try std.testing.expectEqualSlices(i32, &.{1}, try batch.values(i32));
+}
+
+test "[failure] - [columns]: a page that starts at its chunk's declared end is not read" {
+    // A complete v1 data page, but the chunk declares zero bytes, so the page
+    // starts at the declared end and is not read.
+    const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15, 0x01, 0x1c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 'a', 'b', 'c' };
+    var reader = try openChunk(gpa, &bytes, int32_column, 2, .uncompressed, .{});
+    defer reader.deinit();
+    reader.metadata.row_groups[0].columns[0].total_compressed_size = 0;
+    try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 0, .{}));
+}
+
+test "[failure] - [columns]: a repeated chunk that starts inside a record is corrupt" {
+    // A repeated INT32 leaf of two values, both at definition level 1. The first
+    // chunk's repetition levels are 1, 1, so it starts inside a record; the second
+    // chunk's are 0, 0, two records of one value each.
+    const repeated: zparq.metadata.Column = .{ .node = 0, .path = &.{"x"}, .physical_type = .int32, .type_length = 0, .max_definition_level = 1, .max_repetition_level = 1, .element_definition_level = 1 };
+    // A v1 page: its header gives the body size (20), two values, PLAIN, and RLE levels.
+    // The body is the repetition levels, the definition levels, then 1 and 2.
+    const starts_inside = [_]u8{ 0x15, 0x00, 0x15, 0x28, 0x15, 0x28, 0x2c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 2, 0, 0, 0, 4, 1, 2, 0, 0, 0, 4, 1, 1, 0, 0, 0, 2, 0, 0, 0 };
+    var bad = try openChunk(gpa, &starts_inside, repeated, 2, .uncompressed, .{});
+    defer bad.deinit();
+    try std.testing.expectError(error.CorruptPage, bad.readColumn(gpa, 0, 0, .{}));
+
+    const starts_records = [_]u8{ 0x15, 0x00, 0x15, 0x28, 0x15, 0x28, 0x2c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 2, 0, 0, 0, 4, 0, 2, 0, 0, 0, 4, 1, 1, 0, 0, 0, 2, 0, 0, 0 };
+    var good = try openChunk(gpa, &starts_records, repeated, 2, .uncompressed, .{});
+    defer good.deinit();
+    var batch = try good.readColumn(gpa, 0, 0, .{});
+    defer batch.deinit(gpa);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2 }, try batch.values(i32));
+    try std.testing.expectEqualSlices(u16, &.{ 0, 0 }, batch.rep_levels.items);
+    try std.testing.expectEqual(@as(usize, 2), batch.rowCount());
+}

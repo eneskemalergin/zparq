@@ -5,8 +5,8 @@
 //! decoder stands. `decodeEntries` then appends the next entries of that page
 //! to a batch, so a leaf holds the values its caller asked for rather than a
 //! whole page. Dictionaries stay in `Scratch` for the whole chunk, and every
-//! page is decoded from the cursor alone. `decodeChunk` decodes a chunk
-//! through the same steps.
+//! page is decoded from the cursor alone. `page_reader.zig` drives these
+//! steps for every read, whole chunks included.
 
 const std = @import("std");
 
@@ -125,17 +125,6 @@ pub const Scratch = struct {
     }
 };
 
-pub const Chunk = struct {
-    /// Stored bytes from the chunk's first page to its end, which may run
-    /// past the declared end by the reader's padding.
-    bytes: []const u8,
-    column: Column,
-    codec: metadata.Codec,
-    num_values: u64,
-    /// Offset in `bytes` of the chunk's declared end. A page must start before it.
-    declared_bytes: usize = std.math.maxInt(usize),
-};
-
 /// Bytes of retained capacity that a decode into `batch` counts against its
 /// decode budget: the batch and scratch buffers, before any growth.
 pub fn retainedBytes(batch: *const Batch, scratch: *const Scratch) u128 {
@@ -244,66 +233,15 @@ const BitRange = struct {
 /// Entries counted per step when a page is counted for BYTE_STREAM_SPLIT.
 const COUNT_STEP = 4096;
 
-/// Decodes every value of `chunk` into `batch`, replacing its contents.
-/// `allocator` grows the batch; `scratch_allocator` grows `scratch`.
-pub fn decodeChunk(
-    allocator: std.mem.Allocator,
-    scratch_allocator: std.mem.Allocator,
-    scratch: *Scratch,
-    chunk: Chunk,
-    layout: Layout,
-    options: Options,
-    batch: *Batch,
-) Error!void {
-    if (chunk.num_values > std.math.maxInt(u32)) return error.ChunkTooLarge;
-    switch (chunk.column.physical_type) {
-        .boolean, .int32, .int64, .int96, .float, .double, .byte_array, .fixed_len_byte_array => {},
-        _ => return error.UnsupportedPhysicalType,
-    }
-    const entries: usize = @intCast(chunk.num_values);
-    batch.clear();
-    setColumn(batch, chunk.column, layout);
-    scratch.dict_count = 0;
-    const context: Context = .{
-        .allocator = allocator,
-        .scratch_allocator = scratch_allocator,
-        .scratch = scratch,
-        .column = chunk.column,
-        .compression = chunk.codec,
-        .options = options,
-    };
-    var reserve_guard: Guard = .{};
-    const reserving = try reserve_guard.enter(context, batch);
-    reserveInner(reserving, batch, entries) catch |err| return reserve_guard.map(err);
-    var cursor: Cursor = .{};
-    var pages: page.Iterator = .{ .bytes = chunk.bytes, .start_limit = chunk.declared_bytes };
-    var seen_data_page = false;
-    while (batch.len < entries) {
-        const current = (try pages.next()) orelse return error.Truncated;
-        try checkPage(options, current.header, current.payload);
-        switch (current.header.page_type) {
-            .dictionary_page => {
-                if (seen_data_page or scratch.dict_count != 0) return error.CorruptPage;
-                try decodeDictionary(context, batch, current.header, current.payload);
-            },
-            .data_page, .data_page_v2 => {
-                seen_data_page = true;
-                const count = try startDataPage(context, batch, &cursor, current);
-                if (count > entries - batch.len) return error.CorruptPage;
-                try decodeEntries(context, batch, &cursor, count, true);
-                try finishDataPage(&cursor);
-            },
-            .index_page => {},
-            _ => return error.UnsupportedPage,
-        }
-    }
-    // Bytes left in the chunk after its last value must be empty pages.
-    if (entries > 0) while (try pages.next()) |tail| try checkTrailingPage(tail.header);
-    trim(batch);
+/// Reserves the batch buffers for a whole chunk of `entries` entries, so a chunk
+/// whose footer count overstates its size fails against the decode budget before
+/// any page is read. The batch must already carry the column's layout.
+pub fn reserveChunk(ctx: Context, batch: *Batch, entries: usize) Error!void {
+    var guard: Guard = .{};
+    const inner = try guard.enter(ctx, batch);
+    reserveInner(inner, batch, entries) catch |err| return guard.map(err);
 }
 
-/// Reserves the batch buffers for a chunk of `entries` entries, so a chunk
-/// whose header overstates its size fails against the budget before any page is read.
 fn reserveInner(ctx: Context, batch: *Batch, entries: usize) Error!void {
     const allocator = ctx.allocator;
     const bitmap_len = entries / 8 + 1;
@@ -1458,78 +1396,40 @@ fn compactByteArrays(buffer: []u8, ends: []u32) Error!usize {
 }
 
 test "[failure] - [dictionary page]: rejects impossible entry counts before allocating offsets" {
-    // A dictionary header declares three PLAIN byte arrays in an empty payload.
-    const bytes = [_]u8{ 0x15, 4, 0x15, 0, 0x15, 0, 0x4c, 0x15, 6, 0x15, 0, 0, 0 };
+    // A dictionary page declares three PLAIN byte arrays and has an empty payload.
+    const header: page.Header = .{ .page_type = .dictionary_page, .uncompressed_size = 0, .compressed_size = 0, .dictionary = .{ .num_values = 3, .encoding = .plain } };
     var batch: Batch = .{};
     defer batch.deinit(std.testing.allocator);
     var scratch: Scratch = .{};
     defer scratch.deinit(std.testing.allocator);
-    try std.testing.expectError(error.CorruptPage, decodeChunk(std.testing.allocator, std.testing.failing_allocator, &scratch, .{
-        .bytes = &bytes,
-        .codec = .uncompressed,
-        .num_values = 1,
-        .column = .{
-            .node = 0,
-            .path = &.{"x"},
-            .physical_type = .byte_array,
-            .type_length = 0,
-            .max_definition_level = 0,
-            .max_repetition_level = 0,
-            .element_definition_level = 0,
-        },
-    }, .dense, .{}, &batch));
+    const ctx: Context = .{
+        .allocator = std.testing.allocator,
+        .scratch_allocator = std.testing.failing_allocator,
+        .scratch = &scratch,
+        .column = .{ .node = 0, .path = &.{"x"}, .physical_type = .byte_array, .type_length = 0, .max_definition_level = 0, .max_repetition_level = 0, .element_definition_level = 0 },
+        .compression = .uncompressed,
+        .options = .{},
+    };
+    try std.testing.expectError(error.CorruptPage, decodeDictionary(ctx, &batch, header, &.{}));
 }
 
 test "[failure] - [compression]: rejects unavailable codecs before allocating page output" {
     // V1 data page: one required INT32, four uncompressed bytes, empty payload.
-    const bytes = [_]u8{ 0x15, 0, 0x15, 8, 0x15, 0, 0x2c, 0x15, 2, 0x15, 0, 0x15, 6, 0x15, 6, 0, 0 };
+    const header: page.Header = .{ .page_type = .data_page, .uncompressed_size = 4, .compressed_size = 0, .data = .{ .num_values = 1, .encoding = .plain, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
     var batch: Batch = .{};
     defer batch.deinit(std.testing.allocator);
     var scratch: Scratch = .{};
     defer scratch.deinit(std.testing.allocator);
-    try std.testing.expectError(error.UnsupportedCompression, decodeChunk(std.testing.allocator, std.testing.failing_allocator, &scratch, .{
-        .bytes = &bytes,
-        .codec = .lzo,
-        .num_values = 1,
-        .column = .{
-            .node = 0,
-            .path = &.{"x"},
-            .physical_type = .int32,
-            .type_length = 0,
-            .max_definition_level = 0,
-            .max_repetition_level = 0,
-            .element_definition_level = 0,
-        },
-    }, .dense, .{}, &batch));
-}
-
-test "[unit] - [compression]: decodes a Brotli page under a small decode budget" {
-    // V1 data page: one required INT32 whose 4-byte value is a 13-byte Brotli stream of "abab".
-    const stream = [_]u8{ 0x62, 0x00, 0x00, 0x00, 0x54, 0x98, 0x58, 0x01, 0x02, 0x49, 0x01, 0x50, 0x07 };
-    const header = [_]u8{ 0x15, 0, 0x15, 8, 0x15, 26, 0x2c, 0x15, 2, 0x15, 0, 0x15, 6, 0x15, 6, 0, 0 };
-    const bytes = header ++ stream;
-    const chunk: Chunk = .{
-        .bytes = &bytes,
-        .codec = .brotli,
-        .num_values = 1,
-        .column = .{
-            .node = 0,
-            .path = &.{"x"},
-            .physical_type = .int32,
-            .type_length = 0,
-            .max_definition_level = 0,
-            .max_repetition_level = 0,
-            .element_definition_level = 0,
-        },
+    const ctx: Context = .{
+        .allocator = std.testing.allocator,
+        .scratch_allocator = std.testing.failing_allocator,
+        .scratch = &scratch,
+        .column = .{ .node = 0, .path = &.{"x"}, .physical_type = .int32, .type_length = 0, .max_definition_level = 0, .max_repetition_level = 0, .element_definition_level = 0 },
+        .compression = .lzo,
+        .options = .{},
     };
-    // libbrotlidec allocates the stream's prefix tables outside the budget,
-    // so a 2 KiB budget covers the page's own buffers.
-    var batch: Batch = .{};
-    defer batch.deinit(std.testing.allocator);
-    var scratch: Scratch = .{};
-    defer scratch.deinit(std.testing.allocator);
-    try decodeChunk(std.testing.allocator, std.testing.allocator, &scratch, chunk, .dense, .{ .max_decode_bytes = 2048 }, &batch);
-    try std.testing.expectEqualSlices(u8, "abab", batch.value_bytes.items);
+    var cursor: Cursor = .{};
+    try std.testing.expectError(error.UnsupportedCompression, startDataPage(ctx, &batch, &cursor, .{ .header = header, .payload = &.{}, .offset = 0 }));
 }
 
 test "[unit] - [decode]: window growth keeps an eighth of slack" {
@@ -1542,34 +1442,6 @@ test "[unit] - [decode]: window growth keeps an eighth of slack" {
     _ = try addSlice(std.testing.allocator, &list, 78);
     try std.testing.expectEqual(before, list.items.ptr);
     try std.testing.expectEqual(@as(usize, 703), list.items.len);
-}
-
-test "[unit] - [compression]: a Snappy page body keeps capacity for the page alone" {
-    // V1 data page: one required INT32 whose 4-byte value is a 6-byte Snappy block of "abab".
-    const stream = [_]u8{ 4, 0x0c, 'a', 'b', 'a', 'b' };
-    const header = [_]u8{ 0x15, 0, 0x15, 8, 0x15, 12, 0x2c, 0x15, 2, 0x15, 0, 0x15, 6, 0x15, 6, 0, 0 };
-    const bytes = header ++ stream;
-    var batch: Batch = .{};
-    defer batch.deinit(std.testing.allocator);
-    var scratch: Scratch = .{};
-    defer scratch.deinit(std.testing.allocator);
-    try decodeChunk(std.testing.allocator, std.testing.allocator, &scratch, .{
-        .bytes = &bytes,
-        .codec = .snappy,
-        .num_values = 1,
-        .column = .{
-            .node = 0,
-            .path = &.{"x"},
-            .physical_type = .int32,
-            .type_length = 0,
-            .max_definition_level = 0,
-            .max_repetition_level = 0,
-            .element_definition_level = 0,
-        },
-    }, .dense, .{}, &batch);
-    try std.testing.expectEqualSlices(u8, "abab", batch.value_bytes.items);
-    // The body is sized to its page, not to the growth `resize` would allow.
-    try std.testing.expectEqual(@as(usize, 4), scratch.decompressed.capacity);
 }
 
 test "[property] - [Boolean expansion]: preserves nullable values, tails, and surrounding bits" {
@@ -1794,30 +1666,6 @@ test "[property] - [BYTE_STREAM_SPLIT]: lane expansion matches the per-slot refe
 // its values use. The pages below are a dictionary "ab", "", "cde"; an
 // RLE_DICTIONARY page of four rows with a null in the third; and a PLAIN page
 // of "x" and "yz" that falls back in the same chunk.
-
-test "[failure] - [data page]: a PLAIN value section with bytes past its values is corrupt" {
-    // A required INT32 v1 page of two values with one byte past them: type
-    // DATA_PAGE, sizes 9, num_values 2, PLAIN values, RLE levels.
-    const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x12, 0x15, 0x12, 0x2c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 1, 0, 0, 0, 2, 0, 0, 0, 9 };
-    var batch: Batch = .{};
-    defer batch.deinit(std.testing.allocator);
-    var scratch: Scratch = .{};
-    defer scratch.deinit(std.testing.allocator);
-    try std.testing.expectError(error.CorruptPage, decodeChunk(std.testing.allocator, std.testing.failing_allocator, &scratch, .{
-        .bytes = &bytes,
-        .codec = .uncompressed,
-        .num_values = 2,
-        .column = .{
-            .node = 0,
-            .path = &.{"x"},
-            .physical_type = .int32,
-            .type_length = 0,
-            .max_definition_level = 0,
-            .max_repetition_level = 0,
-            .element_definition_level = 0,
-        },
-    }, .dense, .{}, &batch));
-}
 
 test "[unit] - [decode]: dense dictionary gather fills runs and decodes packed blocks" {
     // Bit width 2: an RLE run of ten 2s, then one bit-packed group

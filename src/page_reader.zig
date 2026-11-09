@@ -1,6 +1,6 @@
-//! Walks the pages of one leaf column chunk and decodes them into a reusable
-//! batch, a window of entries at a time. Cursors and record readers share
-//! this path.
+//! Walks the pages of one leaf column chunk and decodes them into a batch.
+//! Whole-column reads, cursors, and record readers all share this path, so a
+//! page is checked the same way whichever caller reads it.
 //!
 //! A `PageReader` borrows its Reader and input until deinit. `fill` appends
 //! the next entries of the chunk to its batch, reading the next page when the
@@ -8,7 +8,8 @@
 //! entries of a leaf therefore follow its callers' windows, not the page
 //! size. Stored-page and header buffers are reused across pages and rewinds.
 //! Limits are passed per call, so a caller that owns several readers can
-//! share one decode budget.
+//! share one decode budget. `readWhole` runs the same loop over a whole chunk
+//! into a caller's batch.
 //!
 //! `seek` starts a chunk with an OffsetIndex at a row and stops it before a
 //! later row, so a filtered stream reads only the pages of the rows it selects.
@@ -33,7 +34,7 @@ pub const Limits = struct {
     payloads: ?*std.ArrayList(u8) = null,
 };
 
-pub const Error = reader_mod.ReadError || error{HeaderTooLarge};
+pub const Error = reader_mod.ReadError;
 
 pub const PageReader = struct {
     reader: *const reader_mod.Reader,
@@ -70,6 +71,12 @@ pub const PageReader = struct {
     stop_page: usize = 0,
     /// Rows of the row group that the locations describe.
     rows: u64 = 0,
+    /// Layout of the batch: `spaced` gives a slot per row or list element, and
+    /// `dense` gives one per present value.
+    layout: batch_mod.Layout = .spaced,
+    /// Set until the first entries of the chunk are decoded. They must start a
+    /// record: a repeated leaf whose first repetition level is not zero is corrupt.
+    at_start: bool = true,
 
     /// A reader with no chunk: `fill` is never called on it, and `deinit`
     /// frees only buffers it owns. Holds no file state.
@@ -114,7 +121,7 @@ pub const PageReader = struct {
     /// data page in it is empty. Pages are read by header only.
     fn checkNoValues(pages: *PageReader) reader_mod.ReadError!void {
         if (pages.total != 0) return error.InvalidMetadata;
-        const limits: Limits = .{ .max_stored_page_bytes = 0, .max_header_bytes = 64 * 1024, .max_decode_bytes = 0 };
+        const limits: Limits = .{ .max_stored_page_bytes = 0, .max_header_bytes = pages.reader.options.max_header_bytes, .max_decode_bytes = 0 };
         while (pages.pos < pages.declared) {
             const header = pages.readHeader(limits) catch |err| return switch (err) {
                 error.HeaderTooLarge => error.CorruptPage,
@@ -151,6 +158,7 @@ pub const PageReader = struct {
         pages.seen_data = false;
         pages.tail_checked = false;
         pages.seen_dictionary = false;
+        pages.at_start = true;
         pages.locations = &.{};
         pages.next_page = 0;
         pages.stop_page = 0;
@@ -168,7 +176,7 @@ pub const PageReader = struct {
         pages.rewind();
         if (pages.start < @as(u64, @intCast(locations[0].offset))) {
             // The locations are not installed yet, so this reads the page at the chunk start in order.
-            decode.setColumn(&pages.batch, pages.column, .spaced);
+            decode.setColumn(&pages.batch, pages.column, pages.layout);
             pages.batch.dictionary = pages.dictionary;
             pages.pos = pages.start;
             try pages.readPage(limits);
@@ -224,7 +232,7 @@ pub const PageReader = struct {
     /// returns how many. Returns 0 only when the chunk has no entries left.
     /// Entries already in the batch keep their positions.
     pub fn fill(pages: *PageReader, limits: Limits, max_entries: usize) Error!usize {
-        decode.setColumn(&pages.batch, pages.column, .spaced);
+        decode.setColumn(&pages.batch, pages.column, pages.layout);
         pages.batch.dictionary = pages.dictionary;
         while (pages.cursor.left == 0) {
             if (!pages.pagesLeft()) return 0;
@@ -235,7 +243,8 @@ pub const PageReader = struct {
             try pages.readPage(limits);
         }
         const n = @min(max_entries, pages.cursor.left);
-        try decode.decodeEntries(pages.context(limits), &pages.batch, &pages.cursor, n, false);
+        try decode.decodeEntries(pages.context(limits), &pages.batch, &pages.cursor, n, pages.at_start);
+        if (n > 0) pages.at_start = false;
         if (pages.cursor.left == 0) try decode.finishDataPage(&pages.cursor);
         return n;
     }
@@ -364,3 +373,48 @@ pub const PageReader = struct {
         }
     }
 };
+
+/// Decodes every entry of leaf `column_index` in `row_group` into `batch`,
+/// which is replaced. The chunk goes through the loop that cursors use, so
+/// every limit and check applies, except the index checks, which need the
+/// chunk's OffsetIndex. The reader's decode scratch and the batch are lent to
+/// the loop and returned on every path, including failure.
+pub fn readWhole(
+    reader: *reader_mod.Reader,
+    allocator: std.mem.Allocator,
+    row_group: usize,
+    column_index: usize,
+    layout: batch_mod.Layout,
+    batch: *batch_mod.Batch,
+) Error!void {
+    var pages = try PageReader.init(reader, row_group, column_index);
+    defer pages.deinit();
+    pages.allocator = allocator;
+    pages.layout = layout;
+    std.mem.swap(decode.Scratch, &pages.scratch, &reader.scratch);
+    std.mem.swap(batch_mod.Batch, &pages.batch, batch);
+    defer {
+        std.mem.swap(batch_mod.Batch, &pages.batch, batch);
+        std.mem.swap(decode.Scratch, &pages.scratch, &reader.scratch);
+    }
+    pages.rewind();
+    if (pages.total > std.math.maxInt(u32)) return error.ChunkTooLarge;
+    switch (pages.column.physical_type) {
+        .boolean, .int32, .int64, .int96, .float, .double, .byte_array, .fixed_len_byte_array => {},
+        _ => return error.UnsupportedPhysicalType,
+    }
+    const limits = wholeLimits(reader);
+    decode.setColumn(&pages.batch, pages.column, layout);
+    try decode.reserveChunk(pages.context(limits), &pages.batch, @intCast(pages.total));
+    while (try pages.fill(limits, std.math.maxInt(usize)) != 0) {}
+}
+
+/// Limits of a whole-column read. Stored pages are bounded by the page size
+/// option, headers by `max_header_bytes`, and the decode budget is the reader's.
+fn wholeLimits(reader: *const reader_mod.Reader) Limits {
+    return .{
+        .max_stored_page_bytes = reader.options.max_page_bytes,
+        .max_header_bytes = reader.options.max_header_bytes,
+        .max_decode_bytes = reader.options.max_decode_bytes,
+    };
+}

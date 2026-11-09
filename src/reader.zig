@@ -26,6 +26,9 @@ pub const Options = struct {
     max_index_bytes: usize = 64 * 1024 * 1024,
     /// Applied to the declared uncompressed size of every page.
     max_page_bytes: u32 = 64 * 1024 * 1024,
+    /// Bytes a page header may take in a whole-column read. Cursors and streams
+    /// take their own `max_header_bytes`.
+    max_header_bytes: usize = 64 * 1024,
     /// Maximum stored chunk bytes read or borrowed. Compatibility padding
     /// uses only the remaining budget. Unlimited by default.
     max_chunk_bytes: usize = std.math.maxInt(usize),
@@ -60,6 +63,7 @@ pub const ReadError = decode.Error || std.Io.File.ReadPositionalError || error{
     Encrypted,
     ExternalColumnChunk,
     IndexTooLarge,
+    HeaderTooLarge,
 };
 
 /// Bytes a legacy file's chunk may read past its declared end. parquet-mr
@@ -113,11 +117,9 @@ pub const Reader = struct {
     metadata: metadata.FileMetaData,
     options: Options,
     scratch: decode.Scratch = .{},
-    chunk_buffer: std.ArrayList(u8) = .empty,
 
     pub fn deinit(reader: *Reader) void {
         reader.scratch.deinit(reader.gpa);
-        reader.chunk_buffer.deinit(reader.gpa);
         reader.arena.deinit();
         reader.* = undefined;
     }
@@ -148,26 +150,8 @@ pub const Reader = struct {
         options: ReadOptions,
         batch: *Batch,
     ) ReadError!void {
-        const span = try reader.chunkSpan(row_group, column);
+        try page_reader.readWhole(reader, allocator, row_group, column, options.layout, batch);
         const rows = reader.metadata.row_groups[row_group].num_rows;
-        if (rows == 0) {
-            // A row group without rows must have chunks without values; PageReader.init checks it.
-            var pages = try page_reader.PageReader.init(reader, row_group, column);
-            pages.deinit();
-        }
-        const bytes = try reader.chunkBytes(span.start, span.end);
-
-        try decode.decodeChunk(allocator, reader.gpa, &reader.scratch, .{
-            .bytes = bytes,
-            .column = reader.metadata.columns[column],
-            .codec = span.chunk.codec,
-            .num_values = @intCast(span.chunk.num_values),
-            .declared_bytes = @intCast(span.declared - span.start),
-        }, options.layout, .{
-            .verify_checksums = reader.options.verify_checksums,
-            .max_page_bytes = reader.options.max_page_bytes,
-            .max_decode_bytes = reader.options.max_decode_bytes,
-        }, batch);
         if (batch.rowCount() != rows) return error.InvalidMetadata;
     }
 
@@ -213,24 +197,6 @@ pub const Reader = struct {
             .buffer => |bytes| bytes.len - 8 - reader.footer_len,
             .file => |file| file.size - 8 - reader.footer_len,
         };
-    }
-
-    fn chunkBytes(reader: *Reader, start: u64, end: u64) ReadError![]const u8 {
-        switch (reader.source) {
-            .buffer => |bytes| return bytes[@intCast(start)..@intCast(end)],
-            .file => |file| {
-                const len: usize = @intCast(end - start);
-                if (reader.options.max_chunk_bytes == std.math.maxInt(usize)) {
-                    try reader.chunk_buffer.resize(reader.gpa, len);
-                } else {
-                    try reader.chunk_buffer.ensureTotalCapacityPrecise(reader.gpa, len);
-                    reader.chunk_buffer.items.len = len;
-                }
-                const n = try file.file.readPositionalAll(file.io, reader.chunk_buffer.items, start);
-                if (n != len) return error.Truncated;
-                return reader.chunk_buffer.items;
-            },
-        }
     }
 
     /// Returns the bytes of a ColumnIndex or OffsetIndex, which must lie before
