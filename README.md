@@ -117,11 +117,11 @@ const exe = b.addExecutable(.{
 
 ## Status
 
-zparq is in early development: version 0.0.0, no stable API yet, single-threaded, and checked on Linux x86_64 only. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. Before 1.0, a minor version may change the bytes zparq writes, but never so that other readers stop reading back the same values. Not supported: Parquet modular encryption (refused with a named error), bloom filters, remote object stores, and query or compute features.
+zparq is in early development: version 0.0.0, single-threaded, and checked on Linux x86_64 only. Before 1.0, the API may change in any minor release, and each release's notes list what changed; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A minor version may change the bytes zparq writes, but never so that other readers stop reading back the same values. Not supported: Parquet modular encryption (refused with a named error), bloom filters, remote object stores, and query or compute features.
 
 ## License
 
-zparq is licensed under the [Apache License, Version 2.0](LICENSE). The logo and section strips in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0; [`NOTICE`](NOTICE) has the details.
+zparq is licensed under the [Apache License, Version 2.0](LICENSE). The default build compiles in snappy 1.2.2, licensed BSD 3-clause. The logo and section strips in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0. [`NOTICE`](NOTICE) has the details of both.
 
 <p align="center">
   <picture>
