@@ -356,6 +356,21 @@ test "[failure] - [columns]: a page that ends past its declared chunk end is ref
     try std.testing.expectError(error.Truncated, cursor.next());
 }
 
+test "[failure] - [columns]: a chunk of a row group with no rows refuses values on every path" {
+    // Column i32 of flat_plain.parquet holds 8 values in one page. Its row group and
+    // chunk declare none, so every read path must refuse the values the page holds.
+    var reader = try zparq.openBuffer(gpa, flat_plain, .{});
+    defer reader.deinit();
+    reader.metadata.row_groups[0].num_rows = 0;
+    reader.metadata.row_groups[0].columns[1].num_values = 0;
+    try std.testing.expectError(error.InvalidMetadata, reader.readColumn(gpa, 0, 1, .{}));
+    try std.testing.expectError(error.InvalidMetadata, reader.readColumn(gpa, 0, 1, .{ .layout = .dense }));
+    try std.testing.expectError(error.InvalidMetadata, zparq.readRowGroupColumns(gpa, &reader, 0, &.{1}));
+    try std.testing.expectError(error.InvalidMetadata, zparq.ColumnCursor.init(&reader, 0, 1, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 }));
+    const fields = [_]usize{1};
+    try std.testing.expectError(error.InvalidMetadata, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &fields }));
+}
+
 test "[failure] - [columns]: a chunk whose declared size holds another page is refused on every path" {
     // Column b of flat_plain.parquet ends its page at byte 46, where column i32 begins.
     // Declared up to the end of column i32's chunk (byte 131), the chunk holds b's

@@ -88,11 +88,12 @@ pub const PageReader = struct {
         };
     }
 
-    /// Validates the chunk of leaf `column_index` in `row_group`. The reader
-    /// must outlive the returned value.
+    /// Validates the chunk of leaf `column_index` in `row_group`. A row group
+    /// without rows must have chunks without values, which this checks. The
+    /// reader must outlive the returned value.
     pub fn init(reader: *const reader_mod.Reader, row_group: usize, column_index: usize) reader_mod.ReadError!PageReader {
         const span = try reader.chunkSpan(row_group, column_index);
-        return .{
+        var pages: PageReader = .{
             .reader = reader,
             .allocator = reader.gpa,
             .column = reader.metadata.columns[column_index],
@@ -104,6 +105,30 @@ pub const PageReader = struct {
             .remaining = @intCast(span.chunk.num_values),
             .total = @intCast(span.chunk.num_values),
         };
+        errdefer pages.deinit();
+        if (reader.metadata.row_groups[row_group].num_rows == 0) try pages.checkNoValues();
+        return pages;
+    }
+
+    /// Checks that the chunk of a row group without rows holds no values: every
+    /// data page in it is empty. Pages are read by header only.
+    fn checkNoValues(pages: *PageReader) reader_mod.ReadError!void {
+        if (pages.total != 0) return error.InvalidMetadata;
+        const limits: Limits = .{ .max_stored_page_bytes = 0, .max_header_bytes = 64 * 1024, .max_decode_bytes = 0 };
+        while (pages.pos < pages.declared) {
+            const header = pages.readHeader(limits) catch |err| return switch (err) {
+                error.HeaderTooLarge => error.CorruptPage,
+                else => |other| other,
+            };
+            if (header.compressed_size > pages.end - pages.pos) return error.Truncated;
+            const values: u64 = switch (header.page_type) {
+                .data_page => header.data.?.num_values,
+                .data_page_v2 => header.data_v2.?.num_values,
+                else => 0,
+            };
+            if (values != 0) return error.InvalidMetadata;
+            pages.pos += header.compressed_size;
+        }
     }
 
     pub fn deinit(pages: *PageReader) void {

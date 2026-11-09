@@ -33,6 +33,7 @@ pub const Error = error{
     PageChecksumMismatch,
     ChunkTooLarge,
     DecodeTooLarge,
+    DictionaryTooLarge,
     UnsupportedEncoding,
     UnsupportedCompression,
     UnsupportedPhysicalType,
@@ -895,6 +896,8 @@ fn dictionaryStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRa
     const index_region = try addSlice(ctx.allocator, &batch.value_bytes, slots * @sizeOf(u32));
     const dense = @as([*]u32, @ptrCast(@alignCast(index_region.ptr)))[0..present];
     const first_entry = batch.dict_offsets.items.len - 1;
+    // Window indices are stored as u32, so the window's dictionary must stay within them.
+    if (first_entry + present > std.math.maxInt(u32)) return error.DictionaryTooLarge;
     switch (cursor.encoding) {
         .plain_dictionary, .rle_dictionary => if (present > 0) {
             if (ctx.scratch.dict_count == 0) return error.CorruptPage;

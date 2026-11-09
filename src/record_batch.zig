@@ -500,8 +500,11 @@ pub const RecordBatchReader = struct {
         stream_reader.range_pos = 0;
         const rows = try stream_reader.rowsOf(group);
         if (rows == 0) {
-            // No range is read, so each selected chunk is validated here, as a read of it would be.
-            for (stream_reader.leaves) |leaf| _ = try stream_reader.reader.chunkSpan(group, leaf.column);
+            // No range is read, so each selected chunk must hold no values, as a read of it would require.
+            for (stream_reader.leaves) |leaf| {
+                var pages = try page_reader.PageReader.init(stream_reader.reader, group, leaf.column);
+                pages.deinit();
+            }
             return;
         }
         try stream_reader.ranges.append(allocator, .{ .start = 0, .end = rows });
@@ -1330,7 +1333,7 @@ fn appendDictionarySlots(allocator: std.mem.Allocator, dst: *Batch, src: *const 
                 if (dst.bytes.items.len + entry.len > std.math.maxInt(u32)) return error.OutputTooLarge;
                 try dst.bytes.appendSlice(allocator, entry);
                 try dst.dict_offsets.append(allocator, @intCast(dst.bytes.items.len));
-                remap.items[old] = @intCast(dst.dict_offsets.items.len - 2);
+                remap.items[old] = std.math.cast(u32, dst.dict_offsets.items.len - 2) orelse return error.OutputTooLarge;
             }
             index = remap.items[old];
         }

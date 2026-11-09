@@ -205,6 +205,20 @@ test "[failure] - [footer]: rejects a column chunk with values and a zero declar
     try std.testing.expectError(error.InvalidMetadata, zparq.openBuffer(std.testing.allocator, &bytes, .{}));
 }
 
+test "[integration] - [footer]: a wrong file row count reads as the sum of the row groups" {
+    // Byte 721 of flat_plain.parquet is the file's num_rows (8). Declared as 7, the
+    // footer disagrees with its one row group, which holds 8 rows and reads whole.
+    var bytes: [support.fixtures.flat_plain.len]u8 = support.fixtures.flat_plain.*;
+    try std.testing.expectEqual(@as(u8, 0x10), bytes[721]);
+    bytes[721] = 0x0e;
+    var reader = try zparq.openBuffer(std.testing.allocator, &bytes, .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(i64, 8), reader.metadata.num_rows);
+    var batch = try reader.readColumn(std.testing.allocator, 0, 1, .{});
+    defer batch.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 8), batch.rowCount());
+}
+
 test "[failure] - [schema]: refuses a nesting depth past the limit" {
     // A chain of one-child groups above one leaf. The leaf sits at depth 63 in the
     // first schema and at depth 64 in the second, and the limit is 64 levels.

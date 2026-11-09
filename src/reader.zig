@@ -11,6 +11,7 @@ const std = @import("std");
 const batch_mod = @import("batch.zig");
 const decode = @import("decode.zig");
 const metadata = @import("metadata.zig");
+const page_reader = @import("page_reader.zig");
 
 const Batch = batch_mod.Batch;
 
@@ -92,7 +93,11 @@ pub fn needsLegacyPadding(created_by: ?[]const u8) bool {
     for (&version) |*part| {
         var len: usize = 0;
         while (len < rest.len and std.ascii.isDigit(rest[len])) len += 1;
-        part.* = std.fmt.parseInt(u32, rest[0..len], 10) catch 0;
+        part.* = std.fmt.parseInt(u32, rest[0..len], 10) catch |err| switch (err) {
+            // A component past u32 is above every legacy release.
+            error.Overflow => return false,
+            error.InvalidCharacter => 0,
+        };
         rest = rest[len..];
         if (rest.len == 0 or rest[0] != '.') break;
         rest = rest[1..];
@@ -145,6 +150,11 @@ pub const Reader = struct {
     ) ReadError!void {
         const span = try reader.chunkSpan(row_group, column);
         const rows = reader.metadata.row_groups[row_group].num_rows;
+        if (rows == 0) {
+            // A row group without rows must have chunks without values; PageReader.init checks it.
+            var pages = try page_reader.PageReader.init(reader, row_group, column);
+            pages.deinit();
+        }
         const bytes = try reader.chunkBytes(span.start, span.end);
 
         try decode.decodeChunk(allocator, reader.gpa, &reader.scratch, .{
@@ -184,7 +194,9 @@ pub const Reader = struct {
 
         var start: u64 = @intCast(chunk.data_page_offset);
         if (chunk.dictionary_page_offset) |offset| {
-            if (offset > 0 and offset < chunk.data_page_offset) start = @intCast(offset);
+            // A chunk without values may leave its data page offset at 0 and hold only its dictionary.
+            const unset_data = chunk.num_values == 0 and chunk.data_page_offset == 0;
+            if (offset > 0 and (offset < chunk.data_page_offset or unset_data)) start = @intCast(offset);
         }
         const data_end = reader.dataEnd();
         if (start > data_end) return error.InvalidMetadata;
@@ -339,6 +351,11 @@ fn checkTail(size: u64, tail: []const u8, options: Options) OpenError!u32 {
 fn readExact(io: std.Io, file: std.Io.File, buffer: []u8, offset: u64) (std.Io.File.ReadPositionalError || error{Truncated})!void {
     const n = try file.readPositionalAll(io, buffer, offset);
     if (n != buffer.len) return error.Truncated;
+}
+
+test "[edge] - [reader]: a parquet-mr version too large to parse takes no legacy padding" {
+    try std.testing.expect(!needsLegacyPadding("parquet-mr version 4294967296.0.0"));
+    try std.testing.expect(!needsLegacyPadding("parquet-mr version 1.2.4294967296"));
 }
 
 test "[unit] - [reader]: legacy chunk padding applies to parquet-mr before 1.2.9" {

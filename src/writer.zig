@@ -1103,23 +1103,23 @@ pub const Writer = struct {
             .dictionary => 2,
             .data => if (v2) 3 else 0,
         });
-        try compact.integer(2, @intCast(uncompressed));
-        try compact.integer(3, @intCast(stored_len));
+        try compact.integer(2, try pageSize(uncompressed));
+        try compact.integer(3, try pageSize(stored_len));
         if (checksum) |value| try compact.integer(4, @as(i32, @bitCast(value)));
         switch (kind) {
             .data => if (v2) {
                 try compact.field(8, 12);
-                try compact.integer(1, @intCast(shape.entries));
-                try compact.integer(2, @intCast(writer.page.nulls));
-                try compact.integer(3, @intCast(shape.rows));
+                try compact.integer(1, try pageSize(shape.entries));
+                try compact.integer(2, try pageSize(writer.page.nulls));
+                try compact.integer(3, try pageSize(shape.rows));
                 try compact.integer(4, compat.enumToInt(shape.encoding));
-                try compact.integer(5, @intCast(shape.sections.definition));
-                try compact.integer(6, @intCast(shape.sections.repetition));
+                try compact.integer(5, try pageSize(shape.sections.definition));
+                try compact.integer(6, try pageSize(shape.sections.repetition));
                 try compact.field(7, if (writer.options.compression != .uncompressed) 1 else 2);
                 try compact.stop();
             } else {
                 try compact.field(5, 12);
-                try compact.integer(1, @intCast(shape.entries));
+                try compact.integer(1, try pageSize(shape.entries));
                 try compact.integer(2, compat.enumToInt(shape.encoding));
                 try compact.integer(3, 3);
                 try compact.integer(4, 3);
@@ -1127,7 +1127,7 @@ pub const Writer = struct {
             },
             .dictionary => {
                 try compact.field(7, 12);
-                try compact.integer(1, @intCast(shape.entries));
+                try compact.integer(1, try pageSize(shape.entries));
                 try compact.integer(2, compat.enumToInt(metadata.Encoding.plain));
                 try compact.stop();
             },
@@ -1383,7 +1383,7 @@ pub const Writer = struct {
         try compact.list(pages.len, 12);
         for (pages) |page| {
             try compact.long(1, @intCast(page.offset));
-            try compact.integer(2, @intCast(page.size));
+            try compact.integer(2, try pageSize(page.size));
             try compact.long(3, @intCast(page.first_row));
             try compact.stop();
         }
@@ -1495,6 +1495,12 @@ fn leafOrder(node: metadata.SchemaNode, physical: metadata.PhysicalType) Order {
         else => base,
     };
     return base;
+}
+
+/// A page size as the i32 Thrift field that stores it. A value past i32 cannot
+/// be named in a page header, so it is refused.
+fn pageSize(value: anytype) Error!i32 {
+    return std.math.cast(i32, value) orelse error.PageTooLarge;
 }
 
 fn integerOrder(signed: bool, physical: metadata.PhysicalType) Order {
@@ -1787,6 +1793,11 @@ fn expectHybrid(levels: []const u16, bit_width: u8, expected: []const u8) !void 
     var decoded: [256]u16 = undefined;
     try decoder.decode(u16, decoded[0..levels.len]);
     try std.testing.expectEqualSlices(u16, levels, decoded[0..levels.len]);
+}
+
+test "[failure] - [page header]: a size past the i32 header field is refused" {
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), try pageSize(std.math.maxInt(i32)));
+    try std.testing.expectError(error.PageTooLarge, pageSize(@as(u64, 1) << 31));
 }
 
 test "[unit] - [level encoder]: thirty equal levels form one RLE run" {

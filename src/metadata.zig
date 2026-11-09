@@ -351,9 +351,13 @@ fn parseCharged(allocator: std.mem.Allocator, footer: []const u8, limits: Limits
         var groups_reader = thrift.Reader.init(bytes);
         meta.row_groups = try parseRowGroups(allocator, &groups_reader, meta.columns);
     }
+    // The file's row count is the sum of its row groups, whatever the footer declares.
+    var rows: i64 = 0;
     for (meta.row_groups) |group| {
         if (group.columns.len != meta.columns.len) return error.InvalidMetadata;
+        rows = std.math.add(i64, rows, group.num_rows) catch return error.InvalidMetadata;
     }
+    meta.num_rows = rows;
     return meta;
 }
 

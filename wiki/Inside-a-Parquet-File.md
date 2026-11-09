@@ -20,7 +20,7 @@ A Parquet file stores a table one column at a time. The rows are cut into row gr
 - A column chunk holds one leaf column for one row group. Here every row group has four chunks, one per leaf, in schema order.
 - The page index (a ColumnIndex and an OffsetIndex per chunk) sits between the last row group and the footer. It records each page's minimum, maximum, and null count, and where each page starts and which row it starts at.
 
-zparq's `openBuffer` and `openFile` check the magic at both ends, read the footer's length from the last eight bytes, and read and parse the footer, which `max_footer_bytes` (64 MiB by default) bounds. Nothing else is read until a column is asked for.
+zparq's `openBuffer` and `openFile` check the magic at both ends, read the footer's length from the last eight bytes, and read and parse the footer, which `max_footer_bytes` (64 MiB by default) bounds, and the parsed footer is bounded by `max_metadata_bytes` (256 MiB by default). Nothing else is read until a column is asked for.
 
 ## Pages
 

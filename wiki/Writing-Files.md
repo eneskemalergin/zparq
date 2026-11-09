@@ -101,22 +101,22 @@ same as the source columns: True
 
 The `writer.Options` of `Writer` apply to every writer; `RecordWriter` and `BufferedWriter` pass them through.
 
-| Option                 | Default        | Sets                          |
-| ---------------------- | -------------- | ----------------------------- |
-| `compression`          | `.uncompressed`| page codec                    |
-| `compression_level`    | codec default  | codec level                   |
-| `page_version`         | `.v1`          | data page format              |
-| `dictionary`           | `.byte_arrays` | types with a dictionary       |
-| `dictionary_page_bytes`| 1 MiB          | dictionary bound              |
-| `encodings`            | PLAIN          | non-dictionary pages          |
-| `max_page_rows`        | 8,192          | rows per page                 |
-| `max_page_bytes`       | 1 MiB          | payload per page              |
-| `coalesce_pages`       | `false`        | join small appends            |
-| `checksums`            | `true`         | page CRC-32                   |
-| `statistics`           | `true`         | chunk statistics              |
-| `page_index`           | `true`         | ColumnIndex and OffsetIndex   |
-| `truncate_bounds`      | `null`         | cut long byte bounds          |
-| `max_bound_bytes`      | 4,096          | omit longer bounds            |
+| Option                  | Default         | Sets                               |
+| ----------------------- | --------------- | ---------------------------------- |
+| `compression`           | `.uncompressed` | page codec                         |
+| `compression_level`     | codec default   | codec level                        |
+| `page_version`          | `.v1`           | data page format                   |
+| `dictionary`            | `.byte_arrays`  | types with a dictionary            |
+| `dictionary_page_bytes` | 1 MiB           | dictionary bound                   |
+| `encodings`             | PLAIN           | non-dictionary pages               |
+| `max_page_rows`         | 8,192           | rows per page                      |
+| `max_page_bytes`        | 1 MiB           | payload per page, at most 2^31 - 1 |
+| `coalesce_pages`        | `false`         | join small appends                 |
+| `checksums`             | `true`          | page CRC-32                        |
+| `statistics`            | `true`          | chunk statistics                   |
+| `page_index`            | `true`          | ColumnIndex and OffsetIndex        |
+| `truncate_bounds`       | `null`          | cut long byte bounds               |
+| `max_bound_bytes`       | 4,096           | omit longer bounds                 |
 
 - **Codecs.** Snappy, Gzip, Zstd, LZ4_RAW, and Brotli. Zstd defaults to level 3 and Brotli to quality 4. A level on a codec that has none fails with `error.UnsupportedCompression`. LZ4 in its deprecated Hadoop framing is read but never written; asking for it fails with `error.UnsupportedCompression`.
 - **Dictionaries.** `all` adds INT32, INT64, FLOAT, DOUBLE, and FIXED_LEN_BYTE_ARRAY to the byte arrays; BOOLEAN and INT96 are never dictionary encoded. A dictionary chunk starts with one PLAIN dictionary page. Once the dictionary passes `dictionary_page_bytes`, the page that crossed the bound stays dictionary encoded and every later page of the chunk uses the value encoding below. Until the dictionary is final, the writer holds the chunk's pages, so a dictionary chunk's memory grows with the pages before the fallback, or with the whole chunk when the bound is never reached.
