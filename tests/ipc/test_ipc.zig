@@ -400,3 +400,50 @@ test "[failure] - [Arrow IPC file]: a batch whose dictionary differs from an ear
     defer gpa.free(stream);
     try std.testing.expectEqual(@as(usize, 3000), try readRows(gpa, stream));
 }
+
+test "[failure] - [Arrow IPC]: a schema whose parsed fields pass the metadata limit is refused" {
+    // Each Int32 field costs a few bytes of message and a full field record in
+    // memory, so the parsed schema outgrows a limit its message fits.
+    const count = 2000;
+    var names: [count][8:0]u8 = undefined;
+    var children: [count]zparq.arrow.Schema = undefined;
+    var child_pointers: [count]*zparq.arrow.Schema = undefined;
+    for (&children, &child_pointers, 0..) |*child, *pointer, i| {
+        const text = try std.fmt.bufPrint(names[i][0..7], "f{d}", .{i});
+        names[i][text.len] = 0;
+        child.* = .{ .format = "i", .name = &names[i] };
+        pointer.* = child;
+    }
+    var root: zparq.arrow.Schema = .{ .format = "+s", .n_children = count, .children = &child_pointers };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
+    defer writer.deinit();
+    try writer.finish();
+    const bytes = output.written();
+
+    var source = std.Io.Reader.fixed(bytes);
+    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{});
+    reader.deinit();
+    var refused = std.Io.Reader.fixed(bytes);
+    try std.testing.expectError(error.MetadataTooLarge, zparq.ipc.StreamReader.init(gpa, &refused, .{ .max_metadata_bytes = bytes.len }));
+}
+
+test "[failure] - [Arrow IPC]: an offsets buffer whose interior leaves the value range is refused" {
+    // The base is 1 and the end is 5, but the interior offset is -2^31, which
+    // lies below the base and cannot be rebased into an i32.
+    const offsets = [_]i32{ 1, std.math.minInt(i32), 5 };
+    const data = [_]u8{ 'a', 'b', 'c', 'd', 'e', 'f' };
+    const buffers = [_]?*const anyopaque{ null, &offsets, &data };
+    var text: zparq.arrow.Schema = .{ .format = "u", .name = "text", .flags = 0 };
+    var children = [_]*zparq.arrow.Schema{&text};
+    var root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    var text_array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 3, .buffers = &buffers };
+    var child_arrays = [_]*zparq.arrow.Array{&text_array};
+    var root_array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 1, .n_children = 1, .children = &child_arrays };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
+}

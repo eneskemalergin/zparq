@@ -7,6 +7,7 @@
 //! the returned `FileMetaData`.
 
 const std = @import("std");
+const budget_mod = @import("budget.zig");
 const compat = @import("compat.zig");
 
 const thrift = @import("thrift.zig");
@@ -252,6 +253,10 @@ pub const FileMetaData = struct {
 pub const Limits = struct {
     max_schema_elements: u32 = 1_000_000,
     max_nesting: u16 = 64,
+    /// Bytes the parsed footer may occupy: its tables, paths, and key-value
+    /// pairs, each counted at its in-memory size. The parsed form is much
+    /// larger than the footer bytes, so this bound is separate from the footer's.
+    max_metadata_bytes: usize = 256 * 1024 * 1024,
 };
 
 pub const Error = error{
@@ -259,12 +264,22 @@ pub const Error = error{
     InvalidSchema,
     InvalidMetadata,
     SchemaTooDeep,
+    MetadataTooLarge,
     OutOfMemory,
 };
 
 /// Parses a footer. `allocator` should be an arena: partial state is not
-/// freed on error.
-pub fn parse(allocator: std.mem.Allocator, footer: []const u8, limits: Limits) Error!FileMetaData {
+/// freed on error. Every allocation is charged to `limits.max_metadata_bytes`
+/// before it is made, and a parse past that budget returns `MetadataTooLarge`.
+pub fn parse(backing: std.mem.Allocator, footer: []const u8, limits: Limits) Error!FileMetaData {
+    var budget: budget_mod.Budget = .{ .used = 0, .limit = limits.max_metadata_bytes };
+    var charged: budget_mod.Allocator = .{ .backing = backing, .budget = &budget };
+    return parseCharged(charged.allocator(), footer, limits) catch |err| {
+        return if (err == error.OutOfMemory and budget.denied) error.MetadataTooLarge else err;
+    };
+}
+
+fn parseCharged(allocator: std.mem.Allocator, footer: []const u8, limits: Limits) Error!FileMetaData {
     var r = thrift.Reader.init(footer);
     var meta: FileMetaData = .{
         .version = 0,

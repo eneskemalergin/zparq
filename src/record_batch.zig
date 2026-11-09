@@ -36,6 +36,7 @@ const std = @import("std");
 const arrow = @import("arrow.zig");
 const batch_mod = @import("batch.zig");
 const bits = @import("bits.zig");
+const budget_mod = @import("budget.zig");
 const codec = @import("codec.zig");
 const decode = @import("decode.zig");
 const metadata = @import("metadata.zig");
@@ -93,7 +94,28 @@ pub const RecordBatchReaderOptions = struct {
 pub const default_decode_base_bytes = 64 * 1024 * 1024;
 pub const default_decode_leaf_bytes = 4 * 1024 * 1024;
 
-pub const Error = page_reader.Error || record.Error || metadata.Error || predicate.Error || error{ InvalidOptions, OutputTooLarge, CursorFailed };
+pub const Error = page_reader.Error || record.Error || metadata.Error || predicate.Error || error{ InvalidOptions, OutputTooLarge, CursorFailed, IndexTooLarge };
+
+/// The error of an index parse: `IndexTooLarge` when its parsed form went past
+/// the index budget, and the parser's own error otherwise.
+fn indexError(err: metadata.Error, budget: *const budget_mod.Budget) Error {
+    return if (err == error.OutOfMemory and budget.denied) error.IndexTooLarge else err;
+}
+
+/// Checks that every page of an OffsetIndex starts inside its chunk, `[start,
+/// declared)`, and that the first rows rise from zero within `rows`. A page
+/// outside its chunk would decode another chunk's bytes.
+fn checkLocations(locations: []const metadata.PageLocation, start: u64, declared: u64, rows: u64) Error!void {
+    const low: i64 = std.math.cast(i64, start) orelse return error.InvalidMetadata;
+    const high: i64 = std.math.cast(i64, declared) orelse return error.InvalidMetadata;
+    const last_row: i64 = std.math.cast(i64, rows) orelse return error.InvalidMetadata;
+    var previous_row: i64 = 0;
+    for (locations) |location| {
+        if (location.offset < low or location.offset >= high) return error.InvalidMetadata;
+        if (location.first_row < previous_row or location.first_row > last_row) return error.InvalidMetadata;
+        previous_row = location.first_row;
+    }
+}
 
 /// Output bytes of one byte-array slot beyond its plain charge: a view is 16
 /// bytes, which replaces the 4-byte offset that a plain slot costs.
@@ -512,15 +534,20 @@ pub const RecordBatchReader = struct {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const index_bytes = try reader.indexBytes(&stream_reader.index_bytes, index_location);
-        const index = try metadata.parseColumnIndex(arena.allocator(), index_bytes);
+        var index_budget: budget_mod.Budget = .{ .used = 0, .limit = reader.options.max_index_bytes };
+        var index_charge: budget_mod.Allocator = .{ .backing = arena.allocator(), .budget = &index_budget };
+        const index = metadata.parseColumnIndex(index_charge.allocator(), index_bytes) catch |err| return indexError(err, &index_budget);
         const offset_bytes = try reader.indexBytes(&stream_reader.offset_bytes, offset_location);
-        const locations = try metadata.parseOffsetIndex(arena.allocator(), offset_bytes);
+        var offset_budget: budget_mod.Budget = .{ .used = 0, .limit = reader.options.max_index_bytes };
+        var offset_charge: budget_mod.Allocator = .{ .backing = arena.allocator(), .budget = &offset_budget };
+        const locations = metadata.parseOffsetIndex(offset_charge.allocator(), offset_bytes) catch |err| return indexError(err, &offset_budget);
         if (locations.len == 0 or locations.len != index.null_pages.len) return wholeGroup(allocator, rows);
         return predicate.pageRanges(allocator, term.op, kind, rows, locations, index, ordered);
     }
 
     /// The OffsetIndex locations of leaf `index` in `group`, read on first use
-    /// for the group. Null when the chunk has no OffsetIndex.
+    /// for the group. Null when the chunk has no OffsetIndex. Every location
+    /// must lie inside the chunk and inside the group's rows.
     fn locationsOf(stream_reader: *RecordBatchReader, index: usize, group: usize) Error!?[]const metadata.PageLocation {
         const leaf = &stream_reader.leaves[index];
         const chunk = stream_reader.reader.metadata.row_groups[group].columns[leaf.column];
@@ -530,12 +557,15 @@ pub const RecordBatchReader = struct {
             leaf.locations = &.{};
             leaf.locations_group = null;
             const bytes = try stream_reader.reader.indexBytes(&stream_reader.offset_bytes, location);
-            const items = try metadata.parseOffsetIndex(stream_reader.allocator, bytes);
+            var budget: budget_mod.Budget = .{ .used = 0, .limit = stream_reader.reader.options.max_index_bytes };
+            var charge: budget_mod.Allocator = .{ .backing = stream_reader.allocator, .budget = &budget };
+            const items = metadata.parseOffsetIndex(charge.allocator(), bytes) catch |err| return indexError(err, &budget);
             errdefer if (items.len > 0) stream_reader.allocator.free(items);
-            const rows = try stream_reader.rowsOf(group);
-            if (items.len > 0 and @as(u64, @intCast(items[items.len - 1].first_row)) > rows) return error.InvalidMetadata;
+            const span = try stream_reader.reader.chunkSpan(group, leaf.column);
+            try checkLocations(items, span.start, span.declared, try stream_reader.rowsOf(group));
             leaf.locations = items;
             leaf.locations_group = group;
+            stream_reader.totalFootprint();
         }
         return leaf.locations;
     }
@@ -681,16 +711,16 @@ pub const RecordBatchReader = struct {
         return if (stream_reader.pool) |pool| pool.retainedBytes() else 0;
     }
 
-    /// Bytes the stream holds for one leaf: its window, scratch, and the batches
-    /// it returns or compacts.
+    /// Bytes the stream holds for one leaf: its window, scratch, the batches
+    /// it returns or compacts, and its OffsetIndex locations.
     fn footprint(leaf: *const Leaf) u128 {
-        return decode.retainedBytes(&leaf.pages.batch, &leaf.pages.scratch) + decode.batchBytes(&leaf.spare) + decode.dictionaryBytes(&leaf.spare) + decode.batchBytes(&leaf.out) + decode.dictionaryBytes(&leaf.out);
+        return decode.retainedBytes(&leaf.pages.batch, &leaf.pages.scratch) + decode.batchBytes(&leaf.spare) + decode.dictionaryBytes(&leaf.spare) + decode.batchBytes(&leaf.out) + decode.dictionaryBytes(&leaf.out) + @as(u128, leaf.locations.len) * @sizeOf(metadata.PageLocation);
     }
 
     /// Recomputes the footprint of every leaf. Called where leaves change in
     /// bulk: when a row group starts and when a batch compacts or returns.
     fn totalFootprint(stream_reader: *RecordBatchReader) void {
-        var total: u128 = @as(u128, stream_reader.remap.capacity) * @sizeOf(u32) + stream_reader.step.stepBytes();
+        var total: u128 = @as(u128, stream_reader.remap.capacity) * @sizeOf(u32) + stream_reader.step.stepBytes() + stream_reader.index_bytes.capacity + stream_reader.offset_bytes.capacity;
         for (stream_reader.leaves) |*leaf| total += footprint(leaf);
         stream_reader.retained = total;
     }

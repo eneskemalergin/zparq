@@ -335,3 +335,67 @@ test "[failure] - [record batch]: a filtered range refuses a nested page that be
     };
     try std.testing.expectEqual(error.CorruptPage, result);
 }
+
+/// The Thrift compact encoding of `value` (a zigzag varint), as the index bytes hold it.
+fn zigzagBytes(value: i64, out: *[10]u8) []const u8 {
+    var rest: u64 = @as(u64, @intCast(value)) << 1;
+    var len: usize = 0;
+    while (true) : (len += 1) {
+        const byte: u8 = @intCast(rest & 0x7f);
+        rest >>= 7;
+        if (rest == 0) {
+            out[len] = byte;
+            return out[0 .. len + 1];
+        }
+        out[len] = byte | 0x80;
+    }
+}
+
+test "[failure] - [record batch]: a filtered range refuses an OffsetIndex page outside its chunk" {
+    const file = try gpa.dupe(u8, support.fixtures.pruning);
+    defer gpa.free(file);
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(gpa);
+
+    // Replace the second page offset of `id` (leaf 0) with the offset of a page
+    // of the next chunk, which has the same encoded length. The index stays
+    // well formed, but the page lies past the end of its own chunk.
+    var original = try zparq.openBuffer(gpa, file, .{});
+    const declared = (try original.chunkSpan(0, 0)).declared;
+    const index_span = original.metadata.row_groups[0].columns[0].offset_index.?;
+    const ids = try locationsOf(&original, &buffer, 0);
+    defer gpa.free(ids);
+    const next = try locationsOf(&original, &buffer, 1);
+    defer gpa.free(next);
+    original.deinit();
+    const index_at: usize = @intCast(index_span.offset);
+    const index_bytes = file[index_at..][0..@intCast(index_span.length)];
+
+    var old_buf: [10]u8 = undefined;
+    var new_buf: [10]u8 = undefined;
+    const old_bytes = zigzagBytes(ids[1].offset, &old_buf);
+    var replacement: ?i64 = null;
+    for (next) |location| {
+        if (location.offset < declared) continue;
+        if (zigzagBytes(location.offset, &new_buf).len == old_bytes.len) {
+            replacement = location.offset;
+            break;
+        }
+    }
+    const value = replacement orelse return error.TestUnexpectedResult;
+    const new_bytes = zigzagBytes(value, &new_buf);
+    const at = std.mem.indexOf(u8, index_bytes, old_bytes) orelse return error.TestUnexpectedResult;
+    @memcpy(index_bytes[at..][0..new_bytes.len], new_bytes);
+
+    var reader = try zparq.openBuffer(gpa, file, .{});
+    defer reader.deinit();
+    const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .ge = .{ .signed = ids[1].first_row + 1 } } }};
+    try std.testing.expectError(error.InvalidMetadata, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .filter = &filter, .max_rows = 500 }));
+}
+
+test "[failure] - [record batch]: a filter refuses an index larger than its byte limit" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{ .max_index_bytes = 1 });
+    defer reader.deinit();
+    const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .ge = .{ .signed = 1500 } } }};
+    try std.testing.expectError(error.IndexTooLarge, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .filter = &filter, .max_rows = 500 }));
+}

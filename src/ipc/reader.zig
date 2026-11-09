@@ -14,6 +14,7 @@
 const std = @import("std");
 const arrow = @import("../arrow.zig");
 const bits = @import("../bits.zig");
+const budget_mod = @import("../budget.zig");
 const compression = @import("compression.zig");
 const flatbuffer = @import("flatbuffer.zig");
 const format = @import("format.zig");
@@ -169,7 +170,13 @@ pub const StreamReader = struct {
         var frame = (try self.readFrame()) orelse return error.InvalidStream;
         defer frame.deinit();
         if (frame.message.kind != .schema) return error.InvalidStream;
-        self.fields = try format.decodeFields(self.arena.allocator(), frame.message.header);
+        // The parsed fields are charged to the message limit: a field costs more
+        // in memory than the few bytes it takes in the message.
+        var budget: budget_mod.Budget = .{ .used = 0, .limit = options.max_metadata_bytes };
+        var charge: budget_mod.Allocator = .{ .backing = self.arena.allocator(), .budget = &budget };
+        self.fields = format.decodeFields(charge.allocator(), frame.message.header) catch |err| {
+            return if (err == error.OutOfMemory and budget.denied) error.MetadataTooLarge else err;
+        };
         return self;
     }
 

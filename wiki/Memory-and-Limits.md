@@ -6,15 +6,17 @@ Every buffer zparq keeps has an owner and a limit of its own: the footer, a stor
 
 The reader's options apply to everything read through it, cursors and streams included.
 
-| Option              | Default   | At the limit       |
-| ------------------- | --------- | ------------------ |
-| `max_footer_bytes`  | 64 MiB    | `FooterTooLarge`   |
-| `max_page_bytes`    | 64 MiB    | `PageTooLarge`     |
-| `max_chunk_bytes`   | unlimited | `ChunkTooLarge`    |
-| `max_decode_bytes`  | unlimited | `DecodeTooLarge`   |
+| Option               | Default   | At the limit       |
+| -------------------- | --------- | ------------------ |
+| `max_footer_bytes`   | 64 MiB    | `FooterTooLarge`   |
+| `max_metadata_bytes` | 256 MiB   | `MetadataTooLarge` |
+| `max_index_bytes`    | 64 MiB    | `IndexTooLarge`    |
+| `max_page_bytes`     | 64 MiB    | `PageTooLarge`     |
+| `max_chunk_bytes`    | unlimited | `ChunkTooLarge`    |
+| `max_decode_bytes`   | 1 GiB     | `DecodeTooLarge`   |
 
 - `max_page_bytes` applies to the uncompressed size every page header declares, before anything is decompressed.
-- `max_chunk_bytes` and `max_decode_bytes` are opt-in for whole-column reads: `readColumn` holds a whole decoded chunk, so its memory follows the chunk unless you set them. The decode limit counts the `Batch` and decode scratch, including retained capacity and the overlap while a buffer grows; it leaves out metadata, stored chunk bytes, and the input.
+- `max_chunk_bytes` is unlimited by default, and `max_decode_bytes` is 1 GiB for whole-column reads: `readColumn` holds a whole decoded chunk, so its memory follows the chunk. The decode limit is checked against the reservation a chunk's footer count implies before any page is read, so a small file with a large count fails with `DecodeTooLarge`. It counts the `Batch` and decode scratch, including retained capacity and the overlap while a buffer grows; it leaves out metadata, stored chunk bytes, and the input.
 - The schema itself is bounded too: at most 1,000,000 schema elements (`error.InvalidSchema` past it) and a nesting depth of 64 (`error.SchemaTooDeep`).
 
 ## Cursors
@@ -43,11 +45,11 @@ For a stream over a file, the peak of requested live bytes is bounded by:
 \text{peak} \le F + \sum_{l} \left( S_l + H + L \right) + D + O
 ```
 
-- $`F`$: the footer metadata parsed at open, at most `max_footer_bytes`.
+- $`F`$: the footer bytes, at most `max_footer_bytes`, and the parsed footer, at most `max_metadata_bytes`.
 - $`S_l`$: the stored bytes of leaf $`l`$'s current page, at most `max_stored_page_bytes`. A buffer source stores nothing, so $`S_l = 0`$.
 - $`H`$: one leaf's header buffer, at most `max_header_bytes`.
 - $`L`$: the stream's fixed state for one leaf: its page reader, two batches, and a view.
-- $`D`$: `max_decode_bytes`: the retained decode state of every leaf, the released storage kept for reuse, and the decode temporaries the leaves take in turn.
+- $`D`$: `max_decode_bytes`: the retained decode state of every leaf, the released storage kept for reuse, and the decode temporaries the leaves take in turn. A filtered stream's index bytes and parsed OffsetIndex locations count here too.
 - $`O`$: the copied rows of one batch, at most `max_output_bytes`, and their retained capacity.
 
 The leaves share one stored-page buffer for compressed v1 pages and for dictionaries they do not keep, so the sum over $`S_l`$ overstates that part. Flat rows an Arrow array takes over add nothing to $`O`$: they belong to the array until it is released, outside the stream's limits.
@@ -82,12 +84,12 @@ A group over the budget fails with that error and returns none of its rows. Read
 
 - Page limits split larger appends across pages. Only a single value larger than `max_page_bytes` fails, with `error.PageTooLarge`. With `coalesce_pages`, small appends are copied into one bounded pending page first.
 - A dictionary-encoded chunk holds its pages until the dictionary is final, so its memory grows with the pages before the fallback, or with the whole chunk when the dictionary never reaches its bound.
-- The footer grows with the row groups and is capped by `max_footer_bytes` (`error.MetadataTooLarge`), which also bounds the bytes kept for statistics bounds.
+- The footer is capped by `max_footer_bytes` (`error.FooterTooLarge`). Its parsed form, the tables of row groups, column chunks, paths, and key-value pairs, is charged to `max_metadata_bytes` (`error.MetadataTooLarge`) before each allocation, so a small footer cannot make the reader allocate far more than the budget.
 - A row or record larger than its group's byte limit fails with `error.GroupTooLarge`. The group limits count logical bytes (values, offsets, levels, and validity), not allocations; buffers keep their capacity for the next group.
 
 ## Arrow IPC
 
-The IPC reader bounds one message's metadata by `max_metadata_bytes` (64 MiB, `error.MetadataTooLarge`) and its body by `max_body_bytes` (256 MiB, `error.BodyTooLarge`), checked before the bytes are read; for a compressed body the limit also applies to the decoded size of its buffers.
+The IPC reader bounds one message's metadata by `max_metadata_bytes` (64 MiB, `error.MetadataTooLarge`), and it charges the parsed schema fields to the same bound and its body by `max_body_bytes` (256 MiB, `error.BodyTooLarge`), checked before the bytes are read; for a compressed body the limit also applies to the decoded size of its buffers, and the stored bytes and the decoded buffers are held together, so one message peaks at up to twice `max_body_bytes`.
 
 ## Outside every limit
 

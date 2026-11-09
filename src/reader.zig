@@ -20,6 +20,9 @@ pub const MAGIC_ENCRYPTED = "PARE";
 /// Footer, page, and optional per-column limits. These do not bound RSS.
 pub const Options = struct {
     max_footer_bytes: u32 = 64 * 1024 * 1024,
+    /// Bytes of one ColumnIndex or OffsetIndex, read by filtered and seeked
+    /// streams. Its parsed form is charged to the same bound.
+    max_index_bytes: usize = 64 * 1024 * 1024,
     /// Applied to the declared uncompressed size of every page.
     max_page_bytes: u32 = 64 * 1024 * 1024,
     /// Maximum stored chunk bytes read or borrowed. Compatibility padding
@@ -28,8 +31,10 @@ pub const Options = struct {
     /// Maximum live requested bytes in Batch and decode scratch buffers,
     /// including retained capacity and overlapping allocations during growth.
     /// Excludes metadata, chunk bytes, allocator overhead, and the input.
-    /// An existing batch above this limit must be freed before reuse.
-    max_decode_bytes: usize = std.math.maxInt(usize),
+    /// An existing batch above this limit must be freed before reuse. The
+    /// default is 1 GiB, which bounds the reservation a chunk's footer count
+    /// asks for before any page is read.
+    max_decode_bytes: usize = 1024 * 1024 * 1024,
     verify_checksums: bool = true,
     limits: metadata.Limits = .{},
 };
@@ -53,6 +58,7 @@ pub const ReadError = decode.Error || std.Io.File.ReadPositionalError || error{
     InvalidMetadata,
     Encrypted,
     ExternalColumnChunk,
+    IndexTooLarge,
 };
 
 /// Bytes a legacy file's chunk may read past its declared end. parquet-mr
@@ -216,13 +222,14 @@ pub const Reader = struct {
     }
 
     /// Returns the bytes of a ColumnIndex or OffsetIndex, which must lie before
-    /// the footer. A file source reads them into `buffer`; the caller parses
-    /// them before the next call that reuses it.
+    /// the footer and within `max_index_bytes`. A file source reads them into
+    /// `buffer`; the caller parses them before the next call that reuses it.
     pub fn indexBytes(reader: *const Reader, buffer: *std.ArrayList(u8), location: metadata.IndexLocation) ReadError![]const u8 {
         if (location.offset < 0 or location.length < 0) return error.InvalidMetadata;
         const start: u64 = @intCast(location.offset);
         const end = std.math.add(u64, start, @intCast(location.length)) catch return error.InvalidMetadata;
         if (end > reader.dataEnd()) return error.InvalidMetadata;
+        if (end - start > reader.options.max_index_bytes) return error.IndexTooLarge;
         switch (reader.source) {
             .buffer => |bytes| return bytes[@intCast(start)..@intCast(end)],
             .file => |file| {

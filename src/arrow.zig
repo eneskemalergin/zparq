@@ -434,7 +434,8 @@ pub const Records = struct {
         if (array.n_children != 0 and array.children == null) return error.InvalidArray;
         for (0..records.root.children.len) |i| {
             const child = array.children.?[i];
-            if (child.length < array.offset + array.length) return error.InvalidArray;
+            const stop = std.math.add(i64, array.offset, array.length) catch return error.InvalidArray;
+            if (child.length < stop) return error.InvalidArray;
         }
     }
 
@@ -488,17 +489,18 @@ pub const Records = struct {
     /// The logical bytes of `count` rows from physical row `row` of a flat struct
     /// array, by the cost rule of `shredFlat`.
     fn rangeCost(records: *const Records, array: *const Array, row: usize, count: usize) Error!usize {
-        var cost = count * records.flat_row_cost;
-        const root_index = (try offsetOf(array)) + row;
+        var cost = try checkedMul(count, records.flat_row_cost);
+        const root_index = try checkedAdd(try offsetOf(array), row);
         for (records.leaf_nodes, 0..) |node, leaf| {
             if (node.store != .var32 and node.store != .var64) continue;
             const child = (array.children orelse return error.InvalidArray)[leaf];
-            const first = (try offsetOf(child)) + root_index;
+            const first = try checkedAdd(try offsetOf(child), root_index);
             const offsets = try bufferOf(child, 1);
             const wide = node.store == .var64;
-            const present = if (validityBitmap(child)) |bitmap| bits.count(bitmap[0 .. (first + count + 7) / 8], first, count) else count;
+            const stop = try checkedAdd(first, count);
+            const present = if (validityBitmap(child)) |bitmap| bits.count(bitmap[0 .. (try checkedAdd(stop, 7)) / 8], first, count) else count;
             if (present == count) {
-                cost += (try offsetAt(offsets, first + count, wide)) -| (try offsetAt(offsets, first, wide));
+                cost += (try offsetAt(offsets, stop, wide)) -| (try offsetAt(offsets, first, wide));
                 continue;
             }
             for (0..count) |k| {
@@ -514,11 +516,11 @@ pub const Records = struct {
     /// and `flatFit`. Returns the logical bytes the rows add, by the cost rule of
     /// `shredRow`. A failed call may leave partial entries; the writer then fails.
     pub fn shredFlat(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.Batch, array: *const Array, row: usize, count: usize) Error!usize {
-        const root_index = (try offsetOf(array)) + row;
+        const root_index = try checkedAdd(try offsetOf(array), row);
         var cost: usize = 0;
         for (leaves, 0..) |*batch, leaf| {
             const child = (array.children orelse return error.InvalidArray)[leaf];
-            cost += try shredFlatLeaf(records, allocator, batch, leaf, child, (try offsetOf(child)) + root_index, count);
+            cost += try shredFlatLeaf(records, allocator, batch, leaf, child, try checkedAdd(try offsetOf(child), root_index), count);
         }
         return cost;
     }
@@ -959,7 +961,8 @@ fn listRange(array: *const Array, index: usize, wide: bool) Error!ListRange {
 
 /// Reads offset `index` of an offsets buffer as a non-negative count.
 fn offsetAt(offsets: [*]const u8, index: usize, wide: bool) Error!usize {
-    const value: i64 = if (wide) std.mem.readInt(i64, offsets[index * 8 ..][0..8], .little) else std.mem.readInt(i32, offsets[index * 4 ..][0..4], .little);
+    const at = try checkedMul(index, if (wide) 8 else 4);
+    const value: i64 = if (wide) std.mem.readInt(i64, offsets[at..][0..8], .little) else std.mem.readInt(i32, offsets[at..][0..4], .little);
     if (value < 0) return error.InvalidArray;
     return std.math.cast(usize, value) orelse error.OffsetOverflow;
 }
@@ -975,6 +978,16 @@ fn bufferOf(array: *const Array, index: usize) Error![*]const u8 {
 /// The physical index of logical element 0 of `array` in its buffers.
 fn offsetOf(array: *const Array) Error!usize {
     return std.math.cast(usize, array.offset) orelse error.InvalidArray;
+}
+
+/// `a + b` for a foreign offset or length; an overflowing sum is an invalid array.
+fn checkedAdd(a: usize, b: usize) Error!usize {
+    return std.math.add(usize, a, b) catch error.InvalidArray;
+}
+
+/// `a * b` for a foreign count or width; an overflowing product is an invalid array.
+fn checkedMul(a: usize, b: usize) Error!usize {
+    return std.math.mul(usize, a, b) catch error.InvalidArray;
 }
 
 fn childrenMatch(array: *const Array, count: usize) bool {
@@ -1015,7 +1028,8 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
     const nullable = column.max_definition_level > 0;
     const bitmap = validityBitmap(child);
     const first_value = batch.value_count;
-    const nulls: usize = if (bitmap) |present| count - bits.count(present[0 .. (first + count + 7) / 8], first, count) else 0;
+    const stop = try checkedAdd(first, count);
+    const nulls: usize = if (bitmap) |present| count - bits.count(present[0 .. (try checkedAdd(stop, 7)) / 8], first, count) else 0;
     if (nulls > 0 and !node.nullable) return error.InvalidArray;
     if (nullable) {
         const bytes = (first_value + count + 7) / 8;
@@ -1041,20 +1055,22 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
         .fixed => {
             const width = node.width;
             const raw = try bufferOf(child, 1);
-            const dst = try batch.value_bytes.addManyAsSlice(allocator, count * width);
+            const start = try checkedMul(first, width);
+            const end_bytes = try checkedMul(try checkedAdd(first, count), width);
+            const dst = try batch.value_bytes.addManyAsSlice(allocator, try checkedMul(count, width));
             if (nulls == 0) {
-                @memcpy(dst, raw[first * width ..][0 .. count * width]);
+                @memcpy(dst, raw[start..end_bytes]);
             } else for (0..count) |k| {
                 const slot = dst[k * width ..][0..width];
                 if (bitAt(bitmap.?, first + k)) {
-                    @memcpy(slot, raw[(first + k) * width ..][0..width]);
+                    @memcpy(slot, raw[start + k * width ..][0..width]);
                 } else @memset(slot, 0);
             }
             cost += count * width;
         },
         .decimal, .widen_i8, .widen_u8, .widen_i16, .widen_u16 => {
             const width = node.width;
-            const dst = try batch.value_bytes.addManyAsSlice(allocator, count * width);
+            const dst = try batch.value_bytes.addManyAsSlice(allocator, try checkedMul(count, width));
             for (0..count) |k| {
                 const slot = dst[k * width ..][0..width];
                 if (bitmap == null or bitAt(bitmap.?, first + k)) {
@@ -1073,7 +1089,7 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
                 // Every value is present, so the values are one run of the data buffer.
                 const data = try bufferOf(child, 2);
                 const base = try offsetAt(offsets, first, wide);
-                const last = try offsetAt(offsets, first + count, wide);
+                const last = try offsetAt(offsets, try checkedAdd(first, count), wide);
                 // ASCII values are valid UTF-8, so one scan of the run usually settles them all.
                 const ascii = !node.utf8 or last < base or bits.isAscii(data[base..last]);
                 const stored = batch.bytes.items.len;

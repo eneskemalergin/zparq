@@ -617,3 +617,36 @@ test "[failure] - [record writer]: a flat string that is not UTF-8 is refused" {
     defer writer.deinit();
     try std.testing.expectError(error.InvalidArray, writer.writeArray(&built.root_array));
 }
+
+test "[failure] - [record writer]: a struct offset and length whose sum overflows are refused" {
+    const values = [_]i32{ 1, 2, 3, 4 };
+    const buffers = [_]?*const anyopaque{ null, &values };
+    var number: Arrow.Schema = .{ .format = "i", .name = "n", .flags = 0 };
+    var children = [_]*Arrow.Schema{&number};
+    var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    var number_array: Arrow.Array = .{ .length = 4, .n_buffers = 2, .buffers = &buffers };
+    var child_arrays = [_]*Arrow.Array{&number_array};
+    var root_array: Arrow.Array = .{ .offset = std.math.maxInt(i64) - 1, .length = 2, .n_children = 1, .children = &child_arrays };
+    var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer sink_bytes.deinit();
+    var writer = try zparq.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
+}
+
+test "[failure] - [record writer]: a child offset whose byte position overflows is refused" {
+    const values = [_]i32{ 1, 2, 3, 4 };
+    const buffers = [_]?*const anyopaque{ null, &values };
+    var number: Arrow.Schema = .{ .format = "i", .name = "n", .flags = 0 };
+    var children = [_]*Arrow.Schema{&number};
+    var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    // The child's offset times the 4-byte width is past the address range.
+    var number_array: Arrow.Array = .{ .offset = 1 << 62, .length = 4, .n_buffers = 2, .buffers = &buffers };
+    var child_arrays = [_]*Arrow.Array{&number_array};
+    var root_array: Arrow.Array = .{ .length = 1, .n_children = 1, .children = &child_arrays };
+    var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer sink_bytes.deinit();
+    var writer = try zparq.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
+}

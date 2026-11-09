@@ -394,7 +394,7 @@ const Layout = struct {
     /// Pushes the bits `start` to `start + length` of `raw`: in place when `start`
     /// is a byte boundary, otherwise copied to bit zero.
     fn pushBitmap(self: *Layout, raw: [*]const u8, start: usize, length: usize) Error!void {
-        const end_bytes = (start + length + 7) / 8;
+        const end_bytes = (try checkedAdd(try checkedAdd(start, length), 7)) / 8;
         if (start % 8 == 0) return self.push(raw[start / 8 ..][0 .. end_bytes - start / 8]);
         const out = try self.scratch((length + 7) / 8);
         @memset(out, 0);
@@ -432,7 +432,8 @@ const Layout = struct {
             try self.push(&.{});
             return self.variadicCount(count);
         };
-        try self.push(raw[start * 16 ..][0 .. length * 16]);
+        const from = try checkedMul(start, 16);
+        try self.push(raw[from..][0..try checkedMul(length, 16)]);
         const sizes = try bufferAt(array, 2 + count);
         for (0..count) |i| {
             const size: usize = if (sizes) |raw_sizes| blk: {
@@ -467,7 +468,7 @@ const Layout = struct {
     /// the base is above zero, and returns the values' base and end offsets.
     fn offsets(self: *Layout, array: *const arrow.Array, start: usize, length: usize, wide: bool) Error!Span {
         const width: usize = if (wide) 8 else 4;
-        const entries = length + 1;
+        const entries = try checkedAdd(length, 1);
         const raw = try bufferAt(array, 1) orelse {
             if (length != 0) return error.InvalidArray;
             const zero = try self.scratch(width);
@@ -475,20 +476,28 @@ const Layout = struct {
             try self.push(zero);
             return .{ .base = 0, .end = 0 };
         };
-        const base = offsetAt(raw, start, wide);
-        const end = offsetAt(raw, start + length, wide);
+        const base = try offsetAt(raw, start, wide);
+        const end = try offsetAt(raw, try checkedAdd(start, length), wide);
         if (base < 0 or end < base) return error.InvalidArray;
         if (base == 0) {
-            try self.push(raw[start * width ..][0 .. entries * width]);
+            const from = try checkedMul(start, width);
+            try self.push(raw[from..][0..try checkedMul(entries, width)]);
             return .{ .base = 0, .end = end };
         }
-        const out = try self.scratch(entries * width);
+        const out = try self.scratch(try checkedMul(entries, width));
+        // Every offset must lie in [base, end] and not decrease, so each rebased
+        // value fits the i32 that a 32-bit offsets buffer stores.
+        var previous = base;
         for (0..entries) |i| {
-            const rebased = offsetAt(raw, start + i, wide) - base;
+            const value = try offsetAt(raw, start + i, wide);
+            if (value < previous or value > end) return error.InvalidArray;
+            previous = value;
+            const rebased = value - base;
             if (wide) {
                 std.mem.writeInt(i64, out[i * 8 ..][0..8], rebased, .little);
             } else {
-                std.mem.writeInt(i32, out[i * 4 ..][0..4], @intCast(rebased), .little);
+                const narrow = std.math.cast(i32, rebased) orelse return error.InvalidArray;
+                std.mem.writeInt(i32, out[i * 4 ..][0..4], narrow, .little);
             }
         }
         try self.push(out);
@@ -544,9 +553,20 @@ fn dataBufferCount(array: *const arrow.Array) Error!usize {
     return @intCast(array.n_buffers - 3);
 }
 
-fn offsetAt(raw: [*]const u8, index: usize, wide: bool) i64 {
-    if (wide) return std.mem.readInt(i64, raw[index * 8 ..][0..8], .little);
-    return std.mem.readInt(i32, raw[index * 4 ..][0..4], .little);
+fn offsetAt(raw: [*]const u8, index: usize, wide: bool) Error!i64 {
+    const at = try checkedMul(index, if (wide) 8 else 4);
+    if (wide) return std.mem.readInt(i64, raw[at..][0..8], .little);
+    return std.mem.readInt(i32, raw[at..][0..4], .little);
+}
+
+/// `a + b` for a foreign offset or length; an overflowing sum is an invalid array.
+fn checkedAdd(a: usize, b: usize) Error!usize {
+    return std.math.add(usize, a, b) catch error.InvalidArray;
+}
+
+/// `a * b` for a foreign count or width; an overflowing product is an invalid array.
+fn checkedMul(a: usize, b: usize) Error!usize {
+    return std.math.mul(usize, a, b) catch error.InvalidArray;
 }
 
 /// The number of nulls among `length` values from `start`. A whole array with a

@@ -12,6 +12,7 @@ const std = @import("std");
 
 const batch_mod = @import("batch.zig");
 const bits = @import("bits.zig");
+const budget_mod = @import("budget.zig");
 const codec = @import("codec.zig");
 const delta = @import("encoding/delta.zig");
 const dictionary = @import("encoding/dictionary.zig");
@@ -1055,65 +1056,12 @@ fn fixedStep(step: Step, counts: Counts, validity: ?BitRange) Error!void {
     }
 }
 
-/// Budget of the decoded bytes of one call, shared by its allocators.
-const DecodeBudget = struct {
-    used: usize,
-    limit: usize,
-    denied: bool = false,
-
-    fn allows(budget: *DecodeBudget, extra: usize) bool {
-        budget.denied = extra > budget.limit - budget.used;
-        return !budget.denied;
-    }
-};
-
-// These allocators exist only during decoding. They return backing allocations
-// unchanged, so Batch and Scratch still free them through their original allocators.
-const BudgetAllocator = struct {
-    backing: std.mem.Allocator,
-    budget: *DecodeBudget,
-
-    fn allocator(owner: *BudgetAllocator) std.mem.Allocator {
-        return .{ .ptr = owner, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const owner: *BudgetAllocator = @ptrCast(@alignCast(ptr));
-        if (!owner.budget.allows(len)) return null;
-        const result = owner.backing.rawAlloc(len, alignment, ra) orelse return null;
-        owner.budget.used += len;
-        return result;
-    }
-
-    fn resize(ptr: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
-        const owner: *BudgetAllocator = @ptrCast(@alignCast(ptr));
-        if (!owner.budget.allows(len -| bytes.len)) return false;
-        if (!owner.backing.rawResize(bytes, alignment, len, ra)) return false;
-        owner.budget.used = owner.budget.used - bytes.len + len;
-        return true;
-    }
-
-    fn remap(ptr: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
-        const owner: *BudgetAllocator = @ptrCast(@alignCast(ptr));
-        if (!owner.budget.allows(len -| bytes.len)) return null;
-        const result = owner.backing.rawRemap(bytes, alignment, len, ra) orelse return null;
-        owner.budget.used = owner.budget.used - bytes.len + len;
-        return result;
-    }
-
-    fn free(ptr: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        const owner: *BudgetAllocator = @ptrCast(@alignCast(ptr));
-        owner.backing.rawFree(bytes, alignment, ra);
-        owner.budget.used -= bytes.len;
-    }
-};
-
 /// The budgeted allocators of one call. A call takes its context from `enter`
 /// and must keep this guard at the same address while it runs.
 const Guard = struct {
-    budget: DecodeBudget = .{ .used = 0, .limit = 0 },
-    output: BudgetAllocator = undefined,
-    work: BudgetAllocator = undefined,
+    budget: budget_mod.Budget = .{ .used = 0, .limit = 0 },
+    output: budget_mod.Allocator = undefined,
+    work: budget_mod.Allocator = undefined,
 
     fn enter(guard: *Guard, ctx: Context, batch: *const Batch) Error!Context {
         const used = retainedBytes(batch, ctx.scratch);

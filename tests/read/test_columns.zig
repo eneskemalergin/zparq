@@ -553,3 +553,14 @@ test "[failure] - [columns]: refuses unknown page types, encodings, and physical
     physical.metadata.row_groups[0].columns[0].physical_type = unknown;
     try std.testing.expectError(error.UnsupportedPhysicalType, physical.readColumn(gpa, 0, 0, .{}));
 }
+
+test "[failure] - [columns]: refuses a footer count past the default decode budget" {
+    // Column 5 is a byte array. Its footer count alone asks for more than the
+    // default budget, so the offsets reservation is refused before any page is
+    // read. The dense layout reserves no validity bitmap first.
+    var reader = try zparq.openBuffer(gpa, flat_plain, .{});
+    defer reader.deinit();
+    reader.metadata.row_groups[0].num_rows = 1 << 31;
+    reader.metadata.row_groups[0].columns[5].num_values = 1 << 31;
+    try std.testing.expectError(error.DecodeTooLarge, reader.readColumn(std.testing.failing_allocator, 0, 5, .{ .layout = .dense }));
+}
