@@ -107,7 +107,7 @@ How each Arrow type moves: out of a Parquet file (through the record stream or `
 | float32 and float64   | yes          | yes        | yes |
 | utf8 and binary       | yes          | yes        | yes |
 | large utf8 and binary | no           | yes        | yes |
-| utf8 and binary views | yes          | no         | yes |
+| utf8 and binary views | yes          | yes        | yes |
 | fixed-size binary     | yes          | yes        | yes |
 | decimal128            | yes          | yes        | yes |
 | decimal256            | no           | no         | yes |

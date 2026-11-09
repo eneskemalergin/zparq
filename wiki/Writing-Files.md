@@ -85,6 +85,8 @@ same as the source columns: True
 | `U`        | BYTE_ARRAY           | STRING           |
 | `z`        | BYTE_ARRAY           | none             |
 | `Z`        | BYTE_ARRAY           | none             |
+| `vu`       | BYTE_ARRAY           | STRING           |
+| `vz`       | BYTE_ARRAY           | none             |
 | `w:N`      | FIXED_LEN_BYTE_ARRAY | none             |
 | `d:P,S`    | FIXED_LEN_BYTE_ARRAY | DECIMAL(P S)     |
 | `+s`       | group                | none             |

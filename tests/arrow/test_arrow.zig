@@ -486,6 +486,65 @@ test "[integration] - [Arrow import]: copies unaligned unsigned values and binar
     try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
 }
 
+test "[integration] - [Arrow import]: reads string and binary views, inline and in data buffers" {
+    // Row 0 is inline, row 1 is null, row 2 starts the first data buffer, and row 3 is
+    // a range of the second. Imported from offset 1, the array holds rows 1 to 3.
+    const validity = [_]u8{0x0d};
+    var views: [64]u8 = @splat(0);
+    std.mem.writeInt(i32, views[0..4], 3, .little);
+    @memcpy(views[4..7], "abc");
+    std.mem.writeInt(i32, views[32..36], 18, .little);
+    @memcpy(views[36..40], "0123");
+    std.mem.writeInt(i32, views[48..52], 19, .little);
+    @memcpy(views[52..56], "SECO");
+    std.mem.writeInt(i32, views[56..60], 1, .little);
+    std.mem.writeInt(i32, views[60..64], 5, .little);
+    const first = "0123456789abcdefgh";
+    const second = "xxxxxSECOND-buffer-value";
+    const sizes = [_]i64{ first.len, second.len };
+    const buffers = [_]?*const anyopaque{ &validity, &views, first, second, &sizes };
+    var array: zparq.arrow.Array = .{ .length = 4, .null_count = 1, .n_buffers = 5, .buffers = &buffers, .release = foreignArrayRelease };
+    var schema: zparq.arrow.Schema = .{ .format = "vu", .release = foreignSchemaRelease };
+    var batch = try zparq.arrow.importArray(gpa, &array, &schema);
+    defer batch.deinit(gpa);
+    try std.testing.expectEqualStrings("abc", batch.byteArray(0));
+    try std.testing.expect(batch.isNull(1));
+    try std.testing.expectEqualStrings("0123456789abcdefgh", batch.byteArray(2));
+    try std.testing.expectEqualStrings("SECOND-buffer-value", batch.byteArray(3));
+
+    array.offset = 1;
+    array.length = 3;
+    schema.format = "vz";
+    var sliced = try zparq.arrow.importArray(gpa, &array, &schema);
+    defer sliced.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), sliced.valueCount());
+    try std.testing.expect(sliced.isNull(0));
+    try std.testing.expectEqualStrings("0123456789abcdefgh", sliced.byteArray(1));
+    try std.testing.expectEqualStrings("SECOND-buffer-value", sliced.byteArray(2));
+}
+
+test "[failure] - [Arrow import]: refuses views that name data outside their buffers" {
+    const validity = [_]u8{0x0f};
+    var views: [16]u8 = @splat(0);
+    std.mem.writeInt(i32, views[0..4], 18, .little);
+    @memcpy(views[4..8], "0123");
+    const data = "0123456789abcdefgh";
+    const sizes = [_]i64{data.len};
+    var buffers = [_]?*const anyopaque{ &validity, &views, data, &sizes };
+    var array: zparq.arrow.Array = .{ .length = 1, .n_buffers = 4, .buffers = &buffers, .release = foreignArrayRelease };
+    var schema: zparq.arrow.Schema = .{ .format = "vu", .release = foreignSchemaRelease };
+    var batch = try zparq.arrow.importArray(gpa, &array, &schema);
+    batch.deinit(gpa);
+    std.mem.writeInt(i32, views[12..16], 4, .little);
+    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
+    std.mem.writeInt(i32, views[12..16], 0, .little);
+    std.mem.writeInt(i32, views[8..12], 1, .little);
+    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
+    array.n_buffers = 3;
+    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
+    try std.testing.expect(array.release != null and schema.release != null);
+}
+
 test "[failure] - [Arrow import]: rejects inconsistent descriptors without consuming release" {
     const validity = [_]u8{0};
     const values = [_]i32{ 1, 2 };

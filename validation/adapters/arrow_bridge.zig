@@ -143,6 +143,19 @@ export fn zparq_read_columns(reader: *zparq.Reader, group: usize, columns: [*]co
     return 0;
 }
 
+/// Writes the struct array of Arrow records, borrowed for the call, as a Parquet
+/// file with the record writer.
+export fn zparq_write_records(array: *const zparq.arrow.Array, schema: *const zparq.arrow.Schema, destination: [*]u8, capacity: usize, written: *usize) c_int {
+    written.* = 0;
+    var sink = std.Io.Writer.fixed(destination[0..capacity]);
+    var writer = zparq.RecordWriter.init(std.heap.page_allocator, &sink, schema, .{}) catch return 2;
+    defer writer.deinit();
+    writer.writeArray(array) catch return 3;
+    writer.finish() catch return 4;
+    written.* = sink.buffered().len;
+    return 0;
+}
+
 export fn zparq_write_array(array: *const zparq.arrow.Array, schema: *const zparq.arrow.Schema, destination: [*]u8, capacity: usize, written: *usize) c_int {
     written.* = 0;
     const allocator = std.heap.page_allocator;

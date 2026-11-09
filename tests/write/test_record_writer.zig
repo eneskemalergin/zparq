@@ -191,6 +191,16 @@ fn dumpValue(schema: *const Arrow.Schema, array: *const Arrow.Array, row: usize,
         const end = offsetAt(offsets, physical + 1, wide);
         return out.print("\"{s}\"", .{data[begin..end]});
     }
+    if (std.mem.eql(u8, format, "vu") or std.mem.eql(u8, format, "vz")) {
+        const views: [*]const u8 = @ptrCast(array.buffers.?[1].?);
+        const view = views[physical * 16 ..][0..16];
+        const length: usize = @intCast(std.mem.readInt(i32, view[0..4], .little));
+        if (length <= 12) return out.print("\"{s}\"", .{view[4..][0..length]});
+        const index: usize = @intCast(std.mem.readInt(i32, view[8..12], .little));
+        const at: usize = @intCast(std.mem.readInt(i32, view[12..16], .little));
+        const data: [*]const u8 = @ptrCast(array.buffers.?[2 + index].?);
+        return out.print("\"{s}\"", .{data[at..][0..length]});
+    }
     if (std.mem.eql(u8, format, "b")) {
         const data: [*]const u8 = @ptrCast(array.buffers.?[1].?);
         return out.writeAll(if ((data[physical >> 3] >> @intCast(physical & 7)) & 1 == 1) "true" else "false");
@@ -371,6 +381,68 @@ test "[unit] - [record writer]: large strings and large lists with 64-bit offset
     try std.testing.expectEqualStrings(expected, actual);
 }
 
+test "[unit] - [record writer]: string and binary views round trip to the same values" {
+    // Row 0 is inline, row 1 is null, row 2 names the start of the first data
+    // buffer, and row 3 names a range of the second.
+    const validity = [_]u8{0x0d};
+    var views: [64]u8 = @splat(0);
+    std.mem.writeInt(i32, views[0..4], 3, .little);
+    @memcpy(views[4..7], "abc");
+    std.mem.writeInt(i32, views[32..36], 18, .little);
+    @memcpy(views[36..40], "0123");
+    std.mem.writeInt(i32, views[48..52], 19, .little);
+    @memcpy(views[52..56], "SECO");
+    std.mem.writeInt(i32, views[56..60], 1, .little);
+    std.mem.writeInt(i32, views[60..64], 5, .little);
+    const first = "0123456789abcdefgh";
+    const second = "xxxxxSECOND-buffer-value";
+    const sizes = [_]i64{ first.len, second.len };
+    const buffers = [_]?*const anyopaque{ &validity, &views, first, second, &sizes };
+    var text: Arrow.Schema = .{ .format = "vu", .name = "text", .flags = 2 };
+    var blob: Arrow.Schema = .{ .format = "vz", .name = "blob", .flags = 2 };
+    var children = [_]*Arrow.Schema{ &text, &blob };
+    var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 2, .children = &children };
+    var text_array: Arrow.Array = .{ .length = 4, .null_count = 1, .n_buffers = 5, .buffers = &buffers };
+    var blob_array: Arrow.Array = .{ .length = 4, .null_count = 1, .n_buffers = 5, .buffers = &buffers };
+    var child_arrays = [_]*Arrow.Array{ &text_array, &blob_array };
+    var root_array: Arrow.Array = .{ .length = 4, .n_buffers = 1, .n_children = 2, .children = &child_arrays };
+    const expected = try dumpAll(gpa, &root, &root_array);
+    defer gpa.free(expected);
+    try std.testing.expectEqualStrings(
+        "{\"abc\", \"abc\"}\n{~, ~}\n{\"0123456789abcdefgh\", \"0123456789abcdefgh\"}\n{\"SECOND-buffer-value\", \"SECOND-buffer-value\"}\n",
+        expected,
+    );
+    var output = try writeRows(gpa, &root, &.{root_array}, .{});
+    defer output.deinit();
+    var groups: std.ArrayList(usize) = .empty;
+    defer groups.deinit(gpa);
+    const actual = try readBack(gpa, output.written(), &groups);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "[failure] - [record writer]: a view that names bytes past its data buffer is refused" {
+    const validity = [_]u8{0x0f};
+    var views: [16]u8 = @splat(0);
+    std.mem.writeInt(i32, views[0..4], 18, .little);
+    @memcpy(views[4..8], "0123");
+    std.mem.writeInt(i32, views[12..16], 4, .little);
+    const data = "0123456789abcdefgh";
+    const sizes = [_]i64{data.len};
+    const buffers = [_]?*const anyopaque{ &validity, &views, data, &sizes };
+    var text: Arrow.Schema = .{ .format = "vu", .name = "text", .flags = 2 };
+    var children = [_]*Arrow.Schema{&text};
+    var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    var text_array: Arrow.Array = .{ .length = 1, .n_buffers = 4, .buffers = &buffers };
+    var child_arrays = [_]*Arrow.Array{&text_array};
+    var root_array: Arrow.Array = .{ .length = 1, .n_buffers = 1, .n_children = 1, .children = &child_arrays };
+    var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer sink_bytes.deinit();
+    var writer = try zparq.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
+}
+
 test "[failure] - [record writer]: a string that is not UTF-8 is refused" {
     const offsets = [_]i32{ 0, 2 };
     const data = [_]u8{ 0xff, 0xfe };
@@ -399,7 +471,7 @@ test "[failure] - [record writer]: a dictionary-encoded field is refused" {
 }
 
 test "[failure] - [record writer]: unsupported Arrow formats are refused by name" {
-    const formats = [_][:0]const u8{ "vu", "vz", "n", "tss:", "tdm", "tts", "d:38,10,256", "+w:4", "+u", "c:" };
+    const formats = [_][:0]const u8{ "n", "tss:", "tdm", "tts", "d:38,10,256", "+w:4", "+u", "c:" };
     for (formats) |format| {
         var child: Arrow.Schema = .{ .format = format.ptr, .name = "value", .flags = 2 };
         var children = [_]*Arrow.Schema{&child};

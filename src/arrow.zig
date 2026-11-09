@@ -224,7 +224,7 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
     } else if (std.mem.eql(u8, format, "g")) blk: {
         width = 8;
         break :blk .double;
-    } else if (std.mem.eql(u8, format, "z") or std.mem.eql(u8, format, "u")) .byte_array else if (std.mem.startsWith(u8, format, "w:")) blk: {
+    } else if (std.mem.eql(u8, format, "z") or std.mem.eql(u8, format, "u") or std.mem.eql(u8, format, "vz") or std.mem.eql(u8, format, "vu")) .byte_array else if (std.mem.startsWith(u8, format, "w:")) blk: {
         width = std.fmt.parseInt(u32, format[2..], 10) catch return error.UnsupportedType;
         if (width == 0) return error.UnsupportedType;
         break :blk .fixed_len_byte_array;
@@ -234,7 +234,10 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
     const end = std.math.add(usize, offset, count) catch return error.OffsetOverflow;
     if (end > std.math.maxInt(usize) - 8) return error.OffsetOverflow;
     const variable = physical == .byte_array;
-    if (array.n_buffers != (if (variable) @as(i64, 3) else 2)) return error.InvalidArray;
+    const view = std.mem.startsWith(u8, format, "v");
+    if (view) {
+        if (array.n_buffers < 3) return error.InvalidArray;
+    } else if (array.n_buffers != (if (variable) @as(i64, 3) else 2)) return error.InvalidArray;
     const buffers = array.buffers orelse return error.InvalidArray;
     var batch: batch_mod.Batch = .{
         .physical_type = physical,
@@ -254,7 +257,17 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
     } else if (array.null_count > 0) return error.InvalidArray;
     batch.null_count = batch.null_slots;
     if (array.null_count >= 0 and batch.null_count != array.null_count) return error.InvalidArray;
-    if (variable) {
+    if (view) {
+        // Null slots hold no value, whatever their view says, so they are empty.
+        try batch.offsets.resize(allocator, count + 1);
+        batch.offsets.items[0] = 0;
+        for (0..count) |i| {
+            const value: []const u8 = if (validAt(array, offset + i)) try viewBytes(array, offset + i) else &.{};
+            try batch.bytes.appendSlice(allocator, value);
+            if (batch.bytes.items.len > std.math.maxInt(u32)) return error.OffsetOverflow;
+            batch.offsets.items[i + 1] = @intCast(batch.bytes.items.len);
+        }
+    } else if (variable) {
         if (end > (std.math.maxInt(usize) / 4) - 1) return error.OffsetOverflow;
         const raw: [*]const u8 = @ptrCast(buffers[1] orelse return error.InvalidArray);
         const start = std.mem.readInt(i32, raw[offset * 4 ..][0..4], .little);
@@ -336,9 +349,9 @@ pub fn fillViews(views: []u8, offsets: []const i32, data: []const u8) void {
 /// (`+m`) MAP groups with a non-null key. Accepted leaves: booleans; integers
 /// of 8 to 64 bits; float16, float, and double; dates, times, and timestamps,
 /// with or without a zone (a zone makes the timestamp UTC-adjusted); decimal128;
-/// fixed-size binary; UTF-8 and binary with 32-bit or 64-bit offsets. Other
-/// formats, including dictionary, view, and null arrays, fail with
-/// `UnsupportedFormat`.
+/// fixed-size binary; UTF-8 and binary with 32-bit or 64-bit offsets, and UTF-8
+/// and binary views. Other formats, including dictionary and null arrays, fail
+/// with `UnsupportedFormat`.
 pub const Records = struct {
     arena: std.heap.ArenaAllocator,
     root: *Node,
@@ -402,7 +415,7 @@ pub const Records = struct {
         if (flat) for (builder.leaves.items, columns) |node, column| {
             if (column.max_definition_level > 0) row_cost += 3;
             switch (node.store) {
-                .var32, .var64 => {
+                .var32, .var64, .view => {
                     row_cost += 4;
                     has_bytes = true;
                 },
@@ -492,6 +505,14 @@ pub const Records = struct {
         var cost = try checkedMul(count, records.flat_row_cost);
         const root_index = try checkedAdd(try offsetOf(array), row);
         for (records.leaf_nodes, 0..) |node, leaf| {
+            if (node.store == .view) {
+                const child = (array.children orelse return error.InvalidArray)[leaf];
+                const first = try checkedAdd(try offsetOf(child), root_index);
+                for (0..count) |k| {
+                    if (validAt(child, first + k)) cost += try viewLength(child, first + k);
+                }
+                continue;
+            }
             if (node.store != .var32 and node.store != .var64) continue;
             const child = (array.children orelse return error.InvalidArray)[leaf];
             const first = try checkedAdd(try offsetOf(child), root_index);
@@ -582,6 +603,8 @@ const Store = enum {
     /// Byte arrays with 32-bit or 64-bit offsets.
     var32,
     var64,
+    /// Binary or UTF-8 view arrays: 16-byte views into the array's data buffers.
+    view,
 };
 
 const Node = struct {
@@ -708,6 +731,8 @@ fn primitive(format: []const u8, node: *Node) Error!void {
     if (std.mem.eql(u8, format, "z")) return set(node, .byte_array, 0, null, .var32, 0);
     if (std.mem.eql(u8, format, "U")) return set(node, .byte_array, 0, .string, .var64, 0);
     if (std.mem.eql(u8, format, "Z")) return set(node, .byte_array, 0, null, .var64, 0);
+    if (std.mem.eql(u8, format, "vu")) return set(node, .byte_array, 0, .string, .view, 0);
+    if (std.mem.eql(u8, format, "vz")) return set(node, .byte_array, 0, null, .view, 0);
     if (std.mem.startsWith(u8, format, "w:")) {
         const width = std.fmt.parseInt(u31, format[2..], 10) catch return error.UnsupportedFormat;
         if (width == 0) return error.UnsupportedFormat;
@@ -866,18 +891,13 @@ fn appendEntry(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) Er
             bits.set(batch.value_bytes.items, index, bit);
             ctx.cost += 1;
         },
-        .var32, .var64 => {
+        .var32, .var64, .view => {
             if (batch.offsets.items.len == 0) try batch.offsets.append(allocator, 0);
             if (valid) {
-                const value = source.?;
-                const offsets = try bufferOf(value.array, 1);
-                const begin = try offsetAt(offsets, value.index, node.store == .var64);
-                const end = try offsetAt(offsets, value.index + 1, node.store == .var64);
-                if (end < begin) return error.InvalidArray;
-                const data = try bufferOf(value.array, 2);
-                if (node.utf8 and !bits.isAscii(data[begin..end]) and !std.unicode.utf8ValidateSlice(data[begin..end])) return error.InvalidArray;
-                try batch.bytes.appendSlice(allocator, data[begin..end]);
-                ctx.cost += 4 + (end - begin);
+                const bytes = try elementBytes(node, source.?);
+                if (node.utf8 and !bits.isAscii(bytes) and !std.unicode.utf8ValidateSlice(bytes)) return error.InvalidArray;
+                try batch.bytes.appendSlice(allocator, bytes);
+                ctx.cost += 4 + bytes.len;
             } else ctx.cost += 4;
             if (batch.bytes.items.len > std.math.maxInt(u32)) return error.OffsetOverflow;
             try batch.offsets.append(allocator, @intCast(batch.bytes.items.len));
@@ -918,6 +938,47 @@ fn copyFixed(node: *const Node, value: Source, dst: []u8) Error!void {
         },
         else => unreachable,
     }
+}
+
+/// The bytes of a valid byte-array element of `node`: its range in the data
+/// buffer for offsets, or the value its view names.
+fn elementBytes(node: *const Node, value: Source) Error![]const u8 {
+    if (node.store == .view) return viewBytes(value.array, value.index);
+    const offsets = try bufferOf(value.array, 1);
+    const wide = node.store == .var64;
+    const begin = try offsetAt(offsets, value.index, wide);
+    const end = try offsetAt(offsets, value.index + 1, wide);
+    if (end < begin) return error.InvalidArray;
+    const data = try bufferOf(value.array, 2);
+    return data[begin..end];
+}
+
+/// The length of the value of view `index` of a view array.
+fn viewLength(array: *const Array, index: usize) Error!usize {
+    const views = try bufferOf(array, 1);
+    const view = views[try checkedMul(index, view_bytes)..][0..view_bytes];
+    return std.math.cast(usize, std.mem.readInt(i32, view[0..4], .little)) orelse error.InvalidArray;
+}
+
+/// The bytes of the value of view `index` of a view array. A value of at most
+/// 12 bytes is stored in its view. A longer one names a data buffer, `2 + index`
+/// of the array's buffers, and an offset in it, and must lie within the size that
+/// the variadic sizes buffer, the last buffer, gives that data buffer.
+fn viewBytes(array: *const Array, index: usize) Error![]const u8 {
+    const views = try bufferOf(array, 1);
+    const view = views[try checkedMul(index, view_bytes)..][0..view_bytes];
+    const length = try viewLength(array, index);
+    if (length <= view_inline_max) return view[4..][0..length];
+    if (array.n_buffers < 4) return error.InvalidArray;
+    const buffer = std.math.cast(usize, std.mem.readInt(i32, view[8..12], .little)) orelse return error.InvalidArray;
+    const offset = std.math.cast(usize, std.mem.readInt(i32, view[12..16], .little)) orelse return error.InvalidArray;
+    const data_buffers = @as(usize, @intCast(array.n_buffers)) - 3;
+    if (buffer >= data_buffers) return error.InvalidArray;
+    const sizes = try bufferOf(array, @intCast(array.n_buffers - 1));
+    const size = std.math.cast(usize, std.mem.readInt(i64, sizes[try checkedMul(buffer, 8)..][0..8], .little)) orelse return error.InvalidArray;
+    if (offset > size or length > size - offset) return error.InvalidArray;
+    const data = try bufferOf(array, 2 + buffer);
+    return data[offset..][0..length];
 }
 
 /// The range of values of list element `index` in its child array: the child's
@@ -1051,6 +1112,22 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
                 } else @memset(slot, 0);
             }
             cost += count * width;
+        },
+        .view => {
+            if (batch.offsets.items.len == 0) try batch.offsets.append(allocator, 0);
+            try batch.offsets.ensureUnusedCapacity(allocator, count);
+            cost += 4 * count;
+            for (0..count) |k| {
+                const index = first + k;
+                if (bitmap == null or bitAt(bitmap.?, index)) {
+                    const bytes = try viewBytes(child, index);
+                    if (node.utf8 and !bits.isAscii(bytes) and !std.unicode.utf8ValidateSlice(bytes)) return error.InvalidArray;
+                    try batch.bytes.appendSlice(allocator, bytes);
+                    cost += bytes.len;
+                }
+                if (batch.bytes.items.len > std.math.maxInt(u32)) return error.OffsetOverflow;
+                batch.offsets.appendAssumeCapacity(@intCast(batch.bytes.items.len));
+            }
         },
         .var32, .var64 => {
             const wide = node.store == .var64;

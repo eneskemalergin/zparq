@@ -10,7 +10,7 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from equality import equal_array
+from equality import equal_array, equal_values
 
 
 class Array(c.Structure):
@@ -47,10 +47,14 @@ def main():
         pa.array([True, None, False, True]),
         pa.array([b"abc", None, b"", b"xyz"], pa.binary()),
         pa.array([b"abcd", None, b"efgh", b"ijkl"], pa.binary(4)),
+        pa.array([b"abc", None, b"", b"0123456789abcdefgh", b"x" * 30], pa.string_view()),
+        pa.array([b"", None, b"0123456789abcdefgh", b"\x00\xff" * 9], pa.binary_view()),
     ]
     checked = 0
     for original in cases:
         for source in (original, original.slice(1, 2), original.slice(0, 0)):
+            # A view imports as the plain BYTE_ARRAY it names, so its values are compared as binary.
+            expected = source.cast(pa.binary()) if pa.types.is_string_view(source.type) or pa.types.is_binary_view(source.type) else source
             array, schema, output, output_schema = Array(), Schema(), Array(), Schema()
             source._export_to_c(c.addressof(array), c.addressof(schema))
             try:
@@ -60,7 +64,7 @@ def main():
                 if library.zparq_write_array(c.byref(array), c.byref(schema), parquet, len(parquet), c.byref(written)):
                     raise AssertionError("Arrow input to native writer failed")
                 readback = pq.read_table(pa.BufferReader(parquet.raw[:written.value]), page_checksum_verification=True).column(0).combine_chunks()
-                if not equal_array(source, readback):
+                if not equal_array(expected, readback):
                     raise AssertionError("independent native writer readback differs")
                 if library.zparq_roundtrip(c.byref(array), c.byref(schema), c.byref(output), c.byref(output_schema)):
                     raise AssertionError(f"native import/export failed: {source.type}")
@@ -68,13 +72,14 @@ def main():
                 release(schema)
                 gc.collect()
                 received = pa.Array._import_from_c(c.addressof(output), c.addressof(output_schema))
-                if not equal_array(source, received):
+                if not equal_array(expected, received):
                     raise AssertionError((received, source))
                 checked += 1
             finally:
                 for value in (array, schema, output, output_schema):
                     release(value)
     print(f"PASS {checked} independent Arrow C Data exchanges and native writer readbacks")
+    check_view_records(library)
     library.zparq_open_reader.argtypes = [c.c_void_p, c.c_size_t]
     library.zparq_open_reader.restype = c.c_void_p
     library.zparq_close_reader.argtypes = [c.c_void_p]
@@ -106,6 +111,34 @@ def main():
             release(value)
     print("PASS Arrow stream arrays remain valid after stream and reader release")
     check_dictionary_stream(library)
+
+
+def check_view_records(library):
+    """Struct arrays whose children are string and binary views, imported by the
+    record writer, read back by PyArrow with the values of the plain columns."""
+    library.zparq_write_records.argtypes = [c.POINTER(Array), c.POINTER(Schema), c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t)]
+    library.zparq_write_records.restype = c.c_int
+    texts = ["abc", None, "", "0123456789abcdefgh", "\u00e9" * 9]
+    blobs = [b"", b"0123456789abcdefgh", None, b"\x00\xff" * 9, b"tail"]
+    root = pa.StructArray.from_arrays([pa.array(texts, pa.string_view()), pa.array(blobs, pa.binary_view())], names=["text", "blob"])
+    plain = pa.table({"text": pa.array(texts, pa.string()), "blob": pa.array(blobs, pa.binary())})
+    checked = 0
+    for source, expected in ((root, plain), (root.slice(1, 3), plain.slice(1, 3))):
+        array, schema = Array(), Schema()
+        source._export_to_c(c.addressof(array), c.addressof(schema))
+        try:
+            parquet = c.create_string_buffer(65_536)
+            written = c.c_size_t()
+            if library.zparq_write_records(c.byref(array), c.byref(schema), parquet, len(parquet), c.byref(written)):
+                raise AssertionError("view records to the record writer failed")
+            readback = pq.read_table(pa.BufferReader(parquet.raw[:written.value]), page_checksum_verification=True)
+            if not equal_values(expected, readback):
+                raise AssertionError(("view records readback differs", readback.to_pylist(), expected.to_pylist()))
+            checked += 1
+        finally:
+            release(array)
+            release(schema)
+    print(f"PASS {checked} struct arrays of string and binary views written by the record writer")
 
 
 def check_dictionary_stream(library):
