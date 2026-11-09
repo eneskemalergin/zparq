@@ -315,7 +315,7 @@ pub const PageReader = struct {
             .data_page_v2 => header.data_v2.?.num_values,
             else => 0,
         };
-        if (count > pages.remaining) return error.InvalidMetadata;
+        if (count > pages.remaining) return error.CorruptPage;
         const options = pages.context(limits).options;
         switch (header.page_type) {
             .dictionary_page => {

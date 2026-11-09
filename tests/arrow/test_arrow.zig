@@ -608,6 +608,27 @@ test "[failure] - [Arrow exchange]: refuses dense batches and unmapped descripto
     try std.testing.expect(array.release != null and schema.release != null);
 }
 
+test "[edge] - [Arrow records]: an unrecognized logical annotation reads the physical type" {
+    // The annotation is ignored with the converted type, so the leaf reads as its INT32 values.
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    try std.testing.expectEqualStrings("i32", reader.metadata.schema[2].name);
+    reader.metadata.schema[2].logical_type = .{ .unrecognized = 20 };
+    var record = try zparq.readRowGroup(gpa, &reader, 0);
+    defer record.deinit();
+    try std.testing.expectEqualStrings("i", std.mem.span(record.schema.children.?[1].format.?));
+    try std.testing.expectEqual(@as(i64, 8), record.array.children.?[1].length);
+
+    // A group with an unrecognized annotation is a struct.
+    var nested_reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
+    defer nested_reader.deinit();
+    try std.testing.expectEqualStrings("point", nested_reader.metadata.schema[4].name);
+    nested_reader.metadata.schema[4].logical_type = .{ .unrecognized = 20 };
+    var points = try zparq.readRowGroup(gpa, &nested_reader, 0);
+    defer points.deinit();
+    try std.testing.expectEqualStrings("+s", std.mem.span(points.schema.children.?[1].format.?));
+}
+
 test "[failure] - [Arrow records]: refuses unsupported group annotations and legacy list shapes" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer reader.deinit();

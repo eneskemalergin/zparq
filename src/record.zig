@@ -83,6 +83,8 @@ const Value = enum {
     uint8,
     int16,
     uint16,
+    /// UNKNOWN: an Arrow null array. Every value is null, and no value is stored.
+    unknown,
 };
 
 const Node = struct {
@@ -186,6 +188,7 @@ pub const Plan = struct {
         root.first_leaf = 0;
         root.leaf_end = leaf_count;
         for (root.children) |child| _ = markFlat(child);
+        for (root.children) |child| try checkNullLeaves(child);
         for (dictionary) |field| {
             const child = try selectedChild(root, fields, field);
             if (child.kind != .primitive or !child.flat or (child.value != .binary and child.value != .utf8)) return error.DictionaryUnsupported;
@@ -220,6 +223,16 @@ pub const Plan = struct {
         return exportSchemaNode(owner, plan.root);
     }
 };
+
+/// Refuses an UNKNOWN leaf under a repeated field: its nulls are counted per row
+/// of a flat field only.
+fn checkNullLeaves(node: *const Node) Error!void {
+    if (node.kind == .primitive) {
+        if (node.value == .unknown and !node.flat) return error.UnsupportedNesting;
+        return;
+    }
+    for (node.children) |child| try checkNullLeaves(child);
+}
 
 /// The root child of the top-level field `field`, which `fields` maps to an
 /// output position when it selects some fields.
@@ -627,7 +640,7 @@ fn describe(allocator: std.mem.Allocator, node: *Node, owner: *BlockOwner) Error
     const array = try allocator.create(arrow.Array);
     const count = bufferCount(node);
     const buffers = try allocator.alloc(?*const anyopaque, count);
-    buffers[0] = if (node.nulls == 0) null else @ptrCast(node.validity.ptr);
+    buffers[0] = if (node.nulls == 0 or node.value == .unknown) null else @ptrCast(node.validity.ptr);
     if (node.view) {
         buffers[1] = @ptrCast(node.views.ptr);
         buffers[2] = @ptrCast(node.values.ptr);
@@ -675,7 +688,7 @@ fn bufferCount(node: *const Node) usize {
     return switch (node.kind) {
         .structure => 1,
         .list, .map => 2,
-        .primitive => if (node.view) 4 else if (isByteArray(node)) 3 else 2,
+        .primitive => if (node.value == .unknown) 1 else if (node.view) 4 else if (isByteArray(node)) 3 else 2,
     };
 }
 
@@ -960,7 +973,15 @@ fn copySlots(node: *Node, column: Column, rows: usize) Error!void {
         .uint8 => try copyNarrow(u8, node, column, rows),
         .int16 => try copyNarrow(i16, node, column, rows),
         .uint16 => try copyNarrow(u16, node, column, rows),
+        .unknown => try copyUnknown(node, column, rows),
     }
+}
+
+/// Copies `rows` slots of an UNKNOWN leaf. Each must be null: the column stores no values.
+fn copyUnknown(node: *Node, column: Column, rows: usize) Error!void {
+    const batch = column.batch;
+    for (0..rows) |row| if (!batch.isNull(column.slot + row)) return error.InvalidMetadata;
+    node.nulls = rows;
 }
 
 /// Copies the offsets of `rows` byte-array values rebased to zero, then their bytes in one run.
@@ -1189,6 +1210,7 @@ fn appendValue(node: *Node, column: *const Column) Error!void {
         .uint8 => try appendNarrow(u8, node, batch, slot),
         .int16 => try appendNarrow(i16, node, batch, slot),
         .uint16 => try appendNarrow(u16, node, batch, slot),
+        .unknown => return error.InvalidMetadata,
     }
 }
 
@@ -1235,7 +1257,7 @@ fn markAdoptable(node: *Node, list: []usize, count: *usize) void {
             list[count.*] = node.first_leaf;
             count.* += 1;
         },
-        .decimal, .int96, .int8, .uint8, .int16, .uint16 => {},
+        .decimal, .int96, .int8, .uint8, .int16, .uint16, .unknown => {},
     }
 }
 
@@ -1347,7 +1369,7 @@ fn parseNode(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, 
         const map = if (annotation) |a| a == .map else source.converted_type == .map;
         node.kind = if (list) .list else if (map) .map else .structure;
         node.format = if (list) "+l" else if (map) "+m" else "+s";
-        if (annotation != null and !list and !map) return error.UnsupportedLogicalType;
+        if (annotation) |value| if (value != .unrecognized and !list and !map) return error.UnsupportedLogicalType;
         if (list or map) {
             if (source.num_children != 1 or index.* >= schema.len) return error.UnsupportedNesting;
             const wrapper = schema[index.*];
@@ -1458,10 +1480,17 @@ fn primitiveFormat(allocator: std.mem.Allocator, source: metadata.SchemaNode, no
             if (physical != .fixed_len_byte_array or node.width != 2) return error.InvalidSchema;
             node.format = "e";
         },
+        // A UUID on FIXED_LEN_BYTE_ARRAY(16) is the physical format already chosen.
+        // An unrecognized annotation, or a UUID on another type, is ignored.
+        .uuid, .unrecognized => {},
+        .unknown => {
+            node.format = "n";
+        },
         else => return error.UnsupportedLogicalType,
     };
     node.physical = physical;
-    node.value = try valueKind(physical, node.format, node.width);
+    const is_null = if (annotation) |value| value == .unknown else false;
+    node.value = if (is_null) .unknown else try valueKind(physical, node.format, node.width);
 }
 
 /// The value kind of a primitive, from its physical type, Arrow format, and width.

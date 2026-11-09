@@ -371,6 +371,22 @@ test "[failure] - [columns]: a chunk of a row group with no rows refuses values 
     try std.testing.expectError(error.InvalidMetadata, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &fields }));
 }
 
+test "[failure] - [columns]: a page holding more values than its chunk is CorruptPage on every path" {
+    // The i32 chunk of flat_plain.parquet holds its 8 values in one page. Declared
+    // as a 4-row group with 4 values, the page holds more values than the chunk.
+    var reader = try zparq.openBuffer(gpa, flat_plain, .{});
+    defer reader.deinit();
+    reader.metadata.row_groups[0].num_rows = 4;
+    reader.metadata.row_groups[0].columns[1].num_values = 4;
+    try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 1, .{}));
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 1, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 });
+    defer cursor.deinit();
+    try std.testing.expectError(error.CorruptPage, cursor.next());
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{1} });
+    defer stream.deinit();
+    try std.testing.expectError(error.CorruptPage, stream.next());
+}
+
 test "[failure] - [columns]: a chunk whose declared size holds another page is refused on every path" {
     // Column b of flat_plain.parquet ends its page at byte 46, where column i32 begins.
     // Declared up to the end of column i32's chunk (byte 131), the chunk holds b's

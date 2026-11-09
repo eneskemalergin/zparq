@@ -682,6 +682,84 @@ test "[unit] - [writer]: initSchema writes the converted type of each logical an
     try std.testing.expectEqual(@as(?i32, 9), written[3].precision);
 }
 
+test "[integration] - [writer]: a UUID column reads back as 16-byte values" {
+    const schema = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 1 },
+        .{ .name = "id", .physical_type = .fixed_len_byte_array, .type_length = 16, .repetition = .required, .logical_type = .uuid },
+    };
+    const uuids = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    };
+    var batch: zparq.Batch = .{ .physical_type = .fixed_len_byte_array, .type_length = 16, .len = 2, .value_count = 2, .row_count = 2 };
+    defer batch.deinit(gpa);
+    try batch.value_bytes.appendSlice(gpa, &uuids);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(2);
+    try writer.appendLeaf(&batch);
+    try writer.endColumn();
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    var record = try zparq.readRowGroup(gpa, &reader, 0);
+    defer record.deinit();
+    try std.testing.expectEqualStrings("w:16", std.mem.span(record.schema.children.?[0].format.?));
+    const values: [*]const u8 = @ptrCast(record.array.children.?[0].buffers.?[1].?);
+    try std.testing.expectEqualSlices(u8, &uuids, values[0..uuids.len]);
+}
+
+test "[integration] - [writer]: an UNKNOWN column reads back as an Arrow null array" {
+    const schema = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 1 },
+        .{ .name = "n", .physical_type = .int32, .repetition = .optional, .logical_type = .unknown },
+    };
+    var batch = try nullableInt32(gpa, &.{ 0, 0 }, &.{ false, false });
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(2);
+    try writer.appendLeaf(&batch);
+    try writer.endColumn();
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    var record = try zparq.readRowGroup(gpa, &reader, 0);
+    defer record.deinit();
+    const column = record.array.children.?[0];
+    try std.testing.expectEqualStrings("n", std.mem.span(record.schema.children.?[0].format.?));
+    try std.testing.expectEqual(@as(i64, 2), column.length);
+    try std.testing.expectEqual(@as(i64, 2), column.null_count);
+    try std.testing.expect(column.buffers.?[0] == null);
+}
+
+test "[failure] - [writer]: an UNKNOWN column that holds a value is refused on read" {
+    const schema = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 1 },
+        .{ .name = "n", .physical_type = .int32, .repetition = .optional, .logical_type = .unknown },
+    };
+    var batch = try nullableInt32(gpa, &.{ 0, 5 }, &.{ false, true });
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(2);
+    try writer.appendLeaf(&batch);
+    try writer.endColumn();
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    try std.testing.expectError(error.InvalidMetadata, zparq.readRowGroup(gpa, &reader, 0));
+}
+
 /// Writes one required DOUBLE column and checks its bounds bit for bit.
 /// Null bounds are checked as absent. A NaN count is always written.
 fn expectDoubleBounds(values: []const f64, min: ?f64, max: ?f64, nans: i64) !void {
