@@ -223,7 +223,7 @@ test "[integration] - [writer]: preserves primitive bits and nulls across pages 
 }
 
 test "[integration] - [writer]: round-trips every codec in both page versions" {
-    const codecs = [_]zparq.Codec{ .uncompressed, .snappy, .gzip, .zstd, .lz4_raw, .brotli };
+    const codecs = [_]zparq.Codec{ .uncompressed, .snappy, .gzip, .zstd, .lz4, .lz4_raw, .brotli };
     for (codecs) |codec| for ([_]zparq.writer.PageVersion{ .v1, .v2 }) |version| {
         try roundtrip(gpa, .{ .max_page_rows = 3, .compression = codec, .page_version = version }, 2);
         try roundtrip(gpa, .{ .max_page_rows = 3, .compression = codec, .page_version = version, .coalesce_pages = true }, 1);
@@ -386,7 +386,7 @@ test "[failure] - [writer init]: rejects invalid schemas and options before writ
         .{ .fields = &.{.{ .name = "f", .physical_type = .fixed_len_byte_array }}, .options = .{}, .expected = error.InvalidSchema },
         .{ .fields = &.{.{ .name = "x", .physical_type = .int32, .utf8 = true }}, .options = .{}, .expected = error.InvalidSchema },
         .{ .fields = &.{int32}, .options = .{ .max_page_rows = 0 }, .expected = error.InvalidSchema },
-        .{ .fields = &.{int32}, .options = .{ .compression = .lz4 }, .expected = error.UnsupportedCompression },
+        .{ .fields = &.{int32}, .options = .{ .compression = .lz4, .compression_level = 1 }, .expected = error.UnsupportedCompression },
         .{ .fields = &.{int32}, .options = .{ .compression = .lzo }, .expected = error.UnsupportedCompression },
         .{ .fields = &.{int32}, .options = .{ .compression = .gzip, .compression_level = 1 }, .expected = error.UnsupportedCompression },
         .{ .fields = &.{int32}, .options = .{ .compression = .snappy, .compression_level = 1 }, .expected = error.UnsupportedCompression },
@@ -1292,6 +1292,70 @@ test "[edge] - [writer encodings]: a delta page larger than its PLAIN size is st
     var actual = try reader.readColumn(gpa, 0, 0, .{});
     defer actual.deinit(gpa);
     try std.testing.expectEqualSlices(i64, &values, try actual.values(i64));
+}
+
+/// Writes a nullable INT32, a nullable INT64, and a nullable FIXED_LEN_BYTE_ARRAY(3)
+/// column with `options`, then reads them back and checks the values, the nulls,
+/// and the encodings each chunk names. Rows 3 to 5 are null.
+fn fixedEncodingRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.Options, encodings: [3]zparq.Encoding) !void {
+    const rows = 12;
+    var valid: [rows]bool = undefined;
+    var narrow: [rows]i32 = undefined;
+    var wide: [rows]i64 = undefined;
+    var fixed: [rows * 3]u8 = undefined;
+    for (0..rows) |i| {
+        valid[i] = i < 3 or i > 5;
+        narrow[i] = @as(i32, @intCast(i)) * -1_000_003 + 17;
+        wide[i] = (@as(i64, @intCast(i)) << 40) ^ 0x5a;
+        fixed[i * 3] = 'k';
+        fixed[i * 3 + 1] = @truncate(i / 3);
+        fixed[i * 3 + 2] = @truncate(i * 37);
+    }
+    var columns = [_]zparq.Batch{
+        try nullableFixed(gpa, .int32, std.mem.sliceAsBytes(&narrow), &valid),
+        try nullableFixed(gpa, .int64, std.mem.sliceAsBytes(&wide), &valid),
+        try nullableFixed(gpa, .fixed_len_byte_array, &fixed, &valid),
+    };
+    columns[2].type_length = 3;
+    defer for (&columns) |*column| column.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    const fields = [_]zparq.writer.Field{
+        .{ .name = "i32", .physical_type = .int32 },
+        .{ .name = "i64", .physical_type = .int64 },
+        .{ .name = "fixed", .physical_type = .fixed_len_byte_array, .type_length = 3 },
+    };
+    var writer = try zparq.writer.Writer.init(allocator, &output.writer, &fields, options);
+    defer writer.deinit();
+    try writer.writeBatch(&.{
+        .{ .batch = &columns[0], .offset = 0, .len = rows },
+        .{ .batch = &columns[1], .offset = 0, .len = rows },
+        .{ .batch = &columns[2], .offset = 0, .len = rows },
+    });
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    for (&columns, encodings, 0..) |*expected, encoding, index| {
+        try std.testing.expect(reader.metadata.row_groups[0].columns[index].encodings.has(encoding));
+        var actual = try reader.readColumn(gpa, 0, index, .{});
+        defer actual.deinit(gpa);
+        try support.expectSameBatch(expected, &actual);
+    }
+}
+
+test "[integration] - [writer encodings]: byte stream split integers and fixed-length values round-trip" {
+    const options: zparq.writer.Options = .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .integer = .byte_stream_split, .fixed_len_byte_array = .byte_stream_split } };
+    const encodings = [_]zparq.Encoding{ .byte_stream_split, .byte_stream_split, .byte_stream_split };
+    try fixedEncodingRoundtrip(gpa, options, encodings);
+    try std.testing.checkAllAllocationFailures(gpa, fixedEncodingRoundtrip, .{ options, encodings });
+}
+
+test "[integration] - [writer encodings]: delta byte arrays of fixed-length values round-trip" {
+    const options: zparq.writer.Options = .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .fixed_len_byte_array = .delta_byte_array } };
+    const encodings = [_]zparq.Encoding{ .plain, .plain, .delta_byte_array };
+    try fixedEncodingRoundtrip(gpa, options, encodings);
+    try std.testing.checkAllAllocationFailures(gpa, fixedEncodingRoundtrip, .{ options, encodings });
 }
 
 test "[integration] - [nested writer]: value encodings keep levels and records" {

@@ -50,8 +50,9 @@ pub const Dictionary = enum { off, byte_arrays, all };
 pub const PageVersion = enum { v1, v2 };
 
 /// INT32 and INT64 values. DELTA_BINARY_PACKED stores differences between
-/// neighbours in blocks of 128 values.
-pub const IntegerEncoding = enum { plain, delta_binary_packed };
+/// neighbours in blocks of 128 values. BYTE_STREAM_SPLIT puts each byte position
+/// of the values in its own stream.
+pub const IntegerEncoding = enum { plain, delta_binary_packed, byte_stream_split };
 
 /// BYTE_ARRAY values. The delta encodings store the lengths as
 /// DELTA_BINARY_PACKED; DELTA_BYTE_ARRAY also stores each value's prefix shared
@@ -62,6 +63,10 @@ pub const ByteArrayEncoding = enum { plain, delta_length_byte_array, delta_byte_
 /// values in its own stream.
 pub const FloatEncoding = enum { plain, byte_stream_split };
 
+/// FIXED_LEN_BYTE_ARRAY values. DELTA_BYTE_ARRAY shares each value's prefix with
+/// the previous value; BYTE_STREAM_SPLIT works as for the fixed-width types.
+pub const FixedLenEncoding = enum { plain, delta_byte_array, byte_stream_split };
+
 /// BOOLEAN values. RLE stores runs of equal values in the RLE/bit-packed hybrid.
 pub const BooleanEncoding = enum { plain, rle };
 
@@ -71,12 +76,13 @@ pub const Encodings = struct {
     integer: IntegerEncoding = .plain,
     byte_array: ByteArrayEncoding = .plain,
     float: FloatEncoding = .plain,
+    fixed_len_byte_array: FixedLenEncoding = .plain,
     boolean: BooleanEncoding = .plain,
 };
 
 pub const Options = struct {
-    /// Codec of every page: uncompressed, Snappy, Gzip, Zstd, LZ4_RAW, or Brotli.
-    /// LZ4 (codec 5) is read-only and is refused.
+    /// Codec of every page: uncompressed, Snappy, Gzip, Zstd, LZ4_RAW, Brotli, or
+    /// LZ4 in its deprecated Hadoop framing, one frame per page (codec 5).
     compression: metadata.Codec = .uncompressed,
     /// Zstd level (1 to 22) or Brotli quality (0 to 11). Null selects the codec's
     /// default. A codec without a level refuses a value.
@@ -1202,8 +1208,11 @@ pub const Writer = struct {
                 try delta.encodeBinaryPacked(i32, out, values);
             },
             .delta_length_byte_array => try delta.encodeLengthByteArray(writer.allocator, out, plain, count),
-            .delta_byte_array => try delta.encodeByteArray(writer.allocator, out, plain, count),
-            .byte_stream_split => try byte_stream_split.encode(writer.allocator, out, plain, if (field.physical_type == .float) 4 else 8),
+            .delta_byte_array => if (field.physical_type == .fixed_len_byte_array)
+                try delta.encodeFixedByteArray(writer.allocator, out, plain, field.type_length, count)
+            else
+                try delta.encodeByteArray(writer.allocator, out, plain, count),
+            .byte_stream_split => try byte_stream_split.encode(writer.allocator, out, plain, fixedValueBytes(field) orelse unreachable),
             .rle => try rle.encodeBooleans(writer.allocator, &writer.payload, plain, count),
             else => unreachable,
         }
@@ -1452,13 +1461,22 @@ fn dictionaryEnabled(options: Options, field: Field) bool {
 /// The encoding of a page's values when they are not dictionary encoded.
 fn valueEncoding(options: Options, field: Field) metadata.Encoding {
     return switch (field.physical_type) {
-        .int32, .int64 => if (options.encodings.integer == .delta_binary_packed) .delta_binary_packed else .plain,
+        .int32, .int64 => switch (options.encodings.integer) {
+            .plain => .plain,
+            .delta_binary_packed => .delta_binary_packed,
+            .byte_stream_split => .byte_stream_split,
+        },
         .byte_array => switch (options.encodings.byte_array) {
             .plain => .plain,
             .delta_length_byte_array => .delta_length_byte_array,
             .delta_byte_array => .delta_byte_array,
         },
         .float, .double => if (options.encodings.float == .byte_stream_split) .byte_stream_split else .plain,
+        .fixed_len_byte_array => switch (options.encodings.fixed_len_byte_array) {
+            .plain => .plain,
+            .delta_byte_array => .delta_byte_array,
+            .byte_stream_split => .byte_stream_split,
+        },
         .boolean => if (options.encodings.boolean == .rle) .rle else .plain,
         else => .plain,
     };

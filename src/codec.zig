@@ -144,11 +144,11 @@ pub const default_zstd_level = 3;
 /// Brotli quality used when the writer sets none.
 pub const default_brotli_quality = 4;
 
-/// Whether the writer encodes `codec`. LZ4 (codec 5) is read-only: the format
-/// deprecates it for LZ4_RAW, and the peers that read it do not write it.
+/// Whether the writer encodes `codec`. LZ4 (codec 5) is written in its Hadoop
+/// framing, one frame per page; LZ4_RAW is the format's own successor.
 pub fn isEncodable(codec: metadata.Codec) bool {
     return switch (codec) {
-        .uncompressed, .snappy, .gzip, .zstd, .lz4_raw, .brotli => true,
+        .uncompressed, .snappy, .gzip, .zstd, .lz4, .lz4_raw, .brotli => true,
         else => false,
     };
 }
@@ -170,8 +170,8 @@ pub const EncodeError = error{ OutOfMemory, OutputTooSmall, CompressionFailed, U
 /// Compresses one page for one codec. Compressor state that the library keeps
 /// between calls is created on the first page and reused: the gzip compressor
 /// (libdeflate level 1) and the Zstd context. `deinit` frees both. Snappy and
-/// LZ4_RAW calls are stateless, and Brotli's one-shot call creates its state
-/// for each page.
+/// LZ4_RAW and LZ4 calls are stateless, and Brotli's one-shot call creates its
+/// state for each page.
 pub const Encoder = struct {
     codec: metadata.Codec,
     /// Zstd level or Brotli quality; null selects the codec's default.
@@ -192,10 +192,10 @@ pub const Encoder = struct {
             .gzip => len + len / 8 + 1024,
             .zstd => ZSTD_compressBound(len),
             .snappy => snappy_max_compressed_length(len),
-            .lz4_raw => blk: {
-                const size = std.math.cast(c_int, len) orelse break :blk 0;
-                const bound = LZ4_compressBound(size);
-                break :blk if (bound <= 0) 0 else @intCast(bound);
+            .lz4_raw => lz4BlockBound(len),
+            .lz4 => blk: {
+                const block = lz4BlockBound(len);
+                break :blk if (block == 0) 0 else lz4_frame_header + block;
             },
             .brotli => brotli.maxCompressedSize(len),
             else => 0,
@@ -238,12 +238,14 @@ pub const Encoder = struct {
                 if (snappy_compress(src.ptr, src.len, dst.ptr, &size) != 0) return error.CompressionFailed;
                 return size;
             },
-            .lz4_raw => {
-                const input = std.math.cast(c_int, src.len) orelse return error.CompressionFailed;
-                const capacity = std.math.cast(c_int, dst.len) orelse return error.OutputTooSmall;
-                const size = LZ4_compress_default(src.ptr, dst.ptr, input, capacity);
-                if (size <= 0) return error.CompressionFailed;
-                return @intCast(size);
+            .lz4_raw => return compressLz4Block(src, dst),
+            .lz4 => {
+                if (dst.len < lz4_frame_header) return error.OutputTooSmall;
+                const length = std.math.cast(u32, src.len) orelse return error.CompressionFailed;
+                const size = try compressLz4Block(src, dst[lz4_frame_header..]);
+                std.mem.writeInt(u32, dst[0..4], length, .big);
+                std.mem.writeInt(u32, dst[4..8], @intCast(size), .big);
+                return lz4_frame_header + size;
             },
             .brotli => return brotli.encode(src, dst, encoder.level orelse default_brotli_quality),
             else => return error.UnsupportedCompression,
@@ -272,6 +274,26 @@ extern fn snappy_max_compressed_length(source_length: usize) usize;
 extern fn LZ4_decompress_safe(src: [*]const u8, dst: [*]u8, compressed_size: c_int, dst_capacity: c_int) c_int;
 extern fn LZ4_compress_default(src: [*]const u8, dst: [*]u8, src_size: c_int, dst_capacity: c_int) c_int;
 extern fn LZ4_compressBound(input_size: c_int) c_int;
+
+/// The size of one Hadoop LZ4 frame's header: the input size and the block size,
+/// each a big-endian u32.
+const lz4_frame_header = 8;
+
+/// An upper bound on the LZ4 block of `len` input bytes, or 0 when it has none.
+fn lz4BlockBound(len: usize) usize {
+    const size = std.math.cast(c_int, len) orelse return 0;
+    const bound = LZ4_compressBound(size);
+    return if (bound <= 0) 0 else @intCast(bound);
+}
+
+/// Writes `src` as one LZ4 block into `dst`, and returns its length.
+fn compressLz4Block(src: []const u8, dst: []u8) EncodeError!usize {
+    const input = std.math.cast(c_int, src.len) orelse return error.CompressionFailed;
+    const capacity = std.math.cast(c_int, dst.len) orelse return error.OutputTooSmall;
+    const size = LZ4_compress_default(src.ptr, dst.ptr, input, capacity);
+    if (size <= 0) return error.CompressionFailed;
+    return @intCast(size);
+}
 
 /// Decodes an `LZ4_RAW` page: one LZ4 block whose output is exactly `dst`,
 /// with liblz4's bounds-checked decoder. A block that is malformed or would
@@ -338,7 +360,7 @@ test "[unit] - [encoder]: round-trips pages of every writable codec through the 
     var raw: [70_000]u8 = undefined;
     for (&raw, 0..) |*byte, i| byte.* = if (i % 7 == 0) random.int(u8) else @intCast(i % 13);
     var out: [70_000]u8 = undefined;
-    for ([_]metadata.Codec{ .gzip, .zstd, .snappy, .lz4_raw, .brotli }) |codec| {
+    for ([_]metadata.Codec{ .gzip, .zstd, .snappy, .lz4, .lz4_raw, .brotli }) |codec| {
         var encoder: Encoder = .{ .codec = codec };
         defer encoder.deinit();
         const packed_bytes = try std.testing.allocator.alloc(u8, Encoder.maxCompressedSize(codec, raw.len));
@@ -352,6 +374,22 @@ test "[unit] - [encoder]: round-trips pages of every writable codec through the 
         try std.testing.expectEqualSlices(u8, raw[0..9_000], out[0..9_000]);
         try std.testing.expectError(error.OutputTooSmall, encoder.compress(&raw, packed_bytes[0..8]));
     }
+}
+
+test "[unit] - [encoder]: LZ4 pages are one Hadoop frame holding their sizes" {
+    var scratch: Scratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+    const text = "lz4 frame, lz4 frame, lz4 frame, lz4 frame";
+    var encoder: Encoder = .{ .codec = .lz4 };
+    defer encoder.deinit();
+    const packed_bytes = try std.testing.allocator.alloc(u8, Encoder.maxCompressedSize(.lz4, text.len));
+    defer std.testing.allocator.free(packed_bytes);
+    const len = try encoder.compress(text, packed_bytes);
+    try std.testing.expectEqual(@as(u32, text.len), std.mem.readInt(u32, packed_bytes[0..4], .big));
+    try std.testing.expectEqual(@as(u32, @intCast(len - lz4_frame_header)), std.mem.readInt(u32, packed_bytes[4..8], .big));
+    var out: [text.len]u8 = undefined;
+    try decompress(&scratch, .lz4, packed_bytes[0..len], &out);
+    try std.testing.expectEqualStrings(text, &out);
 }
 
 test "[unit] - [encoder]: keeps one zstd context and one gzip compressor across pages" {
@@ -387,7 +425,7 @@ test "[edge] - [encoder]: every level bound of a codec decodes to its input" {
     }
     try std.testing.expectEqual(@as(?LevelRange, null), levelRange(.snappy));
     try std.testing.expectEqual(@as(?LevelRange, null), levelRange(.gzip));
-    try std.testing.expect(!isEncodable(.lz4));
+    try std.testing.expect(isEncodable(.lz4));
     try std.testing.expect(isEncodable(.lz4_raw));
 }
 

@@ -37,7 +37,7 @@ zparq is a Zig library that reads and writes Apache Parquet and exchanges Arrow 
 ## What it does
 
 - **Reads Parquet** from a buffer or an open file: whole column chunks, page-by-page column and row cursors, or batches of whole records over the fields you select. Statistics and page indexes skip the row groups and pages a filter excludes.
-- **Writes Parquet** from column views, nested Parquet schemas, or Arrow struct arrays: dictionary and delta encodings, data pages v1 and v2, Snappy, Gzip, Zstd, LZ4_RAW, and Brotli pages, page checksums, statistics, and page indexes.
+- **Writes Parquet** from column views, nested Parquet schemas, or Arrow struct arrays: dictionary and delta encodings, data pages v1 and v2, Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), and Brotli pages, page checksums, statistics, and page indexes.
 - **Exchanges Arrow:** record batches leave as Arrow C Data arrays or an Arrow C stream, struct arrays come in to the record writer, and Arrow IPC streams and files are read and written.
 - **Keeps memory to its limits:** stored pages, headers, decoding, returned output, footer metadata, and buffered row groups each have their own limit, and a record that does not fit fails whole rather than in fragments.
 

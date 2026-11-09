@@ -13,8 +13,8 @@ const Buffering = enum { immediate, buffered };
 
 /// Applies one `--name=value` option. `dictionary` takes off, byte_arrays, or
 /// all; `dictionary-bytes` takes the dictionary page bound in bytes; `integer`,
-/// `byte-array`, `float`, and `boolean` take the value encodings of the writer's
-/// `Encodings`, spelled as their enum names.
+/// `byte-array`, `float`, `fixed-len`, and `boolean` take the value encodings of
+/// the writer's `Encodings`, spelled as their enum names.
 fn parseOption(options: *zparq.writer.Options, arg: []const u8) !void {
     const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return error.InvalidArgument;
     const name = arg[2..eq];
@@ -29,6 +29,8 @@ fn parseOption(options: *zparq.writer.Options, arg: []const u8) !void {
         options.encodings.byte_array = std.meta.stringToEnum(zparq.writer.ByteArrayEncoding, value) orelse return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "float")) {
         options.encodings.float = std.meta.stringToEnum(zparq.writer.FloatEncoding, value) orelse return error.InvalidArgument;
+    } else if (std.mem.eql(u8, name, "fixed-len")) {
+        options.encodings.fixed_len_byte_array = std.meta.stringToEnum(zparq.writer.FixedLenEncoding, value) orelse return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "boolean")) {
         options.encodings.boolean = std.meta.stringToEnum(zparq.writer.BooleanEncoding, value) orelse return error.InvalidArgument;
     } else return error.InvalidArgument;

@@ -39,6 +39,8 @@ Arrow: primitive C Data export and import	unit:[integration] - [Arrow exchange]:
 Arrow: C Stream export	unit:[integration] - [Arrow stream]: returned arrays survive stream release and early termination	validation:interop
 Arrow: record trees (structs, lists, maps, logical types)	unit:[integration] - [Arrow records]: reconstructs lists and nullable structs with independent cleanup	unit:[integration] - [Arrow logical values]: maps widths, temporal units, decimals, and INT96	validation:records
 Arrow: projected record trees	unit:[integration] - [Arrow records]: projects reordered fields without decoding excluded leaves	validation:records
+write: BYTE_STREAM_SPLIT on INT32, INT64, FLBA; DELTA_BYTE_ARRAY on FLBA	unit:[integration] - [writer encodings]: byte stream split integers and fixed-length values round-trip	unit:[integration] - [writer encodings]: delta byte arrays of fixed-length values round-trip	unit:[unit] - [delta encoder]: fixed-width values share prefixes and round-trip	validation:writer
+write: LZ4 in Hadoop framing, one frame per page	unit:[unit] - [encoder]: LZ4 pages are one Hadoop frame holding their sizes	unit:[integration] - [writer]: round-trips every codec in both page versions	validation:writer
 write: PLAIN V1 pages, uncompressed and Gzip	unit:[integration] - [writer]: preserves primitive bits and nulls across pages and groups	validation:writer
 write: nested and logical schemas	unit:[integration] - [nested writer]: preserves levels and records across page boundaries	validation:records
 write: buffered primitive batches	unit:[integration] - [buffered writer]: combines small batches and releases allocation failures	validation:ingestion

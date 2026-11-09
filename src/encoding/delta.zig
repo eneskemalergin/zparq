@@ -251,24 +251,28 @@ pub fn encodeLengthByteArray(allocator: std.mem.Allocator, out: *std.Io.Writer, 
     const lengths = try allocator.alloc(i32, count);
     defer allocator.free(lengths);
     var at: usize = 0;
-    for (lengths) |*length| {
-        const bytes = recordAt(plain, at);
-        length.* = @intCast(bytes.len);
-        at += 4 + bytes.len;
-    }
+    for (lengths) |*length| length.* = @intCast(valueAt(plain, &at, null).len);
     try encodeBinaryPacked(i32, out, lengths);
     at = 0;
-    for (lengths) |length| {
-        const bytes = recordAt(plain, at);
-        try out.writeAll(bytes);
-        at += 4 + @as(usize, @intCast(length));
-    }
+    for (0..count) |_| try out.writeAll(valueAt(plain, &at, null));
 }
 
 /// Writes `count` PLAIN byte-array values as DELTA_BYTE_ARRAY: each value's
 /// prefix shared with the previous value, as DELTA_BINARY_PACKED, then the
 /// suffixes as DELTA_LENGTH_BYTE_ARRAY (lengths, then bytes).
 pub fn encodeByteArray(allocator: std.mem.Allocator, out: *std.Io.Writer, plain: []const u8, count: usize) EncodeError!void {
+    return encodeSharedPrefixes(allocator, out, plain, count, null);
+}
+
+/// Writes `count` PLAIN FIXED_LEN_BYTE_ARRAY values of `width` bytes each as
+/// DELTA_BYTE_ARRAY, with the same layout as `encodeByteArray`.
+pub fn encodeFixedByteArray(allocator: std.mem.Allocator, out: *std.Io.Writer, plain: []const u8, width: usize, count: usize) EncodeError!void {
+    return encodeSharedPrefixes(allocator, out, plain, count, width);
+}
+
+/// Shared body of the DELTA_BYTE_ARRAY encoders. `width` is the byte width of
+/// each value, or null when every value carries a 4-byte length.
+fn encodeSharedPrefixes(allocator: std.mem.Allocator, out: *std.Io.Writer, plain: []const u8, count: usize, width: ?usize) EncodeError!void {
     const lengths = try allocator.alloc(i32, 2 * count);
     defer allocator.free(lengths);
     const prefixes = lengths[0..count];
@@ -276,8 +280,7 @@ pub fn encodeByteArray(allocator: std.mem.Allocator, out: *std.Io.Writer, plain:
     var at: usize = 0;
     var previous: []const u8 = &.{};
     for (0..count) |i| {
-        const value = recordAt(plain, at);
-        at += 4 + value.len;
+        const value = valueAt(plain, &at, width);
         const shared = commonPrefix(previous, value);
         prefixes[i] = @intCast(shared);
         suffixes[i] = @intCast(value.len - shared);
@@ -287,17 +290,22 @@ pub fn encodeByteArray(allocator: std.mem.Allocator, out: *std.Io.Writer, plain:
     try encodeBinaryPacked(i32, out, suffixes);
     at = 0;
     for (0..count) |i| {
-        const value = recordAt(plain, at);
+        const value = valueAt(plain, &at, width);
         try out.writeAll(value[@intCast(prefixes[i])..]);
-        at += 4 + value.len;
     }
 }
 
-/// The value of the PLAIN byte-array record at `at`. The writer produces the
-/// records itself, so each record is well formed.
-fn recordAt(plain: []const u8, at: usize) []const u8 {
-    const length = std.mem.readInt(u32, plain[at..][0..4], .little);
-    return plain[at + 4 ..][0..length];
+/// The value at byte offset `at` of PLAIN values, and advances `at` past it.
+/// Byte-array records carry a 4-byte length; fixed-width values are `width`
+/// bytes. The writer produces the input itself, so each value is well formed.
+fn valueAt(plain: []const u8, at: *usize, width: ?usize) []const u8 {
+    if (width) |bytes| {
+        defer at.* += bytes;
+        return plain[at.*..][0..bytes];
+    }
+    const length = std.mem.readInt(u32, plain[at.*..][0..4], .little);
+    defer at.* += 4 + length;
+    return plain[at.* + 4 ..][0..length];
 }
 
 fn commonPrefix(a: []const u8, b: []const u8) usize {
@@ -399,6 +407,20 @@ test "[unit] - [delta encoder]: length and prefix byte arrays round-trip" {
     try std.testing.expectEqualSlices(i32, &.{ 0, 5, 4, 0, 0, 3, 4 }, &prefixes);
     try std.testing.expectEqualSlices(i32, &.{ 5, 5, 1, 0, 6, 1, 0 }, &suffixes);
     try std.testing.expectEqualStrings("applesaucey" ++ "banana" ++ "d", prefix_out.buffered()[suffix_used..]);
+}
+
+test "[unit] - [delta encoder]: fixed-width values share prefixes and round-trip" {
+    const values = [_][3]u8{ "app".*, "ape".*, "ape".*, "zzz".* };
+    var buffer: [128]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buffer);
+    try encodeFixedByteArray(std.testing.allocator, &out, std.mem.sliceAsBytes(&values), 3, values.len);
+    var prefixes: [values.len]i32 = undefined;
+    const prefix_used = try decode(i32, out.buffered(), &prefixes);
+    var suffixes: [values.len]i32 = undefined;
+    const suffix_used = prefix_used + try decode(i32, out.buffered()[prefix_used..], &suffixes);
+    try std.testing.expectEqualSlices(i32, &.{ 0, 2, 3, 0 }, &prefixes);
+    try std.testing.expectEqualSlices(i32, &.{ 3, 1, 0, 3 }, &suffixes);
+    try std.testing.expectEqualStrings("appezzz", out.buffered()[suffix_used..]);
 }
 
 test "[edge] - [delta integers]: wraps physical values and rejects truncated miniblocks" {

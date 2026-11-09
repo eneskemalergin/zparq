@@ -1,6 +1,6 @@
 # Coverage
 
-What zparq reads it is meant to write too, apart from the deprecated forms (PLAIN_DICTIONARY, BIT_PACKED, Hadoop LZ4) whose successors it writes. The tables below show where that holds today. A "no" is a named error when zparq meets the feature, never values read as something else ([Errors](Errors#zparq-does-not-support-it)); for an annotation the error comes when the column becomes Arrow arrays, since a plain column read returns the physical values. Bloom filters are the one exception: zparq ignores them.
+What zparq reads it is meant to write too, apart from the deprecated forms (PLAIN_DICTIONARY, BIT_PACKED) whose successors it writes. The tables below show where that holds today. A "no" is a named error when zparq meets the feature, never values read as something else ([Errors](Errors#zparq-does-not-support-it)); for an annotation the error comes when the column becomes Arrow arrays, since a plain column read returns the physical values. Bloom filters are the one exception: zparq ignores them.
 
 ## Physical types
 
@@ -63,7 +63,7 @@ Reading a column gives physical values whatever the annotation. The annotation m
 
 - PLAIN_DICTIONARY is the deprecated name of the same dictionary scheme; zparq writes RLE_DICTIONARY pages after a PLAIN dictionary page.
 - BIT_PACKED is read only as the deprecated level encoding; as a value encoding it is refused.
-- BYTE_STREAM_SPLIT is written for FLOAT and DOUBLE, and the delta encodings for the integer and byte-array types they are defined for.
+- BYTE_STREAM_SPLIT is written for FLOAT, DOUBLE, INT32, INT64, and FIXED_LEN_BYTE_ARRAY. DELTA_BINARY_PACKED is written for INT32 and INT64, DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY for BYTE_ARRAY, and DELTA_BYTE_ARRAY also for FIXED_LEN_BYTE_ARRAY.
 
 | Codec          | Read | Write |
 | -------------- | ---- | ----- |
@@ -72,11 +72,11 @@ Reading a column gives physical values whatever the annotation. The annotation m
 | GZIP           | yes  | yes   |
 | ZSTD           | yes  | yes   |
 | LZ4_RAW        | yes  | yes   |
-| LZ4            | yes  | no    |
+| LZ4            | yes  | yes   |
 | BROTLI         | yes  | yes   |
 | LZO            | no   | no    |
 
-- LZ4 is the deprecated Hadoop framing. A page is read as Hadoop frames when they account for all its bytes, and as one raw block otherwise; LZ4_RAW is written instead.
+- LZ4 is the deprecated Hadoop framing. A page is read as Hadoop frames when they account for all its bytes, and as one raw block otherwise. zparq writes one Hadoop frame per page; LZ4_RAW is the successor.
 - Gzip and Zstd accept concatenated members and frames and check their content checksums. A Zstd frame that needs a dictionary is refused.
 
 ## Pages and metadata

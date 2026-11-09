@@ -165,6 +165,8 @@ def check_statistics_and_index(path, source):
                     low, high = pc.min_max(part_present)["min"].as_py(), pc.min_max(part_present)["max"].as_py()
                     if isinstance(low, str):
                         low, high = low.encode(), high.encode()
+                    elif isinstance(low, bytes):
+                        pass
                     elif isinstance(low, bool):
                         low, high = bytes([int(low)]), bytes([int(high)])
                     elif isinstance(low, float):
@@ -213,7 +215,7 @@ def check_duckdb_filters(connection, path, source):
 
 
 # The codecs the writer encodes, and the data page versions it writes.
-CODECS = ("uncompressed", "snappy", "gzip", "zstd", "lz4_raw", "brotli")
+CODECS = ("uncompressed", "snappy", "gzip", "zstd", "lz4", "lz4_raw", "brotli")
 PAGE_VERSIONS = ("v1", "v2")
 # The codecs of the encoding matrix: uncompressed, Snappy, and Zstd pages.
 ENCODING_CODECS = ("uncompressed", "snappy", "zstd")
@@ -245,9 +247,61 @@ ENCODINGS = (
      {"float64": ["BYTE_STREAM_SPLIT"]}, {}),
     ("boolean-rle", ["--dictionary=off", "--boolean=rle"],
      {"bool": ["RLE"]}, {}),
+    ("byte-stream-split-fixed", ["--dictionary=off", "--integer=byte_stream_split", "--fixed-len=byte_stream_split"],
+     {"int32": ["BYTE_STREAM_SPLIT"], "int64": ["BYTE_STREAM_SPLIT"], "fixed": ["BYTE_STREAM_SPLIT"]}, {}),
+    ("delta-fixed", ["--dictionary=off", "--fixed-len=delta_byte_array"],
+     {"fixed": ["DELTA_BYTE_ARRAY"]}, {}),
     ("all-encodings", ["--dictionary=all", "--dictionary-bytes=4096", "--integer=delta_binary_packed", "--byte-array=delta_byte_array", "--float=byte_stream_split", "--boolean=rle"],
      {"int64": ["RLE_DICTIONARY", "DELTA_BINARY_PACKED"], "float64": ["RLE_DICTIONARY", "BYTE_STREAM_SPLIT"], "string": ["RLE_DICTIONARY", "DELTA_BYTE_ARRAY"], "bool": ["RLE"]}, {"bool": ["RLE_DICTIONARY"]}),
 )
+
+
+# The columns DuckDB refuses, by encoding case, with the refusal it gives. DuckDB
+# reads the other columns of such a file, and the refusal must name the encoding.
+DUCKDB_REFUSALS = {
+    "byte-stream-split-fixed": ("int32", "int64", "fixed", "BYTE_STREAM_SPLIT encoding is only supported for FLOAT or DOUBLE data"),
+}
+
+
+# The codecs DuckDB refuses, with the refusal it gives. Its reader has no LZ4
+# (Hadoop framing) pages, and the refusal must name the codec.
+DUCKDB_CODEC_REFUSALS = {"lz4": 'Unsupported compression codec "LZ4"'}
+
+
+def expect_duckdb_refusal(connection, target, message):
+    """DuckDB must refuse `target` with an error that contains `message`."""
+    try:
+        connection.execute("SELECT * FROM read_parquet(?)", [str(target)]).fetchall()
+    except duckdb.Error as error:
+        if message in str(error):
+            return
+        raise
+    raise AssertionError(f"DuckDB reads {target}; DUCKDB_CODEC_REFUSALS must be updated")
+
+
+def check_duckdb_values(connection, target, table, case):
+    """DuckDB's rows of `target` equal the table's, except for the columns DUCKDB_REFUSALS lists for `case`.
+
+    Those columns must be refused with the recorded message, so a DuckDB that starts
+    reading them fails the check and the table is updated.
+    """
+    refused = DUCKDB_REFUSALS.get(case)
+    if refused is None:
+        return connection.execute("SELECT * FROM read_parquet(?)", [str(target)]).fetchall() == list(zip(*(column.to_pylist() for column in table.columns)))
+    *names, message = refused
+    kept = [name for name in table.column_names if name not in names]
+    actual = connection.execute(f"SELECT {', '.join(kept)} FROM read_parquet(?)", [str(target)]).fetchall()
+    if actual != list(zip(*(table.column(name).to_pylist() for name in kept))):
+        return False
+    for name in names:
+        try:
+            connection.execute(f"SELECT {name} FROM read_parquet(?)", [str(target)]).fetchall()
+        except duckdb.Error as error:
+            if message not in str(error):
+                raise
+            continue
+        raise AssertionError(f"DuckDB reads {name} in {target}; DUCKDB_REFUSALS must be updated")
+    return True
 
 
 ENCODING_IDS = {"PLAIN": 0, "RLE": 3, "DELTA_BINARY_PACKED": 5, "DELTA_LENGTH_BYTE_ARRAY": 6,
@@ -336,11 +390,12 @@ def main():
         "float64": pa.array([None if i % 7 == 0 else (i - 32768) / 2 for i in indices], pa.float64()),
         "string": pa.array([None if i % 7 == 0 else "v" + str(i) for i in indices], pa.string()),
         "bool": pa.array([None if i % 7 == 0 else i % 3 == 0 for i in indices], pa.bool_()),
+        "int32": pa.array([None if i % 5 == 3 else (i - 32768) * 977 for i in indices], pa.int32()),
+        "fixed": pa.array([None if i % 7 == 0 else bytes([(i >> 8) & 0xFF, i & 0xFF, 0x5A]) for i in indices], pa.binary(3)),
     })
     cases = []
     connection = duckdb.connect()
     connection.execute("SET threads=1")
-    expected_rows_plain = list(zip(*(column.to_pylist() for column in table.columns)))
     for name, options in (
         ("plain", {"compression": "none", "use_dictionary": False}),
         ("snappy", {"compression": "snappy", "use_dictionary": True}),
@@ -371,11 +426,15 @@ def main():
                 actual = pq.read_table(target, page_checksum_verification=True)
                 if not equal_values(source_table, actual):
                     raise AssertionError(f"PyArrow schema/values/nulls differ: {target}")
-                if connection.execute("SELECT * FROM read_parquet(?)", [str(target)]).fetchall() != expected_rows:
+                if codec in DUCKDB_CODEC_REFUSALS:
+                    expect_duckdb_refusal(connection, target, DUCKDB_CODEC_REFUSALS[codec])
+                elif connection.execute("SELECT * FROM read_parquet(?)", [str(target)]).fetchall() != expected_rows:
                     raise AssertionError(f"DuckDB values/nulls differ: {target}")
                 if parquet_rs_dump(args.parquet_rs, target) != expected_dump:
                     raise AssertionError(f"parquet-rs values, levels, or paths differ: {target}")
-                failures = check_statistics_and_index(target, source_table) + check_duckdb_filters(connection, target, source_table)
+                failures = check_statistics_and_index(target, source_table)
+                if codec not in DUCKDB_CODEC_REFUSALS:
+                    failures += check_duckdb_filters(connection, target, source_table)
                 if failures:
                     raise AssertionError("\n".join(failures[:20]))
                 metadata = pq.ParquetFile(target).metadata
@@ -383,7 +442,8 @@ def main():
                               "row_groups": metadata.num_row_groups, "compression": codec, "page_version": version,
                               "source_bytes": source.stat().st_size, "output_bytes": target.stat().st_size,
                               "pyarrow": pa.__version__, "duckdb": duckdb.__version__, "status": "pass"})
-                print(f"PASS {target.name}: PyArrow, DuckDB, and parquet-rs", flush=True)
+                readers = "PyArrow and parquet-rs; DuckDB refuses the codec" if codec in DUCKDB_CODEC_REFUSALS else "PyArrow, DuckDB, and parquet-rs"
+                print(f"PASS {target.name}: {readers}", flush=True)
     # The encoding matrix rewrites the PLAIN source, the first one written above.
     plain_source = args.directory / f"source-plain-{args.rows}.parquet"
     expected_dump = parquet_rs_dump(args.parquet_rs, plain_source)
@@ -400,10 +460,12 @@ def main():
                 actual = pq.read_table(target, page_checksum_verification=True)
                 if not equal_values(table, actual):
                     raise AssertionError(f"PyArrow schema/values/nulls differ: {target}")
-                if connection.execute("SELECT * FROM read_parquet(?)", [str(target)]).fetchall() != expected_rows_plain:
+                if not check_duckdb_values(connection, target, table, name):
                     raise AssertionError(f"DuckDB values/nulls differ: {target}")
                 failures = check_encodings(target, present, absent) + check_statistics_and_index(target, table)
-                failures += check_duckdb_filters(connection, target, table) + check_parquet_rs(args.parquet_rs, expected_dump, target)
+                if name not in DUCKDB_REFUSALS:
+                    failures += check_duckdb_filters(connection, target, table)
+                failures += check_parquet_rs(args.parquet_rs, expected_dump, target)
                 if failures:
                     raise AssertionError("\n".join(failures[:20]))
                 metadata = pq.ParquetFile(target).metadata
