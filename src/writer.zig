@@ -1691,9 +1691,15 @@ const Compact = struct {
         if (node.repetition) |repetition| try c.integer(3, compat.enumToInt(repetition));
         try c.binary(4, node.name);
         if (node.isGroup()) try c.integer(5, @intCast(node.num_children));
-        if (node.converted_type) |converted| try c.integer(6, compat.enumToInt(converted));
-        if (node.scale) |scale| try c.integer(7, scale);
-        if (node.precision) |precision| try c.integer(8, precision);
+        const converted = node.converted_type orelse if (node.logical_type) |logical| metadata.convertedOf(logical) else null;
+        if (converted) |value| try c.integer(6, compat.enumToInt(value));
+        // A DECIMAL annotation carries its scale and precision as fields too.
+        const logical_decimal: ?metadata.Decimal = if (node.logical_type) |logical| switch (logical) {
+            .decimal => |value| value,
+            else => null,
+        } else null;
+        if (node.scale orelse if (logical_decimal) |value| value.scale else null) |scale| try c.integer(7, scale);
+        if (node.precision orelse if (logical_decimal) |value| value.precision else null) |precision| try c.integer(8, precision);
         if (node.field_id) |id| try c.integer(9, id);
         if (node.logical_type) |logical_type| {
             try c.field(10, 12);

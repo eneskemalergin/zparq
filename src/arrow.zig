@@ -740,33 +740,6 @@ fn decimalBytes(precision: u8) usize {
     return 16;
 }
 
-/// The converted (legacy) type that matches a logical type, which readers that
-/// predate logical types still look for. Arrow C++ writes both annotations.
-fn convertedOf(logical: metadata.LogicalType) ?metadata.ConvertedType {
-    return switch (logical) {
-        .string => .utf8,
-        .date => .date,
-        .decimal => .decimal,
-        .time => |time| switch (time.unit) {
-            .millis => .time_millis,
-            .micros => .time_micros,
-            .nanos => null,
-        },
-        .timestamp => |time| switch (time.unit) {
-            .millis => .timestamp_millis,
-            .micros => .timestamp_micros,
-            .nanos => null,
-        },
-        .integer => |value| switch (value.bit_width) {
-            8 => if (value.signed) .int_8 else .uint_8,
-            16 => if (value.signed) .int_16 else .uint_16,
-            32 => if (value.signed) .int_32 else .uint_32,
-            else => if (value.signed) .int_64 else .uint_64,
-        },
-        else => null,
-    };
-}
-
 fn exportNode(gpa: std.mem.Allocator, nodes: *std.ArrayList(metadata.SchemaNode), node: *const Node, repetition: metadata.Repetition) Error!void {
     switch (node.kind) {
         .primitive => {
@@ -778,7 +751,7 @@ fn exportNode(gpa: std.mem.Allocator, nodes: *std.ArrayList(metadata.SchemaNode)
                 .logical_type = node.logical,
             };
             if (node.logical) |logical| {
-                result.converted_type = convertedOf(logical);
+                result.converted_type = metadata.convertedOf(logical);
                 switch (logical) {
                     .decimal => |decimal| {
                         result.precision = decimal.precision;

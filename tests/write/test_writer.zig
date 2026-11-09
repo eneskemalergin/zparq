@@ -646,6 +646,42 @@ test "[unit] - [writer statistics]: decimal bounds compare as signed big-endian"
     try std.testing.expectEqualStrings("\x01\x00", stats.max_value.?);
 }
 
+test "[unit] - [writer]: initSchema writes the converted type of each logical annotation" {
+    const schema = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 3 },
+        .{ .name = "day", .physical_type = .int32, .repetition = .required, .logical_type = .date },
+        .{ .name = "u", .physical_type = .int32, .repetition = .required, .logical_type = .{ .integer = .{ .bit_width = 32, .signed = false } } },
+        .{ .name = "d", .physical_type = .int32, .repetition = .required, .logical_type = .{ .decimal = .{ .scale = 2, .precision = 9 } } },
+    };
+    var day = try requiredBatch(gpa, .int32, @as([]const i32, &.{1}));
+    defer day.deinit(gpa);
+    var unsigned = try requiredBatch(gpa, .int32, @as([]const i32, &.{2}));
+    defer unsigned.deinit(gpa);
+    var decimal = try requiredBatch(gpa, .int32, @as([]const i32, &.{314}));
+    defer decimal.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(1);
+    try writer.appendLeaf(&day);
+    try writer.endColumn();
+    try writer.appendLeaf(&unsigned);
+    try writer.endColumn();
+    try writer.appendLeaf(&decimal);
+    try writer.endColumn();
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const written = reader.metadata.schema;
+    try std.testing.expectEqual(@as(?zparq.ConvertedType, .date), written[1].converted_type);
+    try std.testing.expectEqual(@as(?zparq.ConvertedType, .uint_32), written[2].converted_type);
+    try std.testing.expectEqual(@as(?zparq.ConvertedType, .decimal), written[3].converted_type);
+    try std.testing.expectEqual(@as(?i32, 2), written[3].scale);
+    try std.testing.expectEqual(@as(?i32, 9), written[3].precision);
+}
+
 /// Writes one required DOUBLE column and checks its bounds bit for bit.
 /// Null bounds are checked as absent. A NaN count is always written.
 fn expectDoubleBounds(values: []const f64, min: ?f64, max: ?f64, nans: i64) !void {

@@ -122,6 +122,35 @@ pub const LogicalType = union(enum) {
 
 pub const ColumnOrder = enum { type_defined, ieee_754_total, int96_timestamp, unrecognized };
 
+/// The ConvertedType that matches a logical type. Writers must write it beside
+/// the logical type where one exists, for readers that predate logical types.
+pub fn convertedOf(logical: LogicalType) ?ConvertedType {
+    return switch (logical) {
+        .string => .utf8,
+        .map => .map,
+        .list => .list,
+        .date => .date,
+        .decimal => .decimal,
+        .time => |time| switch (time.unit) {
+            .millis => .time_millis,
+            .micros => .time_micros,
+            .nanos => null,
+        },
+        .timestamp => |time| switch (time.unit) {
+            .millis => .timestamp_millis,
+            .micros => .timestamp_micros,
+            .nanos => null,
+        },
+        .integer => |value| switch (value.bit_width) {
+            8 => if (value.signed) .int_8 else .uint_8,
+            16 => if (value.signed) .int_16 else .uint_16,
+            32 => if (value.signed) .int_32 else .uint_32,
+            else => if (value.signed) .int_64 else .uint_64,
+        },
+        else => null,
+    };
+}
+
 /// One element of the flattened schema, in the file's depth-first order.
 /// Element 0 is the root group.
 pub const SchemaNode = struct {
