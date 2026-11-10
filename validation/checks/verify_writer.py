@@ -127,8 +127,12 @@ def check_statistics_and_index(path, source):
                 failures.append(f"{label}: null_count {stats.null_count} expected {values.null_count}")
             if present.length():
                 mm = pc.min_max(present)
-                if stats.min != mm["min"].as_py() or stats.max != mm["max"].as_py():
-                    failures.append(f"{label}: statistics {stats.min!r}..{stats.max!r} expected {mm['min'].as_py()!r}..{mm['max'].as_py()!r}")
+                low, high = mm["min"].as_py(), mm["max"].as_py()
+                # PyArrow reports the statistics of JSON and ENUM columns as bytes.
+                if isinstance(stats.min, bytes) and isinstance(low, str):
+                    low, high = low.encode(), high.encode()
+                if stats.min != low or stats.max != high:
+                    failures.append(f"{label}: statistics {stats.min!r}..{stats.max!r} expected {low!r}..{high!r}")
             if 6 not in chunk:
                 failures.append(f"{label}: no index locations")
                 continue
@@ -375,6 +379,36 @@ def check_parquet_rs(binary, expected, target):
     return []
 
 
+# The annotations the annotated columns take, with the logical and converted type names PyArrow reports for them.
+ANNOTATIONS = {"doc": ("JSON", "JSON"), "kind": ("ENUM", "ENUM"), "blob": ("BSON", "BSON")}
+
+
+def equal_annotated(expected, actual):
+    """Whether the annotated columns hold the same values and nulls. PyArrow reads JSON as text and ENUM and BSON as binary, so the values compare as Python objects."""
+    for name in expected.column_names:
+        left = expected.column(name).to_pylist()
+        right = actual.column(name).to_pylist()
+        if name == "kind":
+            right = [None if value is None else value.decode() for value in right]
+        if left != right:
+            return False
+    return True
+
+
+def check_annotations(path):
+    """Each annotated column must name its annotation in both its logical and its converted type, as PyArrow reads them."""
+    failures = []
+    schema = pq.ParquetFile(path).schema
+    for index in range(len(schema)):
+        column = schema.column(index)
+        if column.name not in ANNOTATIONS:
+            continue
+        logical, converted = ANNOTATIONS[column.name]
+        if column.logical_type.type != logical or column.converted_type != converted:
+            failures.append(f"{path}: {column.name} is {column.logical_type.type}/{column.converted_type}, expected {logical}/{converted}")
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rewrite", type=Path, required=True)
@@ -475,6 +509,40 @@ def main():
                               "encoding": name, "source_bytes": plain_source.stat().st_size, "output_bytes": target.stat().st_size,
                               "pyarrow": pa.__version__, "duckdb": duckdb.__version__, "status": "pass"})
                 print(f"PASS encoded-{name}-{codec}-{version}: PyArrow, DuckDB, and parquet-rs; encodings as requested", flush=True)
+    # The JSON, ENUM, and BSON annotations, written by the schema writer from a plain source.
+    annotated = pa.table({
+        "doc": pa.array([None if i % 7 == 0 else '{"n": ' + str(i) + "}" for i in indices], pa.string()),
+        "kind": pa.array([["red", "green", "blue"][i % 3] for i in indices], pa.string()),
+        "blob": pa.array([None if i % 7 == 0 else bytes([0xFF, (i >> 8) & 0xFF, i & 0xFF]) for i in indices], pa.binary()),
+    })
+    annotated_source = args.directory / f"annotated-source-{args.rows}.parquet"
+    if annotated_source.exists():
+        raise FileExistsError(annotated_source)
+    pq.write_table(annotated, annotated_source, row_group_size=16_384, data_page_size=1024, store_schema=False)
+    annotated_dump = parquet_rs_dump(args.parquet_rs, annotated_source)
+    for codec in CODECS:
+        for version in PAGE_VERSIONS:
+            target = args.directory / f"annotated-{codec}-{version}-{args.rows}.parquet"
+            if target.exists():
+                raise FileExistsError(target)
+            command = [args.rewrite.resolve(), annotated_source, target, codec,
+                       "--annotate=doc:json", "--annotate=kind:enum", "--annotate=blob:bson"]
+            if version == "v2":
+                command.append("--page-v2")
+            subprocess.run(command, check=True, timeout=120)
+            actual = pq.read_table(target, page_checksum_verification=True)
+            if not equal_annotated(annotated, actual):
+                raise AssertionError(f"PyArrow values/nulls differ: {target}")
+            failures = check_annotations(target) + check_statistics_and_index(target, annotated)
+            failures += check_parquet_rs(args.parquet_rs, annotated_dump, target)
+            if failures:
+                raise AssertionError("\n".join(failures[:20]))
+            metadata = pq.ParquetFile(target).metadata
+            cases.append({"source": str(annotated_source), "output": str(target), "rows": args.rows,
+                          "row_groups": metadata.num_row_groups, "compression": codec, "page_version": version,
+                          "annotations": ["JSON", "ENUM", "BSON"], "source_bytes": annotated_source.stat().st_size,
+                          "output_bytes": target.stat().st_size, "pyarrow": pa.__version__, "status": "pass"})
+            print(f"PASS annotated-{codec}-{version}: PyArrow and parquet-rs; JSON, ENUM, and BSON annotations as requested", flush=True)
     report = args.directory / f"writer-check-{args.rows}.json"
     with report.open("x") as output:
         json.dump(cases, output, indent=2)

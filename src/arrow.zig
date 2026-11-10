@@ -6,6 +6,7 @@
 //! Allocators used by exports must outlive the foreign consumer's release.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const batch_mod = @import("batch.zig");
 const bits = @import("bits.zig");
 const metadata = @import("metadata.zig");
@@ -638,6 +639,55 @@ fn repetitionOf(node: *const Node) metadata.Repetition {
     return if (node.nullable) .optional else .required;
 }
 
+/// Gives a UTF-8 or binary primitive the Parquet annotation that its extension
+/// names. `arrow.json` marks JSON on a UTF-8 field. Arrow has no extension for
+/// ENUM or BSON, so `parquet.enum` and `parquet.bson` name them; BSON needs a
+/// binary field and the others a UTF-8 one. Other extension names keep the
+/// storage type.
+fn extension(source: *const Schema, node: *Node) Error!void {
+    const name = (try extensionName(source.metadata)) orelse return;
+    const annotation: metadata.LogicalType = if (std.mem.eql(u8, name, "arrow.json"))
+        .json
+    else if (std.mem.eql(u8, name, "parquet.enum"))
+        .@"enum"
+    else if (std.mem.eql(u8, name, "parquet.bson"))
+        .bson
+    else
+        return;
+    const text = annotation != .bson;
+    if (node.physical != .byte_array or node.utf8 != text) return error.InvalidSchema;
+    node.logical = annotation;
+}
+
+/// The value of the `ARROW:extension:name` key in a field's metadata, or null.
+/// The metadata is a native-endian int32 pair count, then each key and value as
+/// an int32 length and its bytes. Its length is not stored, so the producer's
+/// buffer must hold every pair it names.
+fn extensionName(metadata_bytes: ?[*]const u8) Error!?[]const u8 {
+    const raw = metadata_bytes orelse return null;
+    var at: usize = 0;
+    const pairs = try metadataCount(raw, &at);
+    for (0..pairs) |_| {
+        const key = try metadataBytes(raw, &at);
+        const value = try metadataBytes(raw, &at);
+        if (std.mem.eql(u8, key, "ARROW:extension:name")) return value;
+    }
+    return null;
+}
+
+fn metadataCount(raw: [*]const u8, at: *usize) Error!usize {
+    const value = std.mem.readInt(i32, raw[at.*..][0..4], builtin.cpu.arch.endian());
+    at.* += 4;
+    return std.math.cast(usize, value) orelse error.InvalidSchema;
+}
+
+fn metadataBytes(raw: [*]const u8, at: *usize) Error![]const u8 {
+    const length = try metadataCount(raw, at);
+    const bytes = raw[at.*..][0..length];
+    at.* += length;
+    return bytes;
+}
+
 /// Builds the node tree from an Arrow schema, numbering the leaves.
 const Builder = struct {
     arena: std.mem.Allocator,
@@ -673,6 +723,7 @@ const Builder = struct {
             return error.UnsupportedFormat;
         } else {
             try primitive(format, result);
+            try extension(source, result);
             try builder.leaves.append(builder.arena, result);
         }
         result.leaf_end = builder.leaves.items.len;

@@ -35,10 +35,10 @@ Reading a column gives physical values whatever the annotation. The annotation m
 | LIST                    | yes      | yes        |
 | MAP                     | yes      | yes        |
 | legacy two-level lists  | no       | no         |
-| ENUM                    | yes      | no         |
+| ENUM                    | yes      | yes        |
 | UUID                    | yes      | no         |
-| JSON                    | yes      | no         |
-| BSON                    | yes      | no         |
+| JSON                    | yes      | yes        |
+| BSON                    | yes      | yes        |
 | INTERVAL                | no       | no         |
 | VARIANT                 | physical | no         |
 | GEOMETRY                | physical | no         |
@@ -46,7 +46,7 @@ Reading a column gives physical values whatever the annotation. The annotation m
 | FILE                    | physical | no         |
 | FINITE_VECTOR           | physical | no         |
 
-- ENUM and JSON read as UTF-8 strings, and BSON as binary. An ENUM, JSON, or BSON converted type reads the same way.
+- ENUM and JSON read as UTF-8 strings, and BSON as binary. An ENUM, JSON, or BSON converted type reads the same way. ENUM and JSON are written from UTF-8 values, which are checked, and BSON from bytes. Arrow has no ENUM or BSON type, so an Arrow field names them with the extension `parquet.enum` or `parquet.bson`; JSON takes the Arrow extension `arrow.json`.
 - VARIANT, GEOMETRY, GEOGRAPHY, FILE, and FINITE_VECTOR read their physical type. Their own meaning is not read yet.
 
 - DECIMAL converts to Decimal128 and must fit it; from Arrow, `d:P,S` with P up to 38 is written. TIMESTAMP keeps whether it is adjusted to UTC, but not a zone name.

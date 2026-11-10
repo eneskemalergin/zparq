@@ -682,6 +682,80 @@ test "[unit] - [writer]: initSchema writes the converted type of each logical an
     try std.testing.expectEqual(@as(?i32, 9), written[3].precision);
 }
 
+test "[integration] - [writer]: JSON, ENUM, and BSON columns keep their annotations and values" {
+    const schema = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 3 },
+        .{ .name = "doc", .physical_type = .byte_array, .repetition = .required, .logical_type = .json },
+        .{ .name = "kind", .physical_type = .byte_array, .repetition = .required, .logical_type = .@"enum" },
+        .{ .name = "blob", .physical_type = .byte_array, .repetition = .required, .logical_type = .bson },
+    };
+    const docs = [_][]const u8{ "{}", "[1, \"x\"]" };
+    const kinds = [_][]const u8{ "red", "" };
+    const blobs = [_][]const u8{ "\x05\x00\x00\x00\x00", "\xff\x00" };
+    var doc = try stringBatch(gpa, &docs);
+    defer doc.deinit(gpa);
+    var kind = try stringBatch(gpa, &kinds);
+    defer kind.deinit(gpa);
+    var blob = try stringBatch(gpa, &blobs);
+    defer blob.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(2);
+    for ([_]*const zparq.Batch{ &doc, &kind, &blob }) |batch| {
+        try writer.appendLeaf(batch);
+        try writer.endColumn();
+    }
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const written = reader.metadata.schema;
+    try std.testing.expectEqual(@as(?zparq.ConvertedType, .json), written[1].converted_type);
+    try std.testing.expectEqual(@as(?zparq.ConvertedType, .@"enum"), written[2].converted_type);
+    try std.testing.expectEqual(@as(?zparq.ConvertedType, .bson), written[3].converted_type);
+    try std.testing.expect(std.meta.activeTag(written[1].logical_type.?) == .json);
+    try std.testing.expect(std.meta.activeTag(written[2].logical_type.?) == .@"enum");
+    try std.testing.expect(std.meta.activeTag(written[3].logical_type.?) == .bson);
+    for (0..3) |column| {
+        var actual = try reader.readColumn(gpa, 0, column, .{});
+        defer actual.deinit(gpa);
+        try expectStrings(&actual, switch (column) {
+            0 => &docs,
+            1 => &kinds,
+            else => &blobs,
+        });
+    }
+}
+
+test "[failure] - [writer]: JSON and ENUM values that are not UTF-8 are refused" {
+    const schema = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 1 },
+        .{ .name = "kind", .physical_type = .byte_array, .repetition = .required, .logical_type = .@"enum" },
+    };
+    var bad = try stringBatch(gpa, &.{"\xff"});
+    defer bad.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(1);
+    try std.testing.expectError(error.InvalidBatch, writer.appendLeaf(&bad));
+}
+
+test "[failure] - [writer]: JSON, ENUM, and BSON annotations on another physical type are refused" {
+    for ([_]zparq.LogicalType{ .json, .@"enum", .bson }) |annotation| {
+        const schema = [_]zparq.metadata.SchemaNode{
+            .{ .name = "schema", .num_children = 1 },
+            .{ .name = "value", .physical_type = .int32, .repetition = .required, .logical_type = annotation },
+        };
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try std.testing.expectError(error.InvalidSchema, zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{}));
+    }
+}
+
 test "[integration] - [writer]: a UUID column reads back as 16-byte values" {
     const schema = [_]zparq.metadata.SchemaNode{
         .{ .name = "schema", .num_children = 1 },

@@ -482,6 +482,61 @@ test "[failure] - [record writer]: unsupported Arrow formats are refused by name
     }
 }
 
+/// Arrow field metadata with one pair, `ARROW:extension:name` set to `name`.
+fn extensionMetadata(comptime name: []const u8) []const u8 {
+    const key = "ARROW:extension:name";
+    return std.mem.toBytes(@as(i32, 1)) ++ std.mem.toBytes(@as(i32, key.len)) ++ key ++ std.mem.toBytes(@as(i32, name.len)) ++ name;
+}
+
+test "[unit] - [record writer]: JSON, ENUM, and BSON extensions round trip with their annotations" {
+    const doc_metadata = comptime extensionMetadata("arrow.json");
+    const kind_metadata = comptime extensionMetadata("parquet.enum");
+    const blob_metadata = comptime extensionMetadata("parquet.bson");
+    var doc: Arrow.Schema = .{ .format = "u", .name = "doc", .flags = 0, .metadata = doc_metadata.ptr };
+    var kind: Arrow.Schema = .{ .format = "u", .name = "kind", .flags = 0, .metadata = kind_metadata.ptr };
+    var blob: Arrow.Schema = .{ .format = "z", .name = "blob", .flags = 0, .metadata = blob_metadata.ptr };
+    var children = [_]*Arrow.Schema{ &doc, &kind, &blob };
+    var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 3, .children = &children };
+    const doc_offsets = [_]i32{ 0, 2, 4 };
+    const kind_offsets = [_]i32{ 0, 3, 3 };
+    const blob_offsets = [_]i32{ 0, 2, 3 };
+    const doc_buffers = [_]?*const anyopaque{ null, &doc_offsets, "{}[]" };
+    const kind_buffers = [_]?*const anyopaque{ null, &kind_offsets, "red" };
+    const blob_buffers = [_]?*const anyopaque{ null, &blob_offsets, "\xff\x00\x7f" };
+    var doc_array: Arrow.Array = .{ .length = 2, .n_buffers = 3, .buffers = &doc_buffers };
+    var kind_array: Arrow.Array = .{ .length = 2, .n_buffers = 3, .buffers = &kind_buffers };
+    var blob_array: Arrow.Array = .{ .length = 2, .n_buffers = 3, .buffers = &blob_buffers };
+    var child_arrays = [_]*Arrow.Array{ &doc_array, &kind_array, &blob_array };
+    const root_array: Arrow.Array = .{ .length = 2, .n_buffers = 1, .n_children = 3, .children = &child_arrays };
+
+    var output = try writeRows(gpa, &root, &.{root_array}, .{});
+    defer output.deinit();
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const written = reader.metadata.schema;
+    try std.testing.expectEqual(@as(?zparq.ConvertedType, .json), written[1].converted_type);
+    try std.testing.expectEqual(@as(?zparq.ConvertedType, .@"enum"), written[2].converted_type);
+    try std.testing.expectEqual(@as(?zparq.ConvertedType, .bson), written[3].converted_type);
+    var docs = try reader.readColumn(gpa, 0, 0, .{});
+    defer docs.deinit(gpa);
+    try std.testing.expectEqualStrings("{}", docs.byteArray(0));
+    try std.testing.expectEqualStrings("[]", docs.byteArray(1));
+    var blobs = try reader.readColumn(gpa, 0, 2, .{});
+    defer blobs.deinit(gpa);
+    try std.testing.expectEqualStrings("\xff\x00", blobs.byteArray(0));
+    try std.testing.expectEqualStrings("\x7f", blobs.byteArray(1));
+}
+
+test "[failure] - [record writer]: an extension on the wrong storage type is refused" {
+    const metadata = comptime extensionMetadata("arrow.json");
+    var child: Arrow.Schema = .{ .format = "z", .name = "doc", .flags = 0, .metadata = metadata.ptr };
+    var children = [_]*Arrow.Schema{&child};
+    var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer sink_bytes.deinit();
+    try std.testing.expectError(error.InvalidSchema, zparq.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{}));
+}
+
 test "[unit] - [record writer]: an allocation failure at every point leaves no leak" {
     var input: Input = .{};
     var built: Built = .{};

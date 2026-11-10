@@ -127,6 +127,9 @@ pub const ColumnOrder = enum { type_defined, ieee_754_total, int96_timestamp, un
 pub fn convertedOf(logical: LogicalType) ?ConvertedType {
     return switch (logical) {
         .string => .utf8,
+        .@"enum" => .@"enum",
+        .json => .json,
+        .bson => .bson,
         .map => .map,
         .list => .list,
         .date => .date,

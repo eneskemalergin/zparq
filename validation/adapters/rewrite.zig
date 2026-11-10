@@ -3,13 +3,32 @@
 //! batches. The destination must not exist. Unsupported annotations fail.
 //!
 //! Flags, anywhere after the program name: `--page-v2` writes data page v2,
-//! `--level N` sets the Zstd level or Brotli quality, and `--name=value`
-//! options set the dictionary encoding (see `parseOption`).
+//! `--level N` sets the Zstd level or Brotli quality, `--name=value` options
+//! set the dictionary encoding (see `parseOption`), and `--annotate=NAME:KIND`
+//! gives a byte-array column the JSON, ENUM, or BSON annotation (`json`,
+//! `enum`, or `bson`).
 
 const std = @import("std");
 const zparq = @import("zparq");
 const annotation = @import("annotation.zig");
 const Buffering = enum { immediate, buffered };
+
+/// One `--annotate` option: the column's name and the annotation it takes.
+const Annotation = struct { name: []const u8, logical: zparq.LogicalType };
+
+fn parseAnnotation(text: []const u8) !Annotation {
+    const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidArgument;
+    const kind = text[colon + 1 ..];
+    const logical: zparq.LogicalType = if (std.mem.eql(u8, kind, "json"))
+        .json
+    else if (std.mem.eql(u8, kind, "enum"))
+        .@"enum"
+    else if (std.mem.eql(u8, kind, "bson"))
+        .bson
+    else
+        return error.InvalidArgument;
+    return .{ .name = text[0..colon], .logical = logical };
+}
 
 /// Applies one `--name=value` option. `dictionary` takes off, byte_arrays, or
 /// all; `dictionary-bytes` takes the dictionary page bound in bytes; `integer`,
@@ -40,6 +59,8 @@ fn parseOption(options: *zparq.writer.Options, arg: []const u8) !void {
 pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
     var operands: std.ArrayList([]const u8) = .empty;
     defer operands.deinit(init.gpa);
+    var annotations: std.ArrayList(Annotation) = .empty;
+    defer annotations.deinit(init.gpa);
     var options: zparq.writer.Options = .{};
     var level: ?i32 = null;
     var expect_level = false;
@@ -52,6 +73,8 @@ pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
             options.page_version = .v2;
         } else if (std.mem.eql(u8, arg, "--level")) {
             expect_level = true;
+        } else if (std.mem.startsWith(u8, arg, "--annotate=")) {
+            try annotations.append(init.gpa, try parseAnnotation(arg["--annotate=".len..]));
         } else if (std.mem.startsWith(u8, arg, "--") and std.mem.indexOfScalar(u8, arg, '=') != null) {
             try parseOption(&options, arg);
         } else {
@@ -84,6 +107,7 @@ pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
         if (text == .other) schema_mode = true;
         field.* = .{ .name = column.path[0], .physical_type = column.physical_type, .type_length = @intCast(column.type_length), .nullable = column.max_definition_level != 0, .utf8 = text == .text };
     }
+    if (annotations.items.len > 0) schema_mode = true;
     if (projected and schema_mode) return error.UnsupportedProjection;
     const discard = std.mem.eql(u8, args[2], "--discard");
     const destination = if (discard) null else try std.Io.Dir.cwd().createFile(init.io, args[2], .{ .exclusive = true });
@@ -96,8 +120,18 @@ pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
     options.compression_level = level;
     options.coalesce_pages = buffering == .buffered;
     const destination_writer = if (discard) &counting.writer else &sink.interface;
+    // The writer borrows these nodes until it is destroyed, so they are freed after it.
+    const nodes = try init.gpa.dupe(zparq.metadata.SchemaNode, reader.metadata.schema);
+    defer init.gpa.free(nodes);
+    for (annotations.items) |item| {
+        const node = for (nodes) |*candidate| {
+            if (std.mem.eql(u8, candidate.name, item.name)) break candidate;
+        } else return error.MissingColumn;
+        node.logical_type = item.logical;
+        node.converted_type = null;
+    }
     var writer = if (schema_mode)
-        try zparq.writer.Writer.initSchema(init.gpa, destination_writer, reader.metadata.schema, options)
+        try zparq.writer.Writer.initSchema(init.gpa, destination_writer, nodes, options)
     else
         try zparq.writer.Writer.init(init.gpa, destination_writer, fields, options);
     defer writer.deinit();

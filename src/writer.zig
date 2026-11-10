@@ -389,6 +389,7 @@ pub const Writer = struct {
         if (schema.len == 0 or !schema[0].isGroup()) return error.InvalidSchema;
         for (schema) |node| if (node.logical_type) |annotation| switch (annotation) {
             .string, .map, .list, .date, .unknown, .float16, .uuid, .decimal, .integer, .time, .timestamp => {},
+            .@"enum", .json, .bson => if (node.physical_type != .byte_array) return error.InvalidSchema,
             else => return error.UnsupportedType,
         };
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -520,8 +521,7 @@ pub const Writer = struct {
         if (leaf.max_repetition_level > 0 and (batch.rep_levels.items.len != batch.len or batch.rep_levels.items[0] != 0)) return error.InvalidBatch;
         if ((leaf.max_definition_level > 1 or leaf.max_repetition_level > 0) and batch.def_levels.items.len != batch.len) return error.InvalidBatch;
         const node = writer.schema.?[leaf.node];
-        const utf8 = if (node.logical_type) |annotation| annotation == .string else node.converted_type == .utf8;
-        if (utf8) {
+        if (holdsUtf8(node)) {
             if (batch.physical_type != .byte_array) return error.InvalidSchema;
             // ASCII bytes are valid UTF-8, so a scan of all the bytes usually settles the check.
             if (!bits.isAscii(batch.byteArrayData())) for (0..batch.value_count) |i| {
@@ -1503,6 +1503,20 @@ fn fieldOrder(physical: metadata.PhysicalType) Order {
     };
 }
 
+/// Whether a BYTE_ARRAY node holds UTF-8 text, which the writer checks: a STRING,
+/// ENUM, or JSON annotation, or the UTF8, ENUM, or JSON converted type when no
+/// logical type is given.
+fn holdsUtf8(node: metadata.SchemaNode) bool {
+    if (node.logical_type) |annotation| return switch (annotation) {
+        .string, .@"enum", .json => true,
+        else => false,
+    };
+    return switch (node.converted_type orelse return false) {
+        .utf8, .@"enum", .json => true,
+        else => false,
+    };
+}
+
 /// Sort order of a leaf from its logical or converted type. An unknown annotation
 /// falls back to the physical type.
 fn leafOrder(node: metadata.SchemaNode, physical: metadata.PhysicalType) Order {
@@ -1731,13 +1745,16 @@ const Compact = struct {
         if (node.logical_type) |logical_type| {
             try c.field(10, 12);
             switch (logical_type) {
-                .string, .map, .list, .date, .unknown, .float16, .uuid => {
+                .string, .map, .list, .@"enum", .date, .unknown, .json, .bson, .float16, .uuid => {
                     const id: i16 = switch (logical_type) {
                         .string => 1,
                         .map => 2,
                         .list => 3,
+                        .@"enum" => 4,
                         .date => 6,
                         .unknown => 11,
+                        .json => 12,
+                        .bson => 13,
                         .uuid => 14,
                         .float16 => 15,
                         else => unreachable,
