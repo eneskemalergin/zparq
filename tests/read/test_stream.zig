@@ -197,3 +197,35 @@ test "[failure] - [column cursor]: refuses repeated leaves and external chunks a
     reader.metadata.row_groups[0].columns[1].file_path = "other.parquet";
     try std.testing.expectError(error.ExternalColumnChunk, zparq.ColumnCursor.init(&reader, 0, 1, .{}));
 }
+
+test "[unit] - [view copy]: a view past the first rows copies its own values for each leaf kind" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    // flat_plain's columns: i32, s (byte array), and flba (fixed width). The boolean
+    // column's bits cost two bytes for every eight rows, so no budget splits its page.
+    const cases = [_]usize{ 1, 5, 6 };
+    for (cases) |column| {
+        var whole = try reader.readColumn(gpa, 0, column, .{});
+        defer whole.deinit(gpa);
+        var cursor = try zparq.ColumnCursor.init(&reader, 0, column, .{ .max_rows = 8, .max_output_bytes = 16 });
+        defer cursor.deinit();
+        _ = (try cursor.next()).?;
+        const view = (try cursor.next()).?;
+        try std.testing.expect(view.offset > 0);
+        var owned = try view.copy(gpa);
+        defer owned.deinit(gpa);
+
+        try std.testing.expectEqual(view.len, owned.rowCount());
+        for (0..view.len) |i| {
+            const row = view.offset + i;
+            try std.testing.expectEqual(whole.isNull(row), owned.isNull(i));
+            if (whole.isNull(row)) continue;
+            switch (whole.physical_type) {
+                .boolean => try std.testing.expectEqual(whole.boolean(row), owned.boolean(i)),
+                .int32 => try std.testing.expectEqual((try whole.values(i32))[row], (try owned.values(i32))[i]),
+                .byte_array, .fixed_len_byte_array => try std.testing.expectEqualStrings(whole.byteArray(row), owned.byteArray(i)),
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    }
+}

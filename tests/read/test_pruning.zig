@@ -399,3 +399,84 @@ test "[failure] - [record batch]: a filter refuses an index larger than its byte
     const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .ge = .{ .signed = 1500 } } }};
     try std.testing.expectError(error.IndexTooLarge, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .filter = &filter, .max_rows = 500 }));
 }
+
+test "[integration] - [record batch]: le and gt terms return every match of a nullable column" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{});
+    defer reader.deinit();
+    const low = [_]predicate.Term{.{ .field = 1, .op = .{ .le = .{ .signed = 2 } } }};
+    const returned_low = try readIds(gpa, &reader, &low);
+    defer gpa.free(returned_low);
+    const wanted_low = try idsWhere(gpa, struct {
+        fn keep(id: i64) bool {
+            const key = keyOf(id) orelse return false;
+            return key <= 2;
+        }
+    }.keep);
+    defer gpa.free(wanted_low);
+    try expectReturnedCovers(returned_low, wanted_low);
+    try std.testing.expect(returned_low.len < rows);
+
+    const high = [_]predicate.Term{.{ .field = 1, .op = .{ .gt = .{ .signed = 37 } } }};
+    const returned_high = try readIds(gpa, &reader, &high);
+    defer gpa.free(returned_high);
+    const wanted_high = try idsWhere(gpa, struct {
+        fn keep(id: i64) bool {
+            const key = keyOf(id) orelse return false;
+            return key > 37;
+        }
+    }.keep);
+    defer gpa.free(wanted_high);
+    try expectReturnedCovers(returned_high, wanted_high);
+    try std.testing.expect(returned_high.len < rows);
+}
+
+test "[failure] - [record batch]: le and gt terms refuse NaN and literals of the wrong kind" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    // flat_plain fields: b (bool), i32, i64, f32, f64, s (string), flba.
+    const nan_le = [_]predicate.Term{.{ .field = 4, .op = .{ .le = .{ .float = std.math.nan(f64) } } }};
+    try std.testing.expectError(error.UnsupportedPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &nan_le }));
+    const nan_gt = [_]predicate.Term{.{ .field = 3, .op = .{ .gt = .{ .float = std.math.nan(f64) } } }};
+    try std.testing.expectError(error.UnsupportedPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &nan_gt }));
+    const unsigned_gt = [_]predicate.Term{.{ .field = 1, .op = .{ .gt = .{ .unsigned = 1 } } }};
+    try std.testing.expectError(error.InvalidPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &unsigned_gt }));
+    const float_le = [_]predicate.Term{.{ .field = 2, .op = .{ .le = .{ .float = 1.0 } } }};
+    try std.testing.expectError(error.InvalidPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &float_le }));
+}
+
+test "[integration] - [record batch]: a leaf without an OffsetIndex drops the rows before a filtered range" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{});
+    defer reader.deinit();
+    // The id leaf reads from its chunk start, so the rows before each range are dropped as records.
+    for (reader.metadata.row_groups) |*group| group.columns[0].offset_index = null;
+    const filter = [_]predicate.Term{.{ .field = 1, .op = .{ .eq = .{ .signed = 28 } } }};
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 3 }, .filter = &filter, .max_rows = 300 });
+    defer stream.deinit();
+    var returned: std.ArrayList(i64) = .empty;
+    defer returned.deinit(gpa);
+    while (try stream.next()) |batch| {
+        var lists = try batch.columns[1].batch.listView(gpa);
+        defer lists.deinit(gpa);
+        const elements = try batch.columns[1].batch.values(i32);
+        const ids = try batch.columns[0].values(i64);
+        for (0..batch.rows) |row| {
+            try returned.append(gpa, ids[row]);
+            const expected = tagsOf(ids[row]);
+            try std.testing.expectEqual(expected == null, lists.isNull(row));
+            if (expected) |tags| {
+                const slots = lists.slots(row);
+                try std.testing.expectEqual(tags.len, slots.end - slots.start);
+                try std.testing.expectEqual(tags.first, elements[slots.start]);
+            }
+        }
+    }
+    const wanted = try idsWhere(gpa, struct {
+        fn keep(id: i64) bool {
+            const key = keyOf(id) orelse return false;
+            return key == 28;
+        }
+    }.keep);
+    defer gpa.free(wanted);
+    try expectReturnedCovers(returned.items, wanted);
+    try std.testing.expect(returned.items.len < rows);
+}

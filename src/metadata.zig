@@ -1264,3 +1264,151 @@ test "[failure] - [time unit]: rejects a union with two members" {
     var r = thrift.Reader.init(&.{ 0x1c, 0x00, 0x1c, 0x00, 0x00 });
     try std.testing.expectError(error.InvalidThrift, parseTimeUnit(&r));
 }
+
+/// A footer that opens with version 1, a root named `s` over one INT32 leaf
+/// `x`, and 0 rows with no row groups. A test appends the fields after
+/// `row_groups` (field 4), then the footer's stop byte.
+const footer_prefix = [_]u8{
+    0x15, 0x02, // version 1
+    0x19, 0x2c, // schema: two elements
+    0x48, 0x01, 's', 0x15, 0x02, 0x00, // root group with one child
+    0x15, 0x02, 0x25, 0x00, 0x18, 0x01, 'x', 0x00, // INT32, required, "x"
+    0x16, 0x00, // num_rows 0
+    0x19, 0x0c, // row_groups: none
+};
+
+test "[unit] - [file metadata]: reads key-value pairs with and without a value" {
+    // Two pairs: ("k", "v") and ("j") with no value.
+    const footer = footer_prefix ++ [_]u8{
+        0x19, 0x2c, // key_value_metadata: two elements
+        0x18, 0x01, 'k', 0x18, 0x01, 'v', 0x00, // ("k", "v")
+        0x18, 0x01, 'j', 0x00, // ("j")
+    } ++ [_]u8{0x00};
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const meta = try parse(arena.allocator(), &footer, .{});
+    try std.testing.expectEqual(@as(usize, 2), meta.key_value_metadata.len);
+    try std.testing.expectEqualStrings("k", meta.key_value_metadata[0].key);
+    try std.testing.expectEqualStrings("v", meta.key_value_metadata[0].value.?);
+    try std.testing.expectEqualStrings("j", meta.key_value_metadata[1].key);
+    try std.testing.expect(meta.key_value_metadata[1].value == null);
+}
+
+test "[failure] - [file metadata]: rejects a key-value pair without a key" {
+    // One element with a value (field 2) and no key (field 1).
+    const footer = footer_prefix ++ [_]u8{ 0x19, 0x1c, 0x28, 0x01, 'v', 0x00, 0x00 };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidThrift, parse(arena.allocator(), &footer, .{}));
+}
+
+test "[unit] - [file metadata]: an encryption algorithm marks the footer encrypted" {
+    // Field 8 is an EncryptionAlgorithm union whose member AES_GCM_V1 is empty.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const encrypted = footer_prefix ++ [_]u8{ 0x4c, 0x1c, 0x00, 0x00, 0x00 };
+    const plain = footer_prefix ++ [_]u8{0x00};
+    try std.testing.expect((try parse(arena.allocator(), &encrypted, .{})).encrypted);
+    try std.testing.expect(!(try parse(arena.allocator(), &plain, .{})).encrypted);
+}
+
+test "[unit] - [column metadata]: crypto metadata marks a chunk encrypted without plaintext metadata" {
+    // Field 8 holds a ColumnCryptoMetaData union whose member is empty.
+    const path = [_][]const u8{"x"};
+    var r = thrift.Reader.init(&.{ 0x8c, 0x1c, 0x00, 0x00, 0x00 });
+    const chunk = try parseColumnChunk(&r, &path);
+    try std.testing.expect(chunk.encrypted);
+    try std.testing.expect(!chunk.has_metadata);
+    try std.testing.expectEqual(@as(usize, 0), r.remaining());
+}
+
+test "[unit] - [column metadata]: encrypted column metadata marks a chunk encrypted" {
+    // Field 9 (encrypted_column_metadata) is a binary of three bytes.
+    const path = [_][]const u8{"x"};
+    var r = thrift.Reader.init(&.{ 0x98, 0x03, 'a', 'b', 'c', 0x00 });
+    const chunk = try parseColumnChunk(&r, &path);
+    try std.testing.expect(chunk.encrypted);
+    try std.testing.expect(!chunk.has_metadata);
+    try std.testing.expectEqual(@as(usize, 0), r.remaining());
+}
+
+test "[failure] - [column metadata]: rejects a chunk field with the wrong wire type" {
+    // Each case writes one chunk field with an i32 where its format needs another type.
+    const path = [_][]const u8{"x"};
+    const cases = [_][]const u8{
+        &.{ 0x15, 0x00, 0x00 }, // file_path (1)
+        &.{ 0x35, 0x00, 0x00 }, // meta_data (3)
+        &.{ 0x05, 0x10, 0x00, 0x00 }, // crypto_metadata (8)
+        &.{ 0x05, 0x12, 0x00, 0x00 }, // encrypted_column_metadata (9)
+    };
+    for (cases) |bytes| {
+        var r = thrift.Reader.init(bytes);
+        try std.testing.expectError(error.InvalidThrift, parseColumnChunk(&r, &path));
+    }
+}
+
+test "[failure] - [row group]: rejects a row group field with the wrong wire type" {
+    // A one-element list whose element has columns (1) or num_rows (3) of the wrong type.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cases = [_][]const u8{
+        &.{ 0x1c, 0x15, 0x00, 0x00 }, // columns as i32
+        &.{ 0x1c, 0x38, 'x', 0x00 }, // num_rows as binary
+    };
+    for (cases) |bytes| {
+        var r = thrift.Reader.init(bytes);
+        try std.testing.expectError(error.InvalidThrift, parseRowGroups(arena.allocator(), &r, &.{}));
+    }
+}
+
+test "[unit] - [logical type]: reads the UUID, JSON, BSON, VARIANT, GEOMETRY, and GEOGRAPHY members" {
+    // Each union member is one field of the LogicalType struct.
+    var r = thrift.Reader.init(&.{ 0xec, 0x00, 0x00 });
+    try std.testing.expect(std.meta.activeTag(try parseLogicalType(&r)) == .uuid);
+    r = thrift.Reader.init(&.{ 0xcc, 0x00, 0x00 });
+    try std.testing.expect(std.meta.activeTag(try parseLogicalType(&r)) == .json);
+    r = thrift.Reader.init(&.{ 0xdc, 0x00, 0x00 });
+    try std.testing.expect(std.meta.activeTag(try parseLogicalType(&r)) == .bson);
+    // VARIANT (16) carries version 1; field ids past 15 use the long header.
+    r = thrift.Reader.init(&.{ 0x0c, 0x20, 0x13, 0x01, 0x00, 0x00 });
+    switch (try parseLogicalType(&r)) {
+        .variant => |version| try std.testing.expectEqual(@as(?i8, 1), version),
+        else => return error.TestUnexpectedResult,
+    }
+    // GEOMETRY (17) carries its crs.
+    r = thrift.Reader.init(&.{ 0x0c, 0x22, 0x18, 0x03, 'a', 'b', 'c', 0x00, 0x00 });
+    switch (try parseLogicalType(&r)) {
+        .geometry => |crs| try std.testing.expectEqualStrings("abc", crs.?),
+        else => return error.TestUnexpectedResult,
+    }
+    // GEOGRAPHY (18) carries its crs and an edge interpolation algorithm (THOMAS = 2).
+    r = thrift.Reader.init(&.{ 0x0c, 0x24, 0x18, 0x01, 'x', 0x15, 0x04, 0x00, 0x00 });
+    switch (try parseLogicalType(&r)) {
+        .geography => |geography| {
+            try std.testing.expectEqualStrings("x", geography.crs.?);
+            try std.testing.expectEqual(@as(?i32, 2), geography.algorithm);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 0), r.remaining());
+}
+
+test "[unit] - [column metadata]: skips the key-value pairs of a column chunk" {
+    // INT32 with 4 values; key_value_metadata (8) holds one pair ("k", "v"), then data_page_offset (9).
+    const path = [_][]const u8{"x"};
+    var r = thrift.Reader.init(&.{
+        0x15, 0x02, // type: INT32
+        0x29, 0x18, 0x01, 'x', // path_in_schema: ["x"]
+        0x15, 0x00, // codec: UNCOMPRESSED
+        0x16, 0x08, // num_values: 4
+        0x16, 0x08, // total_uncompressed_size: 4
+        0x16, 0x08, // total_compressed_size: 4
+        0x19, 0x1c, 0x18, 0x01, 'k', 0x18, 0x01, 'v', 0x00, // key_value_metadata
+        0x16, 0x00, // data_page_offset: 0
+        0x00,
+    });
+    var chunk: ColumnChunk = .{};
+    try parseColumnMetaData(&r, &chunk, &path);
+    try std.testing.expectEqual(@as(i64, 4), chunk.num_values);
+    try std.testing.expectEqual(@as(usize, 0), r.remaining());
+}

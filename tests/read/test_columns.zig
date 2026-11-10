@@ -743,3 +743,83 @@ test "[failure] - [columns]: a repeated chunk that starts inside a record is cor
     try std.testing.expectEqualSlices(u16, &.{ 0, 0 }, batch.rep_levels.items);
     try std.testing.expectEqual(@as(usize, 2), batch.rowCount());
 }
+
+/// An INDEX_PAGE header with a 4-byte body, as written before a page's values.
+const index_page = [_]u8{
+    0x15, 0x02, // type: INDEX_PAGE
+    0x15, 0x08, // uncompressed_page_size: 4
+    0x15, 0x08, // compressed_page_size: 4
+    0x3c, 0x00, // index_page_header: an empty struct
+    0x00, // end of the PageHeader
+    0xde, 0xad, 0xbe, 0xef, // the index page's body
+};
+
+test "[integration] - [columns]: skips an index page between data pages and keeps the row count" {
+    // The last chunk of flat_plain.parquet is one data page of 8 values. The
+    // file gets an index page after that page and a copy of the page after
+    // the index page, and the chunk is declared 16 values long. Reading it
+    // must return the 8 values twice and never decode the index page's body.
+    const column = 6;
+    var original = try zparq.openBuffer(gpa, flat_plain, .{});
+    defer original.deinit();
+    const start: usize = @intCast(original.metadata.row_groups[0].columns[column].data_page_offset);
+    const size: usize = @intCast(original.metadata.row_groups[0].columns[column].total_compressed_size);
+    var values = try original.readColumn(gpa, 0, column, .{});
+    defer values.deinit(gpa);
+    const end = start + size;
+
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(gpa);
+    try file.appendSlice(gpa, flat_plain[0..end]);
+    try file.appendSlice(gpa, &index_page);
+    try file.appendSlice(gpa, flat_plain[start..end]);
+    try file.appendSlice(gpa, flat_plain[end..]);
+
+    var reader = try zparq.openBuffer(gpa, file.items, .{});
+    defer reader.deinit();
+    reader.metadata.row_groups[0].num_rows = 16;
+    reader.metadata.row_groups[0].columns[column].num_values = 16;
+    reader.metadata.row_groups[0].columns[column].total_compressed_size = @intCast(2 * size + index_page.len);
+    var batch = try reader.readColumn(gpa, 0, column, .{});
+    defer batch.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 16), batch.rowCount());
+    try std.testing.expectEqual(2 * values.null_count, batch.null_count);
+    for (0..16) |i| {
+        try std.testing.expectEqual(values.isNull(i % 8), batch.isNull(i));
+        if (!batch.isNull(i)) try std.testing.expectEqualStrings(values.byteArray(i % 8), batch.byteArray(i));
+    }
+}
+
+test "[integration] - [columns]: an index page after a chunk's last values ends the chunk" {
+    // The chunk of flat_plain.parquet's last column holds its 8 values, then an
+    // index page. The chunk is declared to end after the index page, and the
+    // read returns exactly the 8 values.
+    const column = 6;
+    var original = try zparq.openBuffer(gpa, flat_plain, .{});
+    defer original.deinit();
+    const start: usize = @intCast(original.metadata.row_groups[0].columns[column].data_page_offset);
+    const size: usize = @intCast(original.metadata.row_groups[0].columns[column].total_compressed_size);
+    var values = try original.readColumn(gpa, 0, column, .{});
+    defer values.deinit(gpa);
+    const end = start + size;
+
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(gpa);
+    try file.appendSlice(gpa, flat_plain[0..end]);
+    try file.appendSlice(gpa, &index_page);
+    try file.appendSlice(gpa, flat_plain[end..]);
+
+    var reader = try zparq.openBuffer(gpa, file.items, .{});
+    defer reader.deinit();
+    reader.metadata.row_groups[0].columns[column].total_compressed_size = @intCast(size + index_page.len);
+    var batch = try reader.readColumn(gpa, 0, column, .{});
+    defer batch.deinit(gpa);
+
+    try std.testing.expectEqual(values.rowCount(), batch.rowCount());
+    try std.testing.expectEqual(values.null_count, batch.null_count);
+    for (0..batch.rowCount()) |i| {
+        try std.testing.expectEqual(values.isNull(i), batch.isNull(i));
+        if (!batch.isNull(i)) try std.testing.expectEqualStrings(values.byteArray(i), batch.byteArray(i));
+    }
+}

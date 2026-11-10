@@ -777,3 +777,66 @@ test "[failure] - [record writer]: a child offset whose byte position overflows 
     defer writer.deinit();
     try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
 }
+
+/// A struct array of one column with no nulls: `format` names its Arrow type and
+/// `data` holds `length` values of it.
+const SingleColumn = struct {
+    field: Arrow.Schema = .{},
+    root: Arrow.Schema = .{},
+    child: [1]*Arrow.Schema = undefined,
+    column: Arrow.Array = .{},
+    children: [1]*Arrow.Array = undefined,
+    root_array: Arrow.Array = .{},
+    buffers: [2]?*const anyopaque = undefined,
+
+    fn build(built: *SingleColumn, format: [*:0]const u8, data: *const anyopaque, length: i64) void {
+        built.field = .{ .format = format, .name = "v", .flags = 0 };
+        built.buffers = .{ null, data };
+        built.column = .{ .length = length, .n_buffers = 2, .buffers = &built.buffers };
+        built.root = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1 };
+        built.child = .{&built.field};
+        built.root.children = &built.child;
+        built.children = .{&built.column};
+        built.root_array = .{ .length = length, .n_buffers = 0, .n_children = 1 };
+        built.root_array.children = &built.children;
+    }
+};
+
+/// Writes the records of `built`, reads them back as Arrow, and checks the text of every row.
+fn expectRoundTrip(built: *const SingleColumn) !void {
+    const expected = try dumpAll(gpa, &built.root, &built.root_array);
+    defer gpa.free(expected);
+    var output = try writeRows(gpa, &built.root, &.{built.root_array}, .{});
+    defer output.deinit();
+    var groups: std.ArrayList(usize) = .empty;
+    defer groups.deinit(gpa);
+    const actual = try readBack(gpa, output.written(), &groups);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "[unit] - [record writer]: narrow signed and unsigned integers round trip to the same values" {
+    const signed = [_]i8{ -7, 0, 127 };
+    var built_signed: SingleColumn = .{};
+    built_signed.build("c", &signed, 3);
+    try expectRoundTrip(&built_signed);
+
+    const unsigned = [_]u16{ 0, 5, 65535 };
+    var built_unsigned: SingleColumn = .{};
+    built_unsigned.build("S", &unsigned, 3);
+    try expectRoundTrip(&built_unsigned);
+}
+
+test "[failure] - [record writer]: a decimal128 value past its precision's width is refused" {
+    // d:9,2 holds 9 digits in 4 bytes. 12345 and -12345 fit; 2^40 does not.
+    const fits = [_]i128{ 12345, -12345 };
+    var built_fits: SingleColumn = .{};
+    built_fits.build("d:9,2", &fits, 2);
+    var output = try writeRows(gpa, &built_fits.root, &.{built_fits.root_array}, .{});
+    output.deinit();
+
+    const wide = [_]i128{1 << 40};
+    var built_wide: SingleColumn = .{};
+    built_wide.build("d:9,2", &wide, 1);
+    try std.testing.expectError(error.DecimalOutOfRange, writeRows(gpa, &built_wide.root, &.{built_wide.root_array}, .{}));
+}

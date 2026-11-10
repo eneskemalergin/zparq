@@ -58,3 +58,23 @@ pub const Allocator = struct {
         owner.budget.used -= bytes.len;
     }
 };
+
+test "[failure] - [budget]: an in-place resize counts its growth against the limit" {
+    var storage: [64]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var budget: Budget = .{ .used = 0, .limit = 32 };
+    var charged: Allocator = .{ .backing = fixed.allocator(), .budget = &budget };
+    const gpa = charged.allocator();
+
+    const bytes = try gpa.alloc(u8, 16);
+    try std.testing.expectEqual(@as(usize, 16), budget.used);
+    // The block is the last one in the buffer, so it grows in place.
+    try std.testing.expect(gpa.resize(bytes, 24));
+    try std.testing.expectEqual(@as(usize, 24), budget.used);
+    // Growth past the limit is refused, and the block keeps its length.
+    const grown: []u8 = bytes.ptr[0..24];
+    try std.testing.expect(!gpa.resize(grown, 40));
+    try std.testing.expectEqual(@as(usize, 24), budget.used);
+    gpa.free(grown);
+    try std.testing.expectEqual(@as(usize, 0), budget.used);
+}

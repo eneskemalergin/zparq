@@ -1511,3 +1511,27 @@ test "[integration] - [nested writer]: value encodings keep levels and records" 
     try nestedRoundtrip(gpa, options);
     try std.testing.checkAllAllocationFailures(gpa, nestedRoundtrip, .{options});
 }
+
+test "[failure] - [writer]: refuses each logical type it cannot write before any output" {
+    // Each annotation is one the writer does not produce, so the schema is refused before the magic.
+    const annotations = [_]zparq.metadata.LogicalType{
+        .@"enum",
+        .json,
+        .bson,
+        .{ .variant = null },
+        .{ .geometry = null },
+        .{ .geography = .{ .crs = null, .algorithm = null } },
+        .file,
+        .{ .unrecognized = 99 },
+    };
+    for (annotations) |annotation| {
+        const schema = [_]zparq.metadata.SchemaNode{
+            .{ .name = "schema", .num_children = 1 },
+            .{ .name = "x", .physical_type = .byte_array, .repetition = .required, .logical_type = annotation },
+        };
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try std.testing.expectError(error.UnsupportedType, zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{}));
+        try std.testing.expectEqual(@as(usize, 0), output.written().len);
+    }
+}

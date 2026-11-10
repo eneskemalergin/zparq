@@ -191,10 +191,16 @@ fn damageFile(file: []const u8, start: usize, end: usize) !void {
     }
 }
 
-test "[failure] - [Arrow IPC file]: every damaged byte of its messages is read or refused without a crash" {
+test "[failure] - [Arrow IPC file]: every damaged byte of the first half of its messages is read or refused without a crash" {
     const nested = try nestedFileFooter();
     defer gpa.free(nested.file);
-    try damageFile(nested.file, 0, nested.footer);
+    try damageFile(nested.file, 0, nested.footer / 2);
+}
+
+test "[failure] - [Arrow IPC file]: every damaged byte of the second half of its messages is read or refused without a crash" {
+    const nested = try nestedFileFooter();
+    defer gpa.free(nested.file);
+    try damageFile(nested.file, nested.footer / 2, nested.footer);
 }
 
 test "[failure] - [Arrow IPC file]: every damaged byte of its footer is read or refused without a crash" {
