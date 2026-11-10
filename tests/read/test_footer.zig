@@ -247,3 +247,29 @@ test "[failure] - [footer]: refuses parsed metadata past its budget" {
     var reader = try zparq.openBuffer(std.testing.allocator, nested, options);
     reader.deinit();
 }
+
+/// The footer bytes of a Parquet file, found from its trailing length.
+fn footerOf(comptime file: []const u8) []const u8 {
+    const len = std.mem.readInt(u32, file[file.len - 8 ..][0..4], .little);
+    return file[file.len - 8 - len .. file.len - 8];
+}
+
+const FooterSeed = struct { footer: []const u8 };
+
+fn damageFooter(seed: FooterSeed, smith: *std.testing.Smith) anyerror!void {
+    var copy: [4096]u8 = undefined;
+    const footer = copy[0..seed.footer.len];
+    @memcpy(footer, seed.footer);
+    for (0..smith.valueRangeAtMost(u8, 0, 4)) |_| {
+        footer[smith.valueRangeLessThan(u32, 0, @intCast(footer.len))] = smith.value(u8);
+    }
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    _ = zparq.metadata.parse(arena.allocator(), footer, .{}) catch {};
+}
+
+test "[fuzz] - [footer]: damaged footers parse to metadata or a named error without a crash" {
+    try std.testing.fuzz(FooterSeed{ .footer = footerOf(nested) }, damageFooter, .{
+        .corpus = &.{ "", "\x00\x01\x02\x03", "\xff\xfe\x00\x00\x10\x20\x30\x40" },
+    });
+}

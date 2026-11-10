@@ -14,7 +14,7 @@
 #                record per batch), bounded batches, Arrow C Data, writer
 #                readback, records, buffered ingestion against Arrow C++,
 #                leaks and allocation failures (with a forced-leak control),
-#                every single-byte corruption of each page region, buffer and
+#                every single-byte corruption of each file, buffer and
 #                file input, and the package as a dependency; the features
 #                table is checked in selftest
 #   conformance  the pinned parquet-testing corpus against its recorded outcomes

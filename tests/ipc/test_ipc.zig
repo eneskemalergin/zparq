@@ -455,3 +455,35 @@ test "[failure] - [Arrow IPC]: an offsets buffer whose interior leaves the value
     defer writer.deinit();
     try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
 }
+
+const IpcSeed = struct { bytes: []const u8 };
+
+fn damageIpcStream(seed: IpcSeed, smith: *std.testing.Smith) anyerror!void {
+    const damaged = try gpa.dupe(u8, seed.bytes);
+    defer gpa.free(damaged);
+    for (0..smith.valueRangeAtMost(u8, 0, 4)) |_| {
+        damaged[smith.valueRangeLessThan(u32, 0, @intCast(damaged.len))] = smith.value(u8);
+    }
+    _ = readRows(gpa, damaged) catch {};
+}
+
+fn damageIpcFile(seed: IpcSeed, smith: *std.testing.Smith) anyerror!void {
+    const damaged = try gpa.dupe(u8, seed.bytes);
+    defer gpa.free(damaged);
+    for (0..smith.valueRangeAtMost(u8, 0, 4)) |_| {
+        damaged[smith.valueRangeLessThan(u32, 0, @intCast(damaged.len))] = smith.value(u8);
+    }
+    _ = readFileRows(gpa, damaged) catch {};
+}
+
+test "[fuzz] - [Arrow IPC]: damaged streams read rows or a named error without a crash" {
+    const bytes = try fixtureIpc(gpa, support.fixtures.nested, .{});
+    defer gpa.free(bytes);
+    try std.testing.fuzz(IpcSeed{ .bytes = bytes }, damageIpcStream, .{ .corpus = &.{ "", "\x00\x01\x02", "\xff\x80\x7f\x00" } });
+}
+
+test "[fuzz] - [Arrow IPC file]: damaged files read rows or a named error without a crash" {
+    const bytes = try fixtureFile(gpa, support.fixtures.nested, .{}, .{});
+    defer gpa.free(bytes);
+    try std.testing.fuzz(IpcSeed{ .bytes = bytes }, damageIpcFile, .{ .corpus = &.{ "", "\x00\x01\x02", "\xff\x80\x7f\x00" } });
+}

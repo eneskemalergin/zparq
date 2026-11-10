@@ -12,7 +12,8 @@
 //!     an error or a result, with no leak and no crash.
 //!
 //!   validate corrupt [--max-offsets N] FILE...
-//!     Flips each byte of the page region in turn (up to N offsets per file,
+//!     Flips each byte of the file in turn (the leading magic, the pages, the
+//!     footer, its length, and the trailing magic; up to N offsets per file,
 //!     spread evenly), with checksums verified and with them ignored under
 //!     small page and decode limits, and reads every column through each
 //!     public read path that leaks reads: each read must end in a value or an
@@ -274,7 +275,9 @@ fn corrupt(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []con
     if (footer_length > bytes.len - 12) return skipFile(w, path, "footer length does not fit the file");
     const span = bytes.len - 8 - footer_length - 4;
     if (span == 0) return skipFile(w, path, "no page region");
-    const offsets = @min(span, max_offsets);
+    // Every byte of the file is a target: the leading magic, the pages, the
+    // footer, its length, and the trailing magic.
+    const offsets = @min(bytes.len, max_offsets);
     const copy = try gpa.dupe(u8, bytes);
     defer gpa.free(copy);
     const option_sets = [_]zparq.Options{
@@ -283,7 +286,7 @@ fn corrupt(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []con
     };
     var decoded: usize = 0;
     for (0..offsets) |i| {
-        const offset = 4 + (if (offsets == span) i else i * span / offsets);
+        const offset = if (offsets == bytes.len) i else i * bytes.len / offsets;
         copy[offset] ^= 0xff;
         defer copy[offset] ^= 0xff;
         for (option_sets) |options| {

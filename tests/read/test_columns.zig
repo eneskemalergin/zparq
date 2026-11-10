@@ -823,3 +823,31 @@ test "[integration] - [columns]: an index page after a chunk's last values ends 
         if (!batch.isNull(i)) try std.testing.expectEqualStrings(values.byteArray(i), batch.byteArray(i));
     }
 }
+
+const PageSeed = struct { file: []const u8 };
+
+fn damagePages(seed: PageSeed, smith: *std.testing.Smith) anyerror!void {
+    var copy: [nested.len]u8 = undefined;
+    const file = copy[0..seed.file.len];
+    @memcpy(file, seed.file);
+    for (0..smith.valueRangeAtMost(u8, 0, 4)) |_| {
+        file[smith.valueRangeLessThan(u32, 0, @intCast(file.len))] = smith.value(u8);
+    }
+    var reader = zparq.openBuffer(gpa, file, .{}) catch return;
+    defer reader.deinit();
+    for (0..reader.metadata.row_groups.len) |group| {
+        for (0..reader.metadata.columns.len) |column| {
+            var batch = reader.readColumn(gpa, group, column, .{}) catch continue;
+            batch.deinit(gpa);
+            var cursor = zparq.ColumnCursor.init(&reader, group, column, .{ .max_rows = 64, .max_output_bytes = 1 << 16 }) catch continue;
+            defer cursor.deinit();
+            while (cursor.next() catch null) |_| {}
+        }
+    }
+}
+
+test "[fuzz] - [page reader]: damaged pages read values or a named error without a crash" {
+    try std.testing.fuzz(PageSeed{ .file = nested }, damagePages, .{
+        .corpus = &.{ "", "\x00\x00\x00\x00\x00\x00", "\x7f\xff\x01\x80" },
+    });
+}
