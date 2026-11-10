@@ -3,8 +3,12 @@
 Each input is read through the default reader as an Arrow stream over every
 field, written back by `zparq-record-write`, and the output is compared with
 the input by PyArrow (schema, null positions, and values, floats by their
-bits) and by DuckDB (rows, both directions). The explicit output directory
-keeps the files and a JSON report; existing outputs are never overwritten.
+bits), by DuckDB (rows, both directions), and by parquet-rs (levels and
+values). An INT96 column is written as INT64 nanoseconds since the Unix epoch,
+so parquet-rs compares it as timestamps, and DuckDB, which reads INT96 in whole
+microseconds, compares it floored to microseconds. The explicit output
+directory keeps the files and a JSON report; existing outputs are never
+overwritten.
 """
 
 import argparse
@@ -58,9 +62,160 @@ def plain(table):
     return table.cast(pa.schema([plain_field(field) for field in table.schema]))
 
 
+PARQUET_RS_INT32 = 1
+PARQUET_RS_INT64 = 2
+PARQUET_RS_INT96 = 3
+PARQUET_RS_FIXED_LEN_BYTE_ARRAY = 7
+JULIAN_DAY_OF_UNIX_EPOCH = 2440588
+NANOSECONDS_PER_DAY = 86_400 * 10**9
+
+
+def int96_top_level_columns(path):
+    """The top-level INT96 columns of a Parquet file."""
+    schema = pq.ParquetFile(path).schema
+    columns = []
+    for index in range(len(schema)):
+        column = schema.column(index)
+        if column.physical_type == "INT96":
+            if "." in column.path:
+                raise NotImplementedError(f"nested INT96 is not compared by DuckDB: {column.path}")
+            columns.append(column.path)
+    return columns
+
+
+def duckdb_columns(int96):
+    """The column lists of the DuckDB comparison. DuckDB reads an INT96 column in
+    whole microseconds, floored, so the source's column is read as microseconds
+    and the output's nanoseconds are floored to the same unit."""
+    if not int96:
+        return "*", "*"
+    source = "* REPLACE (" + ", ".join(f'epoch_us("{name}") AS "{name}"' for name in int96) + ")"
+    target = "* REPLACE (" + ", ".join(f'CAST(floor(epoch_ns("{name}") / 1000) AS BIGINT) AS "{name}"' for name in int96) + ")"
+    return source, target
+
+
+def parquet_rs_leaves(dump, path):
+    """parquet-rs's values of each leaf of `path`, keyed by the leaf's path. The
+    dump has one entry per row group and leaf; the groups of a leaf are joined, so
+    the layout of the row groups does not matter."""
+    result = subprocess.run([str(dump), str(path)], capture_output=True, text=True, check=True, timeout=600)
+    leaves = {}
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        key = tuple(entry["path"])
+        if key not in leaves:
+            leaves[key] = entry
+            continue
+        joined = leaves[key]
+        joined["rows"] += entry["rows"]
+        for field in ("values", "definition_levels", "repetition_levels"):
+            joined[field] = joined[field] + entry[field]
+    return leaves
+
+
+def int96_nanoseconds(hex_text):
+    """The Unix time in nanoseconds of an INT96 value: 8 bytes of nanoseconds
+    within the day, then the 4-byte Julian day, both little-endian."""
+    raw = bytes.fromhex(hex_text)
+    day = int.from_bytes(raw[8:12], "little")
+    return (day - JULIAN_DAY_OF_UNIX_EPOCH) * NANOSECONDS_PER_DAY + int.from_bytes(raw[0:8], "little")
+
+
+def int64_value(hex_text):
+    return int.from_bytes(bytes.fromhex(hex_text), "little", signed=True)
+
+
+def compare_leaves(expected, actual):
+    """What differs between two readings of leaves, keyed by path, or None. Levels,
+    row counts, and leaves must match. Two storages of the same values are compared
+    as values: an INT96 leaf as nanoseconds against the INT64 nanoseconds written
+    for it, and an INT64 leaf (a DECIMAL's unscaled value) against the big-endian
+    FIXED_LEN_BYTE_ARRAY the writer may use for it."""
+    if expected.keys() != actual.keys():
+        return f"leaves {sorted(expected)} != {sorted(actual)}"
+    for key, leaf in expected.items():
+        other = actual[key]
+        if leaf["rows"] != other["rows"]:
+            return f"{key}: rows {leaf['rows']} != {other['rows']}"
+        if (leaf["definition_levels"], leaf["repetition_levels"]) != (other["definition_levels"], other["repetition_levels"]):
+            return f"{key}: levels differ"
+        if (leaf["physical"], other["physical"]) == (PARQUET_RS_INT96, PARQUET_RS_INT64):
+            values = [int96_nanoseconds(value) for value in leaf["values"]]
+            actual_values = [int64_value(value) for value in other["values"]]
+        elif (leaf["physical"], other["physical"]) == (PARQUET_RS_INT64, PARQUET_RS_FIXED_LEN_BYTE_ARRAY):
+            values = [int64_value(value) for value in leaf["values"]]
+            actual_values = [int.from_bytes(bytes.fromhex(value), "big", signed=True) for value in other["values"]]
+        elif leaf["physical"] == other["physical"]:
+            values, actual_values = leaf["values"], other["values"]
+        else:
+            return f"{key}: physical type {leaf['physical']} != {other['physical']}"
+        if values != actual_values:
+            return f"{key}: values differ"
+    return None
+
+
+def parquet_rs_difference(dump, source, target):
+    """What differs between parquet-rs's reading of the input and of the output.
+    The repeated group of a MAP is named key_value in the input and entries in
+    the output. The name is not data, and the schema check of PyArrow still
+    compares every other name."""
+
+    def canonical(leaves):
+        return {tuple("key_value" if part == "entries" else part for part in key): leaf for key, leaf in leaves.items()}
+
+    return compare_leaves(canonical(parquet_rs_leaves(dump, source)), canonical(parquet_rs_leaves(dump, target)))
+
+
+def dump_leaf(physical, values, rows=None, definition=(), repetition=()):
+    """A parquet-rs dump entry for the selftest."""
+    return {"path": ["timestamp"], "physical": physical, "values": list(values),
+            "rows": len(definition) if rows is None else rows,
+            "definition_levels": list(definition), "repetition_levels": list(repetition)}
+
+
+def selftest() -> int:
+    """Negative controls for the INT96 conversion and the parquet-rs comparison: a
+    correct INT96 value and its INT64 nanoseconds must agree, and each change must
+    be reported."""
+    failures = []
+    for hex_text, nanoseconds in (("ffff4e91944e00008b3d2500", -1), ("00000000000000008c3d2500", 0),
+                                  ("0000ba1dd2050000c26a2500", 10**18)):
+        if int96_nanoseconds(hex_text) != nanoseconds:
+            failures.append(f"INT96 {hex_text} is not {nanoseconds} ns")
+    expected = {("t",): dump_leaf(PARQUET_RS_INT96, ["ffff4e91944e00008b3d2500", "00000000000000008c3d2500"], definition=(1, 1))}
+    agreeing = {("t",): dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0000000000000000"], definition=(1, 1))}
+    if compare_leaves(expected, agreeing) is not None:
+        failures.append("an INT96 leaf and its INT64 nanoseconds were reported different")
+    decimal = {("t",): dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0500000000000000"], definition=(1, 1))}
+    same_decimal = {("t",): dump_leaf(PARQUET_RS_FIXED_LEN_BYTE_ARRAY, ["ffffffffffffffff", "0000000000000005"], definition=(1, 1))}
+    if compare_leaves(decimal, same_decimal) is not None:
+        failures.append("a DECIMAL's INT64 value and its big-endian bytes were reported different")
+    if compare_leaves(decimal, {("t",): dump_leaf(PARQUET_RS_FIXED_LEN_BYTE_ARRAY, ["ffffffffffffffff", "0000000000000006"], definition=(1, 1))}) is None:
+        failures.append("a changed DECIMAL value was not reported")
+    controls = {
+        "a changed INT64 value": {("t",): dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0000000000000001"], definition=(1, 1))},
+        "a changed level": {("t",): dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0000000000000000"], definition=(1, 0))},
+        "a changed row count": {("t",): dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0000000000000000"], rows=3, definition=(1, 1))},
+        "a changed physical type": {("t",): dump_leaf(PARQUET_RS_INT32, ["ffffffff", "00000000"], definition=(1, 1))},
+        "a missing leaf": {},
+    }
+    for name, actual in controls.items():
+        if compare_leaves(expected, actual) is None:
+            failures.append(f"{name} was not reported")
+    for failure in failures:
+        print(f"FAIL record writer selftest: {failure}")
+    if not failures:
+        print("PASS record writer selftest")
+    return 1 if failures else 0
+
+
 def main():
     import duckdb
 
+    if "--selftest" in sys.argv[1:]:
+        return selftest()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--record-write", required=True, type=Path)
     parser.add_argument("--directory", required=True, type=Path)
@@ -80,6 +235,8 @@ def main():
         inputs += corpus_files(args.corpus, args.real, args.tier)
     if not inputs:
         parser.error("no input files")
+    if args.parquet_rs_dump is None:
+        parser.error("--parquet-rs-dump is needed to compare the outputs with parquet-rs")
     args.directory.mkdir(parents=True, exist_ok=True)
     connection = duckdb.connect()
     connection.execute("SET threads=1")
@@ -97,8 +254,12 @@ def main():
         actual = pq.read_table(target, page_checksum_verification=True)
         if not equal_values(expected, actual):
             raise AssertionError(f"PyArrow schema, nulls, or values differ: {target}")
-        if row_difference(connection, source, target):
+        columns, target_columns = duckdb_columns(int96_top_level_columns(source))
+        if row_difference(connection, source, target, columns, target_columns):
             raise AssertionError(f"DuckDB rows differ: {target}")
+        difference = parquet_rs_difference(args.parquet_rs_dump.resolve(), source, target)
+        if difference:
+            raise AssertionError(f"parquet-rs reads the output differently: {target}: {difference}")
         metadata = pq.ParquetFile(target).metadata
         if metadata.num_rows != pq.ParquetFile(source).metadata.num_rows:
             raise AssertionError(f"row count differs: {target}")
@@ -116,10 +277,10 @@ def main():
                        check=True, timeout=1800)
     report = args.directory / "record-writer.json"
     with report.open("x") as output:
-        json.dump({"pyarrow": pa.__version__, "parquet_rs_checked": bool(args.oracles), "checks": results}, output, indent=2)
+        json.dump({"pyarrow": pa.__version__, "parquet_rs_checked": True, "checks": results}, output, indent=2)
         output.write("\n")
     print(f"checks={len(results)} failures=0")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

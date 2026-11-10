@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 
 from dumps import capture
 
@@ -218,6 +219,7 @@ def cmd_conformance(args):
     # change in zparq's output fails even though the outcome stays differ.
     differences = read_tsv(args.expected.with_name("differ.tsv"))
     failures, blessed, seen = 0, [], set()
+    child = PyArrowChild(args.timeout)
     for path in files:
         name = str(path.relative_to(corpus))
         seen.add(name)
@@ -240,11 +242,30 @@ def cmd_conformance(args):
             failures += 1
             print(f"FAIL\tdiffer, zparq's output is not the recorded output\t{name}")
             print(f"\trecord this line in differ.tsv if the change is intended: {zparq_output(result)}")
+        elif args.zparq_layout == "spaced" and "peer-reject" in result.outcome.split(","):
+            # parquet-rs refuses the file, so its values are checked by the other readers:
+            # PyArrow, and DuckDB where PyArrow refuses the column. The record layout is
+            # not checked this way; it is compared with the spaced layout by the other stages.
+            checked = independent_verdicts(child, result, path)
+            if checked is None:
+                failures += 1
+                print(f"FAIL\tan independent reader crashed or timed out\t{name}")
+            elif any(verdict == "differ" for _, verdict in checked.values()):
+                failures += 1
+                print(f"FAIL\tzparq's values differ from an independent reader\t{name}")
+                for (group, column), (reader, verdict) in sorted(checked.items()):
+                    if verdict == "differ":
+                        print(f"\t{reader} differs from zparq in group {group} column {column}")
+            else:
+                print(f"pass\t{result.outcome}\t{name}")
+                print(f"\tindependent readers: {describe_checks(checked)}")
+                continue
         else:
             print(f"pass\t{result.outcome}\t{name}")
             continue
         for detail in result.details[:5]:
             print(f"\t{detail}")
+    child.close()
     for name in sorted((set(expected) | set(overrides)) - seen):
         failures += 1
         print(f"FAIL\trecorded file is missing from the corpus\t{name}")
@@ -385,6 +406,16 @@ def explained(result, rules, original, peer=None):
     return True
 
 
+def group_rows(zparq_columns):
+    """Each row group's row count from zparq's dump, by group index; None for a
+    group whose count no column reports."""
+    counts = {}
+    for (group, _), column in zparq_columns.items():
+        if "rows" in column:
+            counts.setdefault(group, column["rows"])
+    return [counts.get(group) for group in range(max(counts, default=-1) + 1)]
+
+
 class PyArrowChild:
     """PyArrow's verdicts on damaged cases, from one child process that stays
     up for the run. A crash or a hang of PyArrow ends the child, never the
@@ -400,14 +431,15 @@ class PyArrowChild:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
 
-    def verdicts(self, path, zparq_columns):
+    def verdicts(self, path, zparq_columns, reader="pyarrow"):
         readable = [[key[0], key[1], column] for key, column in zparq_columns.items() if "error" not in column]
+        request = {"path": str(path), "columns": readable, "reader": reader, "group_rows": group_rows(zparq_columns)}
         if self.process is None or self.process.poll() is not None:
             self.start()
         line = ""
         timer = threading.Timer(self.timeout, self.process.kill)
         try:
-            self.process.stdin.write(json.dumps({"path": str(path), "columns": readable}) + "\n")
+            self.process.stdin.write(json.dumps(request) + "\n")
             self.process.stdin.flush()
             timer.start()
             line = self.process.stdout.readline()
@@ -428,12 +460,17 @@ class PyArrowChild:
 
 
 def pyarrow_child():
-    """Serves PyArrowChild: one JSON request per line, one JSON answer per line."""
+    """Serves PyArrowChild: one JSON request per line, one JSON answer per line.
+    A request whose reader is duckdb gets DuckDB's verdicts, the others PyArrow's."""
     import compare_pyarrow
 
     for line in sys.stdin:
         request = json.loads(line)
-        answer = [[group, column, verdict] for group, column, verdict in pyarrow_verdicts(compare_pyarrow, request)]
+        if request.get("reader") == "duckdb":
+            verdicts = duckdb_verdicts(compare_pyarrow, request)
+        else:
+            verdicts = pyarrow_verdicts(compare_pyarrow, request)
+        answer = [[group, column, verdict] for group, column, verdict in verdicts]
         print(json.dumps(answer), flush=True)
     return 0
 
@@ -525,6 +562,76 @@ def pyarrow_verdicts(compare_pyarrow, request):
             except Exception:
                 verdicts[key] = "differ"
     return [(group, column, verdict) for (group, column), verdict in verdicts.items()]
+
+
+def duckdb_column(compare_pyarrow, piece, record):
+    """DuckDB's verdict on one flat column of a row group: agree or differ, or
+    refused when the column is nested or DuckDB's column has no value form
+    that physical_values gives."""
+    path = record.get("path", [])
+    if len(path) != 1 or path[0] not in piece.column_names:
+        return "refused"
+    # A fixed-width column's width is the byte length of any of its values.
+    width = next((len(value) // 2 for value in record["values"] if value is not None), 0)
+    column = types.SimpleNamespace(physical_type=compare_pyarrow.PHYSICAL_TYPES[record["physical"]], length=width)
+    try:
+        values = list(compare_pyarrow.physical_values(piece.column(path[0]).combine_chunks(), column, spaced=True))
+        expected = compare_pyarrow.wire_values(column, record["values"])
+    except Exception:
+        return "refused"
+    return "agree" if len(values) == record["rows"] and values == expected else "differ"
+
+
+def duckdb_verdicts(compare_pyarrow, request):
+    """DuckDB's verdicts on the requested columns, as pyarrow_verdicts gives PyArrow's.
+    DuckDB's rows are cut at zparq's row-group counts (request group_rows); a table
+    whose row count is not their sum differs on every column. A file DuckDB refuses
+    is refused on every column."""
+    import duckdb
+
+    wanted = {(group, column): record for group, column, record in request["columns"]}
+    rows = request["group_rows"]
+    if not wanted or any(count is None for count in rows):
+        return [(group, column, "refused") for group, column in wanted]
+    try:
+        table = duckdb.sql("SELECT * FROM read_parquet(?)", params=[request["path"]]).arrow()
+        table = table.read_all() if hasattr(table, "read_all") else table
+    except Exception:
+        return [(group, column, "refused") for group, column in wanted]
+    if table.num_rows != sum(rows):
+        return [(group, column, "differ") for group, column in wanted]
+    starts = [sum(rows[:group]) for group in range(len(rows))]
+    return [
+        (group, column, duckdb_column(compare_pyarrow, table.slice(starts[group], rows[group]), record))
+        for (group, column), record in wanted.items()
+    ]
+
+
+def independent_verdicts(child, result, path):
+    """Each column zparq reads, checked by PyArrow, or by DuckDB where PyArrow
+    refuses it: {(group, column): (reader, verdict)}. None when a reader crashed
+    or timed out."""
+    found = child.verdicts(path, result.zparq.columns)
+    if found is None:
+        return None
+    checked = {key: ("pyarrow", verdict) for key, verdict in found.items()}
+    refused = [key for key, verdict in found.items() if verdict == "refused"]
+    if refused:
+        second = child.verdicts(path, result.zparq.columns, reader="duckdb")
+        if second is None:
+            return None
+        for key in refused:
+            checked[key] = ("duckdb", second.get(key, "refused"))
+    return checked
+
+
+def describe_checks(checked):
+    """The readers' verdicts as one line: each reader's agreements, and the columns none read."""
+    counts = {}
+    for reader, verdict in checked.values():
+        label = "no reader" if verdict == "refused" else f"{reader} {verdict}"
+        counts[label] = counts.get(label, 0) + 1
+    return ", ".join(f"{label} {counts[label]}" for label in sorted(counts)) or "no column read"
 
 
 def mutation_case(args, inputs, index, work):

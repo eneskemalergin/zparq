@@ -169,6 +169,12 @@ def main() -> None:
             store_schema=False,
         )
     write(
+        "brotli_v1.parquet", flat_table(),
+        use_dictionary=False, compression="brotli",
+        data_page_version="1.0", write_page_checksum=True,
+        store_schema=False,
+    )
+    write(
         "dictionary_v2.parquet",
         pa.table({
             "x": pa.array([1, None, 2, 1, 2, None, 1, 2, 1], pa.int64()),

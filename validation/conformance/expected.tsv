@@ -33,7 +33,7 @@ data/alltypes_plain.parquet	pass
 data/alltypes_plain.snappy.parquet	pass	
 data/alltypes_tiny_pages.parquet	pass	
 data/alltypes_tiny_pages_plain.parquet	pass	
-data/alp_extended.zstd.parquet	peer-reject,unsupported:UnsupportedEncoding	ALP encoding is not supported yet; zparq reads the PLAIN columns and refuses the ALP ones, parquet-rs rejects the file
+data/alp_extended.zstd.parquet	peer-reject,unsupported:UnsupportedEncoding	ALP encoding is not supported yet; zparq reads the PLAIN columns and refuses the ALP ones, parquet-rs rejects the file; PyArrow agrees with the ten PLAIN columns
 data/binary.parquet	pass	
 data/binary_truncated_min_max.parquet	pass	
 data/bson.parquet	pass	
@@ -54,13 +54,13 @@ data/delta_byte_array.parquet	pass
 data/delta_encoding_optional_column.parquet	pass	
 data/delta_encoding_required_column.parquet	pass	
 data/delta_length_byte_array.parquet	pass	
-data/dict-page-offset-zero.parquet	peer-reject	footer omits the required total_byte_size; zparq reads the chunk from its offsets, parquet-rs rejects the file
+data/dict-page-offset-zero.parquet	peer-reject	footer omits the required total_byte_size; zparq reads the chunk from its offsets, parquet-rs rejects the file; PyArrow agrees with its values
 data/empty_data_pages_v1.parquet	differ	the corpus README requires skipping pages with num_values = 0 and reading three rows; zparq reads 1, 2, 3, while parquet-rs 57.3.1 and PyArrow 25.0.1 read none
 data/empty_data_pages_v2.parquet	differ	the corpus README requires skipping pages with num_values = 0 and reading three rows; zparq reads 1, 2, 3, while parquet-rs 57.3.1 and PyArrow 25.0.1 read none
 data/fixed_length_byte_array.parquet	pass	
 data/fixed_length_decimal.parquet	pass	
 data/fixed_length_decimal_legacy.parquet	pass	
-data/flba12_timestamp.parquet	peer-reject	TIMESTAMP on FIXED_LEN_BYTE_ARRAY(12); zparq returns the physical bytes, parquet-rs rejects the annotation
+data/flba12_timestamp.parquet	peer-reject	TIMESTAMP on FIXED_LEN_BYTE_ARRAY(12); zparq returns the physical bytes, parquet-rs rejects the annotation; PyArrow refuses the annotation and DuckDB cannot read the statistics, so no reader checks its values
 data/float16_nonzeros_and_nans.parquet	pass	
 data/float16_zeros_and_nans.parquet	pass	
 data/floating_orders_nan_count.parquet	pass	
@@ -79,7 +79,7 @@ data/hadoop_lz4_compressed_larger.parquet	pass
 data/incorrect_map_schema.parquet	pass	
 data/int32_decimal.parquet	pass	
 data/int32_with_null_pages.parquet	pass	
-data/int32_with_uuid_logical_type.parquet	peer-reject	UUID on INT32; the corpus README asks readers to tolerate it, parquet-rs rejects the annotation
+data/int32_with_uuid_logical_type.parquet	peer-reject	UUID on INT32; the corpus README asks readers to tolerate it, parquet-rs rejects the annotation; PyArrow refuses the annotation and DuckDB agrees with its values
 data/int64_decimal.parquet	pass	
 data/int96_from_spark.parquet	pass	
 data/int96_timestamp_order.parquet	pass	

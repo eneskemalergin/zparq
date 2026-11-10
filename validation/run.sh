@@ -113,7 +113,7 @@ stages="$output/stages.tsv"
 python="$bin/peer-python"
 fixtures=("$root"/tests/data/*.parquet)
 flat_fixtures=("$root"/tests/data/{flat_plain,snappy_v1,gzip_v1,zstd_v1,byte_stream_split,delta_byte_array}.parquet)
-record_fixtures=("$root"/tests/data/{flat_plain,nested,nested_strings,logical_types}.parquet)
+record_fixtures=("$root"/tests/data/{flat_plain,nested,nested_strings,logical_types,int96}.parquet)
 corpus=$(realpath -e "$root/tools/.local/installs/parquet-testing/current" 2>/dev/null || true)
 # The real-world corpus that `real` reads. ZPARQ_REAL_DATA names an installation
 # directly, so a run does not follow the shared `current` link.
@@ -459,7 +459,7 @@ for mode in "${modes[@]}"; do
       ;;
     integration)
       stage unit-budget "$validation/build.zig" -- unit_budget
-      parallel_stage selftest "$python" -- bash -c "cd '$checks' && '$python' -B oracles_test.py && '$python' -B compare_test.py && '$python' -B features.py '$root' && '$python' -B prune_check.py --selftest && cd '$validation' && '$zig' build validate-test -j'$jobs' --cache-dir '$validation/.zig-cache'"
+      parallel_stage selftest "$python" -- bash -c "cd '$checks' && '$python' -B oracles_test.py && '$python' -B compare_test.py && '$python' -B features.py '$root' && '$python' -B prune_check.py --selftest && '$python' -B check_record_writer.py --selftest && cd '$validation' && '$zig' build validate-test -j'$jobs' --cache-dir '$validation/.zig-cache'"
       parallel_stage values "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/compare_pyarrow.py" --dump "$safe/bin/zparq-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-dump" -- "$python" -B "$checks/oracles.py" compare --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage stream "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/compare_pyarrow.py" --stream --allow-unsupported --dump "$safe/bin/zparq-dump" "${fixtures[@]}" "${inputs[@]}"

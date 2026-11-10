@@ -36,12 +36,13 @@ def equal_array(expected, actual):
     return equal_values(pa.table({"value": expected}), pa.table({"value": actual}))
 
 
-def row_difference(connection, source, target, columns="*"):
+def row_difference(connection, source, target, columns="*", target_columns="*"):
     """How many rows differ between two Parquet files, counted in both directions
     by DuckDB. EXCEPT ALL keeps duplicates, so a repeated row counts. `columns`
-    selects the source's columns for the comparison, as a SQL list."""
+    selects the source's columns for the comparison, as a SQL list, and
+    `target_columns` the target's, so that both sides can be cast alike."""
     return connection.execute(
-        f"SELECT count(*) FROM ((SELECT {columns} FROM read_parquet(?) EXCEPT ALL SELECT * FROM read_parquet(?)) "
-        f"UNION ALL (SELECT * FROM read_parquet(?) EXCEPT ALL SELECT {columns} FROM read_parquet(?)))",
+        f"SELECT count(*) FROM ((SELECT {columns} FROM read_parquet(?) EXCEPT ALL SELECT {target_columns} FROM read_parquet(?)) "
+        f"UNION ALL (SELECT {target_columns} FROM read_parquet(?) EXCEPT ALL SELECT {columns} FROM read_parquet(?)))",
         [str(source), str(target), str(target), str(source)],
     ).fetchone()[0]

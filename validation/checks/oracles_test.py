@@ -265,7 +265,7 @@ class ConformanceOverrides(unittest.TestCase):
             if overrides is not None:
                 override_path = root / "expected-record.tsv"
                 override_path.write_text(overrides)
-            args = argparse.Namespace(corpus=corpus, expected=expected, overrides=override_path, bless=False)
+            args = argparse.Namespace(corpus=corpus, expected=expected, overrides=override_path, bless=False, zparq_layout="spaced", timeout=60)
             result = FileResult(corpus / "a.parquet", Fake(), Fake())
             with patch("oracles.check_file", return_value=result), redirect_stdout(io.StringIO()) as output:
                 status = cmd_conformance(args)
