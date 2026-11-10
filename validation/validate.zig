@@ -4,9 +4,12 @@
 //!     Reads every column of every row group through each public read path
 //!     (whole columns in both layouts, the column cursor, record export, and
 //!     the default `RecordBatchReader` at its default batch size
-//!     and at one record per batch) from a buffer and from a file, and requires
-//!     no leaked bytes. With --forced-leak, each read keeps one allocation, a
-//!     negative control that the check must fail.
+//!     and at one record per batch; filtered and seeked streams, row groups
+//!     with chosen fields, the Arrow C Data stream, cursor selection and view
+//!     copies, and IPC streams and files written and read back) from a buffer
+//!     and from a file, and requires no leaked bytes. The same reads then run
+//!     under a small decode budget, which refuses some pages. With --forced-leak,
+//!     each read keeps one allocation, a negative control that the check must fail.
 //!     Then fails each allocation in turn, up to N failure points per file
 //!     (spread evenly when there are more), and requires every run to end in
 //!     an error or a result, with no leak and no crash.
@@ -204,10 +207,174 @@ fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: 
             if (owned.release) |release| release(&owned);
         }
     }
+    try readFilteredAndSelected(allocator, &reader, top_level);
+    try exportedRecordStream(allocator, &reader);
+    try selectEveryColumn(allocator, &reader);
+    try ipcRoundTrip(allocator, &reader, .stream, null);
+    try ipcRoundTrip(allocator, &reader, .file, .zstd);
     return decoded;
 }
 
+/// Filtered and seeked streams, and whole row groups with a chosen set of fields.
+/// A filter literal of each kind is tried on each top-level field: a literal of
+/// another kind than the column's is refused, and the matching one reads, so the
+/// page index can seek past the pages a greater-than literal rules out.
+fn readFilteredAndSelected(allocator: Allocator, reader: *zparq.Reader, top_level: usize) !void {
+    const literals = [_]zparq.predicate.Value{ .{ .signed = 1 }, .{ .unsigned = 1 }, .{ .float = 0.5 }, .{ .bytes = "m" } };
+    for (0..top_level) |field| {
+        for (literals) |literal| {
+            const filter = [_]zparq.predicate.Term{.{ .field = field, .op = .{ .gt = literal } }};
+            var stream = zparq.RecordBatchReader.init(allocator, reader, .{ .filter = &filter }) catch |err| {
+                try passOom(err);
+                continue;
+            };
+            defer stream.deinit();
+            while (stream.next() catch |err| blk: {
+                try passOom(err);
+                break :blk null;
+            }) |_| {}
+        }
+    }
+    if (reader.metadata.row_groups.len > 0) {
+        const last = [_]usize{reader.metadata.row_groups.len - 1};
+        var stream = zparq.RecordBatchReader.init(allocator, reader, .{ .row_groups = &last }) catch |err| return passOom(err);
+        defer stream.deinit();
+        while (stream.next() catch |err| blk: {
+            try passOom(err);
+            break :blk null;
+        }) |_| {}
+    }
+    for (reader.metadata.row_groups, 0..) |_, group| {
+        for (0..top_level) |field| {
+            const columns = [_]usize{field};
+            if (zparq.readRowGroupColumns(allocator, reader, group, &columns)) |value| {
+                var owned = value;
+                owned.deinit();
+            } else |err| try passOom(err);
+        }
+    }
+}
+
+/// The record stream as an Arrow C Data stream, pulled through its `get_next`
+/// callback until the end or an error status.
+fn exportedRecordStream(allocator: Allocator, reader: *const zparq.Reader) !void {
+    var records = zparq.RecordBatchReader.init(allocator, reader, .{ .max_rows = 1 }) catch |err| return passOom(err);
+    var stream = zparq.arrow.exportRecordStream(records) catch |err| {
+        records.deinit();
+        return passOom(err);
+    };
+    defer if (stream.release) |release| release(&stream);
+    while (true) {
+        var array: zparq.arrow.Array = .{};
+        if (stream.get_next.?(&stream, &array) != 0) break;
+        const release = array.release orelse break;
+        release(&array);
+    }
+}
+
+/// Moves one cursor over every flat leaf with `select`, and copies each view it
+/// returns, so the selection, the page buffers, and the copies all allocate.
+fn selectEveryColumn(allocator: Allocator, reader: *const zparq.Reader) !void {
+    var cursor: ?zparq.ColumnCursor = null;
+    defer if (cursor) |*live| live.deinit();
+    for (0..reader.metadata.columns.len) |column| {
+        if (zparq.ColumnCursor.init(reader, 0, column, .{})) |value| {
+            cursor = value;
+            break;
+        } else |err| try passOom(err);
+    }
+    if (cursor == null) return;
+    const open = &cursor.?;
+    for (0..reader.metadata.row_groups.len) |group| {
+        for (0..reader.metadata.columns.len) |column| {
+            open.select(group, column) catch |err| {
+                try passOom(err);
+                continue;
+            };
+            while (open.next() catch |err| blk: {
+                try passOom(err);
+                break :blk null;
+            }) |view| {
+                var copied = view.copy(allocator) catch |err| {
+                    try passOom(err);
+                    continue;
+                };
+                copied.deinit(allocator);
+            }
+        }
+    }
+}
+
+/// Writes the record stream as an IPC stream or file, with `codec`, and reads the
+/// bytes back through the IPC reader's Arrow stream.
+fn ipcRoundTrip(allocator: Allocator, reader: *const zparq.Reader, kind: enum { stream, file }, codec: ?zparq.ipc.Codec) !void {
+    var records = zparq.RecordBatchReader.init(allocator, reader, .{}) catch |err| return passOom(err);
+    var source = zparq.arrow.exportRecordStream(records) catch |err| {
+        records.deinit();
+        return passOom(err);
+    };
+    defer if (source.release) |release| release(&source);
+    var schema: zparq.arrow.Schema = .{};
+    if (source.get_schema.?(&source, &schema) != 0) return;
+    defer if (schema.release) |release| release(&schema);
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    switch (kind) {
+        .stream => {
+            var writer = zparq.ipc.StreamWriter.init(allocator, &output.writer, &schema, .{ .compression = codec }) catch |err| return passOom(err);
+            defer writer.deinit();
+            writer.writeStream(&source) catch |err| return passOom(err);
+            writer.finish() catch |err| return passOom(err);
+        },
+        .file => {
+            var writer = zparq.ipc.FileWriter.init(allocator, &output.writer, &schema, .{ .compression = codec }) catch |err| return passOom(err);
+            defer writer.deinit();
+            writer.writeStream(&source) catch |err| return passOom(err);
+            writer.finish() catch |err| return passOom(err);
+        },
+    }
+
+    const bytes = output.written();
+    switch (kind) {
+        .stream => {
+            var input = std.Io.Reader.fixed(bytes);
+            const ipc_reader = zparq.ipc.StreamReader.init(allocator, &input, .{}) catch |err| return passOom(err);
+            var read = zparq.ipc.exportStream(ipc_reader) catch |err| {
+                var owned = ipc_reader;
+                owned.deinit();
+                return passOom(err);
+            };
+            defer if (read.release) |release| release(&read);
+            drainArrowStream(&read);
+        },
+        .file => {
+            const ipc_reader = zparq.ipc.FileReader.openBuffer(allocator, bytes, .{}) catch |err| return passOom(err);
+            var read = zparq.ipc.exportFileStream(ipc_reader) catch |err| {
+                var owned = ipc_reader;
+                owned.deinit();
+                return passOom(err);
+            };
+            defer if (read.release) |release| release(&read);
+            drainArrowStream(&read);
+        },
+    }
+}
+
+fn drainArrowStream(stream: *zparq.arrow.Stream) void {
+    while (true) {
+        var array: zparq.arrow.Array = .{};
+        if (stream.get_next.?(stream, &array) != 0) return;
+        const release = array.release orelse return;
+        release(&array);
+    }
+}
+
 const default_batch_rows = (zparq.RecordBatchReaderOptions{}).max_rows;
+
+/// The decode budget of the small-budget leak reads: small enough that some pages
+/// of the fixtures are refused with DecodeTooLarge.
+const small_decode_bytes: usize = 1024;
 
 /// The stream's options for one read: its defaults, with the page limit of
 /// `options` where that is smaller. The reader's decode limit caps every stream
@@ -248,6 +415,20 @@ fn leaks(w: *Io.Writer, io: Io, path: []const u8, bytes: []const u8, max_failure
             return false;
         }
         allocations = @max(allocations, counting.allocations);
+    }
+    // The same reads under a small decode budget: the pages and windows that do not
+    // fit it are refused with DecodeTooLarge, and the refusals must not leak either.
+    for ([_]bool{ false, true }) |from_file| {
+        var debug: std.heap.DebugAllocator(.{}) = .init;
+        _ = readEverything(debug.allocator(), input, from_file, .{ .max_decode_bytes = small_decode_bytes }) catch |err| {
+            _ = debug.deinit();
+            try w.print("FAIL\t{s}\tunexpected {t} under a small decode budget\n", .{ path, err });
+            return false;
+        };
+        if (debug.deinit() == .leak) {
+            try w.print("FAIL\t{s}\tleak reading from {s} under a small decode budget\n", .{ path, if (from_file) "file" else "buffer" });
+            return false;
+        }
     }
     const points = @min(allocations, max_failures);
     var tried: usize = 0;
