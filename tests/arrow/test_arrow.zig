@@ -743,6 +743,66 @@ test "[edge] - [Arrow records]: an unrecognized logical annotation reads the phy
     try std.testing.expectEqualStrings("+s", std.mem.span(points.schema.children.?[1].format.?));
 }
 
+test "[unit] - [Arrow records]: JSON and ENUM read as UTF-8 and BSON as binary, by annotation or converted type" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    try std.testing.expectEqualStrings("s", reader.metadata.schema[6].name);
+    try expectFormat(&reader, "u");
+    for ([_]zparq.LogicalType{ .json, .@"enum", .string }) |annotation| {
+        reader.metadata.schema[6].logical_type = annotation;
+        try expectFormat(&reader, "u");
+    }
+    reader.metadata.schema[6].logical_type = .bson;
+    try expectFormat(&reader, "z");
+    reader.metadata.schema[6].logical_type = null;
+    reader.metadata.schema[6].converted_type = .json;
+    try expectFormat(&reader, "u");
+    reader.metadata.schema[6].converted_type = .@"enum";
+    try expectFormat(&reader, "u");
+    reader.metadata.schema[6].converted_type = .bson;
+    try expectFormat(&reader, "z");
+}
+
+/// Checks the Arrow format of the top-level field `s` (schema node 6) of a whole row group read by `readRowGroup`.
+fn expectFormat(reader: *zparq.Reader, expected: []const u8) !void {
+    var record = try zparq.readRowGroup(gpa, reader, 0);
+    defer record.deinit();
+    try std.testing.expectEqualStrings(expected, std.mem.span(record.schema.children.?[5].format.?));
+}
+
+test "[edge] - [Arrow records]: VARIANT, GEOMETRY, GEOGRAPHY, FILE, and FINITE_VECTOR read their physical type" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    const annotations = [_]zparq.LogicalType{
+        .{ .variant = null },
+        .{ .geometry = null },
+        .{ .geography = .{ .crs = null, .algorithm = null } },
+        .file,
+        .{ .unrecognized = 20 },
+    };
+    for (annotations) |annotation| {
+        reader.metadata.schema[6].logical_type = annotation;
+        try expectFormat(&reader, "z");
+    }
+    // A group with one of these annotations is a struct, as with an unrecognized one.
+    var nested_reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
+    defer nested_reader.deinit();
+    nested_reader.metadata.schema[4].logical_type = .{ .variant = null };
+    var points = try zparq.readRowGroup(gpa, &nested_reader, 0);
+    defer points.deinit();
+    try std.testing.expectEqualStrings("+s", std.mem.span(points.schema.children.?[1].format.?));
+}
+
+test "[failure] - [Arrow records]: JSON, ENUM, and BSON on a non-byte-array column are refused" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    reader.metadata.schema[2].logical_type = .json;
+    try std.testing.expectError(error.InvalidSchema, zparq.readRowGroup(gpa, &reader, 0));
+    reader.metadata.schema[2].logical_type = null;
+    reader.metadata.schema[2].converted_type = .bson;
+    try std.testing.expectError(error.InvalidSchema, zparq.readRowGroup(gpa, &reader, 0));
+}
+
 test "[failure] - [Arrow records]: refuses unsupported group annotations and legacy list shapes" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer reader.deinit();

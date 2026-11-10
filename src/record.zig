@@ -1411,7 +1411,11 @@ fn parseNode(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, 
         const map = if (annotation) |a| a == .map else source.converted_type == .map;
         node.kind = if (list) .list else if (map) .map else .structure;
         node.format = if (list) "+l" else if (map) "+m" else "+s";
-        if (annotation) |value| if (value != .unrecognized and !list and !map) return error.UnsupportedLogicalType;
+        // An annotation that names a physical meaning reads the group as a struct.
+        if (annotation) |value| switch (value) {
+            .unrecognized, .variant, .geometry, .geography, .file => {},
+            else => if (!list and !map) return error.UnsupportedLogicalType,
+        };
         if (list or map) {
             if (source.num_children != 1 or index.* >= schema.len) return error.UnsupportedNesting;
             const wrapper = schema[index.*];
@@ -1473,13 +1477,20 @@ fn primitiveFormat(allocator: std.mem.Allocator, source: metadata.SchemaNode, no
             .time_micros => .{ .time = .{ .unit = .micros, .adjusted_to_utc = true } },
             .timestamp_millis => .{ .timestamp = .{ .unit = .millis, .adjusted_to_utc = true } },
             .timestamp_micros => .{ .timestamp = .{ .unit = .micros, .adjusted_to_utc = true } },
+            .@"enum" => .@"enum",
+            .json => .json,
+            .bson => .bson,
             else => return error.UnsupportedLogicalType,
         };
     };
     if (annotation) |value| switch (value) {
-        .string => {
+        .string, .@"enum", .json => {
             if (physical != .byte_array) return error.InvalidSchema;
             node.format = "u";
+        },
+        .bson => {
+            if (physical != .byte_array) return error.InvalidSchema;
+            node.format = "z";
         },
         .integer => |integer| {
             if (physical != (if (integer.bit_width == 64) metadata.PhysicalType.int64 else .int32)) return error.InvalidSchema;
@@ -1523,8 +1534,9 @@ fn primitiveFormat(allocator: std.mem.Allocator, source: metadata.SchemaNode, no
             node.format = "e";
         },
         // A UUID on FIXED_LEN_BYTE_ARRAY(16) is the physical format already chosen.
-        // An unrecognized annotation, or a UUID on another type, is ignored.
-        .uuid, .unrecognized => {},
+        // An unrecognized annotation, or a UUID on another type, is ignored. VARIANT,
+        // GEOMETRY, GEOGRAPHY, and FILE read their physical type.
+        .uuid, .unrecognized, .variant, .geometry, .geography, .file => {},
         .unknown => {
             node.format = "n";
         },

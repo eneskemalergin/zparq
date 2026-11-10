@@ -348,7 +348,8 @@ def check_encodings(path, expected_present, expected_absent):
         name = column.path_in_schema
         named = set(column.encodings)
         pages = page_encodings(data, column)
-        used = {encoding for _, encoding in pages}
+        # A dictionary page's PLAIN encoding is not the encoding of any value, so only data pages count.
+        used = {encoding for kind, encoding in pages if kind != 2}
         for encoding in expected_present.get(name, []):
             if ENCODING_IDS[encoding] not in used:
                 failures.append(f"{path}: {name} has no page with {encoding}; pages use {sorted(used)}")

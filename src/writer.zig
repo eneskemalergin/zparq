@@ -288,6 +288,9 @@ pub const Writer = struct {
     group_raw: u64 = 0,
     pending: batch_mod.Batch = .{},
     pending_bytes: usize = 0,
+    /// PLAIN bytes of the pending run's present values, which is what the run
+    /// can add to a dictionary.
+    pending_plain: usize = 0,
     state: enum { ready, group, failed, finished } = .ready,
     group_rows: u64 = 0,
     column_rows: u64 = 0,
@@ -726,7 +729,11 @@ pub const Writer = struct {
             const cost = length + @intFromBool(field.nullable);
             const initial: usize = if (field.nullable) 9 else 0;
             if (cost > writer.options.max_page_bytes -| initial) return error.PageTooLarge;
-            if (pending.len == writer.options.max_page_rows or (pending.len != 0 and cost > writer.options.max_page_bytes - writer.pending_bytes)) try writer.flushPending(field);
+            // The PLAIN bytes of a run's present values bound what the run adds to the
+            // dictionary, so a run is cut before those bytes would pass the room left.
+            const plain: usize = if (absent) 0 else length;
+            const dictionary_room: usize = if (writer.dict_enabled) writer.options.dictionary_page_bytes -| writer.dictionary.bytes() else std.math.maxInt(usize);
+            if (pending.len == writer.options.max_page_rows or (pending.len != 0 and (cost > writer.options.max_page_bytes - writer.pending_bytes or writer.pending_plain + plain > dictionary_room))) try writer.flushPending(field);
             if (pending.len == 0) {
                 pending.physical_type = field.physical_type;
                 pending.type_length = field.type_length;
@@ -753,6 +760,7 @@ pub const Writer = struct {
             pending.null_slots += @intFromBool(absent);
             pending.null_count = pending.null_slots;
             writer.pending_bytes += cost;
+            writer.pending_plain += plain;
             writer.column_rows += 1;
         }
     }
@@ -771,6 +779,7 @@ pub const Writer = struct {
         pending.bytes.clearRetainingCapacity();
         pending.offsets.clearRetainingCapacity();
         writer.pending_bytes = 0;
+        writer.pending_plain = 0;
     }
 
     /// Writes one row group from aligned borrowed column views.

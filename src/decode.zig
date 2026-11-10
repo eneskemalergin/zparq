@@ -1413,6 +1413,32 @@ test "[failure] - [dictionary page]: rejects impossible entry counts before allo
     try std.testing.expectError(error.CorruptPage, decodeDictionary(ctx, &batch, header, &.{}));
 }
 
+test "[failure] - [encodings]: refuses ALP pages and Boolean dictionaries by name" {
+    var scratch: Scratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+    var batch: Batch = .{};
+    defer batch.deinit(std.testing.allocator);
+    const ctx: Context = .{
+        .allocator = std.testing.allocator,
+        .scratch_allocator = std.testing.allocator,
+        .scratch = &scratch,
+        .column = .{ .node = 0, .path = &.{"b"}, .physical_type = .boolean, .type_length = 0, .max_definition_level = 0, .max_repetition_level = 0, .element_definition_level = 0 },
+        .compression = .uncompressed,
+        .options = .{},
+    };
+    // An ALP data page, then a RLE_DICTIONARY data page, of a BOOLEAN column.
+    const alp: page.Header = .{ .page_type = .data_page, .uncompressed_size = 1, .compressed_size = 1, .data = .{ .num_values = 1, .encoding = .alp, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
+    const dictionary_data: page.Header = .{ .page_type = .data_page, .uncompressed_size = 1, .compressed_size = 1, .data = .{ .num_values = 1, .encoding = .rle_dictionary, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
+    var cursor: Cursor = .{};
+    try std.testing.expectError(error.UnsupportedEncoding, startDataPage(ctx, &batch, &cursor, .{ .header = alp, .payload = &.{0}, .offset = 0 }));
+    try std.testing.expectError(error.UnsupportedEncoding, startDataPage(ctx, &batch, &cursor, .{ .header = dictionary_data, .payload = &.{0}, .offset = 0 }));
+    // A BOOLEAN dictionary page, in either dictionary encoding.
+    for ([_]metadata.Encoding{ .plain, .plain_dictionary }) |encoding| {
+        const page_header: page.Header = .{ .page_type = .dictionary_page, .uncompressed_size = 1, .compressed_size = 1, .dictionary = .{ .num_values = 8, .encoding = encoding } };
+        try std.testing.expectError(error.UnsupportedEncoding, decodeDictionary(ctx, &batch, page_header, &.{0}));
+    }
+}
+
 test "[failure] - [compression]: rejects unavailable codecs before allocating page output" {
     // V1 data page: one required INT32, four uncompressed bytes, empty payload.
     const header: page.Header = .{ .page_type = .data_page, .uncompressed_size = 4, .compressed_size = 0, .data = .{ .num_values = 1, .encoding = .plain, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };

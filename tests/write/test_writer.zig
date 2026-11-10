@@ -1016,6 +1016,31 @@ test "[integration] - [writer dictionary]: a dictionary past its bound falls bac
     try expectStrings(&actual, &distinct_strings);
 }
 
+/// Writes `distinct_strings` with `options` and returns the byte length of the
+/// chunk's dictionary page, from its start to the first data page.
+fn dictionaryPageLength(options: zparq.writer.Options) !i64 {
+    var batch = try stringBatch(gpa, &distinct_strings);
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .nullable = false }}, options);
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = distinct_strings.len }});
+    try writer.finish();
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const chunk = reader.metadata.row_groups[0].columns[0];
+    return chunk.data_page_offset - chunk.dictionary_page_offset.?;
+}
+
+test "[regression] - [writer dictionary]: coalesced pages keep the dictionary within its bound" {
+    // One value per page crosses the 32-byte bound at the sixth entry. Coalesced
+    // pages must stop the dictionary at the same entry, not at the whole column.
+    const per_value = try dictionaryPageLength(.{ .dictionary_page_bytes = 32, .max_page_rows = 1 });
+    const coalesced = try dictionaryPageLength(.{ .dictionary_page_bytes = 32, .coalesce_pages = true });
+    try std.testing.expectEqual(per_value, coalesced);
+}
+
 test "[failure] - [writer dictionary]: frees partial state on allocation failure" {
     try fallbackRoundtrip(gpa);
     try std.testing.checkAllAllocationFailures(gpa, fallbackRoundtrip, .{});

@@ -35,14 +35,19 @@ Reading a column gives physical values whatever the annotation. The annotation m
 | LIST                    | yes      | yes        |
 | MAP                     | yes      | yes        |
 | legacy two-level lists  | no       | no         |
-| ENUM                    | no       | no         |
-| UUID                    | no       | no         |
-| JSON                    | no       | no         |
-| BSON                    | no       | no         |
+| ENUM                    | yes      | no         |
+| UUID                    | yes      | no         |
+| JSON                    | yes      | no         |
+| BSON                    | yes      | no         |
 | INTERVAL                | no       | no         |
-| VARIANT                 | no       | no         |
-| GEOMETRY                | no       | no         |
-| GEOGRAPHY               | no       | no         |
+| VARIANT                 | physical | no         |
+| GEOMETRY                | physical | no         |
+| GEOGRAPHY               | physical | no         |
+| FILE                    | physical | no         |
+| FINITE_VECTOR           | physical | no         |
+
+- ENUM and JSON read as UTF-8 strings, and BSON as binary. An ENUM, JSON, or BSON converted type reads the same way.
+- VARIANT, GEOMETRY, GEOGRAPHY, FILE, and FINITE_VECTOR read their physical type. Their own meaning is not read yet.
 
 - DECIMAL converts to Decimal128 and must fit it; from Arrow, `d:P,S` with P up to 38 is written. TIMESTAMP keeps whether it is adjusted to UTC, but not a zone name.
 - A schema may nest at most 64 levels deep; a deeper one fails at open with `SchemaTooDeep`.
@@ -60,8 +65,10 @@ Reading a column gives physical values whatever the annotation. The annotation m
 | DELTA_LENGTH_BYTE_ARRAY  | yes         | yes   |
 | DELTA_BYTE_ARRAY         | yes         | yes   |
 | BYTE_STREAM_SPLIT        | yes         | yes   |
+| ALP                      | no          | no    |
 
 - PLAIN_DICTIONARY is the deprecated name of the same dictionary scheme; zparq writes RLE_DICTIONARY pages after a PLAIN dictionary page.
+- A BOOLEAN column's dictionary pages, in either dictionary encoding, and ALP pages are refused with `UnsupportedEncoding`.
 - BIT_PACKED is read only as the deprecated level encoding; as a value encoding it is refused.
 - BYTE_STREAM_SPLIT is written for FLOAT, DOUBLE, INT32, INT64, and FIXED_LEN_BYTE_ARRAY. DELTA_BINARY_PACKED is written for INT32 and INT64, DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY for BYTE_ARRAY, and DELTA_BYTE_ARRAY also for FIXED_LEN_BYTE_ARRAY.
 
