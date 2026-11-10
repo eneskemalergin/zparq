@@ -225,7 +225,7 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
     } else if (std.mem.eql(u8, format, "g")) blk: {
         width = 8;
         break :blk .double;
-    } else if (std.mem.eql(u8, format, "z") or std.mem.eql(u8, format, "u") or std.mem.eql(u8, format, "vz") or std.mem.eql(u8, format, "vu")) .byte_array else if (std.mem.startsWith(u8, format, "w:")) blk: {
+    } else if (std.mem.eql(u8, format, "z") or std.mem.eql(u8, format, "u") or std.mem.eql(u8, format, "Z") or std.mem.eql(u8, format, "U") or std.mem.eql(u8, format, "vz") or std.mem.eql(u8, format, "vu")) .byte_array else if (std.mem.startsWith(u8, format, "w:")) blk: {
         width = std.fmt.parseInt(u32, format[2..], 10) catch return error.UnsupportedType;
         if (width == 0) return error.UnsupportedType;
         break :blk .fixed_len_byte_array;
@@ -269,16 +269,19 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
             batch.offsets.items[i + 1] = @intCast(batch.bytes.items.len);
         }
     } else if (variable) {
-        if (end > (std.math.maxInt(usize) / 4) - 1) return error.OffsetOverflow;
+        const wide = std.mem.eql(u8, format, "U") or std.mem.eql(u8, format, "Z");
+        const step: usize = if (wide) 8 else 4;
+        if (end > (std.math.maxInt(usize) / step) - 1) return error.OffsetOverflow;
         const raw: [*]const u8 = @ptrCast(buffers[1] orelse return error.InvalidArray);
-        const start = std.mem.readInt(i32, raw[offset * 4 ..][0..4], .little);
+        const start = offsetEntry(raw, offset, wide);
         if (start < 0) return error.InvalidArray;
         try batch.offsets.resize(allocator, count + 1);
         var previous = start;
         for (batch.offsets.items, 0..) |*item, i| {
-            const value = std.mem.readInt(i32, raw[(offset + i) * 4 ..][0..4], .little);
+            const value = offsetEntry(raw, offset + i, wide);
             if (value < previous) return error.InvalidArray;
-            item.* = @intCast(value - start);
+            // The batch holds 32-bit offsets, so a 64-bit array past 4 GiB of bytes is refused.
+            item.* = std.math.cast(u32, value - start) orelse return error.OffsetOverflow;
             previous = value;
         }
         const length: usize = @intCast(previous - start);
@@ -307,6 +310,12 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
         }
     }
     return batch;
+}
+
+/// Reads entry `index` of a binary offsets buffer of 32-bit or 64-bit entries.
+fn offsetEntry(raw: [*]const u8, index: usize, wide: bool) i64 {
+    if (wide) return std.mem.readInt(i64, raw[index * 8 ..][0..8], .little);
+    return std.mem.readInt(i32, raw[index * 4 ..][0..4], .little);
 }
 
 /// Bytes of one view of a binary or utf-8 view array, and the longest value a

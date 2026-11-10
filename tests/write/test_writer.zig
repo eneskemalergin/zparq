@@ -85,7 +85,9 @@ fn nestedRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.Options) 
     try std.testing.expectEqual(@as(usize, 4), count);
 }
 
-fn bufferedRoundtrip(allocator: std.mem.Allocator) !void {
+/// Writes the eight rows of `flat_plain` as three row groups through a buffered
+/// writer that takes `allocator`; the file goes to `output`, which uses gpa.
+fn bufferedWrite(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating) !void {
     var source = try zparq.openBuffer(allocator, support.fixtures.flat_plain, .{});
     defer source.deinit();
     var batches: [7]zparq.Batch = @splat(.{});
@@ -95,8 +97,6 @@ fn bufferedRoundtrip(allocator: std.mem.Allocator) !void {
         batch.* = try source.readColumn(allocator, 0, i, .{});
         field.* = .{ .name = column.path[0], .physical_type = column.physical_type, .type_length = @intCast(column.type_length), .utf8 = column.physical_type == .byte_array };
     }
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
     var writer = try zparq.writer.BufferedWriter.init(allocator, &output.writer, &fields, .{ .max_group_rows = 3 });
     defer writer.deinit();
     var offset: usize = 0;
@@ -108,35 +108,84 @@ fn bufferedRoundtrip(allocator: std.mem.Allocator) !void {
     }
     try writer.finish();
     try std.testing.expectError(error.InvalidState, writer.finish());
-    var reader = try zparq.openBuffer(allocator, output.written(), .{});
-    defer reader.deinit();
-    try std.testing.expectEqual(@as(usize, 3), reader.metadata.row_groups.len);
-    offset = 0;
-    for (reader.metadata.row_groups, 0..) |group, index| {
-        for (&batches, 0..) |*expected, column| {
-            var actual = try reader.readColumn(allocator, index, column, .{});
-            defer actual.deinit(allocator);
-            for (0..actual.valueCount()) |i| {
-                try std.testing.expectEqual(expected.isNull(offset + i), actual.isNull(i));
-                switch (actual.physical_type) {
-                    .boolean => try std.testing.expectEqual(expected.boolean(offset + i), actual.boolean(i)),
-                    .byte_array, .fixed_len_byte_array => try std.testing.expectEqualSlices(u8, expected.byteArray(offset + i), actual.byteArray(i)),
-                    .int32 => try std.testing.expectEqual((try expected.values(i32))[offset + i], (try actual.values(i32))[i]),
-                    .int64 => try std.testing.expectEqual((try expected.values(i64))[offset + i], (try actual.values(i64))[i]),
-                    .float => try std.testing.expectEqual(@as(u32, @bitCast((try expected.values(f32))[offset + i])), @as(u32, @bitCast((try actual.values(f32))[i]))),
-                    .double => try std.testing.expectEqual(@as(u64, @bitCast((try expected.values(f64))[offset + i])), @as(u64, @bitCast((try actual.values(f64))[i]))),
-                    else => return error.TestUnexpectedResult,
-                }
-            }
-        }
-        offset += @intCast(group.num_rows);
-    }
-    try std.testing.expectEqual(@as(usize, 8), offset);
 }
 
-test "[integration] - [buffered writer]: combines small batches and releases allocation failures" {
-    try bufferedRoundtrip(gpa);
-    try std.testing.checkAllAllocationFailures(gpa, bufferedRoundtrip, .{});
+/// Reads row group `index` of `bytes`, which hold the rows of `flat_plain`, and
+/// checks its values against the fixture. The reader takes `allocator`; the
+/// fixture and the expected values use gpa.
+fn bufferedReadGroup(allocator: std.mem.Allocator, bytes: []const u8, index: usize) !void {
+    var source = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer source.deinit();
+    var batches: [7]zparq.Batch = @splat(.{});
+    defer for (&batches) |*batch| batch.deinit(gpa);
+    for (&batches, 0..) |*batch, i| batch.* = try source.readColumn(gpa, 0, i, .{});
+    var reader = try zparq.openBuffer(allocator, bytes, .{});
+    defer reader.deinit();
+    var offset: usize = 0;
+    for (reader.metadata.row_groups[0..index]) |group| offset += @intCast(group.num_rows);
+    for (&batches, 0..) |*expected, column| {
+        var actual = try reader.readColumn(allocator, index, column, .{});
+        defer actual.deinit(allocator);
+        for (0..actual.valueCount()) |i| {
+            try std.testing.expectEqual(expected.isNull(offset + i), actual.isNull(i));
+            switch (actual.physical_type) {
+                .boolean => try std.testing.expectEqual(expected.boolean(offset + i), actual.boolean(i)),
+                .byte_array, .fixed_len_byte_array => try std.testing.expectEqualSlices(u8, expected.byteArray(offset + i), actual.byteArray(i)),
+                .int32 => try std.testing.expectEqual((try expected.values(i32))[offset + i], (try actual.values(i32))[i]),
+                .int64 => try std.testing.expectEqual((try expected.values(i64))[offset + i], (try actual.values(i64))[i]),
+                .float => try std.testing.expectEqual(@as(u32, @bitCast((try expected.values(f32))[offset + i])), @as(u32, @bitCast((try actual.values(f32))[i]))),
+                .double => try std.testing.expectEqual(@as(u64, @bitCast((try expected.values(f64))[offset + i])), @as(u64, @bitCast((try actual.values(f64))[i]))),
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    }
+}
+
+/// Checks that `bytes` holds three row groups of the eight rows, and every group's values.
+fn bufferedReadAll(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var reader = try zparq.openBuffer(allocator, bytes, .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(usize, 3), reader.metadata.row_groups.len);
+    try std.testing.expectEqual(@as(i64, 8), reader.metadata.num_rows);
+    for (0..3) |index| try bufferedReadGroup(allocator, bytes, index);
+}
+
+test "[integration] - [buffered writer]: combines small batches" {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try bufferedWrite(gpa, &output);
+    try bufferedReadAll(gpa, output.written());
+}
+
+fn bufferedWriteOnce(allocator: std.mem.Allocator) !void {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try bufferedWrite(allocator, &output);
+}
+
+test "[failure] - [buffered writer]: releases allocation failures while writing" {
+    try std.testing.checkAllAllocationFailures(gpa, bufferedWriteOnce, .{});
+}
+
+test "[failure] - [buffered writer]: releases allocation failures while reading the first row group" {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try bufferedWrite(gpa, &output);
+    try std.testing.checkAllAllocationFailures(gpa, bufferedReadGroup, .{ output.written(), @as(usize, 0) });
+}
+
+test "[failure] - [buffered writer]: releases allocation failures while reading the middle row group" {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try bufferedWrite(gpa, &output);
+    try std.testing.checkAllAllocationFailures(gpa, bufferedReadGroup, .{ output.written(), @as(usize, 1) });
+}
+
+test "[failure] - [buffered writer]: releases allocation failures while reading the last row group" {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try bufferedWrite(gpa, &output);
+    try std.testing.checkAllAllocationFailures(gpa, bufferedReadGroup, .{ output.written(), @as(usize, 2) });
 }
 
 test "[integration] - [buffered writer]: byte limits split groups and sink failure prevents finish" {

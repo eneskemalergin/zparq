@@ -541,6 +541,47 @@ test "[integration] - [Arrow import]: copies unaligned unsigned values and binar
     try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
 }
 
+test "[integration] - [Arrow import]: copies 64-bit offset binary and string arrays, sliced" {
+    var raw: [24]u8 align(8) = @splat(0);
+    std.mem.writeInt(i64, raw[0..8], 1, .little);
+    std.mem.writeInt(i64, raw[8..16], 3, .little);
+    std.mem.writeInt(i64, raw[16..24], 6, .little);
+    const buffers = [_]?*const anyopaque{ null, &raw, "_abcde" };
+    var array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 3, .buffers = &buffers, .release = foreignArrayRelease };
+    var schema: zparq.arrow.Schema = .{ .format = "Z", .release = foreignSchemaRelease };
+    var binary = try zparq.arrow.importArray(gpa, &array, &schema);
+    defer binary.deinit(gpa);
+    try std.testing.expectEqualStrings("ab", binary.byteArray(0));
+    try std.testing.expectEqualStrings("cde", binary.byteArray(1));
+
+    schema.format = "U";
+    array.offset = 1;
+    array.length = 1;
+    var text = try zparq.arrow.importArray(gpa, &array, &schema);
+    defer text.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), text.len);
+    try std.testing.expectEqualStrings("cde", text.byteArray(0));
+}
+
+test "[failure] - [Arrow import]: refuses 64-bit offsets that decrease, are negative, or exceed 32 bits" {
+    var raw: [24]u8 align(8) = @splat(0);
+    std.mem.writeInt(i64, raw[0..8], 0, .little);
+    std.mem.writeInt(i64, raw[8..16], 3, .little);
+    std.mem.writeInt(i64, raw[16..24], 6, .little);
+    const buffers = [_]?*const anyopaque{ null, &raw, "_abcde" };
+    var array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 3, .buffers = &buffers, .release = foreignArrayRelease };
+    var schema: zparq.arrow.Schema = .{ .format = "U", .release = foreignSchemaRelease };
+
+    std.mem.writeInt(i64, raw[0..8], -1, .little);
+    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
+    std.mem.writeInt(i64, raw[0..8], 0, .little);
+    std.mem.writeInt(i64, raw[16..24], 2, .little);
+    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
+    std.mem.writeInt(i64, raw[16..24], 1 << 32, .little);
+    try std.testing.expectError(error.OffsetOverflow, zparq.arrow.importArray(gpa, &array, &schema));
+    try std.testing.expect(array.release != null and schema.release != null);
+}
+
 test "[integration] - [Arrow import]: reads string and binary views, inline and in data buffers" {
     // Row 0 is inline, row 1 is null, row 2 starts the first data buffer, and row 3 is
     // a range of the second. Imported from offset 1, the array holds rows 1 to 3.
