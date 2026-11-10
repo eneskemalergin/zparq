@@ -456,10 +456,33 @@ test "[failure] - [Arrow IPC]: an offsets buffer whose interior leaves the value
     try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
 }
 
-const IpcSeed = struct { bytes: []const u8 };
+/// The valid inputs a damage campaign picks from and mutates: a nested file, a flat
+/// one, and the flat one with its string field as dictionary and as view arrays.
+const IpcSeeds = struct { inputs: []const []const u8 };
 
-fn damageIpcStream(seed: IpcSeed, smith: *std.testing.Smith) anyerror!void {
-    const damaged = try gpa.dupe(u8, seed.bytes);
+const IpcKind = enum { stream, file };
+
+/// The string field of `flat_plain`, the field the dictionary and view seeds export.
+const string_field = 5;
+
+fn writeFixture(allocator: std.mem.Allocator, kind: IpcKind, bytes: []const u8, options: zparq.RecordBatchReaderOptions) ![]u8 {
+    return switch (kind) {
+        .stream => fixtureIpcWith(allocator, bytes, options, .{}),
+        .file => fixtureFile(allocator, bytes, options, .{}),
+    };
+}
+
+fn ipcSeeds(allocator: std.mem.Allocator, kind: IpcKind) !IpcSeeds {
+    const nested = try writeFixture(allocator, kind, support.fixtures.nested, .{});
+    const flat = try writeFixture(allocator, kind, support.fixtures.flat_plain, .{});
+    const dictionary = try writeFixture(allocator, kind, support.fixtures.flat_plain, .{ .dictionary_fields = &.{string_field} });
+    const views = try writeFixture(allocator, kind, support.fixtures.flat_plain, .{ .view_fields = &.{string_field} });
+    return .{ .inputs = try allocator.dupe([]const u8, &.{ nested, flat, dictionary, views }) };
+}
+
+fn damageIpcStream(seeds: IpcSeeds, smith: *std.testing.Smith) anyerror!void {
+    const chosen = seeds.inputs[smith.valueRangeLessThan(u32, 0, @intCast(seeds.inputs.len))];
+    const damaged = try gpa.dupe(u8, chosen);
     defer gpa.free(damaged);
     for (0..smith.valueRangeAtMost(u8, 0, 4)) |_| {
         damaged[smith.valueRangeLessThan(u32, 0, @intCast(damaged.len))] = smith.value(u8);
@@ -467,8 +490,9 @@ fn damageIpcStream(seed: IpcSeed, smith: *std.testing.Smith) anyerror!void {
     _ = readRows(gpa, damaged) catch {};
 }
 
-fn damageIpcFile(seed: IpcSeed, smith: *std.testing.Smith) anyerror!void {
-    const damaged = try gpa.dupe(u8, seed.bytes);
+fn damageIpcFile(seeds: IpcSeeds, smith: *std.testing.Smith) anyerror!void {
+    const chosen = seeds.inputs[smith.valueRangeLessThan(u32, 0, @intCast(seeds.inputs.len))];
+    const damaged = try gpa.dupe(u8, chosen);
     defer gpa.free(damaged);
     for (0..smith.valueRangeAtMost(u8, 0, 4)) |_| {
         damaged[smith.valueRangeLessThan(u32, 0, @intCast(damaged.len))] = smith.value(u8);
@@ -477,13 +501,19 @@ fn damageIpcFile(seed: IpcSeed, smith: *std.testing.Smith) anyerror!void {
 }
 
 test "[fuzz] - [Arrow IPC]: damaged streams read rows or a named error without a crash" {
-    const bytes = try fixtureIpc(gpa, support.fixtures.nested, .{});
-    defer gpa.free(bytes);
-    try std.testing.fuzz(IpcSeed{ .bytes = bytes }, damageIpcStream, .{ .corpus = &.{ "", "\x00\x01\x02", "\xff\x80\x7f\x00" } });
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const seeds = try ipcSeeds(arena.allocator(), .stream);
+    // Each seed is valid before it is damaged, so a dictionary or view stream that
+    // no longer reads fails here rather than passing as a damaged input.
+    for (seeds.inputs) |input| _ = try readRows(gpa, input);
+    try std.testing.fuzz(seeds, damageIpcStream, .{ .corpus = &.{ "", "\x00\x01\x02", "\xff\x80\x7f\x00" } });
 }
 
 test "[fuzz] - [Arrow IPC file]: damaged files read rows or a named error without a crash" {
-    const bytes = try fixtureFile(gpa, support.fixtures.nested, .{}, .{});
-    defer gpa.free(bytes);
-    try std.testing.fuzz(IpcSeed{ .bytes = bytes }, damageIpcFile, .{ .corpus = &.{ "", "\x00\x01\x02", "\xff\x80\x7f\x00" } });
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const seeds = try ipcSeeds(arena.allocator(), .file);
+    for (seeds.inputs) |input| _ = try readFileRows(gpa, input);
+    try std.testing.fuzz(seeds, damageIpcFile, .{ .corpus = &.{ "", "\x00\x01\x02", "\xff\x80\x7f\x00" } });
 }

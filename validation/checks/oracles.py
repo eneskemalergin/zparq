@@ -349,7 +349,15 @@ def matches_original(result, original):
     return all(original.columns.get(key) == column for key, column in readable.items())
 
 
-def explained(result, rules, original, peer=None):
+def record_refusals(record):
+    """The top-level fields that a record-layout dump refuses: each field with a
+    column the dump reports as an error. A dump refused as a whole names none."""
+    if record is None or record.status != "ok":
+        return set()
+    return {column["path"][0] for column in record.columns.values() if "error" in column}
+
+
+def explained(result, rules, original, peer=None, record=None):
     """Whether a case's outcome is a known difference, not a defect.
 
     `peer(result)` gives PyArrow's verdict per column zparq read: a dict from
@@ -358,6 +366,11 @@ def explained(result, rules, original, peer=None):
     zparq's that equals the undamaged file, or that PyArrow reads the same
     way, is zparq's reading; a rule only excuses a peer part when every
     column zparq read is one of those.
+
+    `record()` gives the record-layout dump of the case, a Run, and is called only
+    when needed. A column that PyArrow reads differently or refuses is still zparq's reading
+    when parquet-rs reads it exactly as zparq does and the record layout refuses
+    its top-level field: no record a reader gets holds a value of that field.
     """
     if result.outcome == "crash":
         return False
@@ -369,6 +382,15 @@ def explained(result, rules, original, peer=None):
         if "value" not in cache:
             cache["value"] = peer(result) if peer is not None else None
         return cache["value"]
+
+    def refused_fields():
+        if "fields" not in cache:
+            cache["fields"] = record_refusals(record() if record is not None else None)
+        return cache["fields"]
+
+    def read_alike(key, column):
+        theirs = result.peer.columns.get(key)
+        return theirs is not None and "error" not in theirs and compare_column(column, theirs) is None
 
     def agree_all():
         found = verdicts()
@@ -385,6 +407,8 @@ def explained(result, rules, original, peer=None):
             if verdict == "agree":
                 continue
             if verdict == "refused" and original is not None and original.columns.get(key) == column:
+                continue
+            if verdict in ("differ", "refused") and read_alike(key, column) and column["path"][0] in refused_fields():
                 continue
             return False
         return True
@@ -645,6 +669,14 @@ def mutation_case(args, inputs, index, work):
     return source, changes, region, case, check_file(args, case)
 
 
+def record_run(args, case, result):
+    """The record-layout dump of a mutation case: the campaign's own dump when it
+    already reads the record layout, else a dump of the case in that layout."""
+    if args.zparq_layout != "spaced":
+        return result.zparq
+    return dump_zparq(args.zparq, case, args.timeout, "record")
+
+
 def cmd_mutate(args):
     rules = load_rules(args.rules)
     # Sorted by path, so a case depends on the seed and the set of files, not on
@@ -682,7 +714,8 @@ def cmd_mutate(args):
             tally = regions.setdefault(region, {"cases": 0, "outcomes": {}})
             tally["cases"] += 1
             tally["outcomes"][outcome] = tally["outcomes"].get(outcome, 0) + 1
-            bad = not explained(result, rules, originals[source], peer=lambda found: pyarrow.verdicts(case, found.zparq.columns))
+            bad = not explained(result, rules, originals[source], peer=lambda found: pyarrow.verdicts(case, found.zparq.columns),
+                                record=lambda: record_run(args, case, result))
             if bad:
                 unexplained += 1
                 kind = outcome.split(":")[0]

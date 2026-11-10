@@ -6,9 +6,13 @@
 # zparq refusal of a column. It never excuses a difference or a crash of zparq.
 # A row applies only when every column zparq reads equals the undamaged file
 # or agrees with PyArrow (value, null position, and level), and a column that
-# PyArrow refuses equals the undamaged file. PyArrow agreement alone explains
-# a peer part or a differ with no row: parquet-rs disagrees with both zparq
-# and PyArrow. Columns both readers refuse are agreement.
+# PyArrow refuses equals the undamaged file. A column that PyArrow reads
+# differently or refuses also passes when parquet-rs reads it exactly as zparq
+# does and the record layout refuses its top-level field (oracles.py explained):
+# zparq's spaced reading is then the one both decoders give, and no record holds
+# a value of the field. PyArrow agreement alone explains a peer part or a differ
+# with no row: parquet-rs disagrees with both zparq and PyArrow. Columns both
+# readers refuse are agreement.
 #
 # Deprecated BIT_PACKED levels: the format packs them from the most significant
 # bit (parquet-format Encodings, BIT_PACKED: values 1 to 7 at width 3 are

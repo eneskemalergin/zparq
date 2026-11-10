@@ -215,6 +215,99 @@ class PyArrowVerdicts(unittest.TestCase):
             self.assertEqual(sorted(pyarrow_verdicts(compare_pyarrow, request)), [(0, 0, "refused"), (0, 1, "agree")])
 
 
+def leaf(path, values):
+    """A required flat leaf of two rows, as zparq and parquet-rs dump it."""
+    return {"path": path, "physical": 1, "rows": 2, "values": values, "definition_levels": None, "repetition_levels": None,
+            "max_definition_level": 0, "max_repetition_level": 0}
+
+
+class RecordLayoutRule(unittest.TestCase):
+    """A column that PyArrow reads differently is zparq's reading when parquet-rs reads
+    it exactly as zparq does and the record layout refuses its top-level field."""
+
+    RULES = [("unsupported:*", "-", "a named refusal of a column")]
+    LEAF_X = leaf(["s", "x"], ["01000000", "02000000"])
+    DAMAGED = leaf(["s", "y"], ["03000000", "04000000"])
+    ORIGINAL = leaf(["s", "y"], ["00000000", "04000000"])
+    REFUSED_Z = leaf(["s", "z"], ["05000000", "06000000"])
+    OTHER = leaf(["t"], ["07000000", "08000000"])
+
+    def case(self, peer_damaged=DAMAGED, peer_refused=False):
+        """zparq refuses s.z, as in case 153768; parquet-rs reads s.z and the damaged leaf s.y."""
+        zparq = Fake(columns={(0, 0): self.LEAF_X, (0, 1): self.DAMAGED,
+                              (0, 2): {"path": ["s", "z"], "error": "InvalidMetadata"}, (0, 3): self.OTHER})
+        peer_columns = {(0, 0): self.LEAF_X, (0, 1): {"path": ["s", "y"], "error": "Truncated"} if peer_refused else peer_damaged,
+                        (0, 2): self.REFUSED_Z, (0, 3): self.OTHER}
+        return FileResult("case.parquet", zparq, Fake(columns=peer_columns))
+
+    def original(self):
+        return Fake(columns={(0, 0): self.LEAF_X, (0, 1): self.ORIGINAL, (0, 3): self.OTHER})
+
+    def pyarrow(self, found):
+        return {(0, 0): "agree", (0, 1): "differ", (0, 3): "agree"}
+
+    def test_refused_field_excuses_the_damaged_leaf_that_both_decoders_read_alike(self):
+        case = self.case()
+        self.assertEqual(case.outcome, "unsupported:InvalidMetadata")
+        record = Fake(columns={(0, 0): self.LEAF_X, (0, 1): self.DAMAGED,
+                               (0, 2): {"path": ["s", "z"], "error": "InvalidMetadata"}, (0, 3): self.OTHER})
+        self.assertTrue(explained(case, self.RULES, self.original(), peer=self.pyarrow, record=lambda: record))
+
+    def test_a_record_layout_that_refuses_the_damaged_leaf_too_excuses_it(self):
+        refused = {"path": ["s", "y"], "error": "InvalidMetadata"}
+        record = Fake(columns={(0, 0): refused, (0, 1): refused, (0, 2): refused, (0, 3): self.OTHER})
+        self.assertTrue(explained(self.case(), self.RULES, self.original(), peer=self.pyarrow, record=lambda: record))
+
+    def test_a_record_layout_that_reads_the_field_does_not_excuse_it(self):
+        record = Fake(columns={(0, 0): self.LEAF_X, (0, 1): self.DAMAGED, (0, 2): self.REFUSED_Z, (0, 3): self.OTHER})
+        self.assertFalse(explained(self.case(), self.RULES, self.original(), peer=self.pyarrow, record=lambda: record))
+
+    def test_a_refusal_of_another_field_does_not_excuse_it(self):
+        record = Fake(columns={(0, 0): self.LEAF_X, (0, 1): self.DAMAGED, (0, 2): self.REFUSED_Z,
+                               (0, 3): {"path": ["t"], "error": "InvalidMetadata"}})
+        self.assertFalse(explained(self.case(), self.RULES, self.original(), peer=self.pyarrow, record=lambda: record))
+
+    def test_a_record_layout_refused_as_a_whole_does_not_excuse_it(self):
+        record = Fake("reject", error="InvalidMetadata")
+        self.assertFalse(explained(self.case(), self.RULES, self.original(), peer=self.pyarrow, record=lambda: record))
+
+    def test_refused_field_excuses_a_damaged_leaf_that_pyarrow_refuses(self):
+        refuses = lambda found: {(0, 0): "agree", (0, 1): "refused", (0, 3): "agree"}
+        record = Fake(columns={(0, 0): self.LEAF_X, (0, 1): self.DAMAGED,
+                               (0, 2): {"path": ["s", "z"], "error": "InvalidMetadata"}, (0, 3): self.OTHER})
+        self.assertTrue(explained(self.case(), self.RULES, self.original(), peer=refuses, record=lambda: record))
+
+    def test_a_record_layout_that_reads_the_field_does_not_excuse_a_leaf_pyarrow_refuses(self):
+        refuses = lambda found: {(0, 0): "agree", (0, 1): "refused", (0, 3): "agree"}
+        record = Fake(columns={(0, 0): self.LEAF_X, (0, 1): self.DAMAGED, (0, 2): self.REFUSED_Z, (0, 3): self.OTHER})
+        self.assertFalse(explained(self.case(), self.RULES, self.original(), peer=refuses, record=lambda: record))
+
+    def test_parquet_rs_must_read_the_damaged_leaf(self):
+        record = Fake(columns={(0, 1): {"path": ["s", "y"], "error": "InvalidMetadata"}, (0, 2): {"path": ["s", "z"], "error": "InvalidMetadata"}})
+        case = self.case(peer_refused=True)
+        self.assertFalse(explained(case, self.RULES, self.original(), peer=self.pyarrow, record=lambda: record))
+
+    def test_a_value_parquet_rs_reads_differently_is_not_excused(self):
+        record = Fake(columns={(0, 0): self.LEAF_X, (0, 1): {"path": ["s", "y"], "error": "InvalidMetadata"}, (0, 2): {"path": ["s", "z"], "error": "InvalidMetadata"}})
+        case = self.case(peer_damaged=leaf(["s", "y"], ["03000000", "0a000000"]))
+        self.assertEqual(case.outcome, "differ")
+        self.assertFalse(explained(case, self.RULES, self.original(), peer=self.pyarrow, record=lambda: record))
+
+    def test_without_a_rule_row_the_refusal_is_not_excused(self):
+        record = Fake(columns={(0, 0): self.LEAF_X, (0, 1): {"path": ["s", "y"], "error": "InvalidMetadata"}, (0, 2): {"path": ["s", "z"], "error": "InvalidMetadata"}})
+        self.assertFalse(explained(self.case(), [], self.original(), peer=self.pyarrow, record=lambda: record))
+
+    def test_the_record_layout_is_read_only_when_a_rule_needs_it(self):
+        calls = []
+
+        def record():
+            calls.append(True)
+            return Fake(columns={})
+
+        self.assertTrue(explained(self.case(), self.RULES, self.original(), peer=lambda found: {(0, 0): "agree", (0, 1): "agree", (0, 3): "agree"}, record=record))
+        self.assertEqual(calls, [])
+
+
 class Limits(unittest.TestCase):
     def test_reader_runs_under_the_address_space_limit(self):
         self.assertEqual(Run([sys.executable, "-c", "bytearray(2 << 30)"], timeout=60).status, "reject")
