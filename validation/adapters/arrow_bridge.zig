@@ -49,6 +49,18 @@ export fn zparq_open_dictionary_stream(reader: *zparq.Reader, column: usize, str
     return 0;
 }
 
+/// Exports one top-level field of every row group as a stream of arrays with
+/// 64-bit offsets, at most 700 rows each.
+export fn zparq_open_large_stream(reader: *zparq.Reader, column: usize, stream: *zparq.arrow.Stream) c_int {
+    const fields = [_]usize{column};
+    var records = zparq.RecordBatchReader.init(std.heap.page_allocator, reader, .{ .fields = &fields, .large_offsets = true, .max_rows = 700 }) catch return 1;
+    stream.* = zparq.arrow.exportRecordStream(records) catch {
+        records.deinit();
+        return 1;
+    };
+    return 0;
+}
+
 /// Exports one top-level byte-array field of every row group as a stream of
 /// binary or utf-8 view arrays, at most 700 rows each.
 export fn zparq_open_view_stream(reader: *zparq.Reader, column: usize, stream: *zparq.arrow.Stream) c_int {

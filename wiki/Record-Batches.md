@@ -77,6 +77,8 @@ A field that is nested, repeated, or not a byte array fails at `init` with `erro
 
 `nextArray()` returns the next batch as an owned Arrow struct array, one child per selected field, and `nextArrow()` returns its schema with it. `arrow.exportRecordStream` wraps the whole stream as an Arrow C stream. Both are on [Arrow exchange](Arrow-Exchange).
 
+`large_offsets` (default `false`) exports every UTF-8 and binary field, and every list, with 64-bit offsets: `large_utf8` (`U`), `large_binary` (`Z`), and `large_list` (`+L`). Dictionary and view arrays keep their layouts, and maps keep 32-bit offsets, as Arrow's map type does. The arrays take 4 more bytes per offset than `max_output_bytes` charges.
+
 ## Memory
 
 Each batch decodes only the values it takes, so a leaf's decoded window is about one batch wide whatever the page's size. A page's decompressed body and its dictionary stay in memory until the page or chunk is finished. `max_decode_bytes` is one budget for every selected leaf together; [Memory and limits](Memory-and-Limits#record-batches) gives its default and the bound on the stream's peak.

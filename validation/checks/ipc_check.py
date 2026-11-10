@@ -4,7 +4,8 @@ Each Parquet input is written by zparq as an IPC stream and as an IPC file, each
 uncompressed, with zstd, and with LZ4 frames. PyArrow reads every output, and its
 schema and values must equal the Parquet file's. The string fields are written
 again as dictionary arrays and as view arrays, and PyArrow decodes those before
-the comparison.
+the comparison. With 64-bit offsets, strings and lists are written as large
+types, and PyArrow must read them as the same values in large types.
 
 PyArrow writes the same kinds with each codec, and zparq reads and rewrites each
 output. PyArrow must read every rewrite with the same schema and values.
@@ -52,6 +53,19 @@ def pyarrow_files(stream_path):
     return True
 
 
+def large_type(kind):
+    """The type with 64-bit offsets in place of 32-bit ones; maps keep their type."""
+    if pa.types.is_string(kind):
+        return pa.large_string()
+    if pa.types.is_binary(kind):
+        return pa.large_binary()
+    if pa.types.is_list(kind):
+        return pa.large_list(large_type(kind.value_type))
+    if pa.types.is_struct(kind):
+        return pa.struct([pa.field(field.name, large_type(field.type), field.nullable) for field in kind])
+    return kind
+
+
 def decoded(table):
     """The table with dictionary and view columns replaced by their values."""
     columns = []
@@ -93,6 +107,7 @@ def main():
 
     for number, source in enumerate(args.inputs):
         source = source.resolve()
+        cases_before = len(results)
         table = pq.read_table(source)
         strings = [i for i, field in enumerate(table.schema) if pa.types.is_string(field.type) or pa.types.is_binary(field.type)]
         for kind in KINDS:
@@ -118,6 +133,10 @@ def main():
                         continue
                     subprocess.run([str(part) for part in command], check=True, capture_output=True, timeout=600)
                     check(name, table, decoded(read_ipc(target, kind)))
+        large = pa.schema([pa.field(field.name, large_type(field.type), field.nullable) for field in table.schema])
+        target = fresh(args.directory / f"{number}-zparq-stream-large.arrow")
+        subprocess.run([str(args.write.resolve()), str(source), str(target), "stream", "none", "--large"], check=True, capture_output=True, timeout=600)
+        check(f"{source.name} zparq stream large", table.cast(large), read_ipc(target, "stream"))
         for kind in KINDS:
             for label, codec in CODECS:
                 made = fresh(args.directory / f"{number}-pyarrow-{kind}-{label}.arrow")
@@ -130,7 +149,7 @@ def main():
                 command = [args.rewrite.resolve(), made, rewritten, kind, "none"]
                 subprocess.run([str(part) for part in command], check=True, capture_output=True, timeout=600)
                 check(f"{source.name} pyarrow {kind} {label} through zparq", table, read_ipc(rewritten, kind))
-        print(f"PASS {source.name}: {len(KINDS) * len(CODECS) * 2 + len(KINDS) * 2} IPC cases", flush=True)
+        print(f"PASS {source.name}: {len(results) - cases_before} IPC cases", flush=True)
 
     print(json.dumps({"cases": len(results), "failures": failures}))
     return 1 if failures else 0

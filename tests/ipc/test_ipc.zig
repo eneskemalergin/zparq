@@ -130,6 +130,8 @@ test "[property] - [Arrow IPC]: a stream read back writes the same bytes, compre
         .{ .bytes = support.fixtures.nested_strings, .options = .{} },
         .{ .bytes = support.fixtures.dictionary_fallback, .options = .{ .dictionary_fields = &.{0} } },
         .{ .bytes = support.fixtures.dictionary_fallback, .options = .{ .view_fields = &.{1} } },
+        .{ .bytes = support.fixtures.nested_strings, .options = .{ .large_offsets = true } },
+        .{ .bytes = support.fixtures.nested, .options = .{ .large_offsets = true } },
     };
     const codecs = [_]?zparq.ipc.Codec{ null, .zstd, .lz4_frame };
     for (cases) |case| {

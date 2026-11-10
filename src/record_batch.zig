@@ -72,6 +72,12 @@ pub const RecordBatchReaderOptions = struct {
     /// the ranges that may match are not read; the rows that are read are
     /// returned unfiltered. Byte literals are borrowed until the stream is destroyed.
     filter: []const predicate.Term = &.{},
+    /// Exports byte-array fields and lists with 64-bit offsets (`U`, `Z`, and `+L`)
+    /// instead of 32-bit ones. Dictionary and view arrays keep their layouts, and
+    /// maps keep 32-bit offsets. The Arrow arrays take 4 more bytes per offset than
+    /// `max_output_bytes` charges; the offsets of one leaf in one batch still
+    /// fit 32 bits while they are assembled.
+    large_offsets: bool = false,
     /// Root records in one batch.
     max_rows: usize = 65_536,
     /// Logical output bytes of one batch. Each level entry costs 4 bytes, and each
@@ -232,6 +238,8 @@ pub const RecordBatchReader = struct {
     dictionary: []usize = &.{},
     /// Top-level fields exported as view arrays, owned.
     view_fields: []usize = &.{},
+    /// Whether the Arrow output uses 64-bit offsets, see `RecordBatchReaderOptions`.
+    large_offsets: bool = false,
     /// Window dictionary index of each entry that a compaction or a commit keeps,
     /// by its old index, or unmapped. The leaves take turns, so one buffer serves them all.
     remap: std.ArrayList(u32) = .empty,
@@ -413,6 +421,7 @@ pub const RecordBatchReader = struct {
         if (stream_reader.plan == null) {
             var plan = try record.Plan.init(stream_reader.allocator, stream_reader.reader.metadata.schema, stream_reader.reader.metadata.columns.len, stream_reader.fields, stream_reader.dictionary, stream_reader.view_fields);
             errdefer plan.deinit();
+            if (stream_reader.large_offsets) plan.useLargeOffsets();
             const taken = try stream_reader.allocator.alloc(Batch, plan.adopt_leaves.len);
             @memset(taken, .{});
             stream_reader.taken = taken;
@@ -887,6 +896,7 @@ pub const RecordBatchReader = struct {
             .fields = fields,
             .dictionary = dictionary,
             .view_fields = view_fields,
+            .large_offsets = options.large_offsets,
             .base_cost = base_cost,
         };
     }

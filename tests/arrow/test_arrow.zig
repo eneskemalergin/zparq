@@ -348,6 +348,61 @@ test "[integration] - [Arrow stream]: streams several row groups and an empty fi
     try std.testing.expectEqual(@as(i64, 0), try recordStreamRows(gpa, &empty, &.{ 0, 1 }, 3));
 }
 
+test "[unit] - [Arrow stream]: large offsets export U and +L with the 32-bit values" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.nested_strings, .{});
+    defer reader.deinit();
+    var narrow = try zparq.RecordBatchReader.init(gpa, &reader, .{});
+    defer narrow.deinit();
+    var wide = try zparq.RecordBatchReader.init(gpa, &reader, .{ .large_offsets = true });
+    defer wide.deinit();
+    var narrow_schema = try narrow.arrowSchema();
+    defer narrow_schema.release.?(&narrow_schema);
+    var wide_schema = try wide.arrowSchema();
+    defer wide_schema.release.?(&wide_schema);
+    const list_format = std.mem.span(wide_schema.children.?[0].format.?);
+    const item_format = std.mem.span(wide_schema.children.?[0].children.?[0].format.?);
+    try std.testing.expectEqualStrings("+l", std.mem.span(narrow_schema.children.?[0].format.?));
+    try std.testing.expectEqualStrings("+L", list_format);
+    try std.testing.expectEqualStrings("u", std.mem.span(narrow_schema.children.?[0].children.?[0].format.?));
+    try std.testing.expectEqualStrings("U", item_format);
+
+    var narrow_array = (try narrow.nextArray()).?;
+    defer if (narrow_array.release) |release| release(&narrow_array);
+    var wide_array = (try wide.nextArray()).?;
+    defer if (wide_array.release) |release| release(&wide_array);
+    const lists32 = narrow_array.children.?[0];
+    const lists64 = wide_array.children.?[0];
+    try std.testing.expectEqual(lists32.length, lists64.length);
+    const offsets32: [*]const i32 = @ptrCast(@alignCast(lists32.buffers.?[1].?));
+    const offsets64: [*]const i64 = @ptrCast(@alignCast(lists64.buffers.?[1].?));
+    for (0..@intCast(lists64.length + 1)) |i| try std.testing.expectEqual(@as(i64, offsets32[i]), offsets64[i]);
+    const items32 = lists32.children.?[0];
+    const items64 = lists64.children.?[0];
+    try std.testing.expectEqual(items32.length, items64.length);
+    const text32: [*]const i32 = @ptrCast(@alignCast(items32.buffers.?[1].?));
+    const text64: [*]const i64 = @ptrCast(@alignCast(items64.buffers.?[1].?));
+    for (0..@intCast(items64.length + 1)) |i| try std.testing.expectEqual(@as(i64, text32[i]), text64[i]);
+    const data32: [*]const u8 = @ptrCast(items32.buffers.?[2].?);
+    const data64: [*]const u8 = @ptrCast(items64.buffers.?[2].?);
+    try std.testing.expectEqualSlices(u8, data32[0..@intCast(text32[@intCast(items32.length)])], data64[0..@intCast(text64[@intCast(items64.length)])]);
+}
+
+test "[edge] - [Arrow stream]: large offsets leave dictionary and view arrays in their layouts" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    defer reader.deinit();
+    var dictionary = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .dictionary_fields = &.{0}, .large_offsets = true });
+    defer dictionary.deinit();
+    var dictionary_schema = try dictionary.arrowSchema();
+    defer dictionary_schema.release.?(&dictionary_schema);
+    try std.testing.expectEqualStrings("u", std.mem.span(dictionary_schema.children.?[0].dictionary.?.format.?));
+
+    var views = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .view_fields = &.{0}, .large_offsets = true });
+    defer views.deinit();
+    var view_schema = try views.arrowSchema();
+    defer view_schema.release.?(&view_schema);
+    try std.testing.expectEqualStrings("vu", std.mem.span(view_schema.children.?[0].format.?));
+}
+
 /// Counts allocation calls of a backing allocator.
 const CountingAllocator = struct {
     backing: std.mem.Allocator,

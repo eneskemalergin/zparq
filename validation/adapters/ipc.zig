@@ -1,8 +1,9 @@
 //! Writes and rewrites Arrow IPC streams and files for the IPC interop check.
 //!
-//! `ipc-write SOURCE DEST KIND CODEC [--dictionary FIELD...] [--views FIELD...]`
+//! `ipc-write SOURCE DEST KIND CODEC [--dictionary FIELD...] [--views FIELD...] [--large]`
 //! writes a Parquet file as IPC: KIND is `stream` or `file`, and CODEC is `none`,
-//! `zstd`, or `lz4`. The named fields are exported as dictionary or view arrays.
+//! `zstd`, or `lz4`. The named fields are exported as dictionary or view arrays,
+//! and `--large` exports byte arrays and lists with 64-bit offsets.
 //! `ipc-rewrite SOURCE DEST KIND CODEC` reads an IPC stream or file (SOURCE's
 //! kind is found from its magic) and writes it again. The destination must not
 //! exist.
@@ -32,6 +33,9 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
                 target = &dictionary;
             } else if (std.mem.eql(u8, args[index], "--views")) {
                 target = &views;
+            } else if (std.mem.eql(u8, args[index], "--large")) {
+                target = null;
+                options.large_offsets = true;
             } else {
                 const list = target orelse return error.InvalidArgument;
                 try list.append(init.gpa, try std.fmt.parseInt(usize, args[index], 10));

@@ -80,6 +80,7 @@ def main():
                     release(value)
     print(f"PASS {checked} independent Arrow C Data exchanges and native writer readbacks")
     check_view_records(library)
+    check_large_stream(library)
     library.zparq_open_reader.argtypes = [c.c_void_p, c.c_size_t]
     library.zparq_open_reader.restype = c.c_void_p
     library.zparq_close_reader.argtypes = [c.c_void_p]
@@ -139,6 +140,51 @@ def check_view_records(library):
             release(array)
             release(schema)
     print(f"PASS {checked} struct arrays of string and binary views written by the record writer")
+
+
+def check_large_stream(library):
+    """Streams of 64-bit offsets, for a string column and a list column: PyArrow
+    reads the large types with the values of the plain column, and DuckDB the values."""
+    library.zparq_open_reader.argtypes = [c.c_void_p, c.c_size_t]
+    library.zparq_open_reader.restype = c.c_void_p
+    library.zparq_close_reader.argtypes = [c.c_void_p]
+    library.zparq_open_large_stream.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(Stream)]
+    library.zparq_open_large_stream.restype = c.c_int
+    cases = [
+        (Path(__file__).resolve().parents[2] / "tests/data/dictionary_fallback.parquet", 0, pa.large_string()),
+        (Path(__file__).resolve().parents[2] / "tests/data/nested.parquet", 0, pa.large_list(pa.int32())),
+    ]
+    for path, column, expected_type in cases:
+        payload = path.read_bytes()
+        plain = pq.read_table(path).column(column)
+        expected = plain.cast(expected_type).to_pylist()
+        for consumer in ("pyarrow", "duckdb"):
+            buffer = c.create_string_buffer(payload)
+            reader = library.zparq_open_reader(buffer, len(payload))
+            assert reader
+            stream = Stream()
+            records = None
+            try:
+                assert library.zparq_open_large_stream(reader, column, c.byref(stream)) == 0
+                records = pa.RecordBatchReader._import_from_c(c.addressof(stream))
+                if consumer == "pyarrow":
+                    table = records.read_all()
+                    values_column = table.column(0)
+                    assert values_column.type == expected_type, values_column.type
+                    values = values_column.to_pylist()
+                else:
+                    connection = duckdb.connect()
+                    connection.execute("SET threads=1")
+                    values = [row[0] for row in connection.from_arrow(records).fetchall()]
+                    connection.close()
+                if values != expected:
+                    raise AssertionError(f"large stream of {path.name} read by {consumer} differs from the plain column")
+            finally:
+                records = None
+                gc.collect()
+                release(stream)
+                library.zparq_close_reader(reader)
+    print("PASS large-offset streams of a string and a list column read by PyArrow and DuckDB, equal to the plain columns")
 
 
 def check_dictionary_stream(library):

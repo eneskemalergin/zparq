@@ -117,6 +117,9 @@ const Node = struct {
     /// A flat BYTE_ARRAY leaf exported as a binary or utf-8 view array: `views`
     /// holds its 16-byte views and `sizes` the length of its data buffer.
     view: bool = false,
+    /// Exported with 64-bit offsets (`U`, `Z`, `+L`): the 32-bit offsets are
+    /// assembled, then widened into the array's own buffer.
+    wide: bool = false,
 
     // State of the current assembly, set by `carve` and `assemble`.
     len: usize = 0,
@@ -215,6 +218,14 @@ pub const Plan = struct {
         plan.* = undefined;
     }
 
+    /// Exports the byte-array fields that are neither dictionary nor view arrays,
+    /// and the lists, with 64-bit offsets. Maps keep 32-bit offsets, as Arrow's
+    /// map type does. Called before the first batch, so every batch of a stream
+    /// has the same schema.
+    pub fn useLargeOffsets(plan: *Plan) void {
+        markWide(plan.root);
+    }
+
     /// Exports the struct schema of the selected fields. The result owns its
     /// memory and releases independently of the plan.
     pub fn exportSchema(plan: *const Plan, allocator: std.mem.Allocator) Error!arrow.Schema {
@@ -223,6 +234,22 @@ pub const Plan = struct {
         return exportSchemaNode(owner, plan.root);
     }
 };
+
+/// Gives each list and each plain byte-array node 64-bit offsets, and its Arrow format.
+fn markWide(node: *Node) void {
+    for (node.children) |child| markWide(child);
+    switch (node.kind) {
+        .list => {
+            node.wide = true;
+            node.format = "+L";
+        },
+        .primitive => if (isByteArray(node) and !node.view) {
+            node.wide = true;
+            node.format = if (node.value == .utf8) "U" else "Z";
+        },
+        .structure, .map => {},
+    }
+}
 
 /// Refuses an UNKNOWN leaf under a repeated field: its nulls are counted per row
 /// of a flat field only.
@@ -477,6 +504,7 @@ fn measureNode(plan: *const Plan, node: *const Node, is_root: bool, rows: usize,
             try measure.add(1, try viewBytes(rows));
             try measure.add(1, @sizeOf(i64));
         }
+        if (node.wide) try measure.add(1, try wideOffsetBytes(rows));
         return;
     }
     const entries = entriesOf(plan, node, is_root, rows);
@@ -493,6 +521,7 @@ fn measureNode(plan: *const Plan, node: *const Node, is_root: bool, rows: usize,
             try measure.add(1, std.math.mul(usize, entries, node.width) catch return error.OffsetOverflow);
         },
     }
+    if (node.wide) try measure.add(1, try wideOffsetBytes(entries));
     for (node.children) |child| try measureNode(plan, child, false, rows, measure);
 }
 
@@ -504,6 +533,12 @@ fn viewBytes(rows: usize) Error!usize {
 fn offsetBytes(entries: usize) Error!usize {
     const count = std.math.add(usize, entries, 1) catch return error.OffsetOverflow;
     return std.math.mul(usize, count, @sizeOf(i32)) catch return error.OffsetOverflow;
+}
+
+/// Bytes of the 64-bit offsets of `entries` entries, which a wide node exports.
+fn wideOffsetBytes(entries: usize) Error!usize {
+    const count = std.math.add(usize, entries, 1) catch return error.OffsetOverflow;
+    return std.math.mul(usize, count, @sizeOf(i64)) catch return error.OffsetOverflow;
 }
 
 /// Allocates the data buffers of every node and zeroes what is read before
@@ -646,7 +681,7 @@ fn describe(allocator: std.mem.Allocator, node: *Node, owner: *BlockOwner) Error
         buffers[2] = @ptrCast(node.values.ptr);
         buffers[3] = @ptrCast(node.sizes.ptr);
     } else {
-        if (count > 1) buffers[1] = if (node.kind == .list or node.kind == .map or isByteArray(node)) @ptrCast(node.offsets.ptr) else @ptrCast(node.values.ptr);
+        if (count > 1) buffers[1] = if (node.wide) @ptrCast((try widenOffsets(allocator, node.offsets)).ptr) else if (node.kind == .list or node.kind == .map or isByteArray(node)) @ptrCast(node.offsets.ptr) else @ptrCast(node.values.ptr);
         if (count == 3) buffers[2] = @ptrCast(node.values.ptr);
     }
     const children = try allocator.alloc(*arrow.Array, node.children.len);
@@ -663,6 +698,13 @@ fn describe(allocator: std.mem.Allocator, node: *Node, owner: *BlockOwner) Error
         .private_data = owner,
     };
     return array;
+}
+
+/// The 64-bit copy of an offsets buffer, in the block that the array owns.
+fn widenOffsets(allocator: std.mem.Allocator, offsets: []const i32) Error![]i64 {
+    const wide = try allocator.alignedAlloc(i64, .@"64", offsets.len);
+    for (wide, offsets) |*item, value| item.* = value;
+    return wide;
 }
 
 /// Creates the dictionary array of a dictionary node, which holds `dict_len`

@@ -106,7 +106,7 @@ How each Arrow type moves: out of a Parquet file (through the record stream or `
 | float16               | yes          | yes        | yes |
 | float32 and float64   | yes          | yes        | yes |
 | utf8 and binary       | yes          | yes        | yes |
-| large utf8 and binary | no           | yes        | yes |
+| large utf8 and binary | yes*         | yes        | yes |
 | utf8 and binary views | yes          | yes        | yes |
 | fixed-size binary     | yes          | yes        | yes |
 | decimal128            | yes          | yes        | yes |
@@ -115,12 +115,13 @@ How each Arrow type moves: out of a Parquet file (through the record stream or `
 | time (ms to ns)       | yes          | yes        | yes |
 | timestamp             | yes          | yes        | yes |
 | list                  | yes          | yes        | yes |
-| large list            | no           | yes        | yes |
+| large list            | yes*         | yes        | yes |
 | struct                | yes          | yes        | yes |
 | map                   | yes          | yes        | yes |
 | dictionary            | yes          | no         | yes |
 
 - Views and dictionaries come out of Parquet only for flat byte-array fields named in `view_fields` and `dictionary_fields` ([Record batches](Record-Batches#byte-arrays-as-dictionaries-or-views)).
+- `*` Large types come out of Parquet with the `large_offsets` option of `RecordBatchReader` ([Record batches](Record-Batches#as-arrow)); the default output keeps 32-bit offsets.
 - Null, duration, interval, union, fixed-size list, run-end encoded, and list view arrays are refused everywhere, as are delta dictionaries in IPC.
 - Arrow date64 and time32 in seconds are refused by `RecordWriter`; Parquet's TIME has no seconds unit.
 - `arrow.importArray` copies one primitive array (booleans, 32 and 64-bit integers, floats, binary, UTF-8, and fixed-size binary) into a `Batch`.
