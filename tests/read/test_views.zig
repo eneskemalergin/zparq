@@ -198,6 +198,30 @@ test "[unit] - [view output]: a field refused by the options is a named error" {
     try std.testing.expectError(error.ViewUnsupported, zparq.RecordBatchReader.init(gpa, &nested, .{ .view_fields = &.{0} }));
 }
 
+test "[failure] - [view output]: a struct with one byte-array leaf is refused at init" {
+    const schema = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 1 },
+        .{ .name = "g", .num_children = 1, .repetition = .required },
+        .{ .name = "s", .physical_type = .byte_array, .repetition = .required, .converted_type = .utf8, .logical_type = .string },
+    };
+    var batch: zparq.Batch = .{ .physical_type = .byte_array, .len = 2, .value_count = 2, .row_count = 2 };
+    defer batch.deinit(gpa);
+    try batch.offsets.appendSlice(gpa, &.{ 0, 1, 2 });
+    try batch.bytes.appendSlice(gpa, "ab");
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(2);
+    try writer.appendLeaf(&batch);
+    try writer.endColumn();
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    try std.testing.expectError(error.ViewUnsupported, zparq.RecordBatchReader.init(gpa, &reader, .{ .view_fields = &.{0} }));
+}
+
 test "[unit] - [view output]: held arrays keep their views after the stream and reader are destroyed" {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();

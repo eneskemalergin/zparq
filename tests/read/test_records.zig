@@ -312,6 +312,18 @@ test "[failure] - [record batch reader]: a record over the output limit fails an
     try std.testing.expectError(error.OutputTooLarge, stream.next());
 }
 
+test "[failure] - [record batch reader]: arrowSchema after an error returns CursorFailed" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
+    defer reader.deinit();
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_output_bytes = 16 });
+    defer stream.deinit();
+    try std.testing.expectError(error.OutputTooLarge, stream.next());
+    try std.testing.expectError(error.CursorFailed, stream.arrowSchema());
+    stream.rewind();
+    var schema = try stream.arrowSchema();
+    defer if (schema.release) |release| release(&schema);
+}
+
 test "[failure] - [record batch reader]: a page over the shared decode budget fails" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();

@@ -24,6 +24,7 @@ pub const predicate = @import("predicate.zig");
 pub const writer = @import("writer.zig");
 pub const readRowGroup = @import("record_batch.zig").readRowGroup;
 pub const readRowGroupColumns = @import("record_batch.zig").readRowGroupColumns;
+pub const RowGroupError = @import("record_batch.zig").RowGroupError;
 
 pub const Reader = reader.Reader;
 pub const Options = reader.Options;

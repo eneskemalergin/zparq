@@ -102,6 +102,11 @@ pub const default_decode_leaf_bytes = 4 * 1024 * 1024;
 
 pub const Error = page_reader.Error || record.Error || metadata.Error || predicate.Error || error{ InvalidOptions, OutputTooLarge, CursorFailed, IndexTooLarge };
 
+/// Errors of `readRowGroup` and `readRowGroupColumns`. A group over its budget
+/// fails with `OutputTooLarge`, `PageTooLarge`, or `DecodeTooLarge`, and an
+/// invalid selection with `InvalidSchema`.
+pub const RowGroupError = Error;
+
 /// The error of an index parse: `IndexTooLarge` when its parsed form went past
 /// the index budget, and the parser's own error otherwise.
 fn indexError(err: metadata.Error, budget: *const budget_mod.Budget) Error {
@@ -255,8 +260,8 @@ pub const RecordBatchReader = struct {
     pub fn init(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error!RecordBatchReader {
         var result = try allocate(allocator, reader, options);
         errdefer result.deinit();
-        // The plan checks the dictionary fields' types, so a bad option fails here.
-        if (result.dictionary.len > 0) _ = try result.ensurePlan();
+        // The plan checks the dictionary and view fields' types, so a bad option fails here.
+        if (result.dictionary.len > 0 or result.view_fields.len > 0) _ = try result.ensurePlan();
         _ = try result.startSegment();
         return result;
     }
@@ -414,6 +419,7 @@ pub const RecordBatchReader = struct {
     /// The struct schema of the selected fields. Each call returns an
     /// independent schema, released by its caller.
     pub fn arrowSchema(stream_reader: *RecordBatchReader) Error!arrow.Schema {
+        if (stream_reader.failed) return error.CursorFailed;
         return (try stream_reader.ensurePlan()).exportSchema(stream_reader.allocator);
     }
 
@@ -912,7 +918,7 @@ const group_bytes = 1 << 30;
 /// field, in schema order. The result releases independently of the reader,
 /// and `allocator` must outlive it. A group over the group budget fails with
 /// `OutputTooLarge`; see `readRowGroupColumns`.
-pub fn readRowGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize) !arrow.Export {
+pub fn readRowGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize) RowGroupError!arrow.Export {
     return readGroup(allocator, reader, group, null, group_bytes);
 }
 
@@ -922,7 +928,7 @@ pub fn readRowGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, gr
 /// validated before projection, including annotations on excluded fields. The
 /// group is one batch: when its logical output exceeds the group budget, the
 /// call fails with `OutputTooLarge` and returns no part of the group.
-pub fn readRowGroupColumns(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, columns: []const usize) !arrow.Export {
+pub fn readRowGroupColumns(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, columns: []const usize) RowGroupError!arrow.Export {
     for (columns, 0..) |field, i| {
         if (std.mem.indexOfScalar(usize, columns[0..i], field) != null) return error.InvalidSchema;
     }
@@ -931,7 +937,7 @@ pub fn readRowGroupColumns(allocator: std.mem.Allocator, reader: *reader_mod.Rea
 
 /// Reads group `group` as one batch under `budget`. `fields` null selects every
 /// field. A group without rows, or an empty selection, has no batch to return.
-fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: ?[]const usize, budget: usize) !arrow.Export {
+fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: ?[]const usize, budget: usize) RowGroupError!arrow.Export {
     if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
     const rows = std.math.cast(usize, reader.metadata.row_groups[group].num_rows) orelse return error.OffsetOverflow;
     if (rows == 0 or (fields != null and fields.?.len == 0)) return record.readEmptyGroup(allocator, reader, group, fields);
