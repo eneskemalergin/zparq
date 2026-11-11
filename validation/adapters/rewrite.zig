@@ -4,9 +4,9 @@
 //!
 //! Flags, anywhere after the program name: `--page-v2` writes data page v2,
 //! `--level N` sets the Zstd level or Brotli quality, `--name=value` options
-//! set the dictionary encoding (see `parseOption`), and `--annotate=NAME:KIND`
-//! gives a byte-array column the JSON, ENUM, or BSON annotation (`json`,
-//! `enum`, or `bson`).
+//! set the dictionary encoding, the bounds, and the statistics and page index
+//! switches (see `parseOption`), and `--annotate=NAME:KIND` gives a byte-array
+//! column the JSON, ENUM, or BSON annotation (`json`, `enum`, or `bson`).
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -30,10 +30,19 @@ fn parseAnnotation(text: []const u8) !Annotation {
     return .{ .name = text[0..colon], .logical = logical };
 }
 
+/// `on` or `off`, for the switches of the writer.
+fn parseSwitch(value: []const u8) !bool {
+    if (std.mem.eql(u8, value, "on")) return true;
+    if (std.mem.eql(u8, value, "off")) return false;
+    return error.InvalidArgument;
+}
+
 /// Applies one `--name=value` option. `dictionary` takes off, byte_arrays, or
 /// all; `dictionary-bytes` takes the dictionary page bound in bytes; `integer`,
 /// `byte-array`, `float`, `fixed-len`, and `boolean` take the value encodings of
-/// the writer's `Encodings`, spelled as their enum names.
+/// the writer's `Encodings`, spelled as their enum names; `truncate-bounds` and
+/// `max-bound-bytes` take the writer's byte-array bound limits in bytes, and
+/// `statistics` and `page-index` take `on` or `off`.
 fn parseOption(options: *zparq.writer.Options, arg: []const u8) !void {
     const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return error.InvalidArgument;
     const name = arg[2..eq];
@@ -42,6 +51,14 @@ fn parseOption(options: *zparq.writer.Options, arg: []const u8) !void {
         options.dictionary = std.meta.stringToEnum(zparq.writer.Dictionary, value) orelse return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "dictionary-bytes")) {
         options.dictionary_page_bytes = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArgument;
+    } else if (std.mem.eql(u8, name, "statistics")) {
+        options.statistics = try parseSwitch(value);
+    } else if (std.mem.eql(u8, name, "page-index")) {
+        options.page_index = try parseSwitch(value);
+    } else if (std.mem.eql(u8, name, "truncate-bounds")) {
+        options.truncate_bounds = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArgument;
+    } else if (std.mem.eql(u8, name, "max-bound-bytes")) {
+        options.max_bound_bytes = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "integer")) {
         options.encodings.integer = std.meta.stringToEnum(zparq.writer.IntegerEncoding, value) orelse return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "byte-array")) {

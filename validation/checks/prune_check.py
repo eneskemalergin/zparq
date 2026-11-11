@@ -247,6 +247,7 @@ def main() -> int:
     parser.add_argument("--corpus", help="real-world corpus table; its files of --tier are checked too")
     parser.add_argument("--real", help="directory of the corpus files")
     parser.add_argument("--tier", choices=sorted(TIERS), default="quick")
+    parser.add_argument("--shard", default="0/1", help="K/N: check only every Nth input file, starting at K")
     parser.add_argument("files", nargs="*")
     args = parser.parse_args()
     if args.selftest:
@@ -258,19 +259,28 @@ def main() -> int:
         if args.real is None:
             parser.error("--corpus needs --real")
         files += corpus_files(args.corpus, args.real, args.tier)
+    try:
+        shard, shards = (int(part) for part in args.shard.split("/"))
+    except ValueError:
+        parser.error("--shard takes K/N")
+    if shards < 1 or not 0 <= shard < shards:
+        parser.error("--shard takes K/N with 0 <= K < N")
     if not files:
         parser.error("no input files")
+    files = files[shard::shards]
     os.makedirs(args.directory, exist_ok=True)
     try:
         import duckdb
     except ImportError:
         duckdb = None
-    rng = random.Random(args.seed)
     failures = 0
     made = []
     try:
         for source in files:
             name = os.path.splitext(os.path.basename(source))[0]
+            # Each file draws its cases from its own seed, so a file's cases are the
+            # same whichever shard checks it.
+            rng = random.Random(f"{args.seed}:{name}")
             failures += check_variant(args.prune, source, f"{name} as written", args.cases, rng)
             variants = [
                 ("pyarrow-index", with_index_pyarrow),
@@ -292,7 +302,7 @@ def main() -> int:
         for destination in made:
             if os.path.exists(destination):
                 os.remove(destination)
-    print(f"{'PASS' if failures == 0 else 'FAIL'} prune checks failures={failures}")
+    print(f"{'PASS' if failures == 0 else 'FAIL'} prune checks files={len(files)} shard={shard}/{shards} failures={failures}")
     return 0 if failures == 0 else 1
 
 

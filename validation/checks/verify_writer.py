@@ -4,7 +4,9 @@ Every codec the writer encodes, in data page v1 and v2, is read back by PyArrow
 (checksums verified), DuckDB, and parquet-rs (its dump must equal the dump of the
 PyArrow-written source). Each value encoding is checked the same way, with
 uncompressed, Snappy, and Zstd pages in both versions, and its page and footer
-encodings must match the request. Requires PyArrow and DuckDB. Outputs are
+encodings must match the request. Each encoding is written with and without page
+coalescing, and the coalesced output has fewer pages. Byte-array bounds are checked as truncated to
+a limit, with their exactness flags, and as omitted when longer than a maximum. Requires PyArrow and DuckDB. Outputs are
 retained in the supplied directory; existing files are never replaced. This
 command is separate from Zig tests.
 """
@@ -203,6 +205,109 @@ def check_statistics_and_index(path, source):
     return failures
 
 
+def truncated_bound(value, is_max, limit):
+    """The bound the writer stores for `value` (bytes) under `truncate_bounds=limit`,
+    and whether it is exact. A minimum keeps a prefix. A maximum keeps a prefix
+    without its trailing 0xff bytes and raises the last byte; a prefix of only
+    0xff bytes keeps the whole value."""
+    if limit is None or len(value) <= limit:
+        return value, True
+    if not is_max:
+        return value[:limit], False
+    kept = value[:limit].rstrip(b"\xff")
+    if not kept:
+        return value, True
+    return kept[:-1] + bytes([kept[-1] + 1]), False
+
+
+def as_bytes(values):
+    """The non-null values of a column as bytes, in order."""
+    return [value.encode() if isinstance(value, str) else value for value in values.to_pylist() if value is not None]
+
+
+def check_bounds(path, source, limit, max_bound=None):
+    """Checks each chunk's truncated bounds and their exactness flags, and each
+    page's bounds in the ColumnIndex, against the values. With `max_bound`, a bound
+    longer than it after truncation is not written: the chunk then has no bounds
+    and no ColumnIndex, and its OffsetIndex, which holds no bounds, stays. The
+    chunk bounds are read by PyArrow; the flags are read from the footer, since
+    PyArrow does not expose them. Returns a list of failures.
+    """
+    data = Path(path).read_bytes()
+    meta = footer(data)
+    parquet = pq.ParquetFile(path)
+    failures = []
+    row_start = 0
+    for group_index, group in enumerate(meta[4]):
+        rows = group[3]
+        for j, chunk in enumerate(group[1]):
+            name = source.column_names[j]
+            values = source.column(name).slice(row_start, rows)
+            label = f"{path} group {group_index} {name}"
+            column = parquet.metadata.row_group(group_index).column(j)
+            if column.statistics.null_count != values.null_count:
+                failures.append(f"{label}: null_count {column.statistics.null_count} expected {values.null_count}")
+            present = sorted(as_bytes(values))
+            if not present:
+                continue
+            low, low_exact = truncated_bound(present[0], False, limit)
+            high, high_exact = truncated_bound(present[-1], True, limit)
+            if max_bound is not None and max(len(low), len(high)) > max_bound:
+                if column.statistics.has_min_max or 6 in chunk:
+                    failures.append(f"{label}: a bound longer than {max_bound} bytes is written, or a ColumnIndex is")
+                continue
+            if column.statistics.min_raw != low or column.statistics.max_raw != high:
+                failures.append(f"{label}: statistics {column.statistics.min_raw!r}..{column.statistics.max_raw!r} expected {low!r}..{high!r}")
+            flags = chunk[3][12]
+            if flags.get(7) != high_exact or flags.get(8) != low_exact:
+                failures.append(f"{label}: exactness max {flags.get(7)} min {flags.get(8)} expected {high_exact} {low_exact}")
+            if 6 not in chunk:
+                failures.append(f"{label}: no index locations")
+                continue
+            locations = Compact(data[chunk[4]:chunk[4] + chunk[5]]).struct()[1]
+            index = Compact(data[chunk[6]:chunk[6] + chunk[7]]).struct()
+            null_pages, mins, maxs = index[1], index[2], index[3]
+            starts = [location[3] for location in locations] + [rows]
+            for p in range(len(locations)):
+                part = as_bytes(values.slice(starts[p], starts[p + 1] - starts[p]))
+                if not part:
+                    if not null_pages[p]:
+                        failures.append(f"{label} page {p}: all-null page without null_page")
+                    continue
+                page_low = truncated_bound(min(part), False, limit)[0]
+                page_high = truncated_bound(max(part), True, limit)[0]
+                if null_pages[p] or mins[p] != page_low or maxs[p] != page_high:
+                    failures.append(f"{label} page {p}: bounds {mins[p]!r}..{maxs[p]!r} expected {page_low!r}..{page_high!r}")
+        row_start += rows
+    return failures
+
+
+def page_count(path):
+    """The data pages of all column chunks, counted from their OffsetIndexes."""
+    data = Path(path).read_bytes()
+    return sum(len(Compact(data[chunk[4]:chunk[4] + chunk[5]]).struct()[1])
+               for group in footer(data)[4] for chunk in group[1])
+
+
+def check_absent(path, statistics, page_index):
+    """With statistics off, no chunk has statistics; with the page index off, no
+    chunk has a ColumnIndex or an OffsetIndex. PyArrow reports both from the file.
+    Returns a list of failures."""
+    data = Path(path).read_bytes()
+    meta = footer(data)
+    parquet = pq.ParquetFile(path)
+    failures = []
+    for group_index, group in enumerate(meta[4]):
+        for j, chunk in enumerate(group[1]):
+            column = parquet.metadata.row_group(group_index).column(j)
+            label = f"{path} group {group_index} column {j}"
+            if not statistics and (column.is_stats_set or 12 in chunk[3]):
+                failures.append(f"{label}: statistics are written")
+            if not page_index and (4 in chunk or 6 in chunk or column.has_offset_index or column.has_column_index):
+                failures.append(f"{label}: a page index is written")
+    return failures
+
+
 def check_duckdb_filters(connection, path, source):
     """A filtered count from DuckDB, which reads the statistics, must equal PyArrow's count."""
     failures = []
@@ -223,6 +328,8 @@ CODECS = ("uncompressed", "snappy", "gzip", "zstd", "lz4", "lz4_raw", "brotli")
 PAGE_VERSIONS = ("v1", "v2")
 # The codecs of the encoding matrix: uncompressed, Snappy, and Zstd pages.
 ENCODING_CODECS = ("uncompressed", "snappy", "zstd")
+# The writer's page coalescing: immediate writes each append as it comes, buffered combines them.
+BUFFERINGS = ("immediate", "buffered")
 
 
 def parquet_rs_dump(binary, path):
@@ -307,6 +414,29 @@ def check_duckdb_values(connection, target, table, case):
         raise AssertionError(f"DuckDB reads {name} in {target}; DUCKDB_REFUSALS must be updated")
     return True
 
+# Bound options: flags, the truncation limit (None keeps bounds whole), and the
+# longest bound that may be written (None writes any length).
+BOUNDS = (
+    ("whole", [], None, None),
+    ("truncate-8", ["--truncate-bounds=8"], 8, None),
+    ("truncate-4", ["--truncate-bounds=4"], 4, None),
+    ("omitted", ["--truncate-bounds=8", "--max-bound-bytes=6"], 8, 6),
+)
+
+# Writer options that remove the statistics or the page index: flags, whether the
+# statistics are written, and whether the page index is written.
+ABSENT = (
+    ("statistics-off", ["--statistics=off"], False, True),
+    ("page-index-off", ["--page-index=off"], True, False),
+    ("both-off", ["--statistics=off", "--page-index=off"], False, False),
+)
+
+# Compression levels written and read back: codec and level. Each pair of levels
+# in LEVEL_PAIRS must write files of different sizes. REFUSED_LEVELS are levels
+# the writer must refuse: out of range, or on a codec without levels.
+LEVELS = (("zstd", 1), ("zstd", 19), ("brotli", 0), ("brotli", 11))
+LEVEL_PAIRS = (("zstd", 1, 19), ("brotli", 0, 11))
+REFUSED_LEVELS = (("zstd", 30), ("brotli", 12), ("snappy", 3))
 
 ENCODING_IDS = {"PLAIN": 0, "RLE": 3, "DELTA_BINARY_PACKED": 5, "DELTA_LENGTH_BYTE_ARRAY": 6,
                 "DELTA_BYTE_ARRAY": 7, "RLE_DICTIONARY": 8, "BYTE_STREAM_SPLIT": 9}
@@ -431,6 +561,7 @@ def main():
     cases = []
     connection = duckdb.connect()
     connection.execute("SET threads=1")
+    expected_rows_plain = list(zip(*(column.to_pylist() for column in table.columns)))
     for name, options in (
         ("plain", {"compression": "none", "use_dictionary": False}),
         ("snappy", {"compression": "snappy", "use_dictionary": True}),
@@ -485,30 +616,37 @@ def main():
     for name, flags, present, absent in ENCODINGS:
         for codec in ENCODING_CODECS:
             for version in PAGE_VERSIONS:
-                target = args.directory / f"encoded-{name}-{codec}-{version}-{args.rows}.parquet"
-                if target.exists():
-                    raise FileExistsError(target)
-                command = [args.rewrite.resolve(), plain_source, target, codec, *flags]
-                if version == "v2":
-                    command.append("--page-v2")
-                subprocess.run(command, check=True, timeout=120)
-                actual = pq.read_table(target, page_checksum_verification=True)
-                if not equal_values(table, actual):
-                    raise AssertionError(f"PyArrow schema/values/nulls differ: {target}")
-                if not check_duckdb_values(connection, target, table, name):
-                    raise AssertionError(f"DuckDB values/nulls differ: {target}")
-                failures = check_encodings(target, present, absent) + check_statistics_and_index(target, table)
-                if name not in DUCKDB_REFUSALS:
-                    failures += check_duckdb_filters(connection, target, table)
-                failures += check_parquet_rs(args.parquet_rs, expected_dump, target)
-                if failures:
-                    raise AssertionError("\n".join(failures[:20]))
-                metadata = pq.ParquetFile(target).metadata
-                cases.append({"source": str(plain_source), "output": str(target), "rows": args.rows,
-                              "row_groups": metadata.num_row_groups, "compression": codec, "page_version": version,
-                              "encoding": name, "source_bytes": plain_source.stat().st_size, "output_bytes": target.stat().st_size,
-                              "pyarrow": pa.__version__, "duckdb": duckdb.__version__, "status": "pass"})
-                print(f"PASS encoded-{name}-{codec}-{version}: PyArrow, DuckDB, and parquet-rs; encodings as requested", flush=True)
+                pages = {}
+                for buffering in BUFFERINGS:
+                    target = args.directory / f"encoded-{name}-{codec}-{version}-{buffering}-{args.rows}.parquet"
+                    if target.exists():
+                        raise FileExistsError(target)
+                    command = [args.rewrite.resolve(), plain_source, target, codec, buffering, *flags]
+                    if version == "v2":
+                        command.append("--page-v2")
+                    subprocess.run(command, check=True, timeout=120)
+                    actual = pq.read_table(target, page_checksum_verification=True)
+                    if not equal_values(table, actual):
+                        raise AssertionError(f"PyArrow schema/values/nulls differ: {target}")
+                    if not check_duckdb_values(connection, target, table, name):
+                        raise AssertionError(f"DuckDB values/nulls differ: {target}")
+                    failures = check_encodings(target, present, absent) + check_statistics_and_index(target, table)
+                    if name not in DUCKDB_REFUSALS:
+                        failures += check_duckdb_filters(connection, target, table)
+                    failures += check_parquet_rs(args.parquet_rs, expected_dump, target)
+                    if failures:
+                        raise AssertionError("\n".join(failures[:20]))
+                    pages[buffering] = page_count(target)
+                    metadata = pq.ParquetFile(target).metadata
+                    cases.append({"source": str(plain_source), "output": str(target), "rows": args.rows,
+                                  "row_groups": metadata.num_row_groups, "compression": codec, "page_version": version,
+                                  "encoding": name, "buffering": buffering, "pages": pages[buffering],
+                                  "source_bytes": plain_source.stat().st_size, "output_bytes": target.stat().st_size,
+                                  "pyarrow": pa.__version__, "duckdb": duckdb.__version__, "status": "pass"})
+                    print(f"PASS encoded-{name}-{codec}-{version}-{buffering}: PyArrow, DuckDB, and parquet-rs; encodings as requested", flush=True)
+                # Coalescing combines the small appends of the source into fewer pages.
+                if pages["buffered"] >= pages["immediate"]:
+                    raise AssertionError(f"encoded-{name}-{codec}-{version}: buffered writes {pages['buffered']} pages, immediate {pages['immediate']}")
     # The JSON, ENUM, and BSON annotations, written by the schema writer from a plain source.
     annotated = pa.table({
         "doc": pa.array([None if i % 7 == 0 else '{"n": ' + str(i) + "}" for i in indices], pa.string()),
@@ -543,6 +681,105 @@ def main():
                           "annotations": ["JSON", "ENUM", "BSON"], "source_bytes": annotated_source.stat().st_size,
                           "output_bytes": target.stat().st_size, "pyarrow": pa.__version__, "status": "pass"})
             print(f"PASS annotated-{codec}-{version}: PyArrow and parquet-rs; JSON, ENUM, and BSON annotations as requested", flush=True)
+    # The bounds: byte-array bounds truncated to a limit, and bounds too long to write.
+    bounds_table = pa.table({
+        "text": pa.array([None if i % 7 == 0 else f"{i % 50:02d}-shared-prefix-{i}" for i in indices], pa.string()),
+        "blob": pa.array([None if i % 5 == 0 else (b"\xff" * 6 if i % 9 == 0 else b"") + bytes([i % 200, 9, i % 11])
+                          for i in indices], pa.binary()),
+    })
+    bounds_source = args.directory / f"source-bounds-{args.rows}.parquet"
+    if bounds_source.exists():
+        raise FileExistsError(bounds_source)
+    pq.write_table(bounds_table, bounds_source, row_group_size=16_384, data_page_size=1024,
+                   write_page_checksum=True, store_schema=False)
+    expected_rows_bounds = list(zip(*(column.to_pylist() for column in bounds_table.columns)))
+    expected_dump = parquet_rs_dump(args.parquet_rs, bounds_source)
+    for name, flags, limit, max_bound in BOUNDS:
+        for version in PAGE_VERSIONS:
+            target = args.directory / f"bounds-{name}-{version}-{args.rows}.parquet"
+            if target.exists():
+                raise FileExistsError(target)
+            command = [args.rewrite.resolve(), bounds_source, target, "uncompressed", *flags]
+            if version == "v2":
+                command.append("--page-v2")
+            subprocess.run(command, check=True, timeout=120)
+            actual = pq.read_table(target, page_checksum_verification=True)
+            if not equal_values(bounds_table, actual):
+                raise AssertionError(f"PyArrow schema/values/nulls differ: {target}")
+            if connection.execute("SELECT * FROM read_parquet(?)", [str(target)]).fetchall() != expected_rows_bounds:
+                raise AssertionError(f"DuckDB values/nulls differ: {target}")
+            failures = check_bounds(target, bounds_table, limit, max_bound) + check_parquet_rs(args.parquet_rs, expected_dump, target)
+            if failures:
+                raise AssertionError("\n".join(failures[:20]))
+            metadata = pq.ParquetFile(target).metadata
+            cases.append({"source": str(bounds_source), "output": str(target), "rows": args.rows,
+                          "row_groups": metadata.num_row_groups, "compression": "uncompressed", "page_version": version,
+                          "bounds": name, "source_bytes": bounds_source.stat().st_size, "output_bytes": target.stat().st_size,
+                          "pyarrow": pa.__version__, "duckdb": duckdb.__version__, "status": "pass"})
+            print(f"PASS bounds-{name}-{version}: PyArrow, DuckDB, and parquet-rs; bounds and exactness as requested", flush=True)
+    # Statistics and the page index can each be off; PyArrow, DuckDB, and parquet-rs must still read the file.
+    plain_dump = parquet_rs_dump(args.parquet_rs, plain_source)
+    for name, flags, statistics, page_index in ABSENT:
+        for version in PAGE_VERSIONS:
+            target = args.directory / f"absent-{name}-{version}-{args.rows}.parquet"
+            if target.exists():
+                raise FileExistsError(target)
+            command = [args.rewrite.resolve(), plain_source, target, "uncompressed", *flags]
+            if version == "v2":
+                command.append("--page-v2")
+            subprocess.run(command, check=True, timeout=120)
+            actual = pq.read_table(target, page_checksum_verification=True)
+            if not equal_values(table, actual):
+                raise AssertionError(f"PyArrow schema/values/nulls differ: {target}")
+            if connection.execute("SELECT * FROM read_parquet(?)", [str(target)]).fetchall() != expected_rows_plain:
+                raise AssertionError(f"DuckDB values/nulls differ: {target}")
+            failures = check_absent(target, statistics, page_index) + check_duckdb_filters(connection, target, table)
+            failures += check_parquet_rs(args.parquet_rs, plain_dump, target)
+            if failures:
+                raise AssertionError("\n".join(failures[:20]))
+            metadata = pq.ParquetFile(target).metadata
+            cases.append({"source": str(plain_source), "output": str(target), "rows": args.rows,
+                          "row_groups": metadata.num_row_groups, "compression": "uncompressed", "page_version": version,
+                          "writer_options": name, "source_bytes": plain_source.stat().st_size, "output_bytes": target.stat().st_size,
+                          "pyarrow": pa.__version__, "duckdb": duckdb.__version__, "status": "pass"})
+            print(f"PASS absent-{name}-{version}: PyArrow, DuckDB, and parquet-rs; the requested parts are absent", flush=True)
+    # Compression levels: each codec with a level writes files that every reader decodes, levels
+    # that change the output, and the levels a codec does not take are refused.
+    sizes = {}
+    for codec, level in LEVELS:
+        for version in PAGE_VERSIONS:
+            target = args.directory / f"level-{codec}-{level}-{version}-{args.rows}.parquet"
+            if target.exists():
+                raise FileExistsError(target)
+            command = [args.rewrite.resolve(), plain_source, target, codec, "--level", str(level)]
+            if version == "v2":
+                command.append("--page-v2")
+            subprocess.run(command, check=True, timeout=120)
+            actual = pq.read_table(target, page_checksum_verification=True)
+            if not equal_values(table, actual):
+                raise AssertionError(f"PyArrow schema/values/nulls differ: {target}")
+            if connection.execute("SELECT * FROM read_parquet(?)", [str(target)]).fetchall() != expected_rows_plain:
+                raise AssertionError(f"DuckDB values/nulls differ: {target}")
+            failures = check_statistics_and_index(target, table) + check_parquet_rs(args.parquet_rs, plain_dump, target)
+            if failures:
+                raise AssertionError("\n".join(failures[:20]))
+            sizes[(codec, level, version)] = target.stat().st_size
+            metadata = pq.ParquetFile(target).metadata
+            cases.append({"source": str(plain_source), "output": str(target), "rows": args.rows,
+                          "row_groups": metadata.num_row_groups, "compression": codec, "page_version": version,
+                          "compression_level": level, "source_bytes": plain_source.stat().st_size,
+                          "output_bytes": sizes[(codec, level, version)], "pyarrow": pa.__version__,
+                          "duckdb": duckdb.__version__, "status": "pass"})
+            print(f"PASS level-{codec}-{level}-{version}: PyArrow, DuckDB, and parquet-rs", flush=True)
+    for codec, low, high in LEVEL_PAIRS:
+        for version in PAGE_VERSIONS:
+            if sizes[(codec, low, version)] == sizes[(codec, high, version)]:
+                raise AssertionError(f"{codec} levels {low} and {high} write the same size: the level had no effect")
+    for codec, level in REFUSED_LEVELS:
+        command = [args.rewrite.resolve(), plain_source, args.directory / f"refused-{codec}-{level}-{args.rows}.parquet", codec, "--level", str(level)]
+        if subprocess.run(command, capture_output=True, timeout=120).returncode == 0:
+            raise AssertionError(f"the writer accepted {codec} level {level}")
+        print(f"PASS refused-{codec}-{level}: the writer refuses the level", flush=True)
     report = args.directory / f"writer-check-{args.rows}.json"
     with report.open("x") as output:
         json.dump(cases, output, indent=2)
