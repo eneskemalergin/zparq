@@ -367,10 +367,11 @@ def explained(result, rules, original, peer=None, record=None):
     way, is zparq's reading; a rule only excuses a peer part when every
     column zparq read is one of those.
 
-    `record()` gives the record-layout dump of the case, a Run, and is called only
-    when needed. A column that PyArrow reads differently or refuses is still zparq's reading
-    when parquet-rs reads it exactly as zparq does and the record layout refuses
-    its top-level field: no record a reader gets holds a value of that field.
+    `record()` gives the assembled record-layout dump of the case, a Run, and is
+    called only when needed. A column that PyArrow reads differently or refuses is
+    still zparq's reading when parquet-rs reads it exactly as zparq does and the
+    record layout refuses its top-level field when it assembles the arrays: no
+    record a reader gets holds a value of that field.
     """
     if result.outcome == "crash":
         return False
@@ -669,12 +670,11 @@ def mutation_case(args, inputs, index, work):
     return source, changes, region, case, check_file(args, case)
 
 
-def record_run(args, case, result):
-    """The record-layout dump of a mutation case: the campaign's own dump when it
-    already reads the record layout, else a dump of the case in that layout."""
-    if args.zparq_layout != "spaced":
-        return result.zparq
-    return dump_zparq(args.zparq, case, args.timeout, "record")
+def record_run(args, case):
+    """The assembled record-layout dump of a mutation case: each top-level field
+    the record layout refuses when it assembles its arrays, with an error for
+    each of its leaves. A reader of records gets no value of such a field."""
+    return dump_zparq(args.zparq, case, args.timeout, "assembled")
 
 
 def cmd_mutate(args):
@@ -715,7 +715,7 @@ def cmd_mutate(args):
             tally["cases"] += 1
             tally["outcomes"][outcome] = tally["outcomes"].get(outcome, 0) + 1
             bad = not explained(result, rules, originals[source], peer=lambda found: pyarrow.verdicts(case, found.zparq.columns),
-                                record=lambda: record_run(args, case, result))
+                                record=lambda: record_run(args, case))
             if bad:
                 unexplained += 1
                 kind = outcome.split(":")[0]

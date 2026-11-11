@@ -331,6 +331,9 @@ ENCODING_CODECS = ("uncompressed", "snappy", "zstd")
 # The writer's page coalescing: immediate writes each append as it comes, buffered combines them.
 BUFFERINGS = ("immediate", "buffered")
 
+# The row group size of the generated sources.
+SOURCE_ROW_GROUP_ROWS = 16_384
+
 
 def parquet_rs_dump(binary, path):
     """The columns that parquet-rs reads from `path`: their values, levels, and paths."""
@@ -644,8 +647,10 @@ def main():
                                   "source_bytes": plain_source.stat().st_size, "output_bytes": target.stat().st_size,
                                   "pyarrow": pa.__version__, "duckdb": duckdb.__version__, "status": "pass"})
                     print(f"PASS encoded-{name}-{codec}-{version}-{buffering}: PyArrow, DuckDB, and parquet-rs; encodings as requested", flush=True)
-                # Coalescing combines the small appends of the source into fewer pages.
-                if pages["buffered"] >= pages["immediate"]:
+                # Coalescing never writes more pages than the small appends of the source,
+                # and once a source holds whole row groups it combines them into fewer
+                # pages; a smaller source can be cut at the dictionary bound as often.
+                if pages["buffered"] > pages["immediate"] or (args.rows >= SOURCE_ROW_GROUP_ROWS and pages["buffered"] == pages["immediate"]):
                     raise AssertionError(f"encoded-{name}-{codec}-{version}: buffered writes {pages['buffered']} pages, immediate {pages['immediate']}")
     # The JSON, ENUM, and BSON annotations, written by the schema writer from a plain source.
     annotated = pa.table({

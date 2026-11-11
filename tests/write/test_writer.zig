@@ -1515,9 +1515,6 @@ test "[integration] - [nested writer]: value encodings keep levels and records" 
 test "[failure] - [writer]: refuses each logical type it cannot write before any output" {
     // Each annotation is one the writer does not produce, so the schema is refused before the magic.
     const annotations = [_]zparq.metadata.LogicalType{
-        .@"enum",
-        .json,
-        .bson,
         .{ .variant = null },
         .{ .geometry = null },
         .{ .geography = .{ .crs = null, .algorithm = null } },

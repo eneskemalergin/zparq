@@ -10,6 +10,11 @@
 //! batch of its leaf within the row group, so it has the bytes of the `spaced`
 //! object for the same leaf. A top-level field that its stream cannot read
 //! reports the same error for each of its leaves.
+//!
+//! `assembled` writes only the errors of the top-level fields that the record
+//! layout refuses when it assembles their Arrow arrays, which is what a reader
+//! of records receives. Each such field reports its error for each of its
+//! leaves; a field that assembles writes nothing.
 
 const std = @import("std");
 
@@ -24,8 +29,9 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const streaming = args.len > 3 and std.mem.eql(u8, args[3], "stream");
     const row_streaming = args.len > 3 and std.mem.eql(u8, args[3], "rows");
     const recording = args.len > 3 and std.mem.startsWith(u8, args[3], "record");
+    const assembling = args.len > 3 and std.mem.eql(u8, args[3], "assembled");
     const record_options: zparq.RecordBatchReaderOptions = if (recording) try recordOptions(args[3]) else .{};
-    const layout = if (args.len > 3 and !streaming and !row_streaming and !recording)
+    const layout = if (args.len > 3 and !streaming and !row_streaming and !recording and !assembling)
         std.meta.stringToEnum(zparq.Layout, args[3]) orelse return error.InvalidArgument
     else
         .dense;
@@ -49,6 +55,10 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     var output = std.Io.File.stdout().writerStreaming(io, &buffer);
     const writer = &output.interface;
     for (reader.metadata.row_groups, 0..) |_, group| {
+        if (assembling) {
+            try writeAssemblyErrors(allocator, writer, &reader, group);
+            continue;
+        }
         if (recording) {
             try writeRecordGroup(allocator, writer, &reader, group, record_options);
             continue;
@@ -182,6 +192,34 @@ fn readField(allocator: std.mem.Allocator, reader: *const zparq.Reader, options:
     while (try stream.next()) |batch| {
         if (batch.columns.len != leaves.len) return error.LeafCountMismatch;
         for (batch.columns, leaves) |view, *leaf| try leaf.append(allocator, view);
+    }
+}
+
+/// Writes the errors of the top-level fields of one row group that the record
+/// layout refuses when it assembles their arrays. Each field is assembled alone.
+fn writeAssemblyErrors(allocator: std.mem.Allocator, writer: *std.Io.Writer, reader: *const zparq.Reader, group: usize) !void {
+    const columns = reader.metadata.columns;
+    const groups = [_]usize{group};
+    var first: usize = 0;
+    var field: usize = 0;
+    while (first < columns.len) : (field += 1) {
+        const end = fieldEnd(columns, first);
+        const fields = [_]usize{field};
+        assembleField(allocator, reader, .{ .fields = &fields, .row_groups = &groups }) catch |err| {
+            try writeGroupError(writer, group, columns[first..end], first, err);
+        };
+        first = end;
+    }
+}
+
+/// Reads one top-level field through its own record stream and assembles every
+/// array of it, releasing each one.
+fn assembleField(allocator: std.mem.Allocator, reader: *const zparq.Reader, options: zparq.RecordBatchReaderOptions) !void {
+    var stream = try zparq.RecordBatchReader.init(allocator, reader, options);
+    defer stream.deinit();
+    while (try stream.nextArray()) |assembled| {
+        var array = assembled;
+        if (array.release) |release| release(&array);
     }
 }
 

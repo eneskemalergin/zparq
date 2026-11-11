@@ -282,6 +282,27 @@ class RecordLayoutRule(unittest.TestCase):
         record = Fake(columns={(0, 0): self.LEAF_X, (0, 1): self.DAMAGED, (0, 2): self.REFUSED_Z, (0, 3): self.OTHER})
         self.assertFalse(explained(self.case(), self.RULES, self.original(), peer=refuses, record=lambda: record))
 
+    def test_a_map_refused_on_assembly_excuses_its_value_leaf_that_pyarrow_refuses(self):
+        """A damaged map value leaf has no entries where its key leaf has them. PyArrow refuses
+        the leaf; the record layout refuses the map when it assembles it, so no record holds it."""
+        key = leaf(["m", "key"], ["6b31", "6b33"])
+        damaged = leaf(["m", "value"], ["01000000", "02000000"])
+        original = leaf(["m", "value"], ["01000000", "00000000"])
+        other = leaf(["n"], ["03000000", "04000000"])
+        zparq = Fake(columns={(0, 0): self.LEAF_X, (0, 1): key, (0, 2): damaged,
+                              (0, 3): {"path": ["n"], "error": "CorruptPage"}})
+        peer = Fake(columns={(0, 0): self.LEAF_X, (0, 1): key, (0, 2): damaged, (0, 3): other})
+        case = FileResult("case.parquet", zparq, peer)
+        self.assertEqual(case.outcome, "unsupported:CorruptPage")
+        reference = Fake(columns={(0, 0): self.LEAF_X, (0, 1): key, (0, 2): original, (0, 3): other})
+        pyarrow = lambda found: {(0, 0): "agree", (0, 1): "agree", (0, 2): "refused"}
+        assembled = Fake(columns={(0, 1): {"path": ["m", "key"], "error": "InvalidMetadata"},
+                                  (0, 2): {"path": ["m", "value"], "error": "InvalidMetadata"},
+                                  (0, 3): {"path": ["n"], "error": "CorruptPage"}})
+        self.assertTrue(explained(case, self.RULES, reference, peer=pyarrow, record=lambda: assembled))
+        read = Fake(columns={(0, 3): {"path": ["n"], "error": "CorruptPage"}})
+        self.assertFalse(explained(case, self.RULES, reference, peer=pyarrow, record=lambda: read))
+
     def test_parquet_rs_must_read_the_damaged_leaf(self):
         record = Fake(columns={(0, 1): {"path": ["s", "y"], "error": "InvalidMetadata"}, (0, 2): {"path": ["s", "z"], "error": "InvalidMetadata"}})
         case = self.case(peer_refused=True)
