@@ -152,7 +152,8 @@ pub const ColumnCursor = struct {
     /// Allocations use the reader's allocator. Reader and input must outlive
     /// the cursor. Separate cursors own independent scratch and may coexist.
     pub fn init(reader: *const reader_mod.Reader, row_group: usize, column_index: usize, options: Options) Error!ColumnCursor {
-        const result = try initLeaf(reader, row_group, column_index, options);
+        var result = try initLeaf(reader, row_group, column_index, options);
+        errdefer result.deinit();
         if (result.pages.column.max_repetition_level != 0) return error.UnsupportedNesting;
         return result;
     }
@@ -174,6 +175,9 @@ pub const ColumnCursor = struct {
     /// On validation failure the previous selection and views are unchanged.
     pub fn select(cursor: *ColumnCursor, group: usize, column: usize) Error!void {
         var replacement = try init(cursor.pages.reader, group, column, cursor.options);
+        // Checking an empty row group reads page headers into the replacement's own
+        // buffer, which the retained buffer replaces.
+        replacement.pages.header_bytes.deinit(cursor.pages.reader.gpa);
         replacement.pages.scratch = cursor.pages.scratch;
         replacement.pages.batch = cursor.pages.batch;
         replacement.pages.stored = cursor.pages.stored;

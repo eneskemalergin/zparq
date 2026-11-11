@@ -198,6 +198,21 @@ test "[failure] - [column cursor]: refuses repeated leaves and external chunks a
     try std.testing.expectError(error.ExternalColumnChunk, zparq.ColumnCursor.init(&reader, 0, 1, .{}));
 }
 
+test "[failure] - [column cursor]: refuses a repeated leaf of an empty row group without leaking" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.empty_row_group, .{});
+    defer reader.deinit();
+    try std.testing.expectError(error.UnsupportedNesting, zparq.ColumnCursor.init(&reader, 0, 1, .{}));
+}
+
+test "[edge] - [column cursor]: selecting a leaf of an empty row group reads no values and leaks nothing" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.empty_row_group, .{});
+    defer reader.deinit();
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{});
+    defer cursor.deinit();
+    try cursor.select(0, 0);
+    try std.testing.expect((try cursor.next()) == null);
+}
+
 test "[unit] - [view copy]: a view past the first rows copies its own values for each leaf kind" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();

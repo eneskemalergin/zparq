@@ -367,6 +367,29 @@ test "[failure] - [Arrow IPC]: an allocation failure at any point leaks nothing"
     }
 }
 
+test "[failure] - [Arrow IPC]: an allocation failure while compressing leaks nothing" {
+    const options: zparq.RecordBatchReaderOptions = .{};
+    for ([_]zparq.ipc.Codec{ .zstd, .lz4_frame }) |codec| {
+        const writer_options: zparq.ipc.WriterOptions = .{ .compression = codec };
+        var counted: std.heap.DebugAllocator(.{}) = .init;
+        var counting = std.testing.FailingAllocator.init(counted.allocator(), .{});
+        const bytes = try fixtureIpcWith(counting.allocator(), support.fixtures.flat_plain, options, writer_options);
+        counting.allocator().free(bytes);
+        try std.testing.expect(counted.deinit() != .leak);
+        for (0..counting.allocations) |index| {
+            var debug: std.heap.DebugAllocator(.{}) = .init;
+            var induced = std.testing.FailingAllocator.init(debug.allocator(), .{ .fail_index = index });
+            if (fixtureIpcWith(induced.allocator(), support.fixtures.flat_plain, options, writer_options)) |written| {
+                induced.allocator().free(written);
+            } else |err| switch (err) {
+                error.OutOfMemory, error.WriteFailed => {},
+                else => return err,
+            }
+            try std.testing.expect(debug.deinit() != .leak);
+        }
+    }
+}
+
 /// The first batch of `dictionary_fallback` with its string fields as
 /// dictionaries, written `times` times to one IPC file. Caller frees.
 fn repeatedDictionaryFile(allocator: std.mem.Allocator, times: usize) ![]u8 {

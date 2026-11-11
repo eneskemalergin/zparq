@@ -240,6 +240,14 @@ def main() -> None:
         write_page_index=True,
         store_schema=False,
     )
+    write(
+        "empty_row_group.parquet",
+        pa.table({
+            "a": pa.array([], pa.int32()),
+            "l": pa.array([], pa.list_(pa.int32())),
+        }),
+        store_schema=False,
+    )
 
 
 if __name__ == "__main__":

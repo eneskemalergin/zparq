@@ -91,8 +91,10 @@ pub fn encodePieces(allocator: std.mem.Allocator, codec: format.BodyCodec, piece
     for (pieces) |*piece| {
         if (piece.len == 0) continue;
         const bound = @max(compressBound(codec, piece.len), piece.len);
+        // The slot is reserved before the buffer exists, so no failure can leave the buffer unowned.
+        try scratch.ensureUnusedCapacity(allocator, 1);
         const out = try allocator.alloc(u8, 8 + bound);
-        try scratch.append(allocator, out);
+        scratch.appendAssumeCapacity(out);
         const size = compressInto(codec, out[8..], piece.*) catch |err| switch (err) {
             error.CompressionFailed => null,
             else => return err,
