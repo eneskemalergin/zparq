@@ -39,6 +39,7 @@ pub const Layout = batch.Layout;
 pub const ColumnCursor = @import("stream.zig").ColumnCursor;
 pub const ColumnCursorOptions = @import("stream.zig").ColumnCursorOptions;
 pub const ColumnView = @import("stream.zig").View;
+pub const ColumnDictionary = @import("stream.zig").ColumnDictionary;
 pub const RecordBatchReader = @import("record_batch.zig").RecordBatchReader;
 pub const RecordBatch = @import("record_batch.zig").RecordBatch;
 pub const RecordBatchReaderOptions = @import("record_batch.zig").RecordBatchReaderOptions;

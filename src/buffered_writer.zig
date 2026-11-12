@@ -18,7 +18,7 @@ pub const BufferedWriterOptions = struct {
     writer: writer_mod.WriterOptions = .{},
 };
 
-pub const Error = writer_mod.Error || error{GroupTooLarge};
+pub const WriteError = writer_mod.WriteError || error{GroupTooLarge};
 
 pub const BufferedWriter = struct {
     writer: writer_mod.Writer,
@@ -33,7 +33,7 @@ pub const BufferedWriter = struct {
 
     /// Borrows fields, names, and sink until deinit. Uses the same primitive
     /// schema as Writer.init; nested or dense input is rejected by append.
-    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const writer_mod.Field, options: BufferedWriterOptions) Error!BufferedWriter {
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const writer_mod.Field, options: BufferedWriterOptions) WriteError!BufferedWriter {
         if (options.max_group_rows == 0 or options.max_group_rows > std.math.maxInt(u32) or options.max_group_bytes == 0 or options.max_group_bytes > std.math.maxInt(u32)) return error.InvalidSchema;
         var minimum: usize = 0;
         var base: usize = 0;
@@ -76,7 +76,7 @@ pub const BufferedWriter = struct {
     /// Appends aligned column views, splitting groups by rows and logical bytes.
     /// Shape, required-null, and UTF-8 rejection leave existing buffered rows
     /// intact. Allocation, oversized-row, and emission errors poison the writer.
-    pub fn append(buffered: *BufferedWriter, views: []const stream.View) Error!void {
+    pub fn append(buffered: *BufferedWriter, views: []const stream.View) WriteError!void {
         if (buffered.state != .open) return error.InvalidState;
         if (views.len != buffered.columns.len) return error.InvalidBatch;
         const rows = views[0].len;
@@ -117,7 +117,7 @@ pub const BufferedWriter = struct {
     }
 
     /// Emits the buffered rows as one group and retains storage for later input.
-    pub fn flush(buffered: *BufferedWriter) Error!void {
+    pub fn flush(buffered: *BufferedWriter) WriteError!void {
         if (buffered.state != .open) return error.InvalidState;
         if (buffered.rows == 0) return;
         errdefer buffered.state = .failed;
@@ -138,7 +138,7 @@ pub const BufferedWriter = struct {
         buffered.logical_bytes = buffered.base_bytes;
     }
 
-    pub fn finish(buffered: *BufferedWriter) Error!void {
+    pub fn finish(buffered: *BufferedWriter) WriteError!void {
         if (buffered.state != .open) return error.InvalidState;
         errdefer buffered.state = .failed;
         try buffered.flush();
@@ -146,7 +146,7 @@ pub const BufferedWriter = struct {
         buffered.state = .finished;
     }
 
-    fn reserve(buffered: *BufferedWriter) Error!void {
+    fn reserve(buffered: *BufferedWriter) WriteError!void {
         if (buffered.reserved) return;
         const allocator = buffered.writer.allocator;
         const count = buffered.reserve_rows;
@@ -170,7 +170,7 @@ pub const BufferedWriter = struct {
         buffered.reserved = true;
     }
 
-    fn copyRow(buffered: *BufferedWriter, column: *batch_mod.ColumnChunk, view: stream.View, row: usize) Error!void {
+    fn copyRow(buffered: *BufferedWriter, column: *batch_mod.ColumnChunk, view: stream.View, row: usize) WriteError!void {
         const allocator = buffered.writer.allocator;
         const index = column.value_count;
         const absent = view.isNull(row);

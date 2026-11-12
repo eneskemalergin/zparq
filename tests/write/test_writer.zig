@@ -1171,7 +1171,7 @@ test "[failure] - [writer dictionary]: frees partial state on allocation failure
 
 test "[unit] - [writer dictionary]: the policy picks the fixed-width types and PLAIN is kept when off" {
     const values = [_]i64{ 7, 7, 3, 7, 3, 9 };
-    for ([_]struct { policy: zparq.writer.Dictionary, dictionary: bool }{
+    for ([_]struct { policy: zparq.writer.DictionaryPolicy, dictionary: bool }{
         .{ .policy = .byte_arrays, .dictionary = false },
         .{ .policy = .all, .dictionary = true },
         .{ .policy = .off, .dictionary = false },

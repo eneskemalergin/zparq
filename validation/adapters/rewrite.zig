@@ -48,7 +48,7 @@ fn parseOption(options: *zparq.writer.WriterOptions, arg: []const u8) !void {
     const name = arg[2..eq];
     const value = arg[eq + 1 ..];
     if (std.mem.eql(u8, name, "dictionary")) {
-        options.dictionary = std.meta.stringToEnum(zparq.writer.Dictionary, value) orelse return error.InvalidArgument;
+        options.dictionary = std.meta.stringToEnum(zparq.writer.DictionaryPolicy, value) orelse return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "dictionary-bytes")) {
         options.dictionary_page_bytes = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "statistics")) {

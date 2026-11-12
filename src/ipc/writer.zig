@@ -20,7 +20,7 @@ const bits = @import("../bits.zig");
 const compression = @import("compression.zig");
 const format = @import("format.zig");
 
-pub const Error = error{ OutOfMemory, WriteFailed, InvalidState, InvalidArray, InvalidSchema, UnsupportedType, StreamFailed, Overflow, CompressionFailed, DictionaryReplacement };
+pub const WriteError = error{ OutOfMemory, WriteFailed, InvalidState, InvalidArray, InvalidSchema, UnsupportedType, StreamFailed, Overflow, CompressionFailed, DictionaryReplacement };
 
 /// The end-of-continuation marker that precedes every encapsulated message.
 const continuation: u32 = 0xFFFF_FFFF;
@@ -57,16 +57,16 @@ pub const StreamWriter = struct {
 
     /// Borrows `sink` until `deinit`. The schema is read here, and it may be
     /// released after this call. The schema message is written at once.
-    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) Error!StreamWriter {
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) WriteError!StreamWriter {
         return open(allocator, sink, schema, options, .stream);
     }
 
     /// The file format's writer: the same messages, bracketed by the magic and a footer.
-    fn openFile(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) Error!StreamWriter {
+    fn openFile(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) WriteError!StreamWriter {
         return open(allocator, sink, schema, options, .file);
     }
 
-    fn open(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions, kind: Kind) Error!StreamWriter {
+    fn open(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions, kind: Kind) WriteError!StreamWriter {
         var arena = std.heap.ArenaAllocator.init(allocator);
         var next_id: i64 = 0;
         const fields = topLevelFields(arena.allocator(), schema, &next_id) catch |err| {
@@ -99,7 +99,7 @@ pub const StreamWriter = struct {
 
     /// Writes one encapsulated message: the continuation marker, the metadata
     /// length, the metadata, and each body piece padded to eight bytes.
-    fn emit(self: *StreamWriter, metadata: []const u8, pieces: []const []const u8) Error!void {
+    fn emit(self: *StreamWriter, metadata: []const u8, pieces: []const []const u8) WriteError!void {
         const sink = self.sink;
         try sink.writeInt(u32, continuation, .little);
         try sink.writeInt(u32, std.math.cast(u32, metadata.len) orelse return error.Overflow, .little);
@@ -116,7 +116,7 @@ pub const StreamWriter = struct {
 
     /// Writes the rows of a struct array whose children are the top-level fields,
     /// in schema order, as one record batch. The array is borrowed for the call.
-    pub fn writeArray(self: *StreamWriter, array: *const arrow.Array) Error!void {
+    pub fn writeArray(self: *StreamWriter, array: *const arrow.Array) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
         if (array.n_children < 0 or @as(usize, @intCast(array.n_children)) != self.fields.len) return error.InvalidArray;
@@ -137,7 +137,7 @@ pub const StreamWriter = struct {
     /// Writes every batch of an Arrow C stream whose schema has the shape of this
     /// writer's schema. Each array is released after it is written. The stream is
     /// not released; the caller finishes or deinitializes this writer.
-    pub fn writeStream(self: *StreamWriter, stream: *arrow.Stream) Error!void {
+    pub fn writeStream(self: *StreamWriter, stream: *arrow.Stream) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
         const get_schema = stream.get_schema orelse return error.StreamFailed;
@@ -163,7 +163,7 @@ pub const StreamWriter = struct {
 
     /// Finishes the stream with its end-of-stream marker, or the file with its
     /// footer, and flushes the sink. No batch can follow.
-    pub fn finish(self: *StreamWriter) Error!void {
+    pub fn finish(self: *StreamWriter) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
         try self.writeEndOfStream();
@@ -172,13 +172,13 @@ pub const StreamWriter = struct {
         self.state = .finished;
     }
 
-    fn writeEndOfStream(self: *StreamWriter) Error!void {
+    fn writeEndOfStream(self: *StreamWriter) WriteError!void {
         try self.sink.writeInt(u32, continuation, .little);
         try self.sink.writeInt(u32, 0, .little);
     }
 
     /// The footer, its length, and the closing magic.
-    fn writeFooter(self: *StreamWriter) Error!void {
+    fn writeFooter(self: *StreamWriter) WriteError!void {
         const footer = try format.footerBytes(self.allocator, self.fields, self.dictionary_blocks.items, self.record_blocks.items);
         defer self.allocator.free(footer);
         try self.sink.writeAll(footer);
@@ -186,7 +186,7 @@ pub const StreamWriter = struct {
         try self.sink.writeAll(file_magic);
     }
 
-    fn writeRecord(self: *StreamWriter, layout: *Layout, length: usize) Error!void {
+    fn writeRecord(self: *StreamWriter, layout: *Layout, length: usize) WriteError!void {
         try self.encode(layout);
         const spans = try bodySpans(self.allocator, layout.pieces.items);
         defer self.allocator.free(spans.buffers);
@@ -203,7 +203,7 @@ pub const StreamWriter = struct {
         if (self.kind == .file) try self.record_blocks.append(self.allocator, block(offset, metadata.len, spans.body_length));
     }
 
-    fn writeDictionary(self: *StreamWriter, pending: Pending) Error!void {
+    fn writeDictionary(self: *StreamWriter, pending: Pending) WriteError!void {
         var layout: Layout = .{ .allocator = self.allocator };
         defer layout.deinit();
         const values = pending.array;
@@ -230,7 +230,7 @@ pub const StreamWriter = struct {
     /// so it is not written again. A different dictionary for a written id is
     /// `DictionaryReplacement`, since a file holds one dictionary per id (a
     /// stream may replace it). The first dictionary of an id is kept.
-    fn sameAsWritten(self: *StreamWriter, id: i64, length: i64, pieces: []const []const u8) Error!bool {
+    fn sameAsWritten(self: *StreamWriter, id: i64, length: i64, pieces: []const []const u8) WriteError!bool {
         var size: usize = 8;
         for (pieces) |piece| size += 8 + piece.len;
         const body = try self.allocator.alloc(u8, size);
@@ -257,7 +257,7 @@ pub const StreamWriter = struct {
     }
 
     /// Replaces the body pieces with their compressed form, when the writer compresses.
-    fn encode(self: *StreamWriter, layout: *Layout) Error!void {
+    fn encode(self: *StreamWriter, layout: *Layout) WriteError!void {
         const codec = self.compression orelse return;
         try compression.encodePieces(layout.allocator, codec, layout.pieces.items, &layout.owned);
     }
@@ -270,7 +270,7 @@ pub const FileWriter = struct {
     inner: StreamWriter,
 
     /// Borrows `sink` until `deinit`, as `StreamWriter.init` does.
-    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) Error!FileWriter {
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) WriteError!FileWriter {
         return .{ .inner = try StreamWriter.openFile(allocator, sink, schema, options) };
     }
 
@@ -279,15 +279,15 @@ pub const FileWriter = struct {
         self.* = undefined;
     }
 
-    pub fn writeArray(self: *FileWriter, array: *const arrow.Array) Error!void {
+    pub fn writeArray(self: *FileWriter, array: *const arrow.Array) WriteError!void {
         return self.inner.writeArray(array);
     }
 
-    pub fn writeStream(self: *FileWriter, stream: *arrow.Stream) Error!void {
+    pub fn writeStream(self: *FileWriter, stream: *arrow.Stream) WriteError!void {
         return self.inner.writeStream(stream);
     }
 
-    pub fn finish(self: *FileWriter) Error!void {
+    pub fn finish(self: *FileWriter) WriteError!void {
         return self.inner.finish();
     }
 };
@@ -322,21 +322,21 @@ const Layout = struct {
         self.dictionaries.deinit(self.allocator);
     }
 
-    fn scratch(self: *Layout, len: usize) Error![]u8 {
+    fn scratch(self: *Layout, len: usize) WriteError![]u8 {
         const bytes = try self.allocator.alloc(u8, len);
         errdefer self.allocator.free(bytes);
         try self.owned.append(self.allocator, bytes);
         return bytes;
     }
 
-    fn push(self: *Layout, piece: []const u8) Error!void {
+    fn push(self: *Layout, piece: []const u8) WriteError!void {
         try self.pieces.append(self.allocator, piece);
     }
 
     /// Lays out one field of `array` from physical index `start` over `length`
     /// values, and its children. A dictionary field writes its indices here and
     /// queues its entries.
-    fn add(self: *Layout, field: *const format.Field, array: *const arrow.Array, start: usize, length: usize) Error!void {
+    fn add(self: *Layout, field: *const format.Field, array: *const arrow.Array, start: usize, length: usize) WriteError!void {
         const nulls = try nullCount(array, start, length);
         try self.nodes.append(self.allocator, .{ .length = @intCast(length), .null_count = @intCast(nulls) });
         if (field.dictionary) |dictionary| {
@@ -377,13 +377,13 @@ const Layout = struct {
     }
 
     /// The validity bitmap, or no buffer when the values have no nulls.
-    fn validity(self: *Layout, array: *const arrow.Array, start: usize, length: usize, nulls: usize) Error!void {
+    fn validity(self: *Layout, array: *const arrow.Array, start: usize, length: usize, nulls: usize) WriteError!void {
         if (nulls == 0) return self.push(&.{});
         const raw = try bufferAt(array, 0) orelse return error.InvalidArray;
         try self.pushBitmap(raw, start, length);
     }
 
-    fn bitmap(self: *Layout, array: *const arrow.Array, index: usize, start: usize, length: usize) Error!void {
+    fn bitmap(self: *Layout, array: *const arrow.Array, index: usize, start: usize, length: usize) WriteError!void {
         const raw = try bufferAt(array, index) orelse {
             if (length == 0) return self.push(&.{});
             return error.InvalidArray;
@@ -393,7 +393,7 @@ const Layout = struct {
 
     /// Pushes the bits `start` to `start + length` of `raw`: in place when `start`
     /// is a byte boundary, otherwise copied to bit zero.
-    fn pushBitmap(self: *Layout, raw: [*]const u8, start: usize, length: usize) Error!void {
+    fn pushBitmap(self: *Layout, raw: [*]const u8, start: usize, length: usize) WriteError!void {
         const end_bytes = (try checkedAdd(try checkedAdd(start, length), 7)) / 8;
         if (start % 8 == 0) return self.push(raw[start / 8 ..][0 .. end_bytes - start / 8]);
         const out = try self.scratch((length + 7) / 8);
@@ -402,7 +402,7 @@ const Layout = struct {
         return self.push(out);
     }
 
-    fn fixed(self: *Layout, array: *const arrow.Array, start: usize, length: usize, width: usize) Error!void {
+    fn fixed(self: *Layout, array: *const arrow.Array, start: usize, length: usize, width: usize) WriteError!void {
         const raw = try bufferAt(array, 1) orelse {
             if (length == 0) return self.push(&.{});
             return error.InvalidArray;
@@ -413,7 +413,7 @@ const Layout = struct {
     }
 
     /// Offsets of a variable-width array, and its data bytes from the base offset.
-    fn variable(self: *Layout, array: *const arrow.Array, start: usize, length: usize, nulls: usize, wide: bool) Error!void {
+    fn variable(self: *Layout, array: *const arrow.Array, start: usize, length: usize, nulls: usize, wide: bool) WriteError!void {
         try self.validity(array, start, length, nulls);
         const span = try self.offsets(array, start, length, wide);
         const size: usize = @intCast(span.end - span.base);
@@ -425,7 +425,7 @@ const Layout = struct {
     /// The views of `length` values, then the data buffers. The views name them
     /// by index, so they are written whole, and their count is the field's
     /// variadic count.
-    fn views(self: *Layout, array: *const arrow.Array, start: usize, length: usize) Error!void {
+    fn views(self: *Layout, array: *const arrow.Array, start: usize, length: usize) WriteError!void {
         const count = try dataBufferCount(array);
         const raw = try bufferAt(array, 1) orelse {
             if (length != 0) return error.InvalidArray;
@@ -450,11 +450,11 @@ const Layout = struct {
         try self.variadicCount(count);
     }
 
-    fn variadicCount(self: *Layout, count: usize) Error!void {
+    fn variadicCount(self: *Layout, count: usize) WriteError!void {
         try self.variadic.append(self.allocator, @intCast(count));
     }
 
-    fn list(self: *Layout, array: *const arrow.Array, field: *const format.Field, start: usize, length: usize, nulls: usize, wide: bool) Error!void {
+    fn list(self: *Layout, array: *const arrow.Array, field: *const format.Field, start: usize, length: usize, nulls: usize, wide: bool) WriteError!void {
         try self.validity(array, start, length, nulls);
         const span = try self.offsets(array, start, length, wide);
         if (array.n_children != 1 or field.children.len != 1) return error.InvalidArray;
@@ -466,7 +466,7 @@ const Layout = struct {
 
     /// Pushes the offsets of `length` values from `start`, rebased to zero when
     /// the base is above zero, and returns the values' base and end offsets.
-    fn offsets(self: *Layout, array: *const arrow.Array, start: usize, length: usize, wide: bool) Error!Span {
+    fn offsets(self: *Layout, array: *const arrow.Array, start: usize, length: usize, wide: bool) WriteError!Span {
         const width: usize = if (wide) 8 else 4;
         const entries = try checkedAdd(length, 1);
         const raw = try bufferAt(array, 1) orelse {
@@ -510,7 +510,7 @@ const Span = struct { base: i64, end: i64 };
 const BodySpans = struct { buffers: []format.BufferSpan, body_length: i64 };
 
 /// The offset and length of each body piece, each piece padded to eight bytes.
-fn bodySpans(allocator: std.mem.Allocator, pieces: []const []const u8) Error!BodySpans {
+fn bodySpans(allocator: std.mem.Allocator, pieces: []const []const u8) WriteError!BodySpans {
     const buffers = try allocator.alloc(format.BufferSpan, pieces.len);
     var position: i64 = 0;
     for (pieces, buffers) |piece, *span| {
@@ -522,25 +522,25 @@ fn bodySpans(allocator: std.mem.Allocator, pieces: []const []const u8) Error!Bod
 
 /// The error of a failed C Stream call: 12 (ENOMEM) is an allocation failure,
 /// and any other status is the producer's failure.
-fn streamStatus(status: c_int) Error {
+fn streamStatus(status: c_int) WriteError {
     return if (status == 12) error.OutOfMemory else error.StreamFailed;
 }
 
-fn nonNegative(value: i64) Error!usize {
+fn nonNegative(value: i64) WriteError!usize {
     return std.math.cast(usize, value) orelse error.InvalidArray;
 }
 
-fn childCount(array: *const arrow.Array) Error!usize {
+fn childCount(array: *const arrow.Array) WriteError!usize {
     return nonNegative(array.n_children);
 }
 
-fn addOffset(base: usize, offset: i64) Error!usize {
+fn addOffset(base: usize, offset: i64) WriteError!usize {
     const delta = try nonNegative(offset);
     return std.math.add(usize, base, delta) catch error.Overflow;
 }
 
 /// The buffer at `index`, or null when the producer gives no pointer for it.
-fn bufferAt(array: *const arrow.Array, index: usize) Error!?[*]const u8 {
+fn bufferAt(array: *const arrow.Array, index: usize) WriteError!?[*]const u8 {
     if (array.n_buffers < 0 or index >= @as(usize, @intCast(array.n_buffers))) return error.InvalidArray;
     const buffers = array.buffers orelse return null;
     const ptr = buffers[index] orelse return null;
@@ -548,30 +548,30 @@ fn bufferAt(array: *const arrow.Array, index: usize) Error!?[*]const u8 {
 }
 
 /// The data buffers of a view array: every buffer between the views and the sizes.
-fn dataBufferCount(array: *const arrow.Array) Error!usize {
+fn dataBufferCount(array: *const arrow.Array) WriteError!usize {
     if (array.n_buffers < 3) return error.InvalidArray;
     return @intCast(array.n_buffers - 3);
 }
 
-fn offsetAt(raw: [*]const u8, index: usize, wide: bool) Error!i64 {
+fn offsetAt(raw: [*]const u8, index: usize, wide: bool) WriteError!i64 {
     const at = try checkedMul(index, if (wide) 8 else 4);
     if (wide) return std.mem.readInt(i64, raw[at..][0..8], .little);
     return std.mem.readInt(i32, raw[at..][0..4], .little);
 }
 
 /// `a + b` for a foreign offset or length; an overflowing sum is an invalid array.
-fn checkedAdd(a: usize, b: usize) Error!usize {
+fn checkedAdd(a: usize, b: usize) WriteError!usize {
     return std.math.add(usize, a, b) catch error.InvalidArray;
 }
 
 /// `a * b` for a foreign count or width; an overflowing product is an invalid array.
-fn checkedMul(a: usize, b: usize) Error!usize {
+fn checkedMul(a: usize, b: usize) WriteError!usize {
     return std.math.mul(usize, a, b) catch error.InvalidArray;
 }
 
 /// The number of nulls among `length` values from `start`. A whole array with a
 /// known count reports that count; anything else counts the bitmap.
-fn nullCount(array: *const arrow.Array, start: usize, length: usize) Error!usize {
+fn nullCount(array: *const arrow.Array, start: usize, length: usize) WriteError!usize {
     if (start == try nonNegative(array.offset) and length == try nonNegative(array.length) and array.null_count >= 0) {
         return @intCast(array.null_count);
     }
@@ -580,7 +580,7 @@ fn nullCount(array: *const arrow.Array, start: usize, length: usize) Error!usize
     return length - bits.count(raw[0..end_bytes], start, length);
 }
 
-fn fixedWidth(t: format.Type) Error!usize {
+fn fixedWidth(t: format.Type) WriteError!usize {
     return switch (t) {
         .bool => error.UnsupportedType,
         .int => |int| int.bits / 8,
@@ -601,13 +601,13 @@ fn fixedWidth(t: format.Type) Error!usize {
 // --- The schema ---
 
 /// The top-level fields of a struct schema, copied into `arena`.
-fn topLevelFields(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64) Error![]format.Field {
+fn topLevelFields(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64) WriteError![]format.Field {
     const text = std.mem.span(schema.format orelse return error.InvalidSchema);
     if (!std.mem.eql(u8, text, "+s") or schema.dictionary != null) return error.InvalidSchema;
     return childFields(arena, schema, next_id, 0);
 }
 
-fn childFields(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64, depth: usize) Error![]format.Field {
+fn childFields(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64, depth: usize) WriteError![]format.Field {
     if (depth > max_depth) return error.UnsupportedType;
     if (schema.n_children < 0) return error.InvalidSchema;
     const count: usize = @intCast(schema.n_children);
@@ -619,7 +619,7 @@ fn childFields(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *
     return fields;
 }
 
-fn fieldOf(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64, depth: usize) Error!format.Field {
+fn fieldOf(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64, depth: usize) WriteError!format.Field {
     const text = std.mem.span(schema.format orelse return error.InvalidSchema);
     const name = if (schema.name) |name_text| try arena.dupe(u8, std.mem.span(name_text)) else "";
     const nullable = schema.flags & 2 != 0;
@@ -648,14 +648,14 @@ fn fieldOf(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64,
     return .{ .name = name, .nullable = nullable, .type = t, .children = children };
 }
 
-fn ownType(arena: std.mem.Allocator, t: format.Type) Error!format.Type {
+fn ownType(arena: std.mem.Allocator, t: format.Type) WriteError!format.Type {
     return switch (t) {
         .timestamp => |timestamp| .{ .timestamp = .{ .unit = timestamp.unit, .zone = try arena.dupe(u8, timestamp.zone) } },
         else => t,
     };
 }
 
-fn checkChildren(t: format.Type, count: usize) Error!void {
+fn checkChildren(t: format.Type, count: usize) WriteError!void {
     const expected: ?usize = switch (t) {
         .list, .large_list, .map => 1,
         .struct_ => null,

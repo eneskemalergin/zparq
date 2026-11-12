@@ -21,7 +21,7 @@ pub const RecordWriterOptions = struct {
     max_group_bytes: usize = 64 * 1024 * 1024,
 };
 
-pub const Error = writer_mod.Error || arrow.Error || error{ GroupTooLarge, InvalidOptions, StreamFailed };
+pub const WriteError = writer_mod.WriteError || arrow.Error || error{ GroupTooLarge, InvalidOptions, StreamFailed };
 
 pub const RecordWriter = struct {
     allocator: std.mem.Allocator,
@@ -38,7 +38,7 @@ pub const RecordWriter = struct {
     /// Borrows `sink` until deinit. The schema is read here: its names are
     /// copied and it may be released after this call. The writer writes the
     /// leading magic at once.
-    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: RecordWriterOptions) Error!RecordWriter {
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: RecordWriterOptions) WriteError!RecordWriter {
         if (options.max_group_rows == 0 or options.max_group_rows > std.math.maxInt(i64) or options.max_group_bytes == 0) return error.InvalidOptions;
         var records = try arrow.Records.init(allocator, schema);
         errdefer records.deinit();
@@ -72,7 +72,7 @@ pub const RecordWriter = struct {
     /// Buffers the root records of a struct array whose children are the
     /// top-level fields, in schema order. Rows are cut into groups at record
     /// boundaries. Any error fails the writer, and no further call succeeds.
-    pub fn writeArray(self: *RecordWriter, array: *const arrow.Array) Error!void {
+    pub fn writeArray(self: *RecordWriter, array: *const arrow.Array) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
         try self.records.checkArray(array);
@@ -84,7 +84,7 @@ pub const RecordWriter = struct {
     /// this writer's schema. Each array is released after it is written. The
     /// stream itself is not released; the caller finishes or deinitializes
     /// this writer.
-    pub fn writeStream(self: *RecordWriter, stream: *arrow.Stream) Error!void {
+    pub fn writeStream(self: *RecordWriter, stream: *arrow.Stream) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
         const get_schema = stream.get_schema orelse return error.StreamFailed;
@@ -106,7 +106,7 @@ pub const RecordWriter = struct {
 
     /// Writes the buffered rows as one row group, ending the group early. The
     /// buffers keep their capacity for the next group.
-    pub fn flush(self: *RecordWriter) Error!void {
+    pub fn flush(self: *RecordWriter) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         if (self.rows == 0) return;
         errdefer self.state = .failed;
@@ -127,7 +127,7 @@ pub const RecordWriter = struct {
 
     /// Writes the last group and the footer, then flushes the sink. The writer
     /// cannot be used afterwards.
-    pub fn finish(self: *RecordWriter) Error!void {
+    pub fn finish(self: *RecordWriter) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
         try self.flush();
@@ -138,7 +138,7 @@ pub const RecordWriter = struct {
     /// Buffers the rows of a flat struct array a run at a time: each run is the
     /// longest that fits the open group, so the groups end where `appendRow`
     /// would end them.
-    fn appendFlat(self: *RecordWriter, array: *const arrow.Array) Error!void {
+    fn appendFlat(self: *RecordWriter, array: *const arrow.Array) WriteError!void {
         const total: usize = @intCast(array.length);
         var row: usize = 0;
         while (row < total) {
@@ -155,7 +155,7 @@ pub const RecordWriter = struct {
         }
     }
 
-    fn appendRow(self: *RecordWriter, array: *const arrow.Array, row: usize) Error!void {
+    fn appendRow(self: *RecordWriter, array: *const arrow.Array, row: usize) WriteError!void {
         arrow.Records.mark(self.leaves, self.marks);
         var cost = try self.records.shredRow(self.allocator, self.leaves, array, row);
         if (self.rows != 0 and (self.rows == self.options.max_group_rows or cost > self.options.max_group_bytes - self.bytes)) {

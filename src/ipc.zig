@@ -25,7 +25,7 @@ pub const ReaderOptions = reader.ReaderOptions;
 pub const exportStream = reader.exportStream;
 pub const exportFileStream = reader.exportFileStream;
 pub const ReadError = reader.Error;
-pub const Error = writer.Error;
+pub const WriteError = writer.WriteError;
 
 test {
     std.testing.refAllDecls(writer);

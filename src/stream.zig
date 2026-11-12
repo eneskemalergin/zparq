@@ -31,7 +31,7 @@ pub const Error = reader_mod.ReadError || error{ InvalidOptions, UnsupportedNest
 
 /// The dictionary of a dictionary view: `offsets` has one more entry than
 /// the dictionary has entries, and `bytes` holds the entries back to back.
-pub const Dictionary = struct {
+pub const ColumnDictionary = struct {
     offsets: []const u32,
     bytes: []const u8,
 };
@@ -52,7 +52,7 @@ pub const View = struct {
 
     /// The entries of a dictionary view, which indices from `indices` name. A
     /// view with no entry referenced has one empty entry, as the Arrow export does.
-    pub fn dictionary(view: View) ?Dictionary {
+    pub fn dictionary(view: View) ?ColumnDictionary {
         if (!view.batch.dictionary) return null;
         // A dictionary's entries are numbered from the batch's first slot.
         std.debug.assert(view.offset == 0);

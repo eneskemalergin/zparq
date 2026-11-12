@@ -30,7 +30,7 @@ const crc32 = @import("crc32.zig");
 
 pub const BufferedWriter = @import("buffered_writer.zig").BufferedWriter;
 pub const BufferedWriterOptions = @import("buffered_writer.zig").BufferedWriterOptions;
-pub const BufferedError = @import("buffered_writer.zig").Error;
+pub const BufferedWriteError = @import("buffered_writer.zig").WriteError;
 
 pub const Field = struct {
     name: []const u8,
@@ -43,7 +43,7 @@ pub const Field = struct {
 
 /// Which columns are dictionary encoded. `all` covers every type with a
 /// dictionary form (not BOOLEAN or INT96).
-pub const Dictionary = enum { off, byte_arrays, all };
+pub const DictionaryPolicy = enum { off, byte_arrays, all };
 
 /// Data page layout. v2 stores the level sections uncompressed, outside the
 /// compressed values, and records the null and row counts in its header.
@@ -95,7 +95,7 @@ pub const WriterOptions = struct {
     /// chunk uses `encodings`. PyArrow and parquet-rs enable dictionaries by
     /// default for every type, so `all` matches them; this default covers byte
     /// arrays only.
-    dictionary: Dictionary = .byte_arrays,
+    dictionary: DictionaryPolicy = .byte_arrays,
     /// Bound on the dictionary page, in PLAIN bytes. A page that leaves the
     /// dictionary past the bound is still dictionary encoded; later pages use
     /// `encodings`. The default, 1 MiB, is PyArrow's and parquet-rs's default.
@@ -123,7 +123,7 @@ pub const WriterOptions = struct {
     max_bound_bytes: usize = 4096,
 };
 
-pub const Error = std.Io.Writer.Error || error{
+pub const WriteError = std.Io.Writer.Error || error{
     OutOfMemory,
     InvalidSchema,
     InvalidBatch,
@@ -184,7 +184,7 @@ const Bounds = struct {
         bounds.count += 1;
     }
 
-    fn addBytes(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, value: []const u8) Error!void {
+    fn addBytes(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, value: []const u8) WriteError!void {
         if (bounds.count == 0 or compareBytes(order, value, bounds.lo_bytes.items) == .lt) {
             bounds.lo_bytes.clearRetainingCapacity();
             try bounds.lo_bytes.appendSlice(allocator, value);
@@ -197,7 +197,7 @@ const Bounds = struct {
     }
 
     /// Folds a finished page into a chunk's bounds.
-    fn merge(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, page: *const Bounds) Error!void {
+    fn merge(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, page: *const Bounds) WriteError!void {
         bounds.nulls += page.nulls;
         bounds.nans += page.nans;
         if (page.count == 0) return;
@@ -334,7 +334,7 @@ pub const Writer = struct {
 
     /// Borrows fields, their names, and sink until deinit. A successful init
     /// writes the leading magic. Failure may leave a partial destination.
-    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, options: WriterOptions) Error!Writer {
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, options: WriterOptions) WriteError!Writer {
         if (!codec.isEncodable(options.compression)) return error.UnsupportedCompression;
         if (options.compression_level) |level| {
             const range = codec.levelRange(options.compression) orelse return error.UnsupportedCompression;
@@ -385,7 +385,7 @@ pub const Writer = struct {
 
     /// Borrows a flattened Parquet schema and its names until deinit. Leaf
     /// batches arrive in schema order through appendLeaf; levels carry nesting.
-    pub fn initSchema(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: []const metadata.SchemaNode, options: WriterOptions) Error!Writer {
+    pub fn initSchema(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: []const metadata.SchemaNode, options: WriterOptions) WriteError!Writer {
         if (schema.len == 0 or !schema[0].isGroup()) return error.InvalidSchema;
         for (schema) |node| if (node.logical_type) |annotation| switch (annotation) {
             .string, .map, .list, .date, .unknown, .float16, .uuid, .decimal, .integer, .time, .timestamp => {},
@@ -414,7 +414,7 @@ pub const Writer = struct {
     }
 
     /// Starts one row group. Every column must receive exactly rows values.
-    pub fn beginRowGroup(writer: *Writer, rows: u64) Error!void {
+    pub fn beginRowGroup(writer: *Writer, rows: u64) WriteError!void {
         if (writer.state != .ready) return error.InvalidState;
         if (rows == 0 or rows > std.math.maxInt(i64)) return error.RowCountMismatch;
         if (writer.groups.items.len >= writer.options.max_row_groups) return error.MetadataTooLarge;
@@ -438,7 +438,7 @@ pub const Writer = struct {
     /// Appends rows to the current column, splitting pages by rows and bytes.
     /// Validation before emission leaves the writer usable. Any error after
     /// emission starts leaves it failed; no footer may then be written.
-    pub fn appendColumn(writer: *Writer, view: stream.View) Error!void {
+    pub fn appendColumn(writer: *Writer, view: stream.View) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
         const batch = view.batch;
         const field = writer.fields[writer.column];
@@ -510,7 +510,7 @@ pub const Writer = struct {
     /// Appends complete root records of the current leaf. A batch must be spaced
     /// and carry the schema's levels. Pages may split a repeated record; the
     /// next append still starts at a root-record boundary.
-    pub fn appendLeaf(writer: *Writer, batch: *const batch_mod.ColumnChunk) Error!void {
+    pub fn appendLeaf(writer: *Writer, batch: *const batch_mod.ColumnChunk) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
         const leaves = writer.leaves orelse return error.InvalidSchema;
         const leaf = leaves[writer.column];
@@ -656,7 +656,7 @@ pub const Writer = struct {
     }
 
     /// Ends the current column; ending the last column commits its row group.
-    pub fn endColumn(writer: *Writer) Error!void {
+    pub fn endColumn(writer: *Writer) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
         if (writer.column_rows != writer.group_rows) return error.RowCountMismatch;
         errdefer writer.state = .failed;
@@ -711,7 +711,7 @@ pub const Writer = struct {
         writer.column_data_offset = null;
     }
 
-    fn appendBuffered(writer: *Writer, view: stream.View, field: Field) Error!void {
+    fn appendBuffered(writer: *Writer, view: stream.View, field: Field) WriteError!void {
         const pending = &writer.pending;
         const allocator = writer.allocator;
         const width: usize = switch (field.physical_type) {
@@ -765,7 +765,7 @@ pub const Writer = struct {
         }
     }
 
-    fn flushPending(writer: *Writer, field: Field) Error!void {
+    fn flushPending(writer: *Writer, field: Field) WriteError!void {
         const pending = &writer.pending;
         if (pending.len == 0) return;
         try writer.writePage(.{ .batch = pending, .offset = 0, .len = pending.len }, field, writer.pending_bytes);
@@ -783,7 +783,7 @@ pub const Writer = struct {
     }
 
     /// Writes one row group from aligned borrowed column views.
-    pub fn writeBatch(writer: *Writer, columns: []const stream.View) Error!void {
+    pub fn writeBatch(writer: *Writer, columns: []const stream.View) WriteError!void {
         if (writer.state != .ready) return error.InvalidState;
         if (columns.len != writer.fields.len) return error.InvalidBatch;
         for (columns) |column| if (column.len != columns[0].len) return error.RowCountMismatch;
@@ -797,7 +797,7 @@ pub const Writer = struct {
     }
 
     /// Finalizes and flushes once. An unfinished row group cannot be finalized.
-    pub fn finish(writer: *Writer) Error!void {
+    pub fn finish(writer: *Writer) WriteError!void {
         if (writer.state != .ready) return error.InvalidState;
         errdefer writer.state = .failed;
         try writer.writeIndexes();
@@ -909,7 +909,7 @@ pub const Writer = struct {
         writer.state = .finished;
     }
 
-    fn writePage(writer: *Writer, view: stream.View, field: Field, capacity: usize) Error!void {
+    fn writePage(writer: *Writer, view: stream.View, field: Field, capacity: usize) WriteError!void {
         try writer.payload.ensureTotalCapacityPrecise(capacity);
         try writer.header.ensureTotalCapacityPrecise(128);
         writer.payload.clearRetainingCapacity();
@@ -1021,7 +1021,7 @@ pub const Writer = struct {
     /// Writes the PLAIN bytes of a page of present byte-array values: each value
     /// is its four-byte length and its bytes. The page's bytes are reserved once
     /// and filled in order, without a write call per value.
-    fn writePlainByteArrays(writer: *Writer, out: *std.Io.Writer, view: stream.View) Error!void {
+    fn writePlainByteArrays(writer: *Writer, out: *std.Io.Writer, view: stream.View) WriteError!void {
         const offsets = view.batch.byteArrayOffsets()[view.offset..][0 .. view.len + 1];
         const data = view.batch.byteArrayData();
         const total = std.math.add(usize, 4 * view.len, @as(usize, offsets[view.len] - offsets[0])) catch return error.PageTooLarge;
@@ -1044,7 +1044,7 @@ pub const Writer = struct {
     /// byte lengths of the level sections at the front of the payload. The
     /// page's bounds are recorded before any byte reaches the sink. While the
     /// column is staging, the page waits for flushStaged.
-    fn emitPage(writer: *Writer, entries: usize, rows: u64, encoding: metadata.Encoding, sections: Levels) Error!void {
+    fn emitPage(writer: *Writer, entries: usize, rows: u64, encoding: metadata.Encoding, sections: Levels) WriteError!void {
         const payload = writer.payload.written();
         // The page limit counts the PLAIN size of the values, which the callers
         // estimate before encoding. An encoded page may exceed that size by its
@@ -1080,7 +1080,7 @@ pub const Writer = struct {
     /// The bytes a page stores: its payload, compressed with the column's codec.
     /// The first `prefix` bytes, the level sections of a v2 page, stay
     /// uncompressed in front of the compressed values.
-    fn storePayload(writer: *Writer, payload: []const u8, prefix: usize) Error![]const u8 {
+    fn storePayload(writer: *Writer, payload: []const u8, prefix: usize) WriteError![]const u8 {
         if (writer.options.compression == .uncompressed) return payload;
         const body = payload[prefix..];
         const bound = codec.Encoder.maxCompressedSize(writer.options.compression, body.len);
@@ -1109,7 +1109,7 @@ pub const Writer = struct {
     /// Serializes a page header into `header`. `uncompressed` is the payload
     /// size and `stored` the bytes that follow the header. A data page is a v2
     /// page when the options ask for it; a dictionary page is always v1.
-    fn pageHeader(writer: *Writer, kind: enum { data, dictionary }, shape: PageShape, uncompressed: usize, stored_len: usize, checksum: ?u32) Error![]const u8 {
+    fn pageHeader(writer: *Writer, kind: enum { data, dictionary }, shape: PageShape, uncompressed: usize, stored_len: usize, checksum: ?u32) WriteError![]const u8 {
         try writer.header.ensureTotalCapacityPrecise(128);
         writer.header.clearRetainingCapacity();
         var compact: Compact = .{ .out = &writer.header.writer };
@@ -1155,7 +1155,7 @@ pub const Writer = struct {
     /// staged pages, and stops staging. Nothing written earlier in the chunk
     /// refers to the dictionary after this point, so the rest of the chunk
     /// streams. Staged offsets become file offsets.
-    fn flushStaged(writer: *Writer) Error!void {
+    fn flushStaged(writer: *Writer) WriteError!void {
         writer.staging = false;
         if (writer.dictionary.len() > 0) {
             const payload = writer.dictionary.plain.items;
@@ -1189,7 +1189,7 @@ pub const Writer = struct {
     /// the dictionary past its bound. The page that crossed the bound stays
     /// dictionary encoded, so the dictionary page may exceed the bound by the
     /// values of that one page.
-    fn afterDataPage(writer: *Writer, used_dictionary: bool) Error!void {
+    fn afterDataPage(writer: *Writer, used_dictionary: bool) WriteError!void {
         if (!used_dictionary or writer.dictionary.bytes() <= writer.options.dictionary_page_bytes) return;
         writer.dict_enabled = false;
         try writer.flushStaged();
@@ -1197,7 +1197,7 @@ pub const Writer = struct {
 
     /// Encodes the PLAIN bytes staged for a page, which hold `page_values`
     /// present values, into the payload with the column's value encoding.
-    fn encodeValues(writer: *Writer, field: Field) Error!void {
+    fn encodeValues(writer: *Writer, field: Field) WriteError!void {
         const plain = writer.plain_values.written();
         const count = writer.page_values;
         // No delta or run encoding of a page exceeds twice its PLAIN bytes plus
@@ -1230,7 +1230,7 @@ pub const Writer = struct {
 
     /// Writes one non-null value as PLAIN bytes, or records its dictionary
     /// index when the page is dictionary encoded.
-    fn putValue(writer: *Writer, out: *std.Io.Writer, use_dictionary: bool, bytes: []const u8) Error!void {
+    fn putValue(writer: *Writer, out: *std.Io.Writer, use_dictionary: bool, bytes: []const u8) WriteError!void {
         if (use_dictionary) {
             const index = try writer.dictionary.index(writer.allocator, bytes);
             try writer.indices.append(writer.allocator, index);
@@ -1239,7 +1239,7 @@ pub const Writer = struct {
 
     /// Folds the finished page into the column and, for an indexed column,
     /// keeps its index entry. Pages of a column that is not indexed keep no entry.
-    fn recordPage(writer: *Writer, offset: u64, size: u64, rows: u64) Error!void {
+    fn recordPage(writer: *Writer, offset: u64, size: u64, rows: u64) WriteError!void {
         const page = &writer.page;
         if (writer.pageIndexed()) {
             var entry: PageEntry = .{
@@ -1268,7 +1268,7 @@ pub const Writer = struct {
     }
 
     /// Stores the bound of a finished page or column in the writer's order.
-    fn storeBoundOf(writer: *Writer, bounds: *const Bounds, is_max: bool) Error!?Bound {
+    fn storeBoundOf(writer: *Writer, bounds: *const Bounds, is_max: bool) WriteError!?Bound {
         const order = writer.orders[writer.column];
         switch (order) {
             .bytes, .decimal_bytes => return writer.storeBound(if (is_max) bounds.hi_bytes.items else bounds.lo_bytes.items, is_max, true),
@@ -1283,7 +1283,7 @@ pub const Writer = struct {
 
     /// Appends a bound to `bound_bytes`, truncating it when allowed. Returns
     /// null when the stored bound would exceed `max_bound_bytes`.
-    fn storeBound(writer: *Writer, bytes: []const u8, is_max: bool, truncatable: bool) Error!?Bound {
+    fn storeBound(writer: *Writer, bytes: []const u8, is_max: bool, truncatable: bool) WriteError!?Bound {
         const start = writer.bound_bytes.items.len;
         var keep = bytes.len;
         var exact = true;
@@ -1312,7 +1312,7 @@ pub const Writer = struct {
     }
 
     /// Chunk statistics of the column just written. Its pages are already merged.
-    fn chunkStats(writer: *Writer) Error!ChunkStats {
+    fn chunkStats(writer: *Writer) WriteError!ChunkStats {
         const column = &writer.column_bounds;
         var stats: ChunkStats = .{ .nulls = column.nulls, .nans = column.nans, .min = null, .max = null };
         if (column.count > 0) {
@@ -1331,7 +1331,7 @@ pub const Writer = struct {
 
     /// Adds one plain-encoded non-null value to the page bounds. Byte arrays
     /// pass their bytes without the length prefix.
-    inline fn observe(writer: *Writer, physical: metadata.PhysicalType, order: Order, bytes: []const u8) Error!void {
+    inline fn observe(writer: *Writer, physical: metadata.PhysicalType, order: Order, bytes: []const u8) WriteError!void {
         if (!writer.tracks_bounds) return;
         const page = &writer.page;
         switch (order) {
@@ -1366,7 +1366,7 @@ pub const Writer = struct {
     /// Writes the fields of a Statistics struct in id order. NaN counts are
     /// written for floating-point columns even when zero, so a reader can tell a
     /// count of zero from an absent count.
-    fn writeStatistics(writer: *const Writer, compact: *Compact, stats: ChunkStats, order: Order) Error!void {
+    fn writeStatistics(writer: *const Writer, compact: *Compact, stats: ChunkStats, order: Order) WriteError!void {
         try compact.long(3, @intCast(stats.nulls));
         if (stats.max) |max| try compact.binary(5, writer.bound_bytes.items[max.start..][0..max.len]);
         if (stats.min) |min| try compact.binary(6, writer.bound_bytes.items[min.start..][0..min.len]);
@@ -1384,7 +1384,7 @@ pub const Writer = struct {
 
     /// Writes the ColumnIndex and OffsetIndex of each indexed chunk, and
     /// their locations in the chunk. Runs after the last row group.
-    fn writeIndexes(writer: *Writer) Error!void {
+    fn writeIndexes(writer: *Writer) WriteError!void {
         for (writer.chunks.items, 0..) |*chunk, index| {
             if (chunk.page_count == 0) continue;
             const order = writer.orders[index % writer.orders.len];
@@ -1394,7 +1394,7 @@ pub const Writer = struct {
         }
     }
 
-    fn writeOffsetIndex(writer: *Writer, pages: []const PageEntry) Error!Location {
+    fn writeOffsetIndex(writer: *Writer, pages: []const PageEntry) WriteError!Location {
         writer.header.clearRetainingCapacity();
         var compact: Compact = .{ .out = &writer.header.writer };
         try compact.field(1, 9);
@@ -1409,7 +1409,7 @@ pub const Writer = struct {
         return writer.emitIndex();
     }
 
-    fn writeColumnIndex(writer: *Writer, pages: []const PageEntry, order: Order) Error!Location {
+    fn writeColumnIndex(writer: *Writer, pages: []const PageEntry, order: Order) WriteError!Location {
         writer.header.clearRetainingCapacity();
         var compact: Compact = .{ .out = &writer.header.writer };
         try compact.field(1, 9);
@@ -1431,7 +1431,7 @@ pub const Writer = struct {
 
     /// Writes the serialized index held in `header` before the footer and
     /// returns where it went.
-    fn emitIndex(writer: *Writer) Error!Location {
+    fn emitIndex(writer: *Writer) WriteError!Location {
         const bytes = writer.header.written();
         const location: Location = .{ .offset = writer.position, .length = bytes.len };
         try writer.sink.writeAll(bytes);
@@ -1540,7 +1540,7 @@ fn leafOrder(node: metadata.SchemaNode, physical: metadata.PhysicalType) Order {
 
 /// A page size as the i32 Thrift field that stores it. A value past i32 cannot
 /// be named in a page header, so it is refused.
-fn pageSize(value: anytype) Error!i32 {
+fn pageSize(value: anytype) WriteError!i32 {
     return std.math.cast(i32, value) orelse error.PageTooLarge;
 }
 
@@ -1691,7 +1691,7 @@ const Levels = struct { repetition: usize = 0, definition: usize = 0 };
 /// 4-byte little-endian length; a v2 section has none, because its header holds
 /// the length. Returns the section's byte length, including a v1 prefix. The
 /// caller has checked that no level exceeds `maximum`.
-fn writeLevels(payload: *std.Io.Writer.Allocating, levels: []const u16, maximum: u16, prefixed: bool) Error!usize {
+fn writeLevels(payload: *std.Io.Writer.Allocating, levels: []const u16, maximum: u16, prefixed: bool) WriteError!usize {
     const section = try beginLevels(payload, prefixed);
     try rle.encodeHybrid(u16, &payload.writer, levels, rle.bitWidth(maximum));
     return finishLevels(payload, section, prefixed);
@@ -1699,7 +1699,7 @@ fn writeLevels(payload: *std.Io.Writer.Allocating, levels: []const u16, maximum:
 
 /// Writes a level section of `count` entries that all equal `level`; the bytes
 /// are those `writeLevels` writes for that slice.
-fn writeLevelRun(payload: *std.Io.Writer.Allocating, level: u16, count: usize, maximum: u16, prefixed: bool) Error!usize {
+fn writeLevelRun(payload: *std.Io.Writer.Allocating, level: u16, count: usize, maximum: u16, prefixed: bool) WriteError!usize {
     const section = try beginLevels(payload, prefixed);
     try rle.encodeHybridRun(&payload.writer, level, count, rle.bitWidth(maximum));
     return finishLevels(payload, section, prefixed);
@@ -1708,14 +1708,14 @@ fn writeLevelRun(payload: *std.Io.Writer.Allocating, level: u16, count: usize, m
 /// Where a level section starts, and where its runs begin after a v1 length.
 const LevelSection = struct { start: usize, body: usize };
 
-fn beginLevels(payload: *std.Io.Writer.Allocating, prefixed: bool) Error!LevelSection {
+fn beginLevels(payload: *std.Io.Writer.Allocating, prefixed: bool) WriteError!LevelSection {
     const start = payload.written().len;
     if (prefixed) try payload.writer.writeInt(u32, 0, .little);
     return .{ .start = start, .body = payload.written().len };
 }
 
 /// Fills in a v1 section's length and returns the section's byte length.
-fn finishLevels(payload: *std.Io.Writer.Allocating, section: LevelSection, prefixed: bool) Error!usize {
+fn finishLevels(payload: *std.Io.Writer.Allocating, section: LevelSection, prefixed: bool) WriteError!usize {
     if (prefixed) {
         const length = std.math.cast(u32, payload.written().len - section.body) orelse return error.PageTooLarge;
         std.mem.writeInt(u32, payload.written()[section.start..][0..4], length, .little);
@@ -1726,7 +1726,7 @@ fn finishLevels(payload: *std.Io.Writer.Allocating, section: LevelSection, prefi
 const Compact = struct {
     out: *std.Io.Writer,
 
-    fn schemaNode(c: *Compact, node: metadata.SchemaNode) Error!void {
+    fn schemaNode(c: *Compact, node: metadata.SchemaNode) WriteError!void {
         if (node.physical_type) |physical| try c.integer(1, compat.enumToInt(physical));
         if (node.type_length) |length| try c.integer(2, length);
         if (node.repetition) |repetition| try c.integer(3, compat.enumToInt(repetition));
