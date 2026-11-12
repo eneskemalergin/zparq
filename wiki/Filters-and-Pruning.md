@@ -46,13 +46,13 @@ A filter is a list of terms, all of which must hold: `predicate.Term{ .field, .o
 - `eq`, `lt`, `le`, `gt`, and `ge` compare with one value; `between` takes an inclusive `lo` and `hi`.
 - `is_null` and `is_not_null` take no value and work on a top-level flat field of any type.
 
-Values are physical. An integer (`.signed` or `.unsigned`, by the leaf's annotation) compares exactly with an integer leaf. A float is rounded to the width of a FLOAT column and compared with a FLOAT or DOUBLE leaf. Bytes compare in unsigned byte order with a BYTE_ARRAY leaf, and their slice must outlive the stream.
+Values are physical. An integer compares exactly with an integer leaf: a non-negative `.signed` literal on an unsigned leaf and an in-range `.unsigned` literal on a signed leaf compare by value, and a literal outside the leaf's range is `error.InvalidPredicate`. A float is rounded to the width of a FLOAT column and compared with a FLOAT or DOUBLE leaf. Bytes compare in unsigned byte order with a BYTE_ARRAY leaf, and their slice must outlive the stream.
 
 `init` refuses a term it cannot use:
 
 - `error.InvalidPredicate`: a value of the wrong kind for the leaf.
 - `error.UnsupportedPredicate`: a comparison on a BOOLEAN, INT96, or FIXED_LEN_BYTE_ARRAY leaf, on a DECIMAL byte array, with a NaN literal, or on a field that is repeated or inside a group.
-- `error.InvalidOptions`: a field index out of range.
+- `error.ColumnOutOfRange`: a field index out of range.
 
 ## When nothing is skipped
 

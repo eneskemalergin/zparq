@@ -43,6 +43,10 @@ The arguments, the options, or the order of calls break the contract.
 
 ## What a failure leaves
 
-- **Cursors and record streams.** After an error, `next()` fails with `CursorFailed` until you `rewind()` or destroy the cursor or stream; a `ColumnCursor` can also `select()` another chunk. Rows returned before the error do not make the column complete; a column is complete only once `next()` has returned `null`.
+- **Cursors and record streams.** After an error, `next()`, `nextArray()`, `nextArrow()`, and `arrowSchema()` fail with `CursorFailed` until you `rewind()` or destroy the cursor or stream; a `ColumnCursor` can also `select()` another chunk. Rows returned before the error do not make the column complete; a column is complete only once `next()` has returned `null`.
 - **Writers.** An error found before a column's bytes are emitted leaves a `Writer` usable when it came through `appendColumn`; `writeBatch` fails the writer on any error after its row group begins. Once encoding or emission has started, a failed writer stays failed, and the file has no footer, so no reader will take it for complete. A `RecordWriter` fails on any error. [Writing files](Writing-Files#finishing-and-when-it-fails) has the details, including what `BufferedWriter` keeps.
 - **Arrow arrays** already handed out stay valid after any later failure, and are released as usual.
+
+## When several checks fail
+
+A call that fails several checks returns the first one it makes, in the order of the code, so the name tells the failure and the order is only a tie-breaker. For `openBuffer` and `openFile`, `Encrypted` comes before `InvalidMagic`, and `FooterTooLarge` before the check that the footer fits the file. For `appendColumn`, the checks run in this order: nesting, layout, row count, nulls, and UTF-8.

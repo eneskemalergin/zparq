@@ -12,7 +12,7 @@
 //! column order of the logical type: signed or unsigned integers, IEEE floats
 //! without NaN (with the zero rules of the format), byte-wise for strings and
 //! binary, and signed big-endian for decimals. Columns without a defined order
-//! (INT96, NULL) carry null counts only.
+//! (INT96) carry null counts only.
 
 const std = @import("std");
 const builtin = @import("builtin");

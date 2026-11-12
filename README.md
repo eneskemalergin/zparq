@@ -117,7 +117,7 @@ const exe = b.addExecutable(.{
 
 ## Status
 
-zparq is in early development: version 0.0.0, single-threaded, and checked on Linux x86_64 only. Before 1.0, the API may change in any minor release, and each release's notes list what changed; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A minor version may change the bytes zparq writes, but never so that other readers stop reading back the same values. Not supported: Parquet modular encryption (refused with a named error), bloom filters, remote object stores, and query or compute features.
+zparq is in early development: version 0.0.0, single-threaded, and checked on Linux x86_64 only. Before 1.0, the API may change in any minor release, and each release's notes list what changed; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A minor version may change the bytes zparq writes, but never so that other readers stop reading back the same values. Not supported: Parquet modular encryption (refused with a named error), remote object stores, and query or compute features. Bloom filters are ignored when reading and not written.
 
 ## License
 

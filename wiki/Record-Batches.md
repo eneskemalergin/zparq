@@ -62,7 +62,7 @@ The full rule:
 - A repeated leaf's view holds copied levels and values for its rows. Read it through `view.batch`, with `definitionLevels`, `repetitionLevels`, and `listView` as on [Reading columns](Reading-Columns#lists-and-nesting); its `offset` is 0.
 - The batch and its views are valid until the next `next()`, `rewind()`, or `deinit()`. Copy what must outlive the call.
 
-The allocator passed to `init` owns the stream's storage, and the reader must outlive the stream. `rewind()` starts again at the first selected row group and keeps the page buffers. After an error, `next()`, `nextArray()`, and `nextArrow()` return `error.CursorFailed` until the stream is rewound or destroyed.
+The allocator passed to `init` owns the stream's storage, and the reader must outlive the stream. `rewind()` starts again at the first selected row group and keeps the page buffers. After an error, `next()`, `nextArray()`, `nextArrow()`, and `arrowSchema()` return `error.CursorFailed` until the stream is rewound or destroyed.
 
 ## Byte arrays as dictionaries or views
 
@@ -71,7 +71,7 @@ Two options change how flat BYTE_ARRAY fields leave as Arrow arrays. Each lists 
 - `dictionary_fields` exports a field as `dictionary<int32, utf8>` when it is annotated UTF-8, and `dictionary<int32, binary>` otherwise. A batch's dictionary holds only the entries its rows use, in first-use order, so its size follows the batch, not the chunk. Values the file stores in PLAIN or delta pages are added without deduplication, so a dictionary can hold equal entries. A null row has index 0. Through `next()`, a dictionary field's view has `indices()` and `dictionary()`.
 - `view_fields` exports a field as `utf8_view` or `binary_view`: 16 bytes per row, values of up to 12 bytes stored inline, longer ones pointing into the batch's data buffer, which the array takes over. `next()` still returns plain byte-array values; the view layout exists only in the Arrow arrays.
 
-A field that is nested, repeated, or not a byte array fails at `init` with `error.DictionaryUnsupported` or `error.ViewUnsupported`, and a field listed in both options with `error.InvalidOptions`. One exception: a struct whose only leaf is a byte array passes `init` in `view_fields` and fails with `error.ViewUnsupported` at the first `nextArray()`, `nextArrow()`, or `arrowSchema()`.
+A field that is nested, repeated, or not a byte array fails at `init` with `error.DictionaryUnsupported` or `error.ViewUnsupported`, and a field listed in both options with `error.InvalidOptions`. A struct whose only leaf is a byte array is refused the same way, at `init`.
 
 ## As Arrow
 
