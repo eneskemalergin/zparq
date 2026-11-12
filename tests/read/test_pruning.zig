@@ -230,12 +230,12 @@ test "[failure] - [record batch]: rejects filters the leaf type or the schema ca
     // flat_plain fields: b (bool), i32, i64, f32, f64, s (string), flba.
     const boolean_eq = [_]predicate.Term{.{ .field = 0, .op = .{ .eq = .{ .signed = 1 } } }};
     try std.testing.expectError(error.UnsupportedPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &boolean_eq }));
-    const kind = [_]predicate.Term{.{ .field = 1, .op = .{ .eq = .{ .unsigned = 1 } } }};
+    const kind = [_]predicate.Term{.{ .field = 1, .op = .{ .eq = .{ .unsigned = 1 << 31 } } }};
     try std.testing.expectError(error.InvalidPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &kind }));
     const nan = [_]predicate.Term{.{ .field = 4, .op = .{ .lt = .{ .float = std.math.nan(f64) } } }};
     try std.testing.expectError(error.UnsupportedPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &nan }));
     const missing = [_]predicate.Term{.{ .field = 99, .op = .is_null }};
-    try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &missing }));
+    try std.testing.expectError(error.ColumnOutOfRange, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &missing }));
     // is_not_null has no literal, so it is accepted on any leaf type, including booleans.
     const boolean_null = [_]predicate.Term{.{ .field = 0, .op = .is_not_null }};
     var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &boolean_null });
@@ -438,10 +438,25 @@ test "[failure] - [record batch]: le and gt terms refuse NaN and literals of the
     try std.testing.expectError(error.UnsupportedPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &nan_le }));
     const nan_gt = [_]predicate.Term{.{ .field = 3, .op = .{ .gt = .{ .float = std.math.nan(f64) } } }};
     try std.testing.expectError(error.UnsupportedPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &nan_gt }));
-    const unsigned_gt = [_]predicate.Term{.{ .field = 1, .op = .{ .gt = .{ .unsigned = 1 } } }};
+    const unsigned_gt = [_]predicate.Term{.{ .field = 1, .op = .{ .gt = .{ .unsigned = 1 << 31 } } }};
     try std.testing.expectError(error.InvalidPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &unsigned_gt }));
     const float_le = [_]predicate.Term{.{ .field = 2, .op = .{ .le = .{ .float = 1.0 } } }};
     try std.testing.expectError(error.InvalidPredicate, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &float_le }));
+}
+
+test "[integration] - [record batch]: a literal of the other sign prunes by the bounds" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.logical_types, .{});
+    defer reader.deinit();
+    // No row of u32 exceeds 4294967295, and none of i16 exceeds 32767, so each
+    // row group's maximum rules the filter out and nothing is read.
+    const above_u32 = [_]predicate.Term{.{ .field = reader.fieldIndex("u32").?, .op = .{ .gt = .{ .signed = std.math.maxInt(u32) } } }};
+    var unsigned_stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &above_u32 });
+    defer unsigned_stream.deinit();
+    try std.testing.expect((try unsigned_stream.next()) == null);
+    const above_i16 = [_]predicate.Term{.{ .field = reader.fieldIndex("i16").?, .op = .{ .gt = .{ .unsigned = std.math.maxInt(i16) } } }};
+    var signed_stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &above_i16 });
+    defer signed_stream.deinit();
+    try std.testing.expect((try signed_stream.next()) == null);
 }
 
 test "[integration] - [record batch]: a leaf without an OffsetIndex drops the rows before a filtered range" {

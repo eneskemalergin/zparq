@@ -101,11 +101,31 @@ pub fn check(term: Term, column: Column) Error!void {
     }
 }
 
+/// The largest value of an integer leaf of `physical` width and the given sign.
+fn integerMax(physical: metadata.PhysicalType, unsigned: bool) i128 {
+    return switch (physical) {
+        .int32 => if (unsigned) std.math.maxInt(u32) else std.math.maxInt(i32),
+        .int64 => if (unsigned) std.math.maxInt(u64) else std.math.maxInt(i64),
+        else => unreachable,
+    };
+}
+
+/// The value of an integer literal of either sign.
+fn integerLiteral(value: Value) ?i128 {
+    return switch (value) {
+        .signed => |s| s,
+        .unsigned => |u| u,
+        else => null,
+    };
+}
+
 fn checkValue(column: Column, value: Value) Error!void {
     switch (column.physical) {
+        // A literal of the other sign must be within the leaf's range, so a
+        // negative literal never matches an unsigned leaf.
         .int32, .int64 => switch (value) {
-            .signed => if (column.unsigned) return error.InvalidPredicate,
-            .unsigned => if (!column.unsigned) return error.InvalidPredicate,
+            .signed => |s| if (column.unsigned and (s < 0 or s > integerMax(column.physical, true))) return error.InvalidPredicate,
+            .unsigned => |u| if (!column.unsigned and u > integerMax(column.physical, false)) return error.InvalidPredicate,
             else => return error.InvalidPredicate,
         },
         .float, .double => switch (value) {
@@ -138,34 +158,14 @@ fn compareBound(column: Column, bytes: []const u8, value: Value) ?std.math.Order
         .int32 => {
             if (bytes.len != 4) return null;
             const raw = std.mem.readInt(u32, bytes[0..4], .little);
-            if (column.unsigned) {
-                const literal = switch (value) {
-                    .unsigned => |u| u,
-                    else => return null,
-                };
-                return std.math.order(@as(u64, raw), literal);
-            }
-            const literal = switch (value) {
-                .signed => |s| s,
-                else => return null,
-            };
-            return std.math.order(@as(i64, @as(i32, @bitCast(raw))), literal);
+            const stored: i128 = if (column.unsigned) raw else @as(i32, @bitCast(raw));
+            return std.math.order(stored, integerLiteral(value) orelse return null);
         },
         .int64 => {
             if (bytes.len != 8) return null;
             const raw = std.mem.readInt(u64, bytes[0..8], .little);
-            if (column.unsigned) {
-                const literal = switch (value) {
-                    .unsigned => |u| u,
-                    else => return null,
-                };
-                return std.math.order(raw, literal);
-            }
-            const literal = switch (value) {
-                .signed => |s| s,
-                else => return null,
-            };
-            return std.math.order(@as(i64, @bitCast(raw)), literal);
+            const stored: i128 = if (column.unsigned) raw else @as(i64, @bitCast(raw));
+            return std.math.order(stored, integerLiteral(value) orelse return null);
         },
         .float => {
             if (bytes.len != 4) return null;
@@ -317,12 +317,19 @@ pub fn intersect(allocator: std.mem.Allocator, a: []const Interval, b: []const I
 }
 
 test "[unit] - [predicate]: checks literal kinds against the leaf type" {
+    const int32: Column = .{ .physical = .int32 };
     const int64: Column = .{ .physical = .int64 };
     const uint32: Column = .{ .physical = .int32, .unsigned = true };
     try check(.{ .field = 0, .op = .{ .eq = .{ .signed = 1 } } }, int64);
     try check(.{ .field = 0, .op = .{ .ge = .{ .unsigned = 1 } } }, uint32);
-    try std.testing.expectError(error.InvalidPredicate, check(.{ .field = 0, .op = .{ .eq = .{ .unsigned = 1 } } }, int64));
-    try std.testing.expectError(error.InvalidPredicate, check(.{ .field = 0, .op = .{ .eq = .{ .signed = 1 } } }, uint32));
+    // A literal of the other sign is accepted within the leaf's range.
+    try check(.{ .field = 0, .op = .{ .eq = .{ .unsigned = 1 } } }, int64);
+    try check(.{ .field = 0, .op = .{ .eq = .{ .signed = std.math.maxInt(u32) } } }, uint32);
+    try check(.{ .field = 0, .op = .{ .eq = .{ .unsigned = std.math.maxInt(i32) } } }, int32);
+    try std.testing.expectError(error.InvalidPredicate, check(.{ .field = 0, .op = .{ .eq = .{ .unsigned = 1 << 63 } } }, int64));
+    try std.testing.expectError(error.InvalidPredicate, check(.{ .field = 0, .op = .{ .eq = .{ .unsigned = 1 << 31 } } }, int32));
+    try std.testing.expectError(error.InvalidPredicate, check(.{ .field = 0, .op = .{ .eq = .{ .signed = -1 } } }, uint32));
+    try std.testing.expectError(error.InvalidPredicate, check(.{ .field = 0, .op = .{ .eq = .{ .signed = 1 << 32 } } }, uint32));
     try std.testing.expectError(error.InvalidPredicate, check(.{ .field = 0, .op = .{ .eq = .{ .bytes = "a" } } }, int64));
     try std.testing.expectError(error.UnsupportedPredicate, check(.{ .field = 0, .op = .{ .eq = .{ .float = std.math.nan(f64) } } }, .{ .physical = .double }));
     try std.testing.expectError(error.UnsupportedPredicate, check(.{ .field = 0, .op = .{ .eq = .{ .signed = 1 } } }, .{ .physical = .boolean }));
@@ -346,6 +353,8 @@ test "[unit] - [predicate]: integer bounds keep every row that may match" {
     try std.testing.expect(!mayMatch(.{ .between = .{ .lo = .{ .signed = 21 }, .hi = .{ .signed = 30 } } }, column, bounds));
     try std.testing.expect(!mayMatch(.{ .between = .{ .lo = .{ .signed = 0 }, .hi = .{ .signed = 9 } } }, column, bounds));
     try std.testing.expect(mayMatch(.{ .between = .{ .lo = .{ .signed = 20 }, .hi = .{ .signed = 25 } } }, column, bounds));
+    try std.testing.expect(!mayMatch(.{ .gt = .{ .unsigned = 20 } }, column, bounds));
+    try std.testing.expect(mayMatch(.{ .ge = .{ .unsigned = 20 } }, column, bounds));
 }
 
 test "[unit] - [predicate]: unsigned bounds compare as unsigned" {
@@ -357,6 +366,8 @@ test "[unit] - [predicate]: unsigned bounds compare as unsigned" {
     const bounds: Bounds = .{ .rows = 2, .nulls = 0, .min = &min, .max = &max };
     try std.testing.expect(mayMatch(.{ .ge = .{ .unsigned = 0x8000_0000 } }, column, bounds));
     try std.testing.expect(!mayMatch(.{ .gt = .{ .unsigned = 0xFFFF_FFF0 } }, column, bounds));
+    try std.testing.expect(!mayMatch(.{ .gt = .{ .signed = 0xFFFF_FFF0 } }, column, bounds));
+    try std.testing.expect(mayMatch(.{ .eq = .{ .signed = 1 } }, column, bounds));
 }
 
 test "[unit] - [predicate]: NaN and malformed bounds never prune" {

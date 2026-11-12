@@ -192,8 +192,8 @@ pub const ColumnCursor = struct {
     }
 
     /// Returns at most max_rows and max_output_bytes without copying values.
-    /// A single oversized value returns OutputTooLarge. After any error the
-    /// cursor must be destroyed; successfully returned earlier views were valid.
+    /// A single oversized value returns OutputTooLarge. After any error, rewind,
+    /// select, or destroy the cursor; successfully returned earlier views were valid.
     pub fn next(cursor: *ColumnCursor) Error!?View {
         if (cursor.failed) return error.CursorFailed;
         errdefer cursor.failed = true;

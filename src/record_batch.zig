@@ -968,7 +968,7 @@ fn checkFilter(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, t
     const schema = reader.metadata.schema;
     for (terms, columns) |term, *column| {
         if (schema.len == 0) return error.InvalidSchema;
-        if (term.field >= schema[0].num_children) return error.InvalidOptions;
+        if (term.field >= schema[0].num_children) return error.ColumnOutOfRange;
         const span = try topLevelLeaves(schema, term.field);
         if (span.count != 1) return error.UnsupportedPredicate;
         const leaf = reader.metadata.columns[span.first];
@@ -1063,7 +1063,7 @@ fn checkDictionaryFields(allocator: std.mem.Allocator, reader: *const reader_mod
     const schema = reader.metadata.schema;
     if (schema.len == 0) return error.InvalidSchema;
     for (dictionary, 0..) |field, i| {
-        if (field >= schema[0].num_children) return error.InvalidOptions;
+        if (field >= schema[0].num_children) return error.ColumnOutOfRange;
         for (dictionary[0..i]) |previous| if (previous == field) return error.InvalidOptions;
         if (options.fields.len > 0 and std.mem.indexOfScalar(usize, options.fields, field) == null) return error.InvalidOptions;
         const span = try topLevelLeaves(schema, field);
@@ -1084,7 +1084,7 @@ fn checkViewFields(allocator: std.mem.Allocator, reader: *const reader_mod.Reade
     const schema = reader.metadata.schema;
     if (schema.len == 0) return error.InvalidSchema;
     for (view_fields, 0..) |field, i| {
-        if (field >= schema[0].num_children) return error.InvalidOptions;
+        if (field >= schema[0].num_children) return error.ColumnOutOfRange;
         for (view_fields[0..i]) |previous| if (previous == field) return error.InvalidOptions;
         if (options.fields.len > 0 and std.mem.indexOfScalar(usize, options.fields, field) == null) return error.InvalidOptions;
         if (std.mem.indexOfScalar(usize, options.dictionary_fields, field) != null) return error.InvalidOptions;

@@ -104,7 +104,7 @@ test "[unit] - [dictionary output]: a field refused by the options is a named er
     var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
     try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{ 0, 0 } }));
-    try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{9} }));
+    try std.testing.expectError(error.ColumnOutOfRange, zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{9} }));
     try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{1}, .dictionary_fields = &.{0} }));
     try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{0}, .max_rows = std.math.maxInt(i32) + 1 }));
     // An int32 field and a list of strings are not dictionary-capable.
