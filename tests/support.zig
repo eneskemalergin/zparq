@@ -80,7 +80,7 @@ pub fn repeat(comptime s: []const u8, comptime n: usize) []const u8 {
 pub fn expectSameBatch(expected: *const zparq.ColumnChunk, actual: *const zparq.ColumnChunk) !void {
     try std.testing.expectEqual(expected.physical_type, actual.physical_type);
     try std.testing.expectEqual(expected.len, actual.len);
-    try std.testing.expectEqual(expected.null_count, actual.null_count);
+    try std.testing.expectEqual(expected.null_entries, actual.null_entries);
     for (0..expected.len) |i| {
         const null_row = expected.isNull(i);
         try std.testing.expectEqual(null_row, actual.isNull(i));

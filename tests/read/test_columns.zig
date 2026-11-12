@@ -24,7 +24,7 @@ fn expectValidity(batch: *const zparq.ColumnChunk, expected: []const bool) !void
         try std.testing.expectEqual(!present, batch.isNull(i));
         nulls += @intFromBool(!present);
     }
-    try std.testing.expectEqual(nulls, batch.null_count);
+    try std.testing.expectEqual(nulls, batch.null_entries);
 }
 
 fn expectFlatColumns(bytes: []const u8) !void {
@@ -41,7 +41,7 @@ fn expectFlatColumns(bytes: []const u8) !void {
     {
         var batch = try reader.readColumn(gpa, 0, 1, .{});
         defer batch.deinit(gpa);
-        try std.testing.expectEqual(@as(usize, 0), batch.null_count);
+        try std.testing.expectEqual(@as(usize, 0), batch.null_entries);
         try std.testing.expectEqualSlices(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try batch.values(i32));
         try std.testing.expectError(error.TypeMismatch, batch.values(i64));
     }
@@ -169,7 +169,7 @@ test "[regression] - [columns]: DuckDB-written copies read every value" {
         var batch = try reader.readColumn(gpa, 0, 2, .{});
         defer batch.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 105), batch.len);
-        try std.testing.expectEqual(@as(usize, 64), batch.null_count);
+        try std.testing.expectEqual(@as(usize, 64), batch.null_entries);
         try std.testing.expectEqual(want.len, batch.valueCount());
         for (want, 0..) |entry, e| {
             try std.testing.expectEqual(entry == null, batch.isNull(e));
@@ -185,7 +185,7 @@ test "[integration] - [plain columns]: dense layout keeps only present values" {
     var batch = try reader.readColumn(gpa, 0, 2, .{ .layout = .dense });
     defer batch.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 8), batch.len);
-    try std.testing.expectEqual(@as(usize, 2), batch.null_count);
+    try std.testing.expectEqual(@as(usize, 2), batch.null_entries);
     try std.testing.expectEqualSlices(i64, &.{ 10, -30, 40, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
 
     try reader.readColumnInto(gpa, 0, 5, .{ .layout = .dense }, &batch);
@@ -203,7 +203,7 @@ test "[integration] - [nested columns]: lists get one slot per element and row o
     defer batch.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 7), batch.len);
     try std.testing.expectEqual(@as(usize, 4), batch.rowCount());
-    try std.testing.expectEqual(@as(usize, 3), batch.null_count);
+    try std.testing.expectEqual(@as(usize, 3), batch.null_entries);
     try std.testing.expectEqualSlices(u16, &.{ 3, 3, 0, 1, 3, 2, 3 }, batch.definitionLevels().?);
     try std.testing.expectEqualSlices(u16, &.{ 0, 1, 0, 0, 0, 1, 1 }, batch.repetitionLevels().?);
     try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 0, 4 }, try batch.values(i32));
@@ -411,12 +411,12 @@ test "[integration] - [columns]: a parquet-mr 1.2.8 file may end a page in its p
     var batch = try reader.readColumn(gpa, 0, 1, .{});
     defer batch.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 4), batch.len);
-    try std.testing.expectEqual(@as(usize, 2), batch.null_count);
+    try std.testing.expectEqual(@as(usize, 2), batch.null_entries);
 }
 
 /// Opens `bytes` with `options` and reads every column of every row group
 /// into one reused batch.
-fn readEveryColumn(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.Options) !void {
+fn readEveryColumn(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.ReaderOptions) !void {
     var reader = try zparq.openBuffer(allocator, bytes, options);
     defer reader.deinit();
     var batch: zparq.ColumnChunk = .{};
@@ -429,7 +429,7 @@ fn readEveryColumn(allocator: std.mem.Allocator, bytes: []const u8, options: zpa
 }
 
 test "[failure] - [columns]: budgeted decoding preserves allocation errors and cleanup" {
-    const budget: zparq.Options = .{ .max_decode_bytes = 16 * 1024 };
+    const budget: zparq.ReaderOptions = .{ .max_decode_bytes = 16 * 1024 };
     try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, flat_plain), budget });
     try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, dictionary_v2), budget });
     try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, snappy_v1), budget });
@@ -438,10 +438,10 @@ test "[failure] - [columns]: budgeted decoding preserves allocation errors and c
 
 test "[failure] - [Snappy columns]: honors page and decode limits" {
     // Six INT64 values occupy 48 bytes; the prefixed definition levels occupy six.
-    var reader = try zparq.openBuffer(gpa, snappy_v1, .{ .max_page_bytes = 53 });
+    var reader = try zparq.openBuffer(gpa, snappy_v1, .{ .max_uncompressed_page_bytes = 53 });
     defer reader.deinit();
     try std.testing.expectError(error.PageTooLarge, reader.readColumn(gpa, 0, 2, .{}));
-    reader.options.max_page_bytes = 54;
+    reader.options.max_uncompressed_page_bytes = 54;
     reader.options.max_decode_bytes = 256;
     try std.testing.expectError(error.DecodeTooLarge, reader.readColumn(gpa, 0, 2, .{}));
     reader.options.max_decode_bytes = 4096;
@@ -466,7 +466,7 @@ test "[integration] - [columns]: dictionary v2 pages preserve nulls across row g
     for (expected, dense, 0..) |spaced_values, dense_values, group| {
         try reader.readColumnInto(gpa, group, 0, .{}, &batch);
         try std.testing.expectEqualSlices(i64, spaced_values, try batch.values(i64));
-        try std.testing.expectEqual(spaced_values.len - dense_values.len, batch.null_count);
+        try std.testing.expectEqual(spaced_values.len - dense_values.len, batch.null_entries);
         if (group < 2) try std.testing.expect(batch.isNull(1));
         try reader.readColumnInto(gpa, group, 0, .{ .layout = .dense }, &batch);
         try std.testing.expectEqualSlices(i64, dense_values, try batch.values(i64));
@@ -511,8 +511,8 @@ test "[integration] - [columns]: preserves PLAIN bits and verifies page checksum
 }
 
 test "[failure] - [columns]: frees partial state on every allocation failure" {
-    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, flat_plain), zparq.Options{} });
-    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, nested), zparq.Options{} });
+    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, flat_plain), zparq.ReaderOptions{} });
+    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, nested), zparq.ReaderOptions{} });
 }
 
 test "[failure] - [columns]: refuses encrypted, external, unsupported, and mismatched chunks" {
@@ -615,7 +615,7 @@ fn openChunk(
     column: zparq.metadata.Column,
     num_values: i64,
     codec: zparq.Codec,
-    options: zparq.Options,
+    options: zparq.ReaderOptions,
 ) !zparq.Reader {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
@@ -784,7 +784,7 @@ test "[integration] - [columns]: skips an index page between data pages and keep
     defer batch.deinit(gpa);
 
     try std.testing.expectEqual(@as(usize, 16), batch.rowCount());
-    try std.testing.expectEqual(2 * values.null_count, batch.null_count);
+    try std.testing.expectEqual(2 * values.null_entries, batch.null_entries);
     for (0..16) |i| {
         try std.testing.expectEqual(values.isNull(i % 8), batch.isNull(i));
         if (!batch.isNull(i)) try std.testing.expectEqualStrings(values.byteArray(i % 8), batch.byteArray(i));
@@ -817,7 +817,7 @@ test "[integration] - [columns]: an index page after a chunk's last values ends 
     defer batch.deinit(gpa);
 
     try std.testing.expectEqual(values.rowCount(), batch.rowCount());
-    try std.testing.expectEqual(values.null_count, batch.null_count);
+    try std.testing.expectEqual(values.null_entries, batch.null_entries);
     for (0..batch.rowCount()) |i| {
         try std.testing.expectEqual(values.isNull(i), batch.isNull(i));
         if (!batch.isNull(i)) try std.testing.expectEqualStrings(values.byteArray(i), batch.byteArray(i));

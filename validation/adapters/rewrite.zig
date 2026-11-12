@@ -43,7 +43,7 @@ fn parseSwitch(value: []const u8) !bool {
 /// the writer's `Encodings`, spelled as their enum names; `truncate-bounds` and
 /// `max-bound-bytes` take the writer's byte-array bound limits in bytes, and
 /// `statistics` and `page-index` take `on` or `off`.
-fn parseOption(options: *zparq.writer.Options, arg: []const u8) !void {
+fn parseOption(options: *zparq.writer.WriterOptions, arg: []const u8) !void {
     const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return error.InvalidArgument;
     const name = arg[2..eq];
     const value = arg[eq + 1 ..];
@@ -78,7 +78,7 @@ pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
     defer operands.deinit(init.gpa);
     var annotations: std.ArrayList(Annotation) = .empty;
     defer annotations.deinit(init.gpa);
-    var options: zparq.writer.Options = .{};
+    var options: zparq.writer.WriterOptions = .{};
     var level: ?i32 = null;
     var expect_level = false;
     try operands.append(init.gpa, raw_args[0]);

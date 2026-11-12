@@ -256,8 +256,8 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
         bits.copy(batch.validity_bits.items, 0, bytes[0 .. (end + 7) / 8], offset, count);
         batch.null_slots = count - bits.count(batch.validity_bits.items, 0, count);
     } else if (array.null_count > 0) return error.InvalidArray;
-    batch.null_count = batch.null_slots;
-    if (array.null_count >= 0 and batch.null_count != array.null_count) return error.InvalidArray;
+    batch.null_entries = batch.null_slots;
+    if (array.null_count >= 0 and batch.null_entries != array.null_count) return error.InvalidArray;
     if (view) {
         // Null slots hold no value, whatever their view says, so they are empty.
         try batch.offsets.resize(allocator, count + 1);
@@ -579,7 +579,7 @@ pub const Records = struct {
             leaf.row_count = value.row_count;
             leaf.value_count = value.value_count;
             leaf.null_slots = value.null_slots;
-            leaf.null_count = value.null_slots;
+            leaf.null_entries = value.null_slots;
             leaf.def_levels.shrinkRetainingCapacity(value.def_levels);
             leaf.rep_levels.shrinkRetainingCapacity(value.rep_levels);
             leaf.validity_bits.shrinkRetainingCapacity(value.validity);
@@ -971,7 +971,7 @@ fn appendEntry(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) Er
     batch.value_count += 1;
     if (!valid) {
         batch.null_slots += 1;
-        batch.null_count = batch.null_slots;
+        batch.null_entries = batch.null_slots;
     }
 }
 
@@ -1235,6 +1235,6 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
     batch.row_count += count;
     batch.value_count += count;
     batch.null_slots += nulls;
-    batch.null_count = batch.null_slots;
+    batch.null_entries = batch.null_slots;
     return cost;
 }

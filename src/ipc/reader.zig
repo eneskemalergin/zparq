@@ -19,7 +19,7 @@ const compression = @import("compression.zig");
 const flatbuffer = @import("flatbuffer.zig");
 const format = @import("format.zig");
 
-pub const Options = struct {
+pub const ReaderOptions = struct {
     /// The metadata bytes of one message, checked before they are read.
     max_metadata_bytes: usize = 64 * 1024 * 1024,
     /// The body bytes of one message, checked before they are read.
@@ -148,7 +148,7 @@ const Dictionary = struct {
 pub const StreamReader = struct {
     allocator: std.mem.Allocator,
     source: *std.Io.Reader,
-    options: Options,
+    options: ReaderOptions,
     /// The schema's fields, with their names and zones copied in.
     arena: std.heap.ArenaAllocator,
     fields: []const format.Field,
@@ -159,12 +159,12 @@ pub const StreamReader = struct {
     state: enum { open, finished, failed } = .open,
 
     /// Reads the schema message. `source` is borrowed until `deinit`.
-    pub fn init(allocator: std.mem.Allocator, source: *std.Io.Reader, options: Options) Error!StreamReader {
+    pub fn init(allocator: std.mem.Allocator, source: *std.Io.Reader, options: ReaderOptions) Error!StreamReader {
         return open(allocator, source, options, null);
     }
 
     /// Reads the schema message of a source that holds exactly `messages` messages.
-    fn open(allocator: std.mem.Allocator, source: *std.Io.Reader, options: Options, messages: ?usize) Error!StreamReader {
+    fn open(allocator: std.mem.Allocator, source: *std.Io.Reader, options: ReaderOptions, messages: ?usize) Error!StreamReader {
         var self: StreamReader = .{ .allocator = allocator, .source = source, .options = options, .arena = .init(allocator), .fields = &.{}, .messages_left = messages };
         errdefer self.deinit();
         var frame = (try self.readFrame()) orelse return error.InvalidStream;
@@ -725,7 +725,7 @@ pub const FileReader = struct {
     stream: StreamReader,
 
     /// Opens the file in `bytes`, which must outlive the reader.
-    pub fn openBuffer(allocator: std.mem.Allocator, bytes: []const u8, options: Options) Error!FileReader {
+    pub fn openBuffer(allocator: std.mem.Allocator, bytes: []const u8, options: ReaderOptions) Error!FileReader {
         const region = try fileRegion(bytes);
         const source = try allocator.create(std.Io.Reader);
         errdefer allocator.destroy(source);

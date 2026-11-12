@@ -1663,7 +1663,7 @@ fn testLeaf(allocator: std.mem.Allocator, physical: metadata.PhysicalType, type_
             bits.set(batch.validity_bits.items, i, present);
             batch.null_slots += @intFromBool(!present);
         }
-        batch.null_count = batch.null_slots;
+        batch.null_entries = batch.null_slots;
     }
     return batch;
 }
@@ -1979,7 +1979,7 @@ fn repeatedLeaf(allocator: std.mem.Allocator, max_def: u16, max_rep: u16, elemen
         batch.null_slots += @intFromBool(!valid);
         slot += 1;
     }
-    batch.null_count = batch.null_slots;
+    batch.null_entries = batch.null_slots;
     try batch.value_bytes.appendSlice(allocator, std.mem.sliceAsBytes(values));
     return batch;
 }

@@ -11,8 +11,8 @@ const arrow = @import("arrow.zig");
 const batch_mod = @import("batch.zig");
 const writer_mod = @import("writer.zig");
 
-pub const Options = struct {
-    writer: writer_mod.Options = .{},
+pub const RecordWriterOptions = struct {
+    writer: writer_mod.WriterOptions = .{},
     /// Root records in one row group.
     max_group_rows: usize = 1 << 20,
     /// Conservative logical bytes of one row group: level entries, values,
@@ -30,7 +30,7 @@ pub const RecordWriter = struct {
     /// The buffered rows of each leaf, in leaf order.
     leaves: []batch_mod.ColumnChunk,
     marks: []arrow.Records.Mark,
-    options: Options,
+    options: RecordWriterOptions,
     rows: usize = 0,
     bytes: usize = 0,
     state: enum { open, failed, finished } = .open,
@@ -38,7 +38,7 @@ pub const RecordWriter = struct {
     /// Borrows `sink` until deinit. The schema is read here: its names are
     /// copied and it may be released after this call. The writer writes the
     /// leading magic at once.
-    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: Options) Error!RecordWriter {
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: RecordWriterOptions) Error!RecordWriter {
         if (options.max_group_rows == 0 or options.max_group_rows > std.math.maxInt(i64) or options.max_group_bytes == 0) return error.InvalidOptions;
         var records = try arrow.Records.init(allocator, schema);
         errdefer records.deinit();

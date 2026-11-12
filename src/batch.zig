@@ -48,7 +48,7 @@ pub const ColumnChunk = struct {
     len: usize = 0,
     /// Level entries without a value: null rows of a flat column; null
     /// elements, empty lists, and null lists of a repeated column.
-    null_count: usize = 0,
+    null_entries: usize = 0,
     value_count: usize = 0,
     null_slots: usize = 0,
     row_count: usize = 0,
@@ -76,7 +76,7 @@ pub const ColumnChunk = struct {
     /// Empties the batch and keeps its buffers. The column fields are kept.
     pub fn clear(batch: *ColumnChunk) void {
         batch.len = 0;
-        batch.null_count = 0;
+        batch.null_entries = 0;
         batch.value_count = 0;
         batch.null_slots = 0;
         batch.row_count = 0;

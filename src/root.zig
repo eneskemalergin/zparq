@@ -27,23 +27,23 @@ pub const readRowGroupColumns = @import("record_batch.zig").readRowGroupColumns;
 pub const RowGroupError = @import("record_batch.zig").RowGroupError;
 
 pub const Reader = reader.Reader;
-pub const Options = reader.Options;
+pub const ReaderOptions = reader.ReaderOptions;
 pub const OpenError = reader.OpenError;
 pub const FileOpenError = reader.FileOpenError;
 pub const openBuffer = reader.openBuffer;
 pub const openFile = reader.openFile;
-pub const ReadOptions = reader.ReadOptions;
+pub const ReadColumnOptions = reader.ReadColumnOptions;
 pub const ReadError = reader.ReadError;
 pub const ColumnChunk = batch.ColumnChunk;
 pub const Layout = batch.Layout;
 pub const ColumnCursor = @import("stream.zig").ColumnCursor;
-pub const StreamOptions = @import("stream.zig").Options;
+pub const ColumnCursorOptions = @import("stream.zig").ColumnCursorOptions;
 pub const ColumnView = @import("stream.zig").View;
 pub const RecordBatchReader = @import("record_batch.zig").RecordBatchReader;
 pub const RecordBatch = @import("record_batch.zig").RecordBatch;
 pub const RecordBatchReaderOptions = @import("record_batch.zig").RecordBatchReaderOptions;
 pub const RecordWriter = @import("record_writer.zig").RecordWriter;
-pub const RecordWriterOptions = @import("record_writer.zig").Options;
+pub const RecordWriterOptions = @import("record_writer.zig").RecordWriterOptions;
 
 pub const PhysicalType = metadata.PhysicalType;
 pub const LogicalType = metadata.LogicalType;

@@ -55,14 +55,14 @@ fn parseKind(text: []const u8) !Kind {
     return error.InvalidArgument;
 }
 
-fn parseCodec(text: []const u8) !?zparq.ipc.Codec {
+fn parseCodec(text: []const u8) !?zparq.ipc.BodyCodec {
     if (std.mem.eql(u8, text, "none")) return null;
     if (std.mem.eql(u8, text, "zstd")) return .zstd;
     if (std.mem.eql(u8, text, "lz4")) return .lz4_frame;
     return error.InvalidArgument;
 }
 
-fn writeParquet(init: std.process.Init, source_path: []const u8, dest_path: []const u8, kind: Kind, codec: ?zparq.ipc.Codec, options: zparq.RecordBatchReaderOptions) !void {
+fn writeParquet(init: std.process.Init, source_path: []const u8, dest_path: []const u8, kind: Kind, codec: ?zparq.ipc.BodyCodec, options: zparq.RecordBatchReaderOptions) !void {
     const file = try std.Io.Dir.cwd().openFile(init.io, source_path, .{});
     defer file.close(init.io);
     var reader = try zparq.openFile(init.gpa, init.io, file, .{});
@@ -77,7 +77,7 @@ fn writeParquet(init: std.process.Init, source_path: []const u8, dest_path: []co
     try writeStream(init, &stream, dest_path, kind, codec);
 }
 
-fn rewriteIpc(init: std.process.Init, source_path: []const u8, dest_path: []const u8, kind: Kind, codec: ?zparq.ipc.Codec) !void {
+fn rewriteIpc(init: std.process.Init, source_path: []const u8, dest_path: []const u8, kind: Kind, codec: ?zparq.ipc.BodyCodec) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, source_path, init.gpa, .unlimited);
     defer init.gpa.free(bytes);
     if (bytes.len >= magic.len and std.mem.eql(u8, bytes[0..magic.len], magic)) {
@@ -100,7 +100,7 @@ fn rewriteIpc(init: std.process.Init, source_path: []const u8, dest_path: []cons
     try writeStream(init, &stream, dest_path, kind, codec);
 }
 
-fn writeStream(init: std.process.Init, stream: *zparq.arrow.Stream, dest_path: []const u8, kind: Kind, codec: ?zparq.ipc.Codec) !void {
+fn writeStream(init: std.process.Init, stream: *zparq.arrow.Stream, dest_path: []const u8, kind: Kind, codec: ?zparq.ipc.BodyCodec) !void {
     var schema: zparq.arrow.Schema = .{};
     if (stream.get_schema.?(stream, &schema) != 0) return error.StreamFailed;
     defer if (schema.release) |release| release(&schema);

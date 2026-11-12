@@ -241,7 +241,7 @@ test "[failure] - [footer]: frees partial state on every allocation failure" {
 test "[failure] - [footer]: refuses parsed metadata past its budget" {
     // A 64-byte budget cannot hold the nested schema's tables, and the default
     // budget reads the same bytes.
-    var options: zparq.Options = .{ .limits = .{ .max_metadata_bytes = 64 } };
+    var options: zparq.ReaderOptions = .{ .limits = .{ .max_metadata_bytes = 64 } };
     try std.testing.expectError(error.MetadataTooLarge, zparq.openBuffer(std.testing.allocator, nested, options));
     options.limits = .{};
     var reader = try zparq.openBuffer(std.testing.allocator, nested, options);

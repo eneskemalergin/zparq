@@ -48,7 +48,7 @@ fn stringColumn(allocator: std.mem.Allocator) !zparq.ColumnChunk {
         try batch.offsets.append(allocator, @intCast(batch.bytes.items.len));
     }
     batch.null_slots = nulls;
-    batch.null_count = nulls;
+    batch.null_entries = nulls;
     return batch;
 }
 

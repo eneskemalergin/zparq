@@ -12,14 +12,18 @@ const reader_mod = @import("reader.zig");
 
 const PageReader = page_reader.PageReader;
 
-pub const Options = struct {
+/// The decode budget of a cursor when `ColumnCursorOptions.max_decode_bytes` is null.
+pub const default_decode_bytes: usize = 64 * 1024 * 1024;
+
+pub const ColumnCursorOptions = struct {
     max_rows: usize = 65_536,
     /// Logical output bytes, including validity and offsets, per returned view.
     max_output_bytes: usize = 8 * 1024 * 1024,
     max_stored_page_bytes: usize = 64 * 1024 * 1024,
     /// Live requested page-output and decode scratch bytes, including capacity.
     /// Excludes stored-page/header buffers, reader metadata, and caller input.
-    max_decode_bytes: usize = 64 * 1024 * 1024,
+    /// Null selects `default_decode_bytes`.
+    max_decode_bytes: ?usize = null,
     max_header_bytes: usize = 64 * 1024,
 };
 
@@ -101,7 +105,7 @@ pub const View = struct {
             .len = view.len,
             .value_count = view.len,
             .row_count = view.len,
-            .null_count = view.nullCount(),
+            .null_entries = view.nullCount(),
             .null_slots = view.nullCount(),
         };
         errdefer result.deinit(allocator);
@@ -145,20 +149,20 @@ pub const View = struct {
 
 pub const ColumnCursor = struct {
     pages: PageReader,
-    options: Options,
+    options: ColumnCursorOptions,
     offset: usize = 0,
     failed: bool = false,
 
     /// Allocations use the reader's allocator. Reader and input must outlive
     /// the cursor. Separate cursors own independent scratch and may coexist.
-    pub fn init(reader: *const reader_mod.Reader, row_group: usize, column_index: usize, options: Options) Error!ColumnCursor {
+    pub fn init(reader: *const reader_mod.Reader, row_group: usize, column_index: usize, options: ColumnCursorOptions) Error!ColumnCursor {
         var result = try initLeaf(reader, row_group, column_index, options);
         errdefer result.deinit();
         if (result.pages.column.max_repetition_level != 0) return error.UnsupportedNesting;
         return result;
     }
 
-    fn initLeaf(reader: *const reader_mod.Reader, row_group: usize, column_index: usize, options: Options) Error!ColumnCursor {
+    fn initLeaf(reader: *const reader_mod.Reader, row_group: usize, column_index: usize, options: ColumnCursorOptions) Error!ColumnCursor {
         if (options.max_rows == 0 or options.max_output_bytes == 0 or options.max_header_bytes == 0) return error.InvalidOptions;
         return .{ .pages = try PageReader.init(reader, row_group, column_index), .options = options };
     }
@@ -241,7 +245,7 @@ pub const ColumnCursor = struct {
         try cursor.pages.readWindow(.{
             .max_stored_page_bytes = cursor.options.max_stored_page_bytes,
             .max_header_bytes = cursor.options.max_header_bytes,
-            .max_decode_bytes = cursor.options.max_decode_bytes,
+            .max_decode_bytes = cursor.options.max_decode_bytes orelse default_decode_bytes,
         }, cursor.options.max_rows);
         cursor.offset = 0;
     }

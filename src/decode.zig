@@ -596,7 +596,7 @@ fn bitmapDecoder(levels: *Levels) ?*rle.Decoder {
 }
 
 fn record(batch: *ColumnChunk, n: usize, counts: Counts) Counts {
-    batch.null_count += n - counts.present;
+    batch.null_entries += n - counts.present;
     batch.null_slots += counts.slots - counts.present;
     return counts;
 }

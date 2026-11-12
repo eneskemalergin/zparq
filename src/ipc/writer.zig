@@ -28,7 +28,7 @@ const continuation: u32 = 0xFFFF_FFFF;
 /// The same nesting limit as the reader.
 const max_depth = format.max_depth;
 
-pub const Options = struct {
+pub const WriterOptions = struct {
     /// The codec of every buffer of every batch, or null for none.
     compression: ?format.BodyCodec = null,
 };
@@ -57,16 +57,16 @@ pub const StreamWriter = struct {
 
     /// Borrows `sink` until `deinit`. The schema is read here, and it may be
     /// released after this call. The schema message is written at once.
-    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: Options) Error!StreamWriter {
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) Error!StreamWriter {
         return open(allocator, sink, schema, options, .stream);
     }
 
     /// The file format's writer: the same messages, bracketed by the magic and a footer.
-    fn openFile(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: Options) Error!StreamWriter {
+    fn openFile(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) Error!StreamWriter {
         return open(allocator, sink, schema, options, .file);
     }
 
-    fn open(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: Options, kind: Kind) Error!StreamWriter {
+    fn open(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions, kind: Kind) Error!StreamWriter {
         var arena = std.heap.ArenaAllocator.init(allocator);
         var next_id: i64 = 0;
         const fields = topLevelFields(arena.allocator(), schema, &next_id) catch |err| {
@@ -270,7 +270,7 @@ pub const FileWriter = struct {
     inner: StreamWriter,
 
     /// Borrows `sink` until `deinit`, as `StreamWriter.init` does.
-    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: Options) Error!FileWriter {
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) Error!FileWriter {
         return .{ .inner = try StreamWriter.openFile(allocator, sink, schema, options) };
     }
 

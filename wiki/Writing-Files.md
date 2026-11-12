@@ -101,7 +101,7 @@ same as the source columns: True
 
 ## Options
 
-The `writer.Options` of `Writer` apply to every writer; `RecordWriter` and `BufferedWriter` pass them through.
+The `writer.WriterOptions` of `Writer` apply to every writer; `RecordWriter` and `BufferedWriter` pass them through.
 
 | Option                  | Default         | Sets                               |
 | ----------------------- | --------------- | ---------------------------------- |

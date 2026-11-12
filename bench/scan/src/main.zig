@@ -435,7 +435,7 @@ fn scanColumn(
     for (0..reader.metadata.row_groups.len) |group| {
         try reader.readColumnInto(allocator, group, index, .{ .layout = layout }, batch);
         out.rows += batch.len;
-        out.nulls += batch.null_count;
+        out.nulls += batch.null_entries;
         switch (column) {
             .int64 => {
                 var sum: i64 = 0;

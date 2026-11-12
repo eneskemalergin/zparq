@@ -18,7 +18,7 @@ A `ColumnChunk` holds the decoded values of one leaf column: its physical values
 - `values(T)` returns the values as `[]const T` for a fixed-width type: `i32` or `u32` for INT32, `i64` or `u64` for INT64, `f32`, `f64`, or `[12]u8` for INT96. Any other `T` fails with `error.TypeMismatch`. `isNull(i)` is true when slot `i` holds no value.
 - Byte arrays are one byte buffer with `valueCount() + 1` offsets; `byteArray(i)` returns slot `i`. A null slot is an empty slice.
 - Booleans are a bitmap, with row 0 in the lowest bit of the first byte; `boolean(i)` reads one, and `countTrue()` counts the true values, with null slots counting as false.
-- `rowCount()` is the number of rows and `null_count` the number of level entries without a value.
+- `rowCount()` is the number of rows and `null_entries` the number of level entries without a value.
 
 The layout is chosen in the read options. `.spaced`, the default and Arrow's layout, gives one slot per row of a flat column, with null slots holding zero or an empty value. `.dense` gives one slot per present value, in order, for a caller that walks the levels itself.
 

@@ -18,14 +18,17 @@ const ColumnChunk = batch_mod.ColumnChunk;
 pub const MAGIC = "PAR1";
 pub const MAGIC_ENCRYPTED = "PARE";
 
+/// The whole-column decode budget when `ReaderOptions.max_decode_bytes` is null.
+pub const default_decode_bytes: usize = 1024 * 1024 * 1024;
+
 /// Footer, page, and optional per-column limits. These do not bound RSS.
-pub const Options = struct {
+pub const ReaderOptions = struct {
     max_footer_bytes: u32 = 64 * 1024 * 1024,
     /// Bytes of one ColumnIndex or OffsetIndex, read by filtered and seeked
     /// streams. Its parsed form is charged to the same bound.
     max_index_bytes: usize = 64 * 1024 * 1024,
     /// Applied to the declared uncompressed size of every page.
-    max_page_bytes: u32 = 64 * 1024 * 1024,
+    max_uncompressed_page_bytes: u32 = 64 * 1024 * 1024,
     /// Bytes a page header may take in a whole-column read. Cursors and streams
     /// take their own `max_header_bytes`.
     max_header_bytes: usize = 64 * 1024,
@@ -35,10 +38,10 @@ pub const Options = struct {
     /// Maximum live requested bytes in ColumnChunk and decode scratch buffers,
     /// including retained capacity and overlapping allocations during growth.
     /// Excludes metadata, chunk bytes, allocator overhead, and the input.
-    /// An existing batch above this limit must be freed before reuse. The
-    /// default is 1 GiB, which bounds the reservation a chunk's footer count
-    /// asks for before any page is read.
-    max_decode_bytes: usize = 1024 * 1024 * 1024,
+    /// An existing chunk above this limit must be freed before reuse. Null
+    /// selects `default_decode_bytes`, which bounds the reservation a chunk's
+    /// footer count asks for before any page is read.
+    max_decode_bytes: ?usize = null,
     verify_checksums: bool = true,
     limits: metadata.Limits = .{},
 };
@@ -52,7 +55,7 @@ pub const OpenError = error{
 
 pub const FileOpenError = OpenError || std.Io.File.ReadPositionalError || std.Io.File.LengthError;
 
-pub const ReadOptions = struct {
+pub const ReadColumnOptions = struct {
     layout: batch_mod.Layout = .spaced,
 };
 
@@ -115,7 +118,7 @@ pub const Reader = struct {
     source: Source,
     footer_len: u32,
     metadata: metadata.FileMetaData,
-    options: Options,
+    options: ReaderOptions,
     scratch: decode.Scratch = .{},
 
     pub fn deinit(reader: *Reader) void {
@@ -131,7 +134,7 @@ pub const Reader = struct {
         allocator: std.mem.Allocator,
         row_group: usize,
         column: usize,
-        options: ReadOptions,
+        options: ReadColumnOptions,
     ) ReadError!ColumnChunk {
         var batch: ColumnChunk = .{};
         errdefer batch.deinit(allocator);
@@ -147,7 +150,7 @@ pub const Reader = struct {
         allocator: std.mem.Allocator,
         row_group: usize,
         column: usize,
-        options: ReadOptions,
+        options: ReadColumnOptions,
         batch: *ColumnChunk,
     ) ReadError!void {
         try page_reader.readWhole(reader, allocator, row_group, column, options.layout, batch);
@@ -252,7 +255,7 @@ pub const Source = union(enum) {
 };
 
 /// Opens a file held in `bytes`. The reader borrows `bytes` until `deinit`.
-pub fn openBuffer(gpa: std.mem.Allocator, bytes: []const u8, options: Options) OpenError!Reader {
+pub fn openBuffer(gpa: std.mem.Allocator, bytes: []const u8, options: ReaderOptions) OpenError!Reader {
     const footer_len = try checkTail(bytes.len, bytes[bytes.len -| 8..], options);
     if (!std.mem.eql(u8, bytes[0..4], MAGIC)) return error.InvalidMagic;
     const footer = bytes[bytes.len - 8 - footer_len ..][0..footer_len];
@@ -272,7 +275,7 @@ pub fn openBuffer(gpa: std.mem.Allocator, bytes: []const u8, options: Options) O
 
 /// Opens `file`, reading only its footer. The caller keeps `file` open until
 /// the reader's `deinit`.
-pub fn openFile(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, options: Options) FileOpenError!Reader {
+pub fn openFile(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, options: ReaderOptions) FileOpenError!Reader {
     const size = try file.length(io);
     var tail: [8]u8 = undefined;
     if (size < tail.len) return error.Truncated;
@@ -299,7 +302,7 @@ pub fn openFile(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, options: 
 
 /// Validates the trailing magic and footer length of a file of `size` bytes
 /// whose last bytes are `tail`, and returns the footer length.
-fn checkTail(size: u64, tail: []const u8, options: Options) OpenError!u32 {
+fn checkTail(size: u64, tail: []const u8, options: ReaderOptions) OpenError!u32 {
     // Leading magic, footer length, and trailing magic.
     if (size < 12 or tail.len < 8) {
         if (tail.len >= 4 and std.mem.eql(u8, tail[tail.len - 4 ..], MAGIC_ENCRYPTED)) return error.Encrypted;

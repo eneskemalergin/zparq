@@ -15,13 +15,13 @@ const reader = @import("ipc/reader.zig");
 const writer = @import("ipc/writer.zig");
 
 /// The body codecs an IPC stream may use.
-pub const Codec = format.BodyCodec;
+pub const BodyCodec = format.BodyCodec;
 pub const StreamWriter = writer.StreamWriter;
 pub const FileWriter = writer.FileWriter;
-pub const WriterOptions = writer.Options;
+pub const WriterOptions = writer.WriterOptions;
 pub const StreamReader = reader.StreamReader;
 pub const FileReader = reader.FileReader;
-pub const ReaderOptions = reader.Options;
+pub const ReaderOptions = reader.ReaderOptions;
 pub const exportStream = reader.exportStream;
 pub const exportFileStream = reader.exportFileStream;
 pub const ReadError = reader.Error;

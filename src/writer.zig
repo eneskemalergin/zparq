@@ -1,6 +1,6 @@
 //! Writes Parquet data pages, as data page v1 or v2, to a caller-owned
 //! synchronous sink. Values are PLAIN, or dictionary encoded within a bound (see
-//! `Options.dictionary`). Each page is compressed with the codec of its column
+//! `WriterOptions.dictionary`). Each page is compressed with the codec of its column
 //! chunk.
 //!
 //! Columns arrive in schema order. Each append borrows its input only for the
@@ -29,7 +29,7 @@ const byte_stream_split = @import("encoding/byte_stream_split.zig");
 const crc32 = @import("crc32.zig");
 
 pub const BufferedWriter = @import("buffered_writer.zig").BufferedWriter;
-pub const BufferedOptions = @import("buffered_writer.zig").Options;
+pub const BufferedWriterOptions = @import("buffered_writer.zig").BufferedWriterOptions;
 pub const BufferedError = @import("buffered_writer.zig").Error;
 
 pub const Field = struct {
@@ -80,7 +80,7 @@ pub const Encodings = struct {
     boolean: BooleanEncoding = .plain,
 };
 
-pub const Options = struct {
+pub const WriterOptions = struct {
     /// Codec of every page: uncompressed, Snappy, Gzip, Zstd, LZ4_RAW, Brotli, or
     /// LZ4 in its deprecated Hadoop framing, one frame per page (codec 5).
     compression: metadata.Codec = .uncompressed,
@@ -274,7 +274,7 @@ pub const Writer = struct {
     schema: ?[]const metadata.SchemaNode = null,
     leaves: ?[]const metadata.Column = null,
     schema_arena: ?std.heap.ArenaAllocator = null,
-    options: Options,
+    options: WriterOptions,
     position: u64 = 4,
     chunks: std.ArrayList(Chunk) = .empty,
     groups: std.ArrayList(Group) = .empty,
@@ -334,7 +334,7 @@ pub const Writer = struct {
 
     /// Borrows fields, their names, and sink until deinit. A successful init
     /// writes the leading magic. Failure may leave a partial destination.
-    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, options: Options) Error!Writer {
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, options: WriterOptions) Error!Writer {
         if (!codec.isEncodable(options.compression)) return error.UnsupportedCompression;
         if (options.compression_level) |level| {
             const range = codec.levelRange(options.compression) orelse return error.UnsupportedCompression;
@@ -385,7 +385,7 @@ pub const Writer = struct {
 
     /// Borrows a flattened Parquet schema and its names until deinit. Leaf
     /// batches arrive in schema order through appendLeaf; levels carry nesting.
-    pub fn initSchema(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: []const metadata.SchemaNode, options: Options) Error!Writer {
+    pub fn initSchema(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: []const metadata.SchemaNode, options: WriterOptions) Error!Writer {
         if (schema.len == 0 or !schema[0].isGroup()) return error.InvalidSchema;
         for (schema) |node| if (node.logical_type) |annotation| switch (annotation) {
             .string, .map, .list, .date, .unknown, .float16, .uuid, .decimal, .integer, .time, .timestamp => {},
@@ -758,7 +758,7 @@ pub const Writer = struct {
             pending.value_count += 1;
             pending.row_count += 1;
             pending.null_slots += @intFromBool(absent);
-            pending.null_count = pending.null_slots;
+            pending.null_entries = pending.null_slots;
             writer.pending_bytes += cost;
             writer.pending_plain += plain;
             writer.column_rows += 1;
@@ -773,7 +773,7 @@ pub const Writer = struct {
         pending.value_count = 0;
         pending.row_count = 0;
         pending.null_slots = 0;
-        pending.null_count = 0;
+        pending.null_entries = 0;
         pending.validity_bits.clearRetainingCapacity();
         pending.value_bytes.clearRetainingCapacity();
         pending.bytes.clearRetainingCapacity();
@@ -1456,7 +1456,7 @@ fn fixedValueBytes(field: Field) ?usize {
 
 /// Whether the option's dictionary policy covers the field's type. BOOLEAN
 /// has no dictionary form, and INT96 is left PLAIN.
-fn dictionaryEnabled(options: Options, field: Field) bool {
+fn dictionaryEnabled(options: WriterOptions, field: Field) bool {
     return switch (options.dictionary) {
         .off => false,
         .byte_arrays => field.physical_type == .byte_array,
@@ -1468,7 +1468,7 @@ fn dictionaryEnabled(options: Options, field: Field) bool {
 }
 
 /// The encoding of a page's values when they are not dictionary encoded.
-fn valueEncoding(options: Options, field: Field) metadata.Encoding {
+fn valueEncoding(options: WriterOptions, field: Field) metadata.Encoding {
     return switch (field.physical_type) {
         .int32, .int64 => switch (options.encodings.integer) {
             .plain => .plain,

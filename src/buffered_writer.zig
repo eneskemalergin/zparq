@@ -10,12 +10,12 @@ const bits = @import("bits.zig");
 const stream = @import("stream.zig");
 const writer_mod = @import("writer.zig");
 
-pub const Options = struct {
+pub const BufferedWriterOptions = struct {
     max_group_rows: usize = 65_536,
     /// Conservative logical bytes: fixed values, variable payloads and offsets,
     /// plus one validity byte per cell. This is not an allocation or RSS limit.
     max_group_bytes: usize = 64 * 1024 * 1024,
-    writer: writer_mod.Options = .{},
+    writer: writer_mod.WriterOptions = .{},
 };
 
 pub const Error = writer_mod.Error || error{GroupTooLarge};
@@ -23,7 +23,7 @@ pub const Error = writer_mod.Error || error{GroupTooLarge};
 pub const BufferedWriter = struct {
     writer: writer_mod.Writer,
     columns: []batch_mod.ColumnChunk,
-    options: Options,
+    options: BufferedWriterOptions,
     rows: usize = 0,
     logical_bytes: usize = 0,
     base_bytes: usize = 0,
@@ -33,7 +33,7 @@ pub const BufferedWriter = struct {
 
     /// Borrows fields, names, and sink until deinit. Uses the same primitive
     /// schema as Writer.init; nested or dense input is rejected by append.
-    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const writer_mod.Field, options: Options) Error!BufferedWriter {
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const writer_mod.Field, options: BufferedWriterOptions) Error!BufferedWriter {
         if (options.max_group_rows == 0 or options.max_group_rows > std.math.maxInt(u32) or options.max_group_bytes == 0 or options.max_group_bytes > std.math.maxInt(u32)) return error.InvalidSchema;
         var minimum: usize = 0;
         var base: usize = 0;
@@ -131,7 +131,7 @@ pub const BufferedWriter = struct {
             column.len = 0;
             column.value_count = 0;
             column.row_count = 0;
-            column.null_count = 0;
+            column.null_entries = 0;
             column.null_slots = 0;
         }
         buffered.rows = 0;
@@ -200,7 +200,7 @@ pub const BufferedWriter = struct {
         column.len += 1;
         column.value_count += 1;
         column.row_count += 1;
-        column.null_count += @intFromBool(absent);
-        column.null_slots = column.null_count;
+        column.null_entries += @intFromBool(absent);
+        column.null_slots = column.null_entries;
     }
 };

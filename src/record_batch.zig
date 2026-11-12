@@ -1316,9 +1316,9 @@ fn appendRange(allocator: std.mem.Allocator, dst: *ColumnChunk, src: *const Colu
     if (src.max_definition_level > 1 or src.max_repetition_level != 0) try dst.def_levels.appendSlice(allocator, src.def_levels.items[entry_from..entry_to]);
     if (src.max_repetition_level != 0) try dst.rep_levels.appendSlice(allocator, src.rep_levels.items[entry_from..entry_to]);
     if (src.definitionLevels()) |levels| {
-        for (levels[entry_from..entry_to]) |level| dst.null_count += @intFromBool(level != src.max_definition_level);
+        for (levels[entry_from..entry_to]) |level| dst.null_entries += @intFromBool(level != src.max_definition_level);
     } else {
-        dst.null_count += nulls;
+        dst.null_entries += nulls;
     }
     dst.len += entry_to - entry_from;
     dst.value_count += slots;

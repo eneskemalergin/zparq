@@ -133,7 +133,7 @@ test "[property] - [Arrow IPC]: a stream read back writes the same bytes, compre
         .{ .bytes = support.fixtures.nested_strings, .options = .{ .large_offsets = true } },
         .{ .bytes = support.fixtures.nested, .options = .{ .large_offsets = true } },
     };
-    const codecs = [_]?zparq.ipc.Codec{ null, .zstd, .lz4_frame };
+    const codecs = [_]?zparq.ipc.BodyCodec{ null, .zstd, .lz4_frame };
     for (cases) |case| {
         const plain = try fixtureIpc(gpa, case.bytes, case.options);
         defer gpa.free(plain);
@@ -158,7 +158,7 @@ test "[property] - [Arrow IPC file]: a file reads back to the same stream, compr
         .{ .bytes = support.fixtures.nested, .options = .{} },
         .{ .bytes = support.fixtures.dictionary_fallback, .options = .{ .dictionary_fields = &.{0}, .row_groups = &.{0} } },
     };
-    const codecs = [_]?zparq.ipc.Codec{ null, .zstd, .lz4_frame };
+    const codecs = [_]?zparq.ipc.BodyCodec{ null, .zstd, .lz4_frame };
     for (cases) |case| {
         const plain = try fixtureIpc(gpa, case.bytes, case.options);
         defer gpa.free(plain);
@@ -369,7 +369,7 @@ test "[failure] - [Arrow IPC]: an allocation failure at any point leaks nothing"
 
 test "[failure] - [Arrow IPC]: an allocation failure while compressing leaks nothing" {
     const options: zparq.RecordBatchReaderOptions = .{};
-    for ([_]zparq.ipc.Codec{ .zstd, .lz4_frame }) |codec| {
+    for ([_]zparq.ipc.BodyCodec{ .zstd, .lz4_frame }) |codec| {
         const writer_options: zparq.ipc.WriterOptions = .{ .compression = codec };
         var counted: std.heap.DebugAllocator(.{}) = .init;
         var counting = std.testing.FailingAllocator.init(counted.allocator(), .{});

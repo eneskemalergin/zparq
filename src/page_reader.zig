@@ -259,8 +259,8 @@ pub const PageReader = struct {
             .compression = pages.compression,
             .options = .{
                 .verify_checksums = options.verify_checksums,
-                .max_page_bytes = options.max_page_bytes,
-                .max_decode_bytes = @min(options.max_decode_bytes, limits.max_decode_bytes),
+                .max_page_bytes = options.max_uncompressed_page_bytes,
+                .max_decode_bytes = @min(options.max_decode_bytes orelse reader_mod.default_decode_bytes, limits.max_decode_bytes),
             },
         };
     }
@@ -306,7 +306,7 @@ pub const PageReader = struct {
         const allocator = pages.reader.gpa;
         if (pages.pos == pages.end or pages.pos >= pages.declared) return error.Truncated;
         const header = try pages.readHeader(limits);
-        if (header.compressed_size > limits.max_stored_page_bytes or header.uncompressed_size > pages.reader.options.max_page_bytes) return error.PageTooLarge;
+        if (header.compressed_size > limits.max_stored_page_bytes or header.uncompressed_size > pages.reader.options.max_uncompressed_page_bytes) return error.PageTooLarge;
         if (header.compressed_size > pages.end - pages.pos) return error.Truncated;
         const payload: []const u8 = switch (pages.reader.source) {
             .buffer => |bytes| bytes[@intCast(pages.pos)..][0..header.compressed_size],
@@ -413,8 +413,8 @@ pub fn readWhole(
 /// option, headers by `max_header_bytes`, and the decode budget is the reader's.
 fn wholeLimits(reader: *const reader_mod.Reader) Limits {
     return .{
-        .max_stored_page_bytes = reader.options.max_page_bytes,
+        .max_stored_page_bytes = reader.options.max_uncompressed_page_bytes,
         .max_header_bytes = reader.options.max_header_bytes,
-        .max_decode_bytes = reader.options.max_decode_bytes,
+        .max_decode_bytes = reader.options.max_decode_bytes orelse reader_mod.default_decode_bytes,
     };
 }

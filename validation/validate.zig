@@ -123,7 +123,7 @@ const Input = struct {
 /// errors are expected and skipped; only allocation failures propagate, so a
 /// run under a failing allocator stops at the induced failure. Returns the
 /// number of whole-column reads that decoded.
-fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: zparq.Options) !usize {
+fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: zparq.ReaderOptions) !usize {
     if (input.forced_leak) _ = try allocator.alloc(u8, 16);
     var decoded: usize = 0;
     var file: ?Io.File = null;
@@ -307,7 +307,7 @@ fn selectEveryColumn(allocator: Allocator, reader: *const zparq.Reader) !void {
 
 /// Writes the record stream as an IPC stream or file, with `codec`, and reads the
 /// bytes back through the IPC reader's Arrow stream.
-fn ipcRoundTrip(allocator: Allocator, reader: *const zparq.Reader, kind: enum { stream, file }, codec: ?zparq.ipc.Codec) !void {
+fn ipcRoundTrip(allocator: Allocator, reader: *const zparq.Reader, kind: enum { stream, file }, codec: ?zparq.ipc.BodyCodec) !void {
     var records = zparq.RecordBatchReader.init(allocator, reader, .{}) catch |err| return passOom(err);
     var source = zparq.arrow.exportRecordStream(records) catch |err| {
         records.deinit();
@@ -379,11 +379,11 @@ const small_decode_bytes: usize = 1024;
 /// The stream's options for one read: its defaults, with the page limit of
 /// `options` where that is smaller. The reader's decode limit caps every stream
 /// as well, so the stream keeps its scaled default decode budget.
-fn streamOptions(options: zparq.Options, max_rows: usize) zparq.RecordBatchReaderOptions {
+fn streamOptions(options: zparq.ReaderOptions, max_rows: usize) zparq.RecordBatchReaderOptions {
     const defaults: zparq.RecordBatchReaderOptions = .{};
     return .{
         .max_rows = max_rows,
-        .max_stored_page_bytes = @min(defaults.max_stored_page_bytes, options.max_page_bytes),
+        .max_stored_page_bytes = @min(defaults.max_stored_page_bytes, options.max_uncompressed_page_bytes),
     };
 }
 
@@ -461,9 +461,9 @@ fn corrupt(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []con
     const offsets = @min(bytes.len, max_offsets);
     const copy = try gpa.dupe(u8, bytes);
     defer gpa.free(copy);
-    const option_sets = [_]zparq.Options{
+    const option_sets = [_]zparq.ReaderOptions{
         .{},
-        .{ .verify_checksums = false, .max_decode_bytes = 1024 * 1024, .max_page_bytes = 1024 * 1024 },
+        .{ .verify_checksums = false, .max_decode_bytes = 1024 * 1024, .max_uncompressed_page_bytes = 1024 * 1024 },
     };
     var decoded: usize = 0;
     for (0..offsets) |i| {
@@ -687,7 +687,7 @@ fn sameView(a: zparq.ColumnView, b: zparq.ColumnView) bool {
 }
 
 fn sameBatch(a: *const zparq.ColumnChunk, b: *const zparq.ColumnChunk) bool {
-    if (a.physical_type != b.physical_type or a.len != b.len or a.null_count != b.null_count) return false;
+    if (a.physical_type != b.physical_type or a.len != b.len or a.null_entries != b.null_entries) return false;
     if (a.valueCount() != b.valueCount()) return false;
     if (!std.mem.eql(u8, std.mem.sliceAsBytes(a.definitionLevels() orelse &.{}), std.mem.sliceAsBytes(b.definitionLevels() orelse &.{}))) return false;
     if (!std.mem.eql(u8, std.mem.sliceAsBytes(a.repetitionLevels() orelse &.{}), std.mem.sliceAsBytes(b.repetitionLevels() orelse &.{}))) return false;

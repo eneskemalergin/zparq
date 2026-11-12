@@ -6,19 +6,19 @@ Every buffer zparq keeps has an owner and a limit of its own: the footer, a stor
 
 The reader's options apply to everything read through it, cursors and streams included.
 
-| Option               | Default   | At the limit       |
-| -------------------- | --------- | ------------------ |
-| `max_footer_bytes`   | 64 MiB    | `FooterTooLarge`   |
-| `max_metadata_bytes` | 256 MiB   | `MetadataTooLarge` |
-| `max_index_bytes`    | 64 MiB    | `IndexTooLarge`    |
-| `max_page_bytes`     | 64 MiB    | `PageTooLarge`     |
-| `max_chunk_bytes`    | unlimited | `ChunkTooLarge`    |
-| `max_header_bytes`   | 64 KiB    | `HeaderTooLarge`   |
-| `max_decode_bytes`   | 1 GiB     | `DecodeTooLarge`   |
+| Option                        | Default   | At the limit       |
+| ----------------------------- | --------- | ------------------ |
+| `max_footer_bytes`            | 64 MiB    | `FooterTooLarge`   |
+| `max_metadata_bytes`          | 256 MiB   | `MetadataTooLarge` |
+| `max_index_bytes`             | 64 MiB    | `IndexTooLarge`    |
+| `max_uncompressed_page_bytes` | 64 MiB    | `PageTooLarge`     |
+| `max_chunk_bytes`             | unlimited | `ChunkTooLarge`    |
+| `max_header_bytes`            | 64 KiB    | `HeaderTooLarge`   |
+| `max_decode_bytes`            | 1 GiB     | `DecodeTooLarge`   |
 
-- `max_page_bytes` applies to the uncompressed size every page header declares, before anything is decompressed.
+- `max_uncompressed_page_bytes` applies to the uncompressed size every page header declares, before anything is decompressed.
 - `max_header_bytes` limits a page header in a whole-column read. Cursors and streams take their own.
-- A whole-column read also refuses a stored page over `max_page_bytes`.
+- A whole-column read also refuses a stored page over `max_uncompressed_page_bytes`.
 - `max_chunk_bytes` is unlimited by default, and `max_decode_bytes` is 1 GiB for whole-column reads: `readColumn` holds a whole decoded chunk, so its memory follows the chunk. The decode limit is checked against the reservation a chunk's footer count implies before any page is read, so a small file with a large count fails with `DecodeTooLarge`. It counts the `ColumnChunk` and decode scratch, including retained capacity and the overlap while a buffer grows; it leaves out metadata, stored chunk bytes, and the input.
 - The schema itself is bounded too: at most 1,000,000 schema elements (`error.InvalidSchema` past it) and a nesting depth of 64 (`error.SchemaTooDeep`).
 

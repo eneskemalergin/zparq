@@ -7,7 +7,7 @@ const gpa = std.testing.allocator;
 
 /// Only the writer takes `allocator`, so an allocation sweep over this round
 /// trip fails writer allocations; the source and verification reads use `gpa`.
-fn roundtrip(allocator: std.mem.Allocator, options: zparq.writer.Options, groups: usize) !void {
+fn roundtrip(allocator: std.mem.Allocator, options: zparq.writer.WriterOptions, groups: usize) !void {
     var source = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer source.deinit();
     var output: std.Io.Writer.Allocating = .init(gpa);
@@ -44,7 +44,7 @@ fn roundtrip(allocator: std.mem.Allocator, options: zparq.writer.Options, groups
     }
 }
 
-fn nestedRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.Options) !void {
+fn nestedRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.WriterOptions) !void {
     var source = try zparq.openBuffer(allocator, support.fixtures.nested, .{});
     defer source.deinit();
     var output: std.Io.Writer.Allocating = .init(gpa);
@@ -287,7 +287,7 @@ test "[integration] - [writer]: round-trips the codec levels at both ends of the
 }
 
 test "[failure] - [writer]: frees partial state on allocation failure" {
-    const options = [_]zparq.writer.Options{
+    const options = [_]zparq.writer.WriterOptions{
         .{ .max_page_rows = 3 },
         .{ .max_page_rows = 3, .compression = .gzip, .coalesce_pages = true },
         .{ .max_page_rows = 3, .compression = .zstd, .page_version = .v2 },
@@ -414,20 +414,20 @@ test "[integration] - [nested writer]: preserves levels and records across page 
     try nestedRoundtrip(gpa, .{ .max_page_rows = 2, .compression = .gzip });
     try nestedRoundtrip(gpa, .{ .max_page_rows = 2, .compression = .zstd, .page_version = .v2 });
     try nestedRoundtrip(gpa, .{ .max_page_rows = 2, .compression = .brotli, .page_version = .v2 });
-    try std.testing.checkAllAllocationFailures(gpa, nestedRoundtrip, .{zparq.writer.Options{ .max_page_rows = 2, .page_version = .v2 }});
+    try std.testing.checkAllAllocationFailures(gpa, nestedRoundtrip, .{zparq.writer.WriterOptions{ .max_page_rows = 2, .page_version = .v2 }});
 }
 
 test "[integration] - [nested writer]: dictionary pages fall back to PLAIN inside a chunk" {
     // A 16-byte bound passes on the first few distinct values, so the later
     // pages of the nested byte-array leaves are PLAIN.
-    const options: zparq.writer.Options = .{ .max_page_rows = 2, .dictionary = .all, .dictionary_page_bytes = 16 };
+    const options: zparq.writer.WriterOptions = .{ .max_page_rows = 2, .dictionary = .all, .dictionary_page_bytes = 16 };
     try nestedRoundtrip(gpa, options);
     try std.testing.checkAllAllocationFailures(gpa, nestedRoundtrip, .{options});
 }
 
 test "[failure] - [writer init]: rejects invalid schemas and options before writing the magic" {
     const int32: zparq.writer.Field = .{ .name = "x", .physical_type = .int32 };
-    const Case = struct { fields: []const zparq.writer.Field, options: zparq.writer.Options, expected: anyerror };
+    const Case = struct { fields: []const zparq.writer.Field, options: zparq.writer.WriterOptions, expected: anyerror };
     const cases = [_]Case{
         .{ .fields = &.{}, .options = .{}, .expected = error.InvalidSchema },
         .{ .fields = &.{ int32, int32 }, .options = .{}, .expected = error.InvalidSchema },
@@ -603,7 +603,7 @@ fn nullableInt32(allocator: std.mem.Allocator, values: []const i32, valid: []con
         if (present) batch.validity_bits.items[i / 8] |= @as(u8, 1) << @intCast(i % 8) else nulls += 1;
     }
     batch.null_slots = nulls;
-    batch.null_count = nulls;
+    batch.null_entries = nulls;
     try batch.value_bytes.appendSlice(allocator, std.mem.sliceAsBytes(values));
     return batch;
 }
@@ -1049,7 +1049,7 @@ test "[unit] - [writer statistics]: INT96 chunks carry null counts and no column
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
     const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
-    try std.testing.expectEqual(@as(i64, @intCast(batch.null_count)), stats.null_count.?);
+    try std.testing.expectEqual(@as(i64, @intCast(batch.null_entries)), stats.null_count.?);
     try std.testing.expect(stats.min_value == null and stats.max_value == null);
     try std.testing.expectEqual(@as(usize, 0), reader.metadata.column_orders.len);
 }
@@ -1072,7 +1072,7 @@ const distinct_strings = blk: {
 
 /// Writes `strings` as one required UTF-8 column and reads it back, checking
 /// every value. `allocator` serves the writer; the reader uses `gpa`.
-fn dictionaryRoundtrip(allocator: std.mem.Allocator, strings: []const []const u8, options: zparq.writer.Options) !void {
+fn dictionaryRoundtrip(allocator: std.mem.Allocator, strings: []const []const u8, options: zparq.writer.WriterOptions) !void {
     var batch = try stringBatch(gpa, strings);
     defer batch.deinit(gpa);
     var output: std.Io.Writer.Allocating = .init(gpa);
@@ -1141,7 +1141,7 @@ test "[integration] - [writer dictionary]: a dictionary past its bound falls bac
 
 /// Writes `distinct_strings` with `options` and returns the byte length of the
 /// chunk's dictionary page, from its start to the first data page.
-fn dictionaryPageLength(options: zparq.writer.Options) !i64 {
+fn dictionaryPageLength(options: zparq.writer.WriterOptions) !i64 {
     var batch = try stringBatch(gpa, &distinct_strings);
     defer batch.deinit(gpa);
     var output: std.Io.Writer.Allocating = .init(gpa);
@@ -1211,7 +1211,7 @@ fn nullableStrings(allocator: std.mem.Allocator, strings: []const []const u8, va
         try batch.offsets.append(allocator, @intCast(batch.bytes.items.len));
     }
     batch.null_slots = nulls;
-    batch.null_count = nulls;
+    batch.null_entries = nulls;
     return batch;
 }
 
@@ -1232,7 +1232,7 @@ test "[edge] - [writer dictionary]: an all-null column writes no dictionary page
     try std.testing.expectEqual(@as(i64, 4), chunk.statistics.?.null_count.?);
     var actual = try reader.readColumn(gpa, 0, 0, .{});
     defer actual.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 4), actual.null_count);
+    try std.testing.expectEqual(@as(usize, 4), actual.null_entries);
 }
 
 /// A nullable batch of one fixed-width physical type. `slots` holds one value
@@ -1246,7 +1246,7 @@ fn nullableFixed(allocator: std.mem.Allocator, physical: zparq.PhysicalType, slo
         if (present) batch.validity_bits.items[i / 8] |= @as(u8, 1) << @intCast(i % 8) else nulls += 1;
     }
     batch.null_slots = nulls;
-    batch.null_count = nulls;
+    batch.null_entries = nulls;
     if (physical == .boolean) {
         // Booleans are bit-packed: row i is bit i of `slots`.
         try batch.value_bytes.appendNTimes(allocator, 0, (valid.len + 7) / 8);
@@ -1260,7 +1260,7 @@ fn nullableFixed(allocator: std.mem.Allocator, physical: zparq.PhysicalType, slo
 /// Writes four nullable flat columns (INT32 with extreme values, INT64, DOUBLE,
 /// and a UTF-8 string column with repeats) with `options`, reads them back, and
 /// compares every value and null. Rows 5 to 9 are null, so one page is all null.
-fn encodingRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.Options) !void {
+fn encodingRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.WriterOptions) !void {
     const rows = 24;
     const words = [_][]const u8{ "delta", "deltas", "delta", "", "dewy", "dew", "zebra", "delta" };
     var valid: [rows]bool = undefined;
@@ -1319,7 +1319,7 @@ fn encodingRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.Options
 /// The settings of the encoding round trips: delta and split encodings, delta
 /// byte arrays, a dictionary that falls back partway (later pages then use the
 /// delta encodings), coalesced pages, and compressed pages in both versions.
-const encoding_cases = [_]zparq.writer.Options{
+const encoding_cases = [_]zparq.writer.WriterOptions{
     .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_length_byte_array, .float = .byte_stream_split } },
     .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .byte_array = .delta_byte_array } },
     .{ .max_page_rows = 5, .dictionary = .all, .dictionary_page_bytes = 24, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_byte_array, .float = .byte_stream_split } },
@@ -1395,7 +1395,7 @@ test "[integration] - [writer encodings]: boolean RLE pages round-trip with null
     }
     var column = try nullableFixed(gpa, .boolean, &bits, &valid);
     defer column.deinit(gpa);
-    for ([_]zparq.writer.Options{
+    for ([_]zparq.writer.WriterOptions{
         .{ .max_page_rows = 8, .encodings = .{ .boolean = .rle } },
         .{ .max_page_rows = 8, .encodings = .{ .boolean = .rle }, .coalesce_pages = true },
     }) |options| {
@@ -1445,7 +1445,7 @@ test "[edge] - [writer encodings]: a delta page larger than its PLAIN size is st
 /// Writes a nullable INT32, a nullable INT64, and a nullable FIXED_LEN_BYTE_ARRAY(3)
 /// column with `options`, then reads them back and checks the values, the nulls,
 /// and the encodings each chunk names. Rows 3 to 5 are null.
-fn fixedEncodingRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.Options, encodings: [3]zparq.Encoding) !void {
+fn fixedEncodingRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.WriterOptions, encodings: [3]zparq.Encoding) !void {
     const rows = 12;
     var valid: [rows]bool = undefined;
     var narrow: [rows]i32 = undefined;
@@ -1493,21 +1493,21 @@ fn fixedEncodingRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.Op
 }
 
 test "[integration] - [writer encodings]: byte stream split integers and fixed-length values round-trip" {
-    const options: zparq.writer.Options = .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .integer = .byte_stream_split, .fixed_len_byte_array = .byte_stream_split } };
+    const options: zparq.writer.WriterOptions = .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .integer = .byte_stream_split, .fixed_len_byte_array = .byte_stream_split } };
     const encodings = [_]zparq.Encoding{ .byte_stream_split, .byte_stream_split, .byte_stream_split };
     try fixedEncodingRoundtrip(gpa, options, encodings);
     try std.testing.checkAllAllocationFailures(gpa, fixedEncodingRoundtrip, .{ options, encodings });
 }
 
 test "[integration] - [writer encodings]: delta byte arrays of fixed-length values round-trip" {
-    const options: zparq.writer.Options = .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .fixed_len_byte_array = .delta_byte_array } };
+    const options: zparq.writer.WriterOptions = .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .fixed_len_byte_array = .delta_byte_array } };
     const encodings = [_]zparq.Encoding{ .plain, .plain, .delta_byte_array };
     try fixedEncodingRoundtrip(gpa, options, encodings);
     try std.testing.checkAllAllocationFailures(gpa, fixedEncodingRoundtrip, .{ options, encodings });
 }
 
 test "[integration] - [nested writer]: value encodings keep levels and records" {
-    const options: zparq.writer.Options = .{ .max_page_rows = 2, .encodings = .{ .integer = .delta_binary_packed, .float = .byte_stream_split, .byte_array = .delta_byte_array, .boolean = .rle } };
+    const options: zparq.writer.WriterOptions = .{ .max_page_rows = 2, .encodings = .{ .integer = .delta_binary_packed, .float = .byte_stream_split, .byte_array = .delta_byte_array, .boolean = .rle } };
     try nestedRoundtrip(gpa, options);
     try std.testing.checkAllAllocationFailures(gpa, nestedRoundtrip, .{options});
 }
