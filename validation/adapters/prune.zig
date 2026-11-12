@@ -21,7 +21,21 @@ const zparq = @import("zparq");
 
 const predicate = zparq.predicate;
 
-const Kind = predicate.Column;
+/// The physical type of a leaf and whether its integer annotation is unsigned.
+const Kind = struct { physical: zparq.metadata.PhysicalType, unsigned: bool };
+
+/// Whether the annotation of a schema node makes its integers unsigned.
+fn unsignedAnnotation(node: zparq.metadata.SchemaNode) bool {
+    if (node.logical_type) |logical| return switch (logical) {
+        .integer => |integer| !integer.signed,
+        else => false,
+    };
+    const converted = node.converted_type orelse return false;
+    return switch (converted) {
+        .uint_8, .uint_16, .uint_32, .uint_64 => true,
+        else => false,
+    };
+}
 
 /// The top-level fields of a file: each one's column kind when it is a leaf, and
 /// the leaf's column index.
@@ -138,7 +152,7 @@ fn topLevelFields(arena: std.mem.Allocator, reader: *const zparq.Reader) ![]Fiel
                 if (leaf.node == node) break c;
             } else return error.InvalidMetadata;
             const leaf = reader.metadata.columns[column];
-            field.* = .{ .kind = predicate.columnOf(leaf, schema[node]), .column = column };
+            field.* = .{ .kind = .{ .physical = leaf.physical_type, .unsigned = unsignedAnnotation(schema[node]) }, .column = column };
         }
         node = skipSubtree(schema, node);
     }

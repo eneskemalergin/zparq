@@ -10,6 +10,10 @@ const gpa = std.testing.allocator;
 
 const Arrow = zparq.arrow;
 
+/// Bytes of one view, and the longest value a view holds inline: the layout the module documents.
+const view_bytes = 16;
+const view_inline_max = 12;
+
 /// Column `s` of the test file: a nullable UTF-8 column. Its values cover the
 /// empty string, the inline limit (12 bytes) and one byte past it, multi-byte
 /// characters, and a null group of rows 8 to 11.
@@ -87,9 +91,9 @@ fn writeFile(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating) !v
 fn viewValue(array: *const Arrow.Array, row: usize) ![]const u8 {
     const buffers = array.buffers.?;
     const views: [*]const u8 = @ptrCast(buffers[1].?);
-    const view = views[row * Arrow.view_bytes ..][0..Arrow.view_bytes];
+    const view = views[row * view_bytes ..][0..view_bytes];
     const len: usize = @intCast(std.mem.readInt(i32, view[0..4], .little));
-    if (len <= Arrow.view_inline_max) return view[4 .. 4 + len];
+    if (len <= view_inline_max) return view[4 .. 4 + len];
     try std.testing.expectEqual(@as(i32, 0), std.mem.readInt(i32, view[8..12], .little));
     const offset: usize = @intCast(std.mem.readInt(i32, view[12..16], .little));
     const sizes: [*]const i64 = @ptrCast(@alignCast(buffers[3].?));

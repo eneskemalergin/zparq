@@ -18,9 +18,31 @@ const thrift = @import("thrift.zig");
 pub const version: []const u8 = @import("build_options").version;
 
 pub const metadata = @import("metadata.zig");
-pub const arrow = @import("arrow.zig");
+const arrow_mod = @import("arrow.zig");
+
+/// Arrow C Data types and the exchange functions. The rest of `arrow.zig` is internal.
+pub const arrow = struct {
+    pub const Array = arrow_mod.Array;
+    pub const Schema = arrow_mod.Schema;
+    pub const Stream = arrow_mod.Stream;
+    pub const Export = arrow_mod.Export;
+    pub const Records = arrow_mod.Records;
+    pub const exportBatch = arrow_mod.exportBatch;
+    pub const importArray = arrow_mod.importArray;
+    pub const exportRecordStream = arrow_mod.exportRecordStream;
+};
 pub const ipc = @import("ipc.zig");
-pub const predicate = @import("predicate.zig");
+const predicate_mod = @import("predicate.zig");
+
+/// The filter terms that `RecordBatchReaderOptions.filter` takes. The rest of
+/// `predicate.zig` is internal.
+pub const predicate = struct {
+    pub const Value = predicate_mod.Value;
+    pub const Range = predicate_mod.Range;
+    pub const Op = predicate_mod.Op;
+    pub const Term = predicate_mod.Term;
+    pub const Error = predicate_mod.Error;
+};
 pub const writer = @import("writer.zig");
 pub const readRowGroup = @import("record_batch.zig").readRowGroup;
 pub const readRowGroupColumns = @import("record_batch.zig").readRowGroupColumns;
@@ -65,7 +87,7 @@ test {
     std.testing.refAllDecls(dictionary);
     std.testing.refAllDecls(metadata);
     std.testing.refAllDecls(plain);
-    std.testing.refAllDecls(predicate);
+    std.testing.refAllDecls(predicate_mod);
     std.testing.refAllDecls(page);
     std.testing.refAllDecls(reader);
     std.testing.refAllDecls(@import("record_writer.zig"));

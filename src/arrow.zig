@@ -380,26 +380,6 @@ pub const Records = struct {
     flat_row_cost: usize = 0,
     flat_has_bytes: bool = false,
 
-    /// Rows that fit a group, and the logical bytes they add.
-    pub const FlatFit = struct { count: usize = 0, cost: usize = 0 };
-
-    /// Rows that `flatFit` prices together before it looks at them one by one.
-    const fit_chunk_rows: usize = 1024;
-
-    /// Lengths of a leaf's buffers, to undo the rows of a record that does not fit.
-    pub const Mark = struct {
-        len: usize = 0,
-        row_count: usize = 0,
-        value_count: usize = 0,
-        null_slots: usize = 0,
-        def_levels: usize = 0,
-        rep_levels: usize = 0,
-        validity: usize = 0,
-        value_bytes: usize = 0,
-        offsets: usize = 0,
-        bytes: usize = 0,
-    };
-
     /// Derives the Parquet shape of `schema`, a struct whose children are the
     /// top-level fields. The schema is only read; its names are copied.
     pub fn init(allocator: std.mem.Allocator, schema: *const Schema) Error!Records {
@@ -440,28 +420,6 @@ pub const Records = struct {
         records.* = undefined;
     }
 
-    /// Whether `other` has the same Parquet schema, names included.
-    pub fn sameShape(records: *const Records, other: *const Records) bool {
-        if (records.nodes.len != other.nodes.len) return false;
-        for (records.nodes, other.nodes) |a, b| {
-            if (!std.mem.eql(u8, a.name, b.name) or a.physical_type != b.physical_type or a.type_length != b.type_length or a.repetition != b.repetition or a.num_children != b.num_children) return false;
-            if (!std.meta.eql(a.logical_type, b.logical_type)) return false;
-        }
-        return true;
-    }
-
-    /// Checks the top-level shape of a struct array of this schema.
-    pub fn checkArray(records: *const Records, array: *const Array) Error!void {
-        _ = try offsetOf(array);
-        if (array.length < 0 or !childrenMatch(array, records.root.children.len)) return error.InvalidArray;
-        if (array.n_children != 0 and array.children == null) return error.InvalidArray;
-        for (0..records.root.children.len) |i| {
-            const child = array.children.?[i];
-            const stop = std.math.add(i64, array.offset, array.length) catch return error.InvalidArray;
-            if (child.length < stop) return error.InvalidArray;
-        }
-    }
-
     /// Shreds row `row` of the struct array `array` into the leaf batches, one
     /// root record. Returns the logical bytes the record adds, by the cost
     /// rule of `writer.BufferedWriter`: level bytes, value bytes, and one
@@ -472,125 +430,167 @@ pub const Records = struct {
         try shredNode(&context, records.root, array, row, 0, 0);
         return context.cost;
     }
+};
 
-    /// Whether `shredFlat` may take this checked struct array: flat records, and
-    /// no validity buffer on the struct itself.
-    pub fn canShredFlat(records: *const Records, array: *const Array) bool {
-        return records.flat and validityBitmap(array) == null;
+/// Rows that fit a group, and the logical bytes they add.
+pub const FlatFit = struct { count: usize = 0, cost: usize = 0 };
+
+/// Rows that `flatFit` prices together before it looks at them one by one.
+const fit_chunk_rows: usize = 1024;
+
+/// Lengths of a leaf's buffers, to undo the rows of a record that does not fit.
+pub const Mark = struct {
+    len: usize = 0,
+    row_count: usize = 0,
+    value_count: usize = 0,
+    null_slots: usize = 0,
+    def_levels: usize = 0,
+    rep_levels: usize = 0,
+    validity: usize = 0,
+    value_bytes: usize = 0,
+    offsets: usize = 0,
+    bytes: usize = 0,
+};
+
+/// Whether `other` has the same Parquet schema, names included.
+pub fn sameShape(records: *const Records, other: *const Records) bool {
+    if (records.nodes.len != other.nodes.len) return false;
+    for (records.nodes, other.nodes) |a, b| {
+        if (!std.mem.eql(u8, a.name, b.name) or a.physical_type != b.physical_type or a.type_length != b.type_length or a.repetition != b.repetition or a.num_children != b.num_children) return false;
+        if (!std.meta.eql(a.logical_type, b.logical_type)) return false;
     }
+    return true;
+}
 
-    /// How many rows from `row` of a flat struct array fit a group with `room`
-    /// logical bytes, at most `max_rows` of them, and their cost. The checks on
-    /// values, such as nulls in required fields, are left to `shredFlat`. The
-    /// search costs no more than the rows it accepts plus one chunk.
-    pub fn flatFit(records: *const Records, array: *const Array, row: usize, available: usize, max_rows: usize, room: usize) Error!FlatFit {
-        const limit = @min(available, max_rows);
-        if (!records.flat_has_bytes) {
-            const count = if (records.flat_row_cost == 0) limit else @min(limit, room / records.flat_row_cost);
-            return .{ .count = count, .cost = count * records.flat_row_cost };
+/// Checks the top-level shape of a struct array of this schema.
+pub fn checkArray(records: *const Records, array: *const Array) Error!void {
+    _ = try offsetOf(array);
+    if (array.length < 0 or !childrenMatch(array, records.root.children.len)) return error.InvalidArray;
+    if (array.n_children != 0 and array.children == null) return error.InvalidArray;
+    for (0..records.root.children.len) |i| {
+        const child = array.children.?[i];
+        const stop = std.math.add(i64, array.offset, array.length) catch return error.InvalidArray;
+        if (child.length < stop) return error.InvalidArray;
+    }
+}
+
+/// Whether `shredFlat` may take this checked struct array: flat records, and
+/// no validity buffer on the struct itself.
+pub fn canShredFlat(records: *const Records, array: *const Array) bool {
+    return records.flat and validityBitmap(array) == null;
+}
+
+/// How many rows from `row` of a flat struct array fit a group with `room`
+/// logical bytes, at most `max_rows` of them, and their cost. The checks on
+/// values, such as nulls in required fields, are left to `shredFlat`. The
+/// search costs no more than the rows it accepts plus one chunk.
+pub fn flatFit(records: *const Records, array: *const Array, row: usize, available: usize, max_rows: usize, room: usize) Error!FlatFit {
+    const limit = @min(available, max_rows);
+    if (!records.flat_has_bytes) {
+        const count = if (records.flat_row_cost == 0) limit else @min(limit, room / records.flat_row_cost);
+        return .{ .count = count, .cost = count * records.flat_row_cost };
+    }
+    var fit: FlatFit = .{};
+    while (fit.count < limit) {
+        // Usually a whole chunk fits, and its cost is a sum over the offsets.
+        const chunk = @min(limit - fit.count, fit_chunk_rows);
+        const chunk_cost = try rangeCost(records, array, row + fit.count, chunk);
+        if (chunk_cost <= room - fit.cost) {
+            fit = .{ .count = fit.count + chunk, .cost = fit.cost + chunk_cost };
+            continue;
         }
-        var fit: FlatFit = .{};
+        // The first row that does not fit is in this chunk: take rows one at a time.
         while (fit.count < limit) {
-            // Usually a whole chunk fits, and its cost is a sum over the offsets.
-            const chunk = @min(limit - fit.count, fit_chunk_rows);
-            const chunk_cost = try records.rangeCost(array, row + fit.count, chunk);
-            if (chunk_cost <= room - fit.cost) {
-                fit = .{ .count = fit.count + chunk, .cost = fit.cost + chunk_cost };
-                continue;
-            }
-            // The first row that does not fit is in this chunk: take rows one at a time.
-            while (fit.count < limit) {
-                const cost = try records.rangeCost(array, row + fit.count, 1);
-                if (cost > room - fit.cost) break;
-                fit = .{ .count = fit.count + 1, .cost = fit.cost + cost };
-            }
-            break;
+            const cost = try rangeCost(records, array, row + fit.count, 1);
+            if (cost > room - fit.cost) break;
+            fit = .{ .count = fit.count + 1, .cost = fit.cost + cost };
         }
-        return fit;
+        break;
     }
+    return fit;
+}
 
-    /// The logical bytes of `count` rows from physical row `row` of a flat struct
-    /// array, by the cost rule of `shredFlat`.
-    fn rangeCost(records: *const Records, array: *const Array, row: usize, count: usize) Error!usize {
-        var cost = try checkedMul(count, records.flat_row_cost);
-        const root_index = try checkedAdd(try offsetOf(array), row);
-        for (records.leaf_nodes, 0..) |node, leaf| {
-            if (node.store == .view) {
-                const child = (array.children orelse return error.InvalidArray)[leaf];
-                const first = try checkedAdd(try offsetOf(child), root_index);
-                for (0..count) |k| {
-                    if (validAt(child, first + k)) cost += try viewLength(child, first + k);
-                }
-                continue;
-            }
-            if (node.store != .var32 and node.store != .var64) continue;
+/// The logical bytes of `count` rows from physical row `row` of a flat struct
+/// array, by the cost rule of `shredFlat`.
+fn rangeCost(records: *const Records, array: *const Array, row: usize, count: usize) Error!usize {
+    var cost = try checkedMul(count, records.flat_row_cost);
+    const root_index = try checkedAdd(try offsetOf(array), row);
+    for (records.leaf_nodes, 0..) |node, leaf| {
+        if (node.store == .view) {
             const child = (array.children orelse return error.InvalidArray)[leaf];
             const first = try checkedAdd(try offsetOf(child), root_index);
-            const offsets = try bufferOf(child, 1);
-            const wide = node.store == .var64;
-            const stop = try checkedAdd(first, count);
-            const present = if (validityBitmap(child)) |bitmap| bits.count(bitmap[0 .. (try checkedAdd(stop, 7)) / 8], first, count) else count;
-            if (present == count) {
-                cost += (try offsetAt(offsets, stop, wide)) -| (try offsetAt(offsets, first, wide));
-                continue;
-            }
             for (0..count) |k| {
-                if (!validAt(child, first + k)) continue;
-                cost += (try offsetAt(offsets, first + k + 1, wide)) -| (try offsetAt(offsets, first + k, wide));
+                if (validAt(child, first + k)) cost += try viewLength(child, first + k);
             }
+            continue;
         }
-        return cost;
-    }
-
-    /// Shreds rows `row..row + count` of a flat struct array into the leaves, one
-    /// entry per row, in one pass per leaf. The caller checked `canShredFlat`
-    /// and `flatFit`. Returns the logical bytes the rows add, by the cost rule of
-    /// `shredRow`. A failed call may leave partial entries; the writer then fails.
-    pub fn shredFlat(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.ColumnChunk, array: *const Array, row: usize, count: usize) Error!usize {
-        const root_index = try checkedAdd(try offsetOf(array), row);
-        var cost: usize = 0;
-        for (leaves, 0..) |*batch, leaf| {
-            const child = (array.children orelse return error.InvalidArray)[leaf];
-            cost += try shredFlatLeaf(records, allocator, batch, leaf, child, try checkedAdd(try offsetOf(child), root_index), count);
+        if (node.store != .var32 and node.store != .var64) continue;
+        const child = (array.children orelse return error.InvalidArray)[leaf];
+        const first = try checkedAdd(try offsetOf(child), root_index);
+        const offsets = try bufferOf(child, 1);
+        const wide = node.store == .var64;
+        const stop = try checkedAdd(first, count);
+        const present = if (validityBitmap(child)) |bitmap| bits.count(bitmap[0 .. (try checkedAdd(stop, 7)) / 8], first, count) else count;
+        if (present == count) {
+            cost += (try offsetAt(offsets, stop, wide)) -| (try offsetAt(offsets, first, wide));
+            continue;
         }
-        return cost;
-    }
-
-    /// Records the current lengths of every leaf in `marks`.
-    pub fn mark(leaves: []const batch_mod.ColumnChunk, marks: []Mark) void {
-        for (leaves, marks) |leaf, *value| value.* = .{
-            .len = leaf.len,
-            .row_count = leaf.row_count,
-            .value_count = leaf.value_count,
-            .null_slots = leaf.null_slots,
-            .def_levels = leaf.def_levels.items.len,
-            .rep_levels = leaf.rep_levels.items.len,
-            .validity = leaf.validity_bits.items.len,
-            .value_bytes = leaf.value_bytes.items.len,
-            .offsets = leaf.offsets.items.len,
-            .bytes = leaf.bytes.items.len,
-        };
-    }
-
-    /// Restores every leaf to the lengths recorded by `mark`.
-    pub fn rollback(leaves: []batch_mod.ColumnChunk, marks: []const Mark) void {
-        for (leaves, marks) |*leaf, value| {
-            leaf.len = value.len;
-            leaf.row_count = value.row_count;
-            leaf.value_count = value.value_count;
-            leaf.null_slots = value.null_slots;
-            leaf.null_entries = value.null_slots;
-            leaf.def_levels.shrinkRetainingCapacity(value.def_levels);
-            leaf.rep_levels.shrinkRetainingCapacity(value.rep_levels);
-            leaf.validity_bits.shrinkRetainingCapacity(value.validity);
-            leaf.value_bytes.shrinkRetainingCapacity(value.value_bytes);
-            leaf.offsets.shrinkRetainingCapacity(value.offsets);
-            leaf.bytes.shrinkRetainingCapacity(value.bytes);
-            maskTail(leaf.validity_bits.items, leaf.value_count);
-            if (leaf.physical_type == .boolean) maskTail(leaf.value_bytes.items, leaf.value_count);
+        for (0..count) |k| {
+            if (!validAt(child, first + k)) continue;
+            cost += (try offsetAt(offsets, first + k + 1, wide)) -| (try offsetAt(offsets, first + k, wide));
         }
     }
-};
+    return cost;
+}
+
+/// Shreds rows `row..row + count` of a flat struct array into the leaves, one
+/// entry per row, in one pass per leaf. The caller checked `canShredFlat`
+/// and `flatFit`. Returns the logical bytes the rows add, by the cost rule of
+/// `shredRow`. A failed call may leave partial entries; the writer then fails.
+pub fn shredFlat(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.ColumnChunk, array: *const Array, row: usize, count: usize) Error!usize {
+    const root_index = try checkedAdd(try offsetOf(array), row);
+    var cost: usize = 0;
+    for (leaves, 0..) |*batch, leaf| {
+        const child = (array.children orelse return error.InvalidArray)[leaf];
+        cost += try shredFlatLeaf(records, allocator, batch, leaf, child, try checkedAdd(try offsetOf(child), root_index), count);
+    }
+    return cost;
+}
+
+/// Records the current lengths of every leaf in `marks`.
+pub fn mark(leaves: []const batch_mod.ColumnChunk, marks: []Mark) void {
+    for (leaves, marks) |leaf, *value| value.* = .{
+        .len = leaf.len,
+        .row_count = leaf.row_count,
+        .value_count = leaf.value_count,
+        .null_slots = leaf.null_slots,
+        .def_levels = leaf.def_levels.items.len,
+        .rep_levels = leaf.rep_levels.items.len,
+        .validity = leaf.validity_bits.items.len,
+        .value_bytes = leaf.value_bytes.items.len,
+        .offsets = leaf.offsets.items.len,
+        .bytes = leaf.bytes.items.len,
+    };
+}
+
+/// Restores every leaf to the lengths recorded by `mark`.
+pub fn rollback(leaves: []batch_mod.ColumnChunk, marks: []const Mark) void {
+    for (leaves, marks) |*leaf, value| {
+        leaf.len = value.len;
+        leaf.row_count = value.row_count;
+        leaf.value_count = value.value_count;
+        leaf.null_slots = value.null_slots;
+        leaf.null_entries = value.null_slots;
+        leaf.def_levels.shrinkRetainingCapacity(value.def_levels);
+        leaf.rep_levels.shrinkRetainingCapacity(value.rep_levels);
+        leaf.validity_bits.shrinkRetainingCapacity(value.validity);
+        leaf.value_bytes.shrinkRetainingCapacity(value.value_bytes);
+        leaf.offsets.shrinkRetainingCapacity(value.offsets);
+        leaf.bytes.shrinkRetainingCapacity(value.bytes);
+        maskTail(leaf.validity_bits.items, leaf.value_count);
+        if (leaf.physical_type == .boolean) maskTail(leaf.value_bytes.items, leaf.value_count);
+    }
+}
 
 /// Clears the bits after the first `count` in a bitmap's last byte.
 fn maskTail(bitmap: []u8, count: usize) void {

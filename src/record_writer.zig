@@ -29,7 +29,7 @@ pub const RecordWriter = struct {
     writer: writer_mod.Writer,
     /// The buffered rows of each leaf, in leaf order.
     leaves: []batch_mod.ColumnChunk,
-    marks: []arrow.Records.Mark,
+    marks: []arrow.Mark,
     options: RecordWriterOptions,
     rows: usize = 0,
     bytes: usize = 0,
@@ -54,7 +54,7 @@ pub const RecordWriter = struct {
             leaf.max_repetition_level = column.max_repetition_level;
             leaf.element_definition_level = column.element_definition_level;
         }
-        const marks = try allocator.alloc(arrow.Records.Mark, leaves.len);
+        const marks = try allocator.alloc(arrow.Mark, leaves.len);
         return .{ .allocator = allocator, .records = records, .writer = writer, .leaves = leaves, .marks = marks, .options = options };
     }
 
@@ -75,8 +75,8 @@ pub const RecordWriter = struct {
     pub fn writeArray(self: *RecordWriter, array: *const arrow.Array) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
-        try self.records.checkArray(array);
-        if (self.records.canShredFlat(array)) return self.appendFlat(array);
+        try arrow.checkArray(&self.records, array);
+        if (arrow.canShredFlat(&self.records, array)) return self.appendFlat(array);
         for (0..@intCast(array.length)) |row| try self.appendRow(array, row);
     }
 
@@ -94,7 +94,7 @@ pub const RecordWriter = struct {
         defer if (schema.release) |release| release(&schema);
         var records = try arrow.Records.init(self.allocator, &schema);
         defer records.deinit();
-        if (!records.sameShape(&self.records)) return error.InvalidSchema;
+        if (!arrow.sameShape(&records, &self.records)) return error.InvalidSchema;
         while (true) {
             var array: arrow.Array = .{};
             if (get_next(stream, &array) != 0) return error.StreamFailed;
@@ -142,13 +142,13 @@ pub const RecordWriter = struct {
         const total: usize = @intCast(array.length);
         var row: usize = 0;
         while (row < total) {
-            const fit = try self.records.flatFit(array, row, total - row, self.options.max_group_rows - self.rows, self.options.max_group_bytes - self.bytes);
+            const fit = try arrow.flatFit(&self.records, array, row, total - row, self.options.max_group_rows - self.rows, self.options.max_group_bytes - self.bytes);
             if (fit.count == 0) {
                 if (self.rows == 0) return error.GroupTooLarge;
                 try self.flush();
                 continue;
             }
-            const cost = try self.records.shredFlat(self.allocator, self.leaves, array, row, fit.count);
+            const cost = try arrow.shredFlat(&self.records, self.allocator, self.leaves, array, row, fit.count);
             self.rows += fit.count;
             self.bytes += cost;
             row += fit.count;
@@ -156,12 +156,12 @@ pub const RecordWriter = struct {
     }
 
     fn appendRow(self: *RecordWriter, array: *const arrow.Array, row: usize) WriteError!void {
-        arrow.Records.mark(self.leaves, self.marks);
+        arrow.mark(self.leaves, self.marks);
         var cost = try self.records.shredRow(self.allocator, self.leaves, array, row);
         if (self.rows != 0 and (self.rows == self.options.max_group_rows or cost > self.options.max_group_bytes - self.bytes)) {
-            arrow.Records.rollback(self.leaves, self.marks);
+            arrow.rollback(self.leaves, self.marks);
             try self.flush();
-            arrow.Records.mark(self.leaves, self.marks);
+            arrow.mark(self.leaves, self.marks);
             cost = try self.records.shredRow(self.allocator, self.leaves, array, row);
         }
         if (cost > self.options.max_group_bytes) return error.GroupTooLarge;
