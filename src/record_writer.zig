@@ -28,7 +28,7 @@ pub const RecordWriter = struct {
     records: arrow.Records,
     writer: writer_mod.Writer,
     /// The buffered rows of each leaf, in leaf order.
-    leaves: []batch_mod.Batch,
+    leaves: []batch_mod.ColumnChunk,
     marks: []arrow.Records.Mark,
     options: Options,
     rows: usize = 0,
@@ -44,7 +44,7 @@ pub const RecordWriter = struct {
         errdefer records.deinit();
         var writer = try writer_mod.Writer.initSchema(allocator, sink, records.nodes, options.writer);
         errdefer writer.deinit();
-        const leaves = try allocator.alloc(batch_mod.Batch, records.columns.len);
+        const leaves = try allocator.alloc(batch_mod.ColumnChunk, records.columns.len);
         errdefer allocator.free(leaves);
         @memset(leaves, .{});
         for (leaves, records.columns) |*leaf, column| {

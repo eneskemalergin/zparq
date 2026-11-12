@@ -286,7 +286,7 @@ pub const Writer = struct {
     levels: std.ArrayList(u16) = .empty,
     column_raw: u64 = 0,
     group_raw: u64 = 0,
-    pending: batch_mod.Batch = .{},
+    pending: batch_mod.ColumnChunk = .{},
     pending_bytes: usize = 0,
     /// PLAIN bytes of the pending run's present values, which is what the run
     /// can add to a dictionary.
@@ -510,7 +510,7 @@ pub const Writer = struct {
     /// Appends complete root records of the current leaf. A batch must be spaced
     /// and carry the schema's levels. Pages may split a repeated record; the
     /// next append still starts at a root-record boundary.
-    pub fn appendLeaf(writer: *Writer, batch: *const batch_mod.Batch) Error!void {
+    pub fn appendLeaf(writer: *Writer, batch: *const batch_mod.ColumnChunk) Error!void {
         if (writer.state != .group) return error.InvalidState;
         const leaves = writer.leaves orelse return error.InvalidSchema;
         const leaf = leaves[writer.column];

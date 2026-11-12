@@ -150,17 +150,17 @@ def make_tools(args: argparse.Namespace) -> list[Tool]:
         scan_tool(
             "zparq-reuse", "zparq dense/file/reuse", "dense_batch",
             ["--layout", "dense", "--source", "file", "--reader", "reuse", "--bool-reduce", "packed"],
-            "Dense aggregate, positional file, Reader and Batch reused, packed Boolean reducer.",
+            "Dense aggregate, positional file, Reader and ColumnChunk reused, packed Boolean reducer.",
         ),
         scan_tool(
             "zparq-spaced", "zparq spaced/file/reuse", "spaced_leaf",
             ["--layout", "spaced", "--source", "file", "--reader", "reuse", "--bool-reduce", "packed"],
-            "Spaced physical values, positional file, Reader and Batch reused, packed Boolean reducer.",
+            "Spaced physical values, positional file, Reader and ColumnChunk reused, packed Boolean reducer.",
         ),
         scan_tool(
             "zparq-spaced-buffer", "zparq spaced/buffer/reuse", "spaced_leaf",
             ["--layout", "spaced", "--source", "buffer", "--reader", "reuse", "--bool-reduce", "packed"],
-            "Spaced physical values, preloaded buffer, Reader and Batch reused, packed Boolean reducer.",
+            "Spaced physical values, preloaded buffer, Reader and ColumnChunk reused, packed Boolean reducer.",
         ),
         scan_tool(
             "zparq-stream", "zparq spaced/file/page cursor", "spaced_leaf",

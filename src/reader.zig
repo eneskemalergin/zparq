@@ -13,7 +13,7 @@ const decode = @import("decode.zig");
 const metadata = @import("metadata.zig");
 const page_reader = @import("page_reader.zig");
 
-const Batch = batch_mod.Batch;
+const ColumnChunk = batch_mod.ColumnChunk;
 
 pub const MAGIC = "PAR1";
 pub const MAGIC_ENCRYPTED = "PARE";
@@ -32,7 +32,7 @@ pub const Options = struct {
     /// Maximum stored chunk bytes read or borrowed. Compatibility padding
     /// uses only the remaining budget. Unlimited by default.
     max_chunk_bytes: usize = std.math.maxInt(usize),
-    /// Maximum live requested bytes in Batch and decode scratch buffers,
+    /// Maximum live requested bytes in ColumnChunk and decode scratch buffers,
     /// including retained capacity and overlapping allocations during growth.
     /// Excludes metadata, chunk bytes, allocator overhead, and the input.
     /// An existing batch above this limit must be freed before reuse. The
@@ -125,15 +125,15 @@ pub const Reader = struct {
     }
 
     /// Decodes leaf `column` of `row_group`. The caller owns the returned
-    /// batch and frees it with `Batch.deinit(allocator)`.
+    /// batch and frees it with `ColumnChunk.deinit(allocator)`.
     pub fn readColumn(
         reader: *Reader,
         allocator: std.mem.Allocator,
         row_group: usize,
         column: usize,
         options: ReadOptions,
-    ) ReadError!Batch {
-        var batch: Batch = .{};
+    ) ReadError!ColumnChunk {
+        var batch: ColumnChunk = .{};
         errdefer batch.deinit(allocator);
         try reader.readColumnInto(allocator, row_group, column, options, &batch);
         return batch;
@@ -148,7 +148,7 @@ pub const Reader = struct {
         row_group: usize,
         column: usize,
         options: ReadOptions,
-        batch: *Batch,
+        batch: *ColumnChunk,
     ) ReadError!void {
         try page_reader.readWhole(reader, allocator, row_group, column, options.layout, batch);
         const rows = reader.metadata.row_groups[row_group].num_rows;

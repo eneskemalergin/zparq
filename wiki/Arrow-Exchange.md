@@ -18,7 +18,7 @@ Three calls produce Arrow arrays from a reader. They differ in how much they hol
 
 **`readRowGroup(allocator, &reader, group)`** builds a whole row group as one struct array, and `readRowGroupColumns` builds only the top-level fields you list, in your order, decoding only their leaves. It is not incremental: the row group's leaves and the rebuilt arrays are all in memory at once. The group is read as one batch under a fixed budget of 1 GiB, and a larger group fails with `OutputTooLarge` rather than returning part of it; [Memory and limits](Memory-and-Limits#whole-row-groups) gives the budget.
 
-**`arrow.exportBatch(allocator, &batch, name)`** hands one flat spaced `Batch` over as an array without copying its payload. On success the batch is left empty; on failure it is unchanged.
+**`arrow.exportBatch(allocator, &batch, name)`** hands one flat spaced `ColumnChunk` over as an array without copying its payload. On success the batch is left empty; on failure it is unchanged.
 
 ## A whole row group
 
@@ -59,7 +59,7 @@ struct format=+s rows=4
 
 ## Into zparq
 
-- `arrow.importArray(allocator, &array, &schema)` copies a primitive array into a `Batch`: booleans (`b`), 32- and 64-bit integers, signed or unsigned (`i`, `I`, `l`, `L`), floats (`f`, `g`), binary and UTF-8 (`z`, `u`), binary and UTF-8 views (`vz`, `vu`), and fixed-size binary (`w:N`). A view's value is copied from its data buffer or from the view itself. Sliced and unaligned input is accepted. It does not take the producer's release responsibility, and the caller guarantees the pointers are readable for the call. Integers keep their bits; the `Batch` stores physical values, so an unsigned array comes back as the same bits in a signed type.
+- `arrow.importArray(allocator, &array, &schema)` copies a primitive array into a `ColumnChunk`: booleans (`b`), 32- and 64-bit integers, signed or unsigned (`i`, `I`, `l`, `L`), floats (`f`, `g`), binary and UTF-8 (`z`, `u`), binary and UTF-8 views (`vz`, `vu`), and fixed-size binary (`w:N`). A view's value is copied from its data buffer or from the view itself. Sliced and unaligned input is accepted. It does not take the producer's release responsibility, and the caller guarantees the pointers are readable for the call. Integers keep their bits; the `ColumnChunk` stores physical values, so an unsigned array comes back as the same bits in a signed type.
 - Struct arrays, nested or flat, go into a Parquet file through `RecordWriter`; [Writing files](Writing-Files#from-arrow) lists the formats it takes and the Parquet types they become.
 
 ## Who frees what

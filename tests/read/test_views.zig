@@ -32,8 +32,8 @@ const strings = [_]?[]const u8{
 const blob = [_]u8{ 0, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
 const rows = strings.len;
 
-fn stringColumn(allocator: std.mem.Allocator) !zparq.Batch {
-    var batch: zparq.Batch = .{ .physical_type = .byte_array, .max_definition_level = 1, .len = rows, .value_count = rows, .row_count = rows };
+fn stringColumn(allocator: std.mem.Allocator) !zparq.ColumnChunk {
+    var batch: zparq.ColumnChunk = .{ .physical_type = .byte_array, .max_definition_level = 1, .len = rows, .value_count = rows, .row_count = rows };
     errdefer batch.deinit(allocator);
     try batch.validity_bits.appendNTimes(allocator, 0, (rows + 7) / 8);
     try batch.offsets.append(allocator, 0);
@@ -52,8 +52,8 @@ fn stringColumn(allocator: std.mem.Allocator) !zparq.Batch {
     return batch;
 }
 
-fn binaryColumn(allocator: std.mem.Allocator) !zparq.Batch {
-    var batch: zparq.Batch = .{ .physical_type = .byte_array, .len = rows, .value_count = rows, .row_count = rows };
+fn binaryColumn(allocator: std.mem.Allocator) !zparq.ColumnChunk {
+    var batch: zparq.ColumnChunk = .{ .physical_type = .byte_array, .len = rows, .value_count = rows, .row_count = rows };
     errdefer batch.deinit(allocator);
     try batch.offsets.append(allocator, 0);
     for (0..rows) |i| {
@@ -75,7 +75,7 @@ fn writeFile(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating) !v
     };
     var writer = try zparq.writer.BufferedWriter.init(allocator, &output.writer, &fields, .{ .max_group_rows = 4 });
     defer writer.deinit();
-    var views = [_]zparq.BatchView{ .{ .batch = &text, .offset = 0, .len = rows }, .{ .batch = &blobs, .offset = 0, .len = rows } };
+    var views = [_]zparq.ColumnView{ .{ .batch = &text, .offset = 0, .len = rows }, .{ .batch = &blobs, .offset = 0, .len = rows } };
     try writer.append(&views);
     try writer.finish();
 }
@@ -204,7 +204,7 @@ test "[failure] - [view output]: a struct with one byte-array leaf is refused at
         .{ .name = "g", .num_children = 1, .repetition = .required },
         .{ .name = "s", .physical_type = .byte_array, .repetition = .required, .converted_type = .utf8, .logical_type = .string },
     };
-    var batch: zparq.Batch = .{ .physical_type = .byte_array, .len = 2, .value_count = 2, .row_count = 2 };
+    var batch: zparq.ColumnChunk = .{ .physical_type = .byte_array, .len = 2, .value_count = 2, .row_count = 2 };
     defer batch.deinit(gpa);
     try batch.offsets.appendSlice(gpa, &.{ 0, 1, 2 });
     try batch.bytes.appendSlice(gpa, "ab");

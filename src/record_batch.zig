@@ -46,7 +46,7 @@ const reader_mod = @import("reader.zig");
 const record = @import("record.zig");
 const stream = @import("stream.zig");
 
-const Batch = batch_mod.Batch;
+const ColumnChunk = batch_mod.ColumnChunk;
 const PageReader = page_reader.PageReader;
 
 /// Most entries one step adds to a leaf's window. Bounds how far a window
@@ -163,9 +163,9 @@ const Leaf = struct {
     view: bool = false,
     borrow_slot: usize = 0,
     /// Copied records of the batch being returned.
-    out: Batch = .{},
+    out: ColumnChunk = .{},
     /// Storage for compacting the window, which keeps the entries not yet taken.
-    spare: Batch = .{},
+    spare: ColumnChunk = .{},
     /// Span of the first records of a repeated leaf's window, extended record by
     /// record as the batch grows; see `spanOf`.
     cursor: Cursor = .{},
@@ -254,7 +254,7 @@ pub const RecordBatchReader = struct {
     pool: ?*record.Pool = null,
     /// Windows that the Arrow batch being built adopts, one per adopted leaf
     /// of `plan`. Empty between calls.
-    taken: []Batch = &.{},
+    taken: []ColumnChunk = &.{},
 
     /// Opens the stream and loads the first row group, so a bad chunk fails here.
     pub fn init(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error!RecordBatchReader {
@@ -370,10 +370,10 @@ pub const RecordBatchReader = struct {
     /// Moves the window of leaf `index` out for an export, which adopts its
     /// first `rows` entries. The window continues in a batch from `pool` that
     /// holds the entries after them, so the adopted buffers never change again.
-    fn detachWindow(stream_reader: *RecordBatchReader, index: usize, rows: usize, pool: *record.Pool) Error!Batch {
+    fn detachWindow(stream_reader: *RecordBatchReader, index: usize, rows: usize, pool: *record.Pool) Error!ColumnChunk {
         const leaf = &stream_reader.leaves[index];
         if (!leaf.borrowed or leaf.borrow_slot != 0) return error.InvalidMetadata;
-        var fresh = pool.takeBatch() orelse Batch{};
+        var fresh = pool.takeBatch() orelse ColumnChunk{};
         errdefer pool.giveBatch(&fresh);
         var old = leaf.pages.batch;
         fresh.physical_type = old.physical_type;
@@ -428,7 +428,7 @@ pub const RecordBatchReader = struct {
             var plan = try record.Plan.init(stream_reader.allocator, stream_reader.reader.metadata.schema, stream_reader.reader.metadata.columns.len, stream_reader.fields, stream_reader.dictionary, stream_reader.view_fields);
             errdefer plan.deinit();
             if (stream_reader.large_offsets) plan.useLargeOffsets();
-            const taken = try stream_reader.allocator.alloc(Batch, plan.adopt_leaves.len);
+            const taken = try stream_reader.allocator.alloc(ColumnChunk, plan.adopt_leaves.len);
             @memset(taken, .{});
             stream_reader.taken = taken;
             stream_reader.plan = plan;
@@ -1021,7 +1021,7 @@ fn newLeaf(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, colum
 /// Frees the buffers of `batch` that its column does not fill. Released storage
 /// is pooled across columns, so a window can start with buffers of another
 /// column's type, or with levels its column does not use.
-fn dropUnused(allocator: std.mem.Allocator, batch: *Batch) void {
+fn dropUnused(allocator: std.mem.Allocator, batch: *ColumnChunk) void {
     if (batch.physical_type == .byte_array) {
         // A dictionary batch keeps its indices in `value_bytes`.
         if (!batch.dictionary) batch.value_bytes.clearAndFree(allocator);
@@ -1042,7 +1042,7 @@ fn reserveLike(allocator: std.mem.Allocator, list: anytype, capacity: usize) Err
 
 /// Clears the bits past `rows` in the last byte of the bitmaps an export reads,
 /// so the array holds zeros there, as a copy of the rows would.
-fn maskPadding(batch: *Batch, rows: usize) void {
+fn maskPadding(batch: *ColumnChunk, rows: usize) void {
     const rest = rows % 8;
     if (rest == 0) return;
     const mask: u8 = (@as(u8, 1) << @intCast(rest)) - 1;
@@ -1221,7 +1221,7 @@ fn stepRecord(leaf: *const Leaf, from: Cursor) Error!Cursor {
     return .{ .records = from.records + 1, .entries = entry - leaf.entry, .slots = slot - leaf.slot };
 }
 
-fn fixedWidth(batch: *const Batch) Error!usize {
+fn fixedWidth(batch: *const ColumnChunk) Error!usize {
     return switch (batch.physical_type) {
         .boolean => 1,
         .int32, .float => 4,
@@ -1243,7 +1243,7 @@ fn compact(allocator: std.mem.Allocator, leaf: *Leaf, remap: *std.ArrayList(u32)
         leaf.spare.clear();
         try appendRange(allocator, &leaf.spare, window, leaf.entry, window.len, leaf.slot, window.value_count, remap);
         leaf.spare.row_count = rowCountOf(&leaf.spare);
-        std.mem.swap(Batch, window, &leaf.spare);
+        std.mem.swap(ColumnChunk, window, &leaf.spare);
         // The old window holds the whole batch's capacity; the next compaction
         // copies only what the batch leaves, so keeping it would double a window.
         leaf.spare.deinit(allocator);
@@ -1255,7 +1255,7 @@ fn compact(allocator: std.mem.Allocator, leaf: *Leaf, remap: *std.ArrayList(u32)
 }
 
 /// Records in a batch: its entries for a flat column, its record starts for a repeated one.
-fn rowCountOf(batch: *const Batch) usize {
+fn rowCountOf(batch: *const ColumnChunk) usize {
     if (batch.max_repetition_level == 0) return batch.len;
     var rows: usize = 0;
     for (batch.rep_levels.items) |level| rows += @intFromBool(level == 0);
@@ -1264,7 +1264,7 @@ fn rowCountOf(batch: *const Batch) usize {
 
 /// Copies entries `[entry_from, entry_to)` and slots `[slot_from, slot_to)` of
 /// `src` onto the end of `dst`.
-fn appendRange(allocator: std.mem.Allocator, dst: *Batch, src: *const Batch, entry_from: usize, entry_to: usize, slot_from: usize, slot_to: usize, remap: *std.ArrayList(u32)) Error!void {
+fn appendRange(allocator: std.mem.Allocator, dst: *ColumnChunk, src: *const ColumnChunk, entry_from: usize, entry_to: usize, slot_from: usize, slot_to: usize, remap: *std.ArrayList(u32)) Error!void {
     const slots = slot_to - slot_from;
     const first_slot = dst.value_count;
     dst.physical_type = src.physical_type;
@@ -1330,7 +1330,7 @@ fn appendRange(allocator: std.mem.Allocator, dst: *Batch, src: *const Batch, ent
 /// first-use order. Each slot's length is the difference of the source's
 /// cumulative offsets, which already carry the slot's output charge. `remap`
 /// holds the new index of each source entry while the copy runs.
-fn appendDictionarySlots(allocator: std.mem.Allocator, dst: *Batch, src: *const Batch, slot_from: usize, slot_to: usize, remap: *std.ArrayList(u32)) Error!void {
+fn appendDictionarySlots(allocator: std.mem.Allocator, dst: *ColumnChunk, src: *const ColumnChunk, slot_from: usize, slot_to: usize, remap: *std.ArrayList(u32)) Error!void {
     const unmapped = std.math.maxInt(u32);
     if (dst.dict_offsets.items.len == 0) try dst.dict_offsets.append(allocator, 0);
     if (dst.offsets.items.len == 0) try dst.offsets.append(allocator, 0);
@@ -1404,7 +1404,7 @@ test "[unit] - [record batch]: compacts a window to the entries no batch has tak
 
 test "[unit] - [record batch]: a pooled window keeps only the buffers its column fills" {
     const allocator = std.testing.allocator;
-    var required: Batch = .{ .physical_type = .int64, .layout = .spaced };
+    var required: ColumnChunk = .{ .physical_type = .int64, .layout = .spaced };
     defer required.deinit(allocator);
     try required.value_bytes.ensureTotalCapacity(allocator, 64);
     try required.offsets.ensureTotalCapacity(allocator, 16);
@@ -1418,7 +1418,7 @@ test "[unit] - [record batch]: a pooled window keeps only the buffers its column
     try std.testing.expectEqual(@as(usize, 0), required.validity_bits.capacity);
     try std.testing.expectEqual(@as(usize, 0), required.def_levels.capacity);
 
-    var optional: Batch = .{ .physical_type = .byte_array, .max_definition_level = 1, .layout = .spaced };
+    var optional: ColumnChunk = .{ .physical_type = .byte_array, .max_definition_level = 1, .layout = .spaced };
     defer optional.deinit(allocator);
     try optional.value_bytes.ensureTotalCapacity(allocator, 64);
     try optional.offsets.ensureTotalCapacity(allocator, 16);
@@ -1430,7 +1430,7 @@ test "[unit] - [record batch]: a pooled window keeps only the buffers its column
     try std.testing.expect(optional.bytes.capacity >= 16);
     try std.testing.expect(optional.validity_bits.capacity >= 8);
 
-    var window: Batch = .{ .physical_type = .byte_array, .max_definition_level = 1, .layout = .spaced, .dictionary = true };
+    var window: ColumnChunk = .{ .physical_type = .byte_array, .max_definition_level = 1, .layout = .spaced, .dictionary = true };
     defer window.deinit(allocator);
     try window.value_bytes.ensureTotalCapacity(allocator, 64);
     try window.offsets.ensureTotalCapacity(allocator, 16);
@@ -1448,7 +1448,7 @@ test "[failure] - [record batch]: a row group over the group budget fails and re
     const writer = @import("writer.zig");
     var values: [1000]i64 = undefined;
     for (&values, 0..) |*value, i| value.* = @intCast(i);
-    var batch: Batch = .{ .physical_type = .int64, .len = values.len, .value_count = values.len, .row_count = values.len };
+    var batch: ColumnChunk = .{ .physical_type = .int64, .len = values.len, .value_count = values.len, .row_count = values.len };
     defer batch.deinit(gpa);
     try batch.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&values));
     var output: std.Io.Writer.Allocating = .init(gpa);

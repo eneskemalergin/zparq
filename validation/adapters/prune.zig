@@ -194,7 +194,7 @@ fn literal(arena: std.mem.Allocator, kind: Kind, token: []const u8) !predicate.V
     };
 }
 
-fn writeValue(writer: *std.Io.Writer, view: zparq.BatchView, row: usize, kind: Kind) !void {
+fn writeValue(writer: *std.Io.Writer, view: zparq.ColumnView, row: usize, kind: Kind) !void {
     if (view.isNull(row)) return writer.writeByte('-');
     switch (kind.physical) {
         .int32 => {

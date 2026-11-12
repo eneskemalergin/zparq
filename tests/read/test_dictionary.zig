@@ -11,7 +11,7 @@ const Arrow = zparq.arrow;
 
 /// Appends the canonical form of every row of `view`: a 0 byte for a null, or
 /// a 1 byte, the u32 length, and the bytes of the value.
-fn appendRows(list: *std.ArrayList(u8), allocator: std.mem.Allocator, view: zparq.BatchView) !void {
+fn appendRows(list: *std.ArrayList(u8), allocator: std.mem.Allocator, view: zparq.ColumnView) !void {
     for (0..view.len) |index| {
         if (view.isNull(index)) {
             try list.append(allocator, 0);
@@ -27,7 +27,7 @@ fn appendRows(list: *std.ArrayList(u8), allocator: std.mem.Allocator, view: zpar
 /// Checks the dictionary contract of one view: every index names an entry, and
 /// every entry is named by a value of the view, so the dictionary holds what
 /// the view references and nothing else.
-fn expectDictionaryView(view: zparq.BatchView) !void {
+fn expectDictionaryView(view: zparq.ColumnView) !void {
     const indices = view.indices() orelse return error.TestExpectedEqual;
     const dictionary = view.dictionary() orelse return error.TestExpectedEqual;
     const entries = dictionary.offsets.len - 1;
@@ -53,7 +53,7 @@ fn expectDictionaryView(view: zparq.BatchView) !void {
 /// byte-array leaf: per row 4 bytes for the entry, 5 for the slot (offset and
 /// validity), and 4 for the index, plus the length of each value. The stream
 /// adds 4 bytes per byte-array leaf to every batch.
-fn dictionaryCharge(view: zparq.BatchView) usize {
+fn dictionaryCharge(view: zparq.ColumnView) usize {
     var cost: usize = 0;
     for (0..view.len) |row| {
         cost += 13;

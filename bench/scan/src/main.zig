@@ -72,7 +72,7 @@ pub fn main(init: std.process.Init) !void {
     const column_name = args[index + 1];
     const repeats = try std.fmt.parseInt(usize, args[index + 2], 10);
 
-    var batch: zparq.Batch = .{};
+    var batch: zparq.ColumnChunk = .{};
     defer batch.deinit(allocator);
     var result: Reduced = .{};
     if (reader_mode == .records or reader_mode == .fields or reader_mode == .arrow or reader_mode == .stream) {
@@ -383,7 +383,7 @@ fn runRepeated(
     bool_reduce: BoolReduce,
     bytes_sum: bool,
     repeats: usize,
-    batch: *zparq.Batch,
+    batch: *zparq.ColumnChunk,
 ) !Reduced {
     const index = reader.findColumn(column_name) orelse return error.MissingColumn;
     const column = try scalarKind(reader, index);
@@ -401,7 +401,7 @@ fn scanReader(
     layout: zparq.Layout,
     bool_reduce: BoolReduce,
     bytes_sum: bool,
-    batch: *zparq.Batch,
+    batch: *zparq.ColumnChunk,
 ) !Reduced {
     const index = reader.findColumn(column_name) orelse return error.MissingColumn;
     const column = try scalarKind(reader, index);
@@ -429,7 +429,7 @@ fn scanColumn(
     layout: zparq.Layout,
     bool_reduce: BoolReduce,
     bytes_sum: bool,
-    batch: *zparq.Batch,
+    batch: *zparq.ColumnChunk,
 ) !Reduced {
     var out: Reduced = .{};
     for (0..reader.metadata.row_groups.len) |group| {

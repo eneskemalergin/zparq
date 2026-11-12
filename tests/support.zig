@@ -77,7 +77,7 @@ pub fn repeat(comptime s: []const u8, comptime n: usize) []const u8 {
 /// Checks that `actual` holds the rows of `expected` for a flat column: the
 /// length, each row's null flag, and each present value through the accessor
 /// of its physical type. Byte layouts are checked by the suites that own them.
-pub fn expectSameBatch(expected: *const zparq.Batch, actual: *const zparq.Batch) !void {
+pub fn expectSameBatch(expected: *const zparq.ColumnChunk, actual: *const zparq.ColumnChunk) !void {
     try std.testing.expectEqual(expected.physical_type, actual.physical_type);
     try std.testing.expectEqual(expected.len, actual.len);
     try std.testing.expectEqual(expected.null_count, actual.null_count);

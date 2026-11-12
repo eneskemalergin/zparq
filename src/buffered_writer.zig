@@ -22,7 +22,7 @@ pub const Error = writer_mod.Error || error{GroupTooLarge};
 
 pub const BufferedWriter = struct {
     writer: writer_mod.Writer,
-    columns: []batch_mod.Batch,
+    columns: []batch_mod.ColumnChunk,
     options: Options,
     rows: usize = 0,
     logical_bytes: usize = 0,
@@ -53,7 +53,7 @@ pub const BufferedWriter = struct {
         if (minimum == 0 or base >= options.max_group_bytes) return error.InvalidSchema;
         const reserve_rows = @min(options.max_group_rows, (options.max_group_bytes - base) / minimum);
         if (reserve_rows == 0) return error.InvalidSchema;
-        const columns = try allocator.alloc(batch_mod.Batch, fields.len);
+        const columns = try allocator.alloc(batch_mod.ColumnChunk, fields.len);
         errdefer allocator.free(columns);
         @memset(columns, .{});
         const writer = try writer_mod.Writer.init(allocator, sink, fields, options.writer);
@@ -170,7 +170,7 @@ pub const BufferedWriter = struct {
         buffered.reserved = true;
     }
 
-    fn copyRow(buffered: *BufferedWriter, column: *batch_mod.Batch, view: stream.View, row: usize) Error!void {
+    fn copyRow(buffered: *BufferedWriter, column: *batch_mod.ColumnChunk, view: stream.View, row: usize) Error!void {
         const allocator = buffered.writer.allocator;
         const index = column.value_count;
         const absent = view.isNull(row);

@@ -35,14 +35,14 @@ pub const Error = reader_mod.ReadError || arrow.Error || error{ InvalidSchema, U
 /// `[slot, slot_end)` of `batch`. `entry` and `slot` advance as records consume
 /// them, so a complete assembly leaves them at their ends.
 pub const Column = struct {
-    batch: *const batch_mod.Batch,
+    batch: *const batch_mod.ColumnChunk,
     entry: usize,
     entry_end: usize,
     slot: usize,
     slot_end: usize,
 
     /// Every entry and slot of `batch`.
-    pub fn ofBatch(batch: *const batch_mod.Batch) Column {
+    pub fn ofBatch(batch: *const batch_mod.ColumnChunk) Column {
         return .{ .batch = batch, .entry = 0, .entry_end = batch.len, .slot = 0, .slot_end = batch.value_count };
     }
 
@@ -279,7 +279,7 @@ fn selectedChild(root: *const Node, fields: ?[]const usize, field: usize) Error!
 /// entries from slot 0. The array adopts those batches, and on success `taken`
 /// is left empty. On error `taken` is unchanged and the caller keeps it. On
 /// error, the block is returned to where it came from.
-pub fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*Pool, taken: []batch_mod.Batch) Error!arrow.Array {
+pub fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*Pool, taken: []batch_mod.ColumnChunk) Error!arrow.Array {
     const adopting = taken.len != 0;
     if (adopting and (!plan.by_column or taken.len != plan.adopt_leaves.len)) return error.InvalidMetadata;
     plan.adopting = adopting;
@@ -293,7 +293,7 @@ pub fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*
     const root = plan.root;
     var measure: Measure = .{};
     try measure.add(1, @sizeOf(BlockOwner));
-    if (adopting) try measure.add(taken.len, @sizeOf(batch_mod.Batch));
+    if (adopting) try measure.add(taken.len, @sizeOf(batch_mod.ColumnChunk));
     try measureNode(plan, root, true, rows, &measure);
     const block = if (pool) |shared| try shared.take(measure.bytes) else try allocator.alignedAlloc(u8, .@"64", measure.bytes);
     errdefer if (pool) |shared| shared.give(block) else allocator.free(block);
@@ -302,7 +302,7 @@ pub fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*
     const owner = try block_allocator.create(BlockOwner);
     owner.* = .{ .allocator = allocator, .block = block, .references = measure.arrays, .pool = pool };
     if (adopting) {
-        owner.kept = try block_allocator.alloc(batch_mod.Batch, taken.len);
+        owner.kept = try block_allocator.alloc(batch_mod.ColumnChunk, taken.len);
         @memset(owner.kept, .{});
     }
     try carve(block_allocator, plan, root, true, rows);
@@ -326,7 +326,7 @@ pub fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*
 pub const Pool = struct {
     allocator: std.mem.Allocator,
     spare: ?[]align(64) u8 = null,
-    batches: std.ArrayList(batch_mod.Batch) = .empty,
+    batches: std.ArrayList(batch_mod.ColumnChunk) = .empty,
     /// Capacity of `batches`, kept as batches enter and leave so that the
     /// limits are checked without walking the pool.
     batch_bytes: u128 = 0,
@@ -390,7 +390,7 @@ pub const Pool = struct {
     }
 
     /// A batch from the pool, cleared and keeping its capacity, or null.
-    pub fn takeBatch(pool: *Pool) ?batch_mod.Batch {
+    pub fn takeBatch(pool: *Pool) ?batch_mod.ColumnChunk {
         var batch = pool.batches.pop() orelse return null;
         pool.batch_bytes -= decode.batchBytes(&batch);
         return batch;
@@ -398,7 +398,7 @@ pub const Pool = struct {
 
     /// Takes back a batch: keeps it for reuse when the pool has room and it
     /// holds capacity, and frees it otherwise. Leaves `batch` empty.
-    pub fn giveBatch(pool: *Pool, batch: *batch_mod.Batch) void {
+    pub fn giveBatch(pool: *Pool, batch: *batch_mod.ColumnChunk) void {
         defer batch.* = .{};
         // The pool counts the buffers of `decode.batchBytes`, so a dictionary's
         // offsets are not kept.
@@ -445,7 +445,7 @@ const BlockOwner = struct {
     references: usize,
     pool: ?*Pool,
     /// The adopted batches, released with the array. Lives in `block`.
-    kept: []batch_mod.Batch = &.{},
+    kept: []batch_mod.ColumnChunk = &.{},
 
     fn release(owner: *BlockOwner) void {
         owner.references -= 1;
@@ -644,7 +644,7 @@ fn adoptLeaf(node: *Node, column: Column, rows: usize) Error!void {
 /// dictionary entries they reference: the first `dictionaryLen(rows)` entries of
 /// the batch's dictionary, whose offsets the batch keeps as they are. A utf8
 /// node's entries are checked here, since they are the only values it exports.
-fn adoptDictionary(node: *Node, batch: *const batch_mod.Batch, rows: usize) Error!void {
+fn adoptDictionary(node: *Node, batch: *const batch_mod.ColumnChunk, rows: usize) Error!void {
     if (!batch.dictionary or batch.value_bytes.items.len < rows * @sizeOf(u32)) return error.InvalidMetadata;
     node.values = batch.value_bytes.items;
     const count = batch.dictionaryLen(rows);
@@ -1045,7 +1045,7 @@ fn copyVariable(node: *Node, column: Column, rows: usize) Error!void {
 const DecimalSource = enum { int32, int64, bytes };
 
 /// One decimal value from `slot` of `batch`.
-fn decimalAt(comptime source: DecimalSource, batch: *const batch_mod.Batch, slot: usize) Error!i128 {
+fn decimalAt(comptime source: DecimalSource, batch: *const batch_mod.ColumnChunk, slot: usize) Error!i128 {
     return switch (source) {
         .int32 => @as(i128, std.mem.readInt(i32, batch.value_bytes.items[slot * 4 ..][0..4], .little)),
         .int64 => @as(i128, std.mem.readInt(i64, batch.value_bytes.items[slot * 8 ..][0..8], .little)),
@@ -1256,7 +1256,7 @@ fn appendValue(node: *Node, column: *const Column) Error!void {
     }
 }
 
-fn appendNarrow(comptime T: type, node: *Node, batch: *const batch_mod.Batch, slot: usize) Error!void {
+fn appendNarrow(comptime T: type, node: *Node, batch: *const batch_mod.ColumnChunk, slot: usize) Error!void {
     const value = std.mem.readInt(i32, batch.value_bytes.items[slot * 4 ..][0..4], .little);
     const narrow = std.math.cast(T, value) orelse return error.InvalidArray;
     std.mem.writeInt(T, (try takeValues(node, @sizeOf(T)))[0..@sizeOf(T)], narrow, .little);
@@ -1377,7 +1377,7 @@ pub fn readEmptyGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, 
     if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
     var plan = try Plan.init(allocator, reader.metadata.schema, reader.metadata.columns.len, selection, &.{}, &.{});
     defer plan.deinit();
-    const batches = try allocator.alloc(batch_mod.Batch, plan.leaf_columns.len);
+    const batches = try allocator.alloc(batch_mod.ColumnChunk, plan.leaf_columns.len);
     @memset(batches, .{});
     defer {
         for (batches) |*batch| batch.deinit(allocator);
@@ -1651,9 +1651,9 @@ const test_schema = [_]metadata.SchemaNode{
 
 /// A spaced leaf whose rows are valid where `valid` says, or where `levels`
 /// reaches `max_def` when `max_def` is above 1, as the decoder builds it.
-fn testLeaf(allocator: std.mem.Allocator, physical: metadata.PhysicalType, type_length: u32, max_def: u16, valid: []const bool, levels: []const u16) !batch_mod.Batch {
+fn testLeaf(allocator: std.mem.Allocator, physical: metadata.PhysicalType, type_length: u32, max_def: u16, valid: []const bool, levels: []const u16) !batch_mod.ColumnChunk {
     const rows = if (max_def > 1) levels.len else valid.len;
-    var batch: batch_mod.Batch = .{ .physical_type = physical, .type_length = type_length, .max_definition_level = max_def, .len = rows, .value_count = rows, .row_count = rows };
+    var batch: batch_mod.ColumnChunk = .{ .physical_type = physical, .type_length = type_length, .max_definition_level = max_def, .len = rows, .value_count = rows, .row_count = rows };
     if (max_def > 1) try batch.def_levels.appendSlice(allocator, levels);
     if (max_def > 0) {
         try batch.validity_bits.resize(allocator, (rows + 7) / 8);
@@ -1668,17 +1668,17 @@ fn testLeaf(allocator: std.mem.Allocator, physical: metadata.PhysicalType, type_
     return batch;
 }
 
-fn appendTestValues(comptime T: type, allocator: std.mem.Allocator, batch: *batch_mod.Batch, values: []const T) !void {
+fn appendTestValues(comptime T: type, allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, values: []const T) !void {
     try batch.value_bytes.appendSlice(allocator, std.mem.sliceAsBytes(values));
 }
 
-fn appendTestBools(allocator: std.mem.Allocator, batch: *batch_mod.Batch, values: []const bool) !void {
+fn appendTestBools(allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, values: []const bool) !void {
     try batch.value_bytes.resize(allocator, (values.len + 7) / 8);
     @memset(batch.value_bytes.items, 0);
     for (values, 0..) |value, i| bits.set(batch.value_bytes.items, i, value);
 }
 
-fn appendTestStrings(allocator: std.mem.Allocator, batch: *batch_mod.Batch, values: []const []const u8) !void {
+fn appendTestStrings(allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, values: []const []const u8) !void {
     try batch.offsets.append(allocator, 0);
     for (values) |value| {
         try batch.bytes.appendSlice(allocator, value);
@@ -1689,7 +1689,7 @@ fn appendTestStrings(allocator: std.mem.Allocator, batch: *batch_mod.Batch, valu
 /// Builds the leaves of `test_schema` in leaf order. Null slots hold zero, an
 /// empty byte array, or zero bytes, as the decoder leaves them. The struct's
 /// children have definition levels, and the struct is null where its level is 0.
-fn buildTestLeaves(allocator: std.mem.Allocator, batches: *[test_leaves]batch_mod.Batch) !void {
+fn buildTestLeaves(allocator: std.mem.Allocator, batches: *[test_leaves]batch_mod.ColumnChunk) !void {
     const all: [test_rows]bool = @splat(true);
     const nothing = [_]u16{};
     const i16_valid = [_]bool{ true, false, true, true, false, true, true, true, true };
@@ -1749,12 +1749,12 @@ fn buildTestLeaves(allocator: std.mem.Allocator, batches: *[test_leaves]batch_mo
     try appendTestValues(i64, allocator, &batches[13], &.{ 0, 100, 200, 300, 400, 500, 600, 700, 800 });
 }
 
-fn deinitTestLeaves(allocator: std.mem.Allocator, batches: *[test_leaves]batch_mod.Batch) void {
+fn deinitTestLeaves(allocator: std.mem.Allocator, batches: *[test_leaves]batch_mod.ColumnChunk) void {
     for (batches) |*batch| batch.deinit(allocator);
 }
 
 /// Assembles rows `[start, start + rows)` of `batches`, one batch per leaf.
-fn assembleRange(allocator: std.mem.Allocator, plan: *Plan, batches: *[test_leaves]batch_mod.Batch, start: usize, rows: usize) Error!arrow.Array {
+fn assembleRange(allocator: std.mem.Allocator, plan: *Plan, batches: *[test_leaves]batch_mod.ColumnChunk, start: usize, rows: usize) Error!arrow.Array {
     for (plan.columns, 0..) |*column, i| column.* = .{ .batch = &batches[i], .entry = start, .entry_end = start + rows, .slot = start, .slot_end = start + rows };
     return assemble(allocator, plan, rows, null, &.{});
 }
@@ -1825,7 +1825,7 @@ fn expectSameArray(schema: *const arrow.Schema, expected: *const arrow.Array, ac
 
 test "[unit] - [record]: column copies match the per-record path on every flat leaf kind" {
     const allocator = std.testing.allocator;
-    var batches: [test_leaves]batch_mod.Batch = @splat(.{});
+    var batches: [test_leaves]batch_mod.ColumnChunk = @splat(.{});
     defer deinitTestLeaves(allocator, &batches);
     try buildTestLeaves(allocator, &batches);
     var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{}, &.{});
@@ -1870,7 +1870,7 @@ test "[edge] - [record]: narrowInt32 accepts the bounds of each narrow type and 
 
 test "[unit] - [record]: a flat struct's children are null where the struct is" {
     const allocator = std.testing.allocator;
-    var batches: [test_leaves]batch_mod.Batch = @splat(.{});
+    var batches: [test_leaves]batch_mod.ColumnChunk = @splat(.{});
     defer deinitTestLeaves(allocator, &batches);
     try buildTestLeaves(allocator, &batches);
     var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{}, &.{});
@@ -1902,7 +1902,7 @@ test "[failure] - [record]: refuses invalid UTF-8 values on both paths" {
         var batch = try testLeaf(allocator, .byte_array, 0, 1, &.{ true, true }, &.{});
         defer batch.deinit(allocator);
         try appendTestStrings(allocator, &batch, &values);
-        var batches = [_]batch_mod.Batch{batch};
+        var batches = [_]batch_mod.ColumnChunk{batch};
         var plan = try Plan.init(allocator, &text_schema, 1, null, &.{}, &.{});
         defer plan.deinit();
         for ([_]bool{ true, false }) |by_column| {
@@ -1928,7 +1928,7 @@ test "[failure] - [record]: refuses a null struct whose child holds a value on b
     var b = try testLeaf(allocator, .int32, 0, 2, &.{}, &.{ 2, 2, 1 });
     defer b.deinit(allocator);
     try appendTestValues(i32, allocator, &b, &.{ 5, 6, 0 });
-    var batches = [_]batch_mod.Batch{ a, b };
+    var batches = [_]batch_mod.ColumnChunk{ a, b };
     var plan = try Plan.init(allocator, &group_schema, 2, null, &.{}, &.{});
     defer plan.deinit();
     for ([_]bool{ true, false }) |by_column| {
@@ -1938,7 +1938,7 @@ test "[failure] - [record]: refuses a null struct whose child holds a value on b
     }
 }
 
-fn assembleFixture(allocator: std.mem.Allocator, batches: *[test_leaves]batch_mod.Batch) !void {
+fn assembleFixture(allocator: std.mem.Allocator, batches: *[test_leaves]batch_mod.ColumnChunk) !void {
     var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{}, &.{});
     defer plan.deinit();
     var array = try assembleRange(allocator, &plan, batches, 2, 6);
@@ -1947,7 +1947,7 @@ fn assembleFixture(allocator: std.mem.Allocator, batches: *[test_leaves]batch_mo
 
 test "[failure] - [record]: flat assembly survives every allocation failure" {
     const allocator = std.testing.allocator;
-    var batches: [test_leaves]batch_mod.Batch = @splat(.{});
+    var batches: [test_leaves]batch_mod.ColumnChunk = @splat(.{});
     defer deinitTestLeaves(allocator, &batches);
     try buildTestLeaves(allocator, &batches);
     try std.testing.checkAllAllocationFailures(allocator, assembleFixture, .{&batches});
@@ -1956,8 +1956,8 @@ test "[failure] - [record]: flat assembly survives every allocation failure" {
 /// A repeated int32 leaf from its level entries. `values` holds one value per
 /// slot, which is one per entry at or above `element_def`; a slot is valid where
 /// its definition level is `max_def`.
-fn repeatedLeaf(allocator: std.mem.Allocator, max_def: u16, max_rep: u16, element_def: u16, defs: []const u16, reps: []const u16, values: []const i32) !batch_mod.Batch {
-    var batch: batch_mod.Batch = .{ .physical_type = .int32, .max_definition_level = max_def, .max_repetition_level = max_rep, .element_definition_level = element_def, .len = defs.len };
+fn repeatedLeaf(allocator: std.mem.Allocator, max_def: u16, max_rep: u16, element_def: u16, defs: []const u16, reps: []const u16, values: []const i32) !batch_mod.ColumnChunk {
+    var batch: batch_mod.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = max_def, .max_repetition_level = max_rep, .element_definition_level = element_def, .len = defs.len };
     try batch.def_levels.appendSlice(allocator, defs);
     try batch.rep_levels.appendSlice(allocator, reps);
     var slots: usize = 0;
@@ -1986,7 +1986,7 @@ fn repeatedLeaf(allocator: std.mem.Allocator, max_def: u16, max_rep: u16, elemen
 
 /// The leaf range of records `[from, to)` of a repeated batch: its entries and
 /// slots, counted from the record starts. Records start at repetition level 0.
-fn recordColumn(batch: *const batch_mod.Batch, from: usize, to: usize) Column {
+fn recordColumn(batch: *const batch_mod.ColumnChunk, from: usize, to: usize) Column {
     var column: Column = .{ .batch = batch, .entry = batch.len, .entry_end = batch.len, .slot = batch.value_count, .slot_end = batch.value_count };
     var record: usize = 0;
     var slot: usize = 0;
@@ -2010,7 +2010,7 @@ fn recordColumn(batch: *const batch_mod.Batch, from: usize, to: usize) Column {
 
 /// Assembles the record ranges of `batches` with the bulk path and with the
 /// per-record reference, and checks that both give the same arrays.
-fn expectBulkMatchesReference(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, batches: []batch_mod.Batch, records: usize) !void {
+fn expectBulkMatchesReference(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, batches: []batch_mod.ColumnChunk, records: usize) !void {
     var plan = try Plan.init(allocator, schema, batches.len, null, &.{}, &.{});
     defer plan.deinit();
     var exported = try plan.exportSchema(allocator);
@@ -2045,7 +2045,7 @@ test "[unit] - [record]: a list's offsets and elements match the per-record path
         .{ .name = "list", .repetition = .repeated, .num_children = 1 },
         .{ .name = "element", .physical_type = .int32, .repetition = .optional },
     };
-    var batches = [_]batch_mod.Batch{try repeatedLeaf(allocator, 3, 1, 2, &.{ 0, 1, 3, 2, 3, 1, 2, 3 }, &.{ 0, 0, 0, 1, 1, 0, 0, 0 }, &.{ 1, 0, 3, 0, 7 })};
+    var batches = [_]batch_mod.ColumnChunk{try repeatedLeaf(allocator, 3, 1, 2, &.{ 0, 1, 3, 2, 3, 1, 2, 3 }, &.{ 0, 0, 0, 1, 1, 0, 0, 0 }, &.{ 1, 0, 3, 0, 7 })};
     defer batches[0].deinit(allocator);
     try expectBulkMatchesReference(allocator, &schema, &batches, 6);
 
@@ -2071,7 +2071,7 @@ test "[unit] - [record]: a list of nullable structs matches the per-record path"
         .{ .name = "a", .physical_type = .int32, .repetition = .optional },
         .{ .name = "b", .physical_type = .int32, .repetition = .optional },
     };
-    var batches = [_]batch_mod.Batch{
+    var batches = [_]batch_mod.ColumnChunk{
         try repeatedLeaf(allocator, 4, 1, 2, &.{ 0, 4, 2, 1, 3 }, &.{ 0, 0, 1, 0, 0 }, &.{ 1, 0, 0 }),
         try repeatedLeaf(allocator, 4, 1, 2, &.{ 0, 4, 2, 1, 4 }, &.{ 0, 0, 1, 0, 0 }, &.{ 2, 0, 5 }),
     };
@@ -2103,7 +2103,7 @@ test "[failure] - [record]: a list of nullable structs refuses a null struct who
         .{ .name = "b", .physical_type = .int32, .repetition = .optional },
     };
     // The null struct of row 1 has its second child at definition 3, above the struct's 2.
-    var batches = [_]batch_mod.Batch{
+    var batches = [_]batch_mod.ColumnChunk{
         try repeatedLeaf(allocator, 4, 1, 2, &.{ 0, 4, 2, 1, 3 }, &.{ 0, 0, 1, 0, 0 }, &.{ 1, 0, 0 }),
         try repeatedLeaf(allocator, 4, 1, 2, &.{ 0, 4, 3, 1, 4 }, &.{ 0, 0, 1, 0, 0 }, &.{ 2, 0, 5 }),
     };
@@ -2128,7 +2128,7 @@ test "[unit] - [record]: a list of lists matches the per-record path" {
         .{ .name = "list", .repetition = .repeated, .num_children = 1 },
         .{ .name = "element", .physical_type = .int32, .repetition = .optional },
     };
-    var batches = [_]batch_mod.Batch{try repeatedLeaf(allocator, 5, 2, 4, &.{ 0, 1, 5, 5, 2, 3, 5, 4 }, &.{ 0, 0, 0, 2, 1, 1, 0, 0 }, &.{ 1, 2, 5, 0 })};
+    var batches = [_]batch_mod.ColumnChunk{try repeatedLeaf(allocator, 5, 2, 4, &.{ 0, 1, 5, 5, 2, 3, 5, 4 }, &.{ 0, 0, 0, 2, 1, 1, 0, 0 }, &.{ 1, 2, 5, 0 })};
     defer batches[0].deinit(allocator);
     try expectBulkMatchesReference(allocator, &schema, &batches, 5);
 

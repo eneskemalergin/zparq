@@ -29,7 +29,7 @@ const all_fixtures = .{
 /// Appends a canonical encoding of entries `[entry_from, entry_to)` of `batch`,
 /// whose first slot is `slot_from`. Two batches with equal encodings hold the
 /// same levels, null positions, and value bytes.
-fn encodeRange(list: *std.ArrayList(u8), allocator: std.mem.Allocator, batch: *const zparq.Batch, entry_from: usize, entry_to: usize, slot_from: usize) !void {
+fn encodeRange(list: *std.ArrayList(u8), allocator: std.mem.Allocator, batch: *const zparq.ColumnChunk, entry_from: usize, entry_to: usize, slot_from: usize) !void {
     var slot = slot_from;
     for (entry_from..entry_to) |entry| {
         const definition: u16 = if (batch.definitionLevels()) |levels| levels[entry] else if (batch.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(slot));
@@ -667,7 +667,7 @@ test "[integration] - [record batch reader]: a page of many values streams under
     // One uncompressed PLAIN page of eight mebibytes, read in 4,096-row batches
     // under a two-mebibyte decode budget: the window holds one batch, not the page.
     const rows: usize = 1 << 20;
-    var values: zparq.Batch = .{ .physical_type = .int64, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
+    var values: zparq.ColumnChunk = .{ .physical_type = .int64, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
     defer values.deinit(gpa);
     try values.value_bytes.resize(gpa, rows * 8);
     for (0..rows) |i| std.mem.writeInt(i64, values.value_bytes.items[i * 8 ..][0..8], @intCast(i), .little);
@@ -704,9 +704,9 @@ test "[integration] - [record batch reader]: a page of many values streams under
 /// The same `rows` rows of an int64 and a double column, written in row groups
 /// of `group_rows` rows and pages of 1,024 rows. Caller frees.
 fn groupedFile(allocator: std.mem.Allocator, rows: usize, group_rows: usize) ![]u8 {
-    var ints: zparq.Batch = .{ .physical_type = .int64, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
+    var ints: zparq.ColumnChunk = .{ .physical_type = .int64, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
     defer ints.deinit(gpa);
-    var doubles: zparq.Batch = .{ .physical_type = .double, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
+    var doubles: zparq.ColumnChunk = .{ .physical_type = .double, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
     defer doubles.deinit(gpa);
     try ints.value_bytes.resize(gpa, rows * 8);
     try doubles.value_bytes.resize(gpa, rows * 8);

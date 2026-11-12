@@ -1,4 +1,4 @@
-//! Decodes column chunks into `Batch` values.
+//! Decodes column chunks into `ColumnChunk` values.
 //!
 //! A data page decodes in steps. `startDataPage` validates the page and keeps
 //! its decompressed body, and a `Cursor` records where each level and value
@@ -21,7 +21,7 @@ const page = @import("page.zig");
 const plain = @import("encoding/plain.zig");
 const rle = @import("rle.zig");
 
-const Batch = batch_mod.Batch;
+const ColumnChunk = batch_mod.ColumnChunk;
 const Layout = batch_mod.Layout;
 const Column = metadata.Column;
 
@@ -127,7 +127,7 @@ pub const Scratch = struct {
 
 /// Bytes of retained capacity that a decode into `batch` counts against its
 /// decode budget: the batch and scratch buffers, before any growth.
-pub fn retainedBytes(batch: *const Batch, scratch: *const Scratch) u128 {
+pub fn retainedBytes(batch: *const ColumnChunk, scratch: *const Scratch) u128 {
     var used: u128 = batchBytes(batch) + dictionaryBytes(batch);
     inline for (.{ scratch.decompressed, scratch.indices, scratch.levels, scratch.bitmap, scratch.dict_values, scratch.dict_ends, scratch.dict_map, scratch.previous, scratch.temp_bytes, scratch.temp_ends }) |list| {
         used += @as(u128, list.capacity) * @sizeOf(@TypeOf(list.items[0]));
@@ -136,7 +136,7 @@ pub fn retainedBytes(batch: *const Batch, scratch: *const Scratch) u128 {
 }
 
 /// Bytes of capacity held by the buffers of `batch`, except its dictionary offsets.
-pub fn batchBytes(batch: *const Batch) u128 {
+pub fn batchBytes(batch: *const ColumnChunk) u128 {
     var used: u128 = 0;
     inline for (.{ batch.validity_bits, batch.value_bytes, batch.offsets, batch.bytes, batch.def_levels, batch.rep_levels }) |list| {
         used += @as(u128, list.capacity) * @sizeOf(@TypeOf(list.items[0]));
@@ -146,7 +146,7 @@ pub fn batchBytes(batch: *const Batch) u128 {
 
 /// Bytes of capacity held by the dictionary offsets of `batch`. Only a
 /// dictionary batch holds any, so a plain batch counts zero here.
-pub fn dictionaryBytes(batch: *const Batch) u128 {
+pub fn dictionaryBytes(batch: *const ColumnChunk) u128 {
     return @as(u128, batch.dict_offsets.capacity) * @sizeOf(u32);
 }
 
@@ -209,7 +209,7 @@ pub const Cursor = struct {
 /// One decoding step: the context, the batch appended to, and the cursor.
 const Step = struct {
     ctx: Context,
-    batch: *Batch,
+    batch: *ColumnChunk,
     cursor: *Cursor,
 };
 
@@ -236,13 +236,13 @@ const COUNT_STEP = 4096;
 /// Reserves the batch buffers for a whole chunk of `entries` entries, so a chunk
 /// whose footer count overstates its size fails against the decode budget before
 /// any page is read. The batch must already carry the column's layout.
-pub fn reserveChunk(ctx: Context, batch: *Batch, entries: usize) Error!void {
+pub fn reserveChunk(ctx: Context, batch: *ColumnChunk, entries: usize) Error!void {
     var guard: Guard = .{};
     const inner = try guard.enter(ctx, batch);
     reserveInner(inner, batch, entries) catch |err| return guard.map(err);
 }
 
-fn reserveInner(ctx: Context, batch: *Batch, entries: usize) Error!void {
+fn reserveInner(ctx: Context, batch: *ColumnChunk, entries: usize) Error!void {
     const allocator = ctx.allocator;
     const bitmap_len = entries / 8 + 1;
     if (batch.max_definition_level > 0 and batch.layout == .spaced) try batch.validity_bits.ensureTotalCapacity(allocator, bitmap_len);
@@ -279,7 +279,7 @@ pub fn checkPage(options: Options, header: page.Header, payload: []const u8) Err
 }
 
 /// Sets the column fields of `batch` for `column` and keeps its values.
-pub fn setColumn(batch: *Batch, column: Column, layout: Layout) void {
+pub fn setColumn(batch: *ColumnChunk, column: Column, layout: Layout) void {
     batch.physical_type = column.physical_type;
     batch.type_length = if (column.physical_type == .fixed_len_byte_array) @intCast(column.type_length) else 0;
     batch.max_definition_level = column.max_definition_level;
@@ -290,7 +290,7 @@ pub fn setColumn(batch: *Batch, column: Column, layout: Layout) void {
 
 /// Decodes a dictionary page into the chunk's dictionary in `ctx.scratch`.
 /// The caller validates page order and keeps the dictionary until the chunk ends.
-pub fn decodeDictionary(ctx: Context, batch: *const Batch, header: page.Header, payload: []const u8) Error!void {
+pub fn decodeDictionary(ctx: Context, batch: *const ColumnChunk, header: page.Header, payload: []const u8) Error!void {
     var guard: Guard = .{};
     const inner = try guard.enter(ctx, batch);
     decodeDictionaryInner(inner, header, payload, batch.dictionary) catch |err| return guard.map(err);
@@ -299,7 +299,7 @@ pub fn decodeDictionary(ctx: Context, batch: *const Batch, header: page.Header, 
 /// Validates a data page and starts decoding it: keeps its body and level
 /// and value decoders in `cursor`, and returns its entry count. No entries
 /// are decoded until `decodeEntries` is called.
-pub fn startDataPage(ctx: Context, batch: *const Batch, cursor: *Cursor, current: page.Page) Error!usize {
+pub fn startDataPage(ctx: Context, batch: *const ColumnChunk, cursor: *Cursor, current: page.Page) Error!usize {
     var guard: Guard = .{};
     const inner = try guard.enter(ctx, batch);
     return startDataPageInner(inner, cursor, current) catch |err| return guard.map(err);
@@ -308,7 +308,7 @@ pub fn startDataPage(ctx: Context, batch: *const Batch, cursor: *Cursor, current
 /// Appends the next `n` entries of the page in `cursor` to `batch`. `n` must
 /// not exceed `cursor.left`. With `check_first`, the first entry of an empty
 /// batch must start a record.
-pub fn decodeEntries(ctx: Context, batch: *Batch, cursor: *Cursor, n: usize, check_first: bool) Error!void {
+pub fn decodeEntries(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usize, check_first: bool) Error!void {
     if (n > cursor.left) return error.CorruptPage;
     if (n == 0) return;
     var guard: Guard = .{};
@@ -485,7 +485,7 @@ fn columnWidth(column: Column) usize {
 }
 
 /// Byte width of one fixed-width value slot.
-fn valueWidth(batch: *const Batch) usize {
+fn valueWidth(batch: *const ColumnChunk) usize {
     return switch (batch.physical_type) {
         .int32, .float => 4,
         .int64, .double => 8,
@@ -595,13 +595,13 @@ fn bitmapDecoder(levels: *Levels) ?*rle.Decoder {
     };
 }
 
-fn record(batch: *Batch, n: usize, counts: Counts) Counts {
+fn record(batch: *ColumnChunk, n: usize, counts: Counts) Counts {
     batch.null_count += n - counts.present;
     batch.null_slots += counts.slots - counts.present;
     return counts;
 }
 
-fn countRows(batch: *Batch, rep: []const u16, check_first: bool) Error!void {
+fn countRows(batch: *ColumnChunk, rep: []const u16, check_first: bool) Error!void {
     if (rep.len == 0) return;
     if (check_first and rep[0] != 0) return error.CorruptPage;
     var rows: usize = 0;
@@ -611,7 +611,7 @@ fn countRows(batch: *Batch, rep: []const u16, check_first: bool) Error!void {
 
 /// Drops the bitmap bytes past the value slots, so the batch ends at its last slot,
 /// and clears the bits of the last byte past the last slot.
-fn trim(batch: *Batch) void {
+fn trim(batch: *ColumnChunk) void {
     const bitmap_len = (batch.value_count + 7) / 8;
     if (batch.validity_bits.items.len > bitmap_len) batch.validity_bits.shrinkRetainingCapacity(bitmap_len);
     if (batch.validity_bits.items.len == bitmap_len and batch.value_count % 8 != 0) {
@@ -621,7 +621,7 @@ fn trim(batch: *Batch) void {
     if (batch.physical_type == .boolean and batch.value_bytes.items.len > bitmap_len) batch.value_bytes.shrinkRetainingCapacity(bitmap_len);
 }
 
-fn decodeEntriesInner(ctx: Context, batch: *Batch, cursor: *Cursor, n: usize, check_first: bool) Error!void {
+fn decodeEntriesInner(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usize, check_first: bool) Error!void {
     if (batch.physical_type == .byte_array and batch.offsets.items.len == 0) try batch.offsets.append(ctx.allocator, 0);
     if (batch.dictionary and batch.dict_offsets.items.len == 0) try batch.dict_offsets.append(ctx.allocator, 0);
     const max_rep = ctx.column.max_repetition_level;
@@ -900,7 +900,7 @@ fn mapChunkIndices(step: Step, dense: []u32) Error!void {
 }
 
 /// Appends chunk dictionary entry `index` to the window dictionary of `batch`.
-fn appendDictionaryEntry(allocator: std.mem.Allocator, batch: *Batch, values: []const u8, ends: []const u32, index: u32) Error!void {
+fn appendDictionaryEntry(allocator: std.mem.Allocator, batch: *ColumnChunk, values: []const u8, ends: []const u32, index: u32) Error!void {
     const start: usize = if (index == 0) 0 else ends[index - 1];
     const value = values[start..ends[index]];
     if (batch.bytes.items.len + value.len > std.math.maxInt(u32)) return error.CorruptPage;
@@ -1004,7 +1004,7 @@ const Guard = struct {
     output: budget_mod.Allocator = undefined,
     work: budget_mod.Allocator = undefined,
 
-    fn enter(guard: *Guard, ctx: Context, batch: *const Batch) Error!Context {
+    fn enter(guard: *Guard, ctx: Context, batch: *const ColumnChunk) Error!Context {
         const used = retainedBytes(batch, ctx.scratch);
         if (used > ctx.options.max_decode_bytes) return error.DecodeTooLarge;
         guard.budget = .{ .used = @intCast(used), .limit = ctx.options.max_decode_bytes };
@@ -1398,7 +1398,7 @@ fn compactByteArrays(buffer: []u8, ends: []u32) Error!usize {
 test "[failure] - [dictionary page]: rejects impossible entry counts before allocating offsets" {
     // A dictionary page declares three PLAIN byte arrays and has an empty payload.
     const header: page.Header = .{ .page_type = .dictionary_page, .uncompressed_size = 0, .compressed_size = 0, .dictionary = .{ .num_values = 3, .encoding = .plain } };
-    var batch: Batch = .{};
+    var batch: ColumnChunk = .{};
     defer batch.deinit(std.testing.allocator);
     var scratch: Scratch = .{};
     defer scratch.deinit(std.testing.allocator);
@@ -1416,7 +1416,7 @@ test "[failure] - [dictionary page]: rejects impossible entry counts before allo
 test "[failure] - [encodings]: refuses ALP pages and Boolean dictionaries by name" {
     var scratch: Scratch = .{};
     defer scratch.deinit(std.testing.allocator);
-    var batch: Batch = .{};
+    var batch: ColumnChunk = .{};
     defer batch.deinit(std.testing.allocator);
     const ctx: Context = .{
         .allocator = std.testing.allocator,
@@ -1442,7 +1442,7 @@ test "[failure] - [encodings]: refuses ALP pages and Boolean dictionaries by nam
 test "[failure] - [compression]: rejects unavailable codecs before allocating page output" {
     // V1 data page: one required INT32, four uncompressed bytes, empty payload.
     const header: page.Header = .{ .page_type = .data_page, .uncompressed_size = 4, .compressed_size = 0, .data = .{ .num_values = 1, .encoding = .plain, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
-    var batch: Batch = .{};
+    var batch: ColumnChunk = .{};
     defer batch.deinit(std.testing.allocator);
     var scratch: Scratch = .{};
     defer scratch.deinit(std.testing.allocator);
@@ -1511,7 +1511,7 @@ test "[property] - [Boolean expansion]: preserves nullable values, tails, and su
 
 test "[unit] - [validity]: a grown bitmap keeps no bits past its last slot" {
     const gpa = std.testing.allocator;
-    var batch: Batch = .{};
+    var batch: ColumnChunk = .{};
     defer batch.deinit(gpa);
     // Unused capacity holds stale ones, which a grown bitmap must not expose.
     try batch.validity_bits.ensureTotalCapacity(gpa, 4);
@@ -1753,7 +1753,7 @@ const dictionary_test_plain_header: page.Header = .{ .page_type = .data_page, .u
 
 /// Decodes the dictionary test pages into `batch`, which must be a dictionary
 /// window, `step` entries at a time.
-fn decodeDictionaryTestPages(allocator: std.mem.Allocator, scratch: *Scratch, batch: *Batch, step: usize) Error!void {
+fn decodeDictionaryTestPages(allocator: std.mem.Allocator, scratch: *Scratch, batch: *ColumnChunk, step: usize) Error!void {
     setColumn(batch, dictionary_test_column, .spaced);
     const ctx: Context = .{ .allocator = allocator, .scratch_allocator = allocator, .scratch = scratch, .column = dictionary_test_column, .compression = .uncompressed, .options = .{} };
     try decodeDictionary(ctx, batch, dictionary_test_dict_header, &dictionary_test_dict_body);
@@ -1761,7 +1761,7 @@ fn decodeDictionaryTestPages(allocator: std.mem.Allocator, scratch: *Scratch, ba
     try decodeDictionaryTestPage(ctx, batch, dictionary_test_plain_header, &dictionary_test_plain_body, step);
 }
 
-fn decodeDictionaryTestPage(ctx: Context, batch: *Batch, header: page.Header, body: []const u8, step: usize) Error!void {
+fn decodeDictionaryTestPage(ctx: Context, batch: *ColumnChunk, header: page.Header, body: []const u8, step: usize) Error!void {
     var cursor: Cursor = .{};
     const count = try startDataPage(ctx, batch, &cursor, .{ .header = header, .payload = body, .offset = 0 });
     var left = count;
@@ -1773,7 +1773,7 @@ fn decodeDictionaryTestPage(ctx: Context, batch: *Batch, header: page.Header, bo
     try finishDataPage(&cursor);
 }
 
-fn expectDictionaryTestWindow(batch: *const Batch) !void {
+fn expectDictionaryTestWindow(batch: *const ColumnChunk) !void {
     try std.testing.expectEqualSlices(u32, &.{ 0, 1, 0, 2, 3, 4 }, batch.dictionaryIndices());
     // Each slot charges its plain length and its 4-byte index: plain lengths 2, 3, 0, 0, 1, 2.
     try std.testing.expectEqualSlices(u32, &.{ 0, 6, 13, 17, 21, 26, 32 }, batch.offsets.items);
@@ -1790,7 +1790,7 @@ test "[unit] - [dictionary output]: one window dictionary holds dictionary and P
     const gpa = std.testing.allocator;
     var scratch: Scratch = .{};
     defer scratch.deinit(gpa);
-    var batch: Batch = .{ .dictionary = true };
+    var batch: ColumnChunk = .{ .dictionary = true };
     defer batch.deinit(gpa);
     try decodeDictionaryTestPages(gpa, &scratch, &batch, 6);
     try expectDictionaryTestWindow(&batch);
@@ -1800,7 +1800,7 @@ test "[unit] - [dictionary output]: batch boundaries inside a page decode the sa
     const gpa = std.testing.allocator;
     var scratch: Scratch = .{};
     defer scratch.deinit(gpa);
-    var batch: Batch = .{ .dictionary = true };
+    var batch: ColumnChunk = .{ .dictionary = true };
     defer batch.deinit(gpa);
     try decodeDictionaryTestPages(gpa, &scratch, &batch, 1);
     try expectDictionaryTestWindow(&batch);
@@ -1810,7 +1810,7 @@ test "[unit] - [dictionary output]: an all-null page references no entry" {
     const gpa = std.testing.allocator;
     var scratch: Scratch = .{};
     defer scratch.deinit(gpa);
-    var batch: Batch = .{ .dictionary = true };
+    var batch: ColumnChunk = .{ .dictionary = true };
     defer batch.deinit(gpa);
     setColumn(&batch, dictionary_test_column, .spaced);
     const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_column, .compression = .uncompressed, .options = .{} };
@@ -1829,7 +1829,7 @@ test "[failure] - [dictionary output]: an index bit width past 32 is corrupt eve
     const gpa = std.testing.allocator;
     var scratch: Scratch = .{};
     defer scratch.deinit(gpa);
-    var batch: Batch = .{ .dictionary = true };
+    var batch: ColumnChunk = .{ .dictionary = true };
     defer batch.deinit(gpa);
     setColumn(&batch, dictionary_test_column, .spaced);
     const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_column, .compression = .uncompressed, .options = .{} };
@@ -1844,7 +1844,7 @@ test "[failure] - [pages]: an uncompressed page whose header gives another size 
     const gpa = std.testing.allocator;
     var scratch: Scratch = .{};
     defer scratch.deinit(gpa);
-    var batch: Batch = .{ .dictionary = true };
+    var batch: ColumnChunk = .{ .dictionary = true };
     defer batch.deinit(gpa);
     setColumn(&batch, dictionary_test_column, .spaced);
     const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_column, .compression = .uncompressed, .options = .{} };
@@ -1863,7 +1863,7 @@ test "[unit] - [dictionary output]: a new chunk dictionary replaces the previous
     const gpa = std.testing.allocator;
     var scratch: Scratch = .{};
     defer scratch.deinit(gpa);
-    var batch: Batch = .{ .dictionary = true };
+    var batch: ColumnChunk = .{ .dictionary = true };
     defer batch.deinit(gpa);
     try decodeDictionaryTestPages(gpa, &scratch, &batch, 6);
     // A new chunk whose only entry is "q", referenced by index 0, must not reuse
@@ -1886,7 +1886,7 @@ test "[failure] - [dictionary output]: an index past the chunk dictionary is cor
     const gpa = std.testing.allocator;
     var scratch: Scratch = .{};
     defer scratch.deinit(gpa);
-    var batch: Batch = .{ .dictionary = true };
+    var batch: ColumnChunk = .{ .dictionary = true };
     defer batch.deinit(gpa);
     setColumn(&batch, dictionary_test_required, .spaced);
     const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_required, .compression = .uncompressed, .options = .{} };
@@ -1902,7 +1902,7 @@ test "[failure] - [dictionary output]: an index past the chunk dictionary is cor
 fn decodeDictionaryWindowFixture(allocator: std.mem.Allocator) !void {
     var scratch: Scratch = .{};
     defer scratch.deinit(allocator);
-    var batch: Batch = .{ .dictionary = true };
+    var batch: ColumnChunk = .{ .dictionary = true };
     defer batch.deinit(allocator);
     try decodeDictionaryTestPages(allocator, &scratch, &batch, 3);
 }
@@ -1915,7 +1915,7 @@ test "[unit] - [dictionary page]: a compressed byte-array dictionary keeps its e
     const gpa = std.testing.allocator;
     var scratch: Scratch = .{};
     defer scratch.deinit(gpa);
-    var batch: Batch = .{};
+    var batch: ColumnChunk = .{};
     defer batch.deinit(gpa);
     setColumn(&batch, dictionary_test_required, .spaced);
     const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_required, .compression = .snappy, .options = .{} };
@@ -1931,7 +1931,7 @@ test "[unit] - [dictionary page]: an uncompressed byte-array dictionary is copie
     const gpa = std.testing.allocator;
     var scratch: Scratch = .{};
     defer scratch.deinit(gpa);
-    var batch: Batch = .{};
+    var batch: ColumnChunk = .{};
     defer batch.deinit(gpa);
     setColumn(&batch, dictionary_test_required, .spaced);
     const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_required, .compression = .uncompressed, .options = .{} };

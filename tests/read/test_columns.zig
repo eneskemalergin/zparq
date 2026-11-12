@@ -17,7 +17,7 @@ const snappy_v2 = support.fixtures.snappy_v2;
 
 const gpa = std.testing.allocator;
 
-fn expectValidity(batch: *const zparq.Batch, expected: []const bool) !void {
+fn expectValidity(batch: *const zparq.ColumnChunk, expected: []const bool) !void {
     try std.testing.expectEqual(expected.len, batch.len);
     var nulls: usize = 0;
     for (expected, 0..) |present, i| {
@@ -419,7 +419,7 @@ test "[integration] - [columns]: a parquet-mr 1.2.8 file may end a page in its p
 fn readEveryColumn(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.Options) !void {
     var reader = try zparq.openBuffer(allocator, bytes, options);
     defer reader.deinit();
-    var batch: zparq.Batch = .{};
+    var batch: zparq.ColumnChunk = .{};
     defer batch.deinit(allocator);
     for (0..reader.metadata.row_groups.len) |group| {
         for (0..reader.metadata.columns.len) |column| {
@@ -453,7 +453,7 @@ test "[failure] - [Snappy columns]: honors page and decode limits" {
 test "[integration] - [columns]: dictionary v2 pages preserve nulls across row groups" {
     var reader = try zparq.openBuffer(gpa, dictionary_v2, .{ .max_decode_bytes = 16 * 1024 });
     defer reader.deinit();
-    var batch: zparq.Batch = .{};
+    var batch: zparq.ColumnChunk = .{};
     defer batch.deinit(gpa);
     const expected = [_][]const i64{ &.{ 1, 0, 2, 1 }, &.{ 2, 0, 1, 2 }, &.{1} };
     const dense = [_][]const i64{ &.{ 1, 2, 1 }, &.{ 2, 1, 2 }, &.{1} };
@@ -481,7 +481,7 @@ test "[integration] - [columns]: dictionary v2 pages preserve nulls across row g
 
 test "[integration] - [columns]: preserves PLAIN bits and verifies page checksums" {
     var bytes = plain_crc.*;
-    var batch: zparq.Batch = .{};
+    var batch: zparq.ColumnChunk = .{};
     defer batch.deinit(gpa);
     const last: usize = blk: {
         var reader = try zparq.openBuffer(gpa, &bytes, .{});

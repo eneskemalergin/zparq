@@ -140,7 +140,7 @@ fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: 
     };
     defer reader.deinit();
 
-    var batch: zparq.Batch = .{};
+    var batch: zparq.ColumnChunk = .{};
     defer batch.deinit(allocator);
     for (reader.metadata.row_groups, 0..) |_, group| {
         for (reader.metadata.columns, 0..) |_, column| {
@@ -527,9 +527,9 @@ fn sources(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []con
         return false;
     };
     defer from_file.deinit();
-    var a: zparq.Batch = .{};
+    var a: zparq.ColumnChunk = .{};
     defer a.deinit(gpa);
-    var b: zparq.Batch = .{};
+    var b: zparq.ColumnChunk = .{};
     defer b.deinit(gpa);
     var compared: usize = 0;
     for (from_buffer.metadata.row_groups, 0..) |_, group| {
@@ -655,7 +655,7 @@ fn refusedBySingleStream(w: *Io.Writer, gpa: Allocator, path: []const u8, reader
 }
 
 fn everyColumnReads(gpa: Allocator, reader: *zparq.Reader) !bool {
-    var batch: zparq.Batch = .{};
+    var batch: zparq.ColumnChunk = .{};
     defer batch.deinit(gpa);
     for (reader.metadata.row_groups, 0..) |_, group| {
         for (reader.metadata.columns, 0..) |_, column| {
@@ -676,7 +676,7 @@ fn sameRecordBatch(a: *const zparq.RecordBatch, b: *const zparq.RecordBatch) boo
 
 /// A flat view is compared row by row, since its two batches may differ outside
 /// the view. A repeated view holds only its own entries, so it compares whole.
-fn sameView(a: zparq.BatchView, b: zparq.BatchView) bool {
+fn sameView(a: zparq.ColumnView, b: zparq.ColumnView) bool {
     if (a.len != b.len or a.batch.physical_type != b.batch.physical_type) return false;
     if (a.batch.max_repetition_level > 0) return sameBatch(a.batch, b.batch);
     for (0..a.len) |i| {
@@ -686,7 +686,7 @@ fn sameView(a: zparq.BatchView, b: zparq.BatchView) bool {
     return true;
 }
 
-fn sameBatch(a: *const zparq.Batch, b: *const zparq.Batch) bool {
+fn sameBatch(a: *const zparq.ColumnChunk, b: *const zparq.ColumnChunk) bool {
     if (a.physical_type != b.physical_type or a.len != b.len or a.null_count != b.null_count) return false;
     if (a.valueCount() != b.valueCount()) return false;
     if (!std.mem.eql(u8, std.mem.sliceAsBytes(a.definitionLevels() orelse &.{}), std.mem.sliceAsBytes(b.definitionLevels() orelse &.{}))) return false;
@@ -700,7 +700,7 @@ fn sameBatch(a: *const zparq.Batch, b: *const zparq.Batch) bool {
 }
 
 /// Whether slot `i` of `a` and slot `j` of `b` hold the same value bytes.
-fn sameSlot(a: *const zparq.Batch, i: usize, b: *const zparq.Batch, j: usize) bool {
+fn sameSlot(a: *const zparq.ColumnChunk, i: usize, b: *const zparq.ColumnChunk, j: usize) bool {
     return switch (a.physical_type) {
         .boolean => a.boolean(i) == b.boolean(j),
         .byte_array, .fixed_len_byte_array => std.mem.eql(u8, a.byteArray(i), b.byteArray(j)),
@@ -713,7 +713,7 @@ fn sameSlot(a: *const zparq.Batch, i: usize, b: *const zparq.Batch, j: usize) bo
     };
 }
 
-fn eqlAt(comptime T: type, a: *const zparq.Batch, i: usize, b: *const zparq.Batch, j: usize) bool {
+fn eqlAt(comptime T: type, a: *const zparq.ColumnChunk, i: usize, b: *const zparq.ColumnChunk, j: usize) bool {
     const va = a.values(T) catch return false;
     const vb = b.values(T) catch return false;
     return std.mem.eql(u8, std.mem.asBytes(&va[i]), std.mem.asBytes(&vb[j]));
@@ -736,9 +736,9 @@ test "[unit] - failurePoint: points are increasing and end on the final allocati
 }
 
 test "[unit] - sameView: an altered value in a flat view is a difference" {
-    var first: zparq.Batch = .{ .physical_type = .int32, .len = 2, .value_count = 2, .row_count = 2 };
+    var first: zparq.ColumnChunk = .{ .physical_type = .int32, .len = 2, .value_count = 2, .row_count = 2 };
     defer first.deinit(std.testing.allocator);
-    var second: zparq.Batch = .{ .physical_type = .int32, .len = 2, .value_count = 2, .row_count = 2 };
+    var second: zparq.ColumnChunk = .{ .physical_type = .int32, .len = 2, .value_count = 2, .row_count = 2 };
     defer second.deinit(std.testing.allocator);
     try first.value_bytes.appendSlice(std.testing.allocator, &.{ 1, 0, 0, 0, 2, 0, 0, 0 });
     try second.value_bytes.appendSlice(std.testing.allocator, &.{ 1, 0, 0, 0, 2, 0, 0, 0 });

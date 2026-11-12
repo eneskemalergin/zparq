@@ -19,7 +19,7 @@ The reader's options apply to everything read through it, cursors and streams in
 - `max_page_bytes` applies to the uncompressed size every page header declares, before anything is decompressed.
 - `max_header_bytes` limits a page header in a whole-column read. Cursors and streams take their own.
 - A whole-column read also refuses a stored page over `max_page_bytes`.
-- `max_chunk_bytes` is unlimited by default, and `max_decode_bytes` is 1 GiB for whole-column reads: `readColumn` holds a whole decoded chunk, so its memory follows the chunk. The decode limit is checked against the reservation a chunk's footer count implies before any page is read, so a small file with a large count fails with `DecodeTooLarge`. It counts the `Batch` and decode scratch, including retained capacity and the overlap while a buffer grows; it leaves out metadata, stored chunk bytes, and the input.
+- `max_chunk_bytes` is unlimited by default, and `max_decode_bytes` is 1 GiB for whole-column reads: `readColumn` holds a whole decoded chunk, so its memory follows the chunk. The decode limit is checked against the reservation a chunk's footer count implies before any page is read, so a small file with a large count fails with `DecodeTooLarge`. It counts the `ColumnChunk` and decode scratch, including retained capacity and the overlap while a buffer grows; it leaves out metadata, stored chunk bytes, and the input.
 - The schema itself is bounded too: at most 1,000,000 schema elements (`error.InvalidSchema` past it) and a nesting depth of 64 (`error.SchemaTooDeep`).
 
 ## Cursors

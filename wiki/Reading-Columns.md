@@ -2,18 +2,18 @@
 
 A leaf column of one row group can be read in three sizes: the whole column chunk at once, a page's worth at a time, or one root record at a time. All three share one value decoder, so they return the same values; they differ in how much they hold and how long what they return stays valid.
 
-| Call                         | Returns               | Repeated leaves | Holds at most          |
-| ---------------------------- | --------------------- | --------------- | ---------------------- |
-| `readColumn`                 | owned `Batch`        | yes             | the decoded chunk      |
-| `readColumnInto`             | into your `Batch`     | yes             | the decoded chunk      |
+| Call                         | Returns                    | Repeated leaves | Holds at most          |
+| ---------------------------- | -------------------------- | --------------- | ---------------------- |
+| `readColumn`                 | owned `ColumnChunk`        | yes             | the decoded chunk      |
+| `readColumnInto`             | into your `ColumnChunk`    | yes             | the decoded chunk      |
 | `ColumnCursor.next`          | borrowed view         | no              | the largest page       |
 | `RecordBatchReader.next`     | borrowed batch        | yes             | one batch of records   |
 
 The runs on this page come from one small program that opens the file as [Getting started](Getting-Started) does and then calls the code shown; the files are from the repository's `tests/data`.
 
-## The Batch
+## The ColumnChunk
 
-A `Batch` holds the decoded values of one leaf column: its physical values, never converted to a logical type, with nulls and levels beside them.
+A `ColumnChunk` holds the decoded values of one leaf column: its physical values, never converted to a logical type, with nulls and levels beside them.
 
 - `values(T)` returns the values as `[]const T` for a fixed-width type: `i32` or `u32` for INT32, `i64` or `u64` for INT64, `f32`, `f64`, or `[12]u8` for INT96. Any other `T` fails with `error.TypeMismatch`. `isNull(i)` is true when slot `i` holds no value.
 - Byte arrays are one byte buffer with `valueCount() + 1` offsets; `byteArray(i)` returns slot `i`. A null slot is an empty slice.
@@ -22,7 +22,7 @@ A `Batch` holds the decoded values of one leaf column: its physical values, neve
 
 The layout is chosen in the read options. `.spaced`, the default and Arrow's layout, gives one slot per row of a flat column, with null slots holding zero or an empty value. `.dense` gives one slot per present value, in order, for a caller that walks the levels itself.
 
-`readColumn` allocates a new `Batch` each time. `readColumnInto` decodes into a batch you keep and reuse, and the batch keeps its buffers' capacity, so reading many chunks into one batch allocates only when a chunk needs more entries or more bytes than any before it.
+`readColumn` allocates a new `ColumnChunk` each time. `readColumnInto` decodes into a batch you keep and reuse, and the batch keeps its buffers' capacity, so reading many chunks into one batch allocates only when a chunk needs more entries or more bytes than any before it.
 
 ## Lists and nesting
 
@@ -84,7 +84,7 @@ view rows=232 ids 768 to 999
 
 Each view here is one page: 300 rows were allowed, but every view stopped at its page's end. The cursor keeps the largest page, dictionary, and scratch it has seen and reuses them, so its memory follows the page size, not the row group size.
 
-- A view expires at the cursor's next call. `view.copy(allocator)` returns an independent `Batch` to keep.
+- A view expires at the cursor's next call. `view.copy(allocator)` returns an independent `ColumnChunk` to keep.
 - `rewind()` restarts the same chunk; `select(group, column)` moves the cursor to another chunk of the same reader and keeps its buffers.
 - A repeated leaf fails with `error.UnsupportedNesting`; read it with a `RecordBatchReader` or as a whole chunk.
 - After an error, rewind, reselect, or destroy the cursor; every other call fails with `error.CursorFailed`.

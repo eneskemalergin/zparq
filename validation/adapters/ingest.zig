@@ -20,13 +20,13 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     defer reader.deinit();
     const fields = try init.gpa.alloc(zparq.writer.Field, reader.metadata.columns.len);
     defer init.gpa.free(fields);
-    const batches = try init.gpa.alloc(zparq.Batch, fields.len);
+    const batches = try init.gpa.alloc(zparq.ColumnChunk, fields.len);
     @memset(batches, .{});
     defer {
         for (batches) |*batch| batch.deinit(init.gpa);
         init.gpa.free(batches);
     }
-    const views = try init.gpa.alloc(zparq.BatchView, fields.len);
+    const views = try init.gpa.alloc(zparq.ColumnView, fields.len);
     defer init.gpa.free(views);
     for (fields, reader.metadata.columns) |*field, column| {
         if (column.path.len != 1 or column.max_repetition_level != 0) return error.UnsupportedNesting;

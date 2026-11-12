@@ -1,6 +1,6 @@
 //! The decoded values of one leaf column chunk.
 //!
-//! A `Batch` owns its buffers and keeps their capacity when it is decoded
+//! A `ColumnChunk` owns its buffers and keeps their capacity when it is decoded
 //! into again, so a caller that reads many chunks into one batch allocates
 //! only when a chunk is larger than any before it.
 
@@ -30,7 +30,7 @@ pub const Layout = enum {
 /// `repetitionLevels` return the levels for callers that rebuild deeper
 /// nesting themselves. Booleans are stored as an LSB-first bitmap. Byte
 /// arrays are stored as `valueCount() + 1` offsets into one byte buffer.
-pub const Batch = struct {
+pub const ColumnChunk = struct {
     physical_type: PhysicalType = .boolean,
     /// Byte width of FIXED_LEN_BYTE_ARRAY values, otherwise 0.
     type_length: u32 = 0,
@@ -62,7 +62,7 @@ pub const Batch = struct {
     def_levels: std.ArrayList(u16) = .empty,
     rep_levels: std.ArrayList(u16) = .empty,
 
-    pub fn deinit(batch: *Batch, allocator: std.mem.Allocator) void {
+    pub fn deinit(batch: *ColumnChunk, allocator: std.mem.Allocator) void {
         batch.validity_bits.deinit(allocator);
         batch.value_bytes.deinit(allocator);
         batch.offsets.deinit(allocator);
@@ -74,7 +74,7 @@ pub const Batch = struct {
     }
 
     /// Empties the batch and keeps its buffers. The column fields are kept.
-    pub fn clear(batch: *Batch) void {
+    pub fn clear(batch: *ColumnChunk) void {
         batch.len = 0;
         batch.null_count = 0;
         batch.value_count = 0;
@@ -90,7 +90,7 @@ pub const Batch = struct {
     }
 
     /// The indices of a dictionary batch, one per value slot.
-    pub fn dictionaryIndices(batch: *const Batch) []const u32 {
+    pub fn dictionaryIndices(batch: *const ColumnChunk) []const u32 {
         std.debug.assert(batch.dictionary);
         return @as([*]const u32, @ptrCast(batch.value_bytes.items.ptr))[0 .. batch.value_bytes.items.len / 4];
     }
@@ -100,7 +100,7 @@ pub const Batch = struct {
     /// in first-use order, so the entries those slots reference are the first
     /// ones, and the largest index among them, plus one, is their count. Null
     /// slots hold index 0, which never exceeds that largest index.
-    pub fn dictionaryLen(batch: *const Batch, rows: usize) usize {
+    pub fn dictionaryLen(batch: *const ColumnChunk, rows: usize) usize {
         std.debug.assert(batch.dictionary and rows <= batch.value_count);
         if (rows == 0) return 0;
         if (batch.null_slots != 0 and bits.count(batch.validity_bits.items, 0, rows) == 0) return 0;
@@ -108,18 +108,18 @@ pub const Batch = struct {
     }
 
     /// The bytes of dictionary entry `index`.
-    pub fn dictionaryEntry(batch: *const Batch, index: u32) []const u8 {
+    pub fn dictionaryEntry(batch: *const ColumnChunk, index: u32) []const u8 {
         std.debug.assert(batch.dictionary and index + 1 < batch.dict_offsets.items.len);
         return batch.bytes.items[batch.dict_offsets.items[index]..batch.dict_offsets.items[index + 1]];
     }
 
     /// Number of value slots.
-    pub fn valueCount(batch: *const Batch) usize {
+    pub fn valueCount(batch: *const ColumnChunk) usize {
         return batch.value_count;
     }
 
     /// Number of rows: level entries that start a new record.
-    pub fn rowCount(batch: *const Batch) usize {
+    pub fn rowCount(batch: *const ColumnChunk) usize {
         return batch.row_count;
     }
 
@@ -127,7 +127,7 @@ pub const Batch = struct {
     /// type or an integer of the same width and opposite signedness:
     /// `i32` or `u32` for INT32, `i64` or `u64` for INT64, `f32` for FLOAT,
     /// `f64` for DOUBLE, and `[12]u8` for INT96.
-    pub fn values(batch: *const Batch, comptime T: type) error{TypeMismatch}![]const T {
+    pub fn values(batch: *const ColumnChunk, comptime T: type) error{TypeMismatch}![]const T {
         const expected: PhysicalType = switch (T) {
             i32, u32 => .int32,
             i64, u64 => .int64,
@@ -143,7 +143,7 @@ pub const Batch = struct {
     }
 
     /// Returns whether value slot `i` is null. Always false for `.dense`.
-    pub fn isNull(batch: *const Batch, i: usize) bool {
+    pub fn isNull(batch: *const ColumnChunk, i: usize) bool {
         std.debug.assert(i < batch.value_count);
         if (batch.null_slots == 0) return false;
         return !bits.get(batch.validity_bits.items, i);
@@ -151,20 +151,20 @@ pub const Batch = struct {
 
     /// LSB-first bitmap with bit `i` set when slot `i` holds a value, or
     /// null when no slot is null.
-    pub fn validity(batch: *const Batch) ?[]const u8 {
+    pub fn validity(batch: *const ColumnChunk) ?[]const u8 {
         if (batch.null_slots == 0) return null;
         return batch.validity_bits.items;
     }
 
     /// Returns value slot `i` of a BOOLEAN batch.
-    pub fn boolean(batch: *const Batch, i: usize) bool {
+    pub fn boolean(batch: *const ColumnChunk, i: usize) bool {
         std.debug.assert(batch.physical_type == .boolean and i < batch.value_count);
         return bits.get(batch.value_bytes.items, i);
     }
 
     /// Returns the LSB-first Boolean bitmap. Bit `i` corresponds to value slot
     /// `i`, including null slots in a `.spaced` batch, whose bits are zero.
-    pub fn booleanBitmap(batch: *const Batch) []const u8 {
+    pub fn booleanBitmap(batch: *const ColumnChunk) []const u8 {
         std.debug.assert(batch.physical_type == .boolean);
         return batch.value_bytes.items;
     }
@@ -172,7 +172,7 @@ pub const Batch = struct {
     /// Counts true bits in a BOOLEAN batch without visiting each slot. Null
     /// slots are zero, so they do not contribute. Bits outside `valueCount()`
     /// in the final byte are ignored.
-    pub fn countTrue(batch: *const Batch) usize {
+    pub fn countTrue(batch: *const ColumnChunk) usize {
         const bytes = batch.booleanBitmap();
         std.debug.assert(bytes.len >= (batch.value_count + 7) / 8);
         const full = batch.value_count / 8;
@@ -189,7 +189,7 @@ pub const Batch = struct {
     /// Returns value slot `i` of a BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY batch.
     /// The slice borrows from the batch. A dictionary batch has no byte
     /// offsets of its own: use `dictionaryEntry` on its indices.
-    pub fn byteArray(batch: *const Batch, i: usize) []const u8 {
+    pub fn byteArray(batch: *const ColumnChunk, i: usize) []const u8 {
         std.debug.assert(i < batch.value_count and !batch.dictionary);
         switch (batch.physical_type) {
             .byte_array => return batch.bytes.items[batch.offsets.items[i]..batch.offsets.items[i + 1]],
@@ -202,25 +202,25 @@ pub const Batch = struct {
     }
 
     /// Byte-array offsets, `valueCount() + 1` entries starting at 0.
-    pub fn byteArrayOffsets(batch: *const Batch) []const u32 {
+    pub fn byteArrayOffsets(batch: *const ColumnChunk) []const u32 {
         return batch.offsets.items;
     }
 
     /// The bytes of every byte-array value, back to back.
-    pub fn byteArrayData(batch: *const Batch) []const u8 {
+    pub fn byteArrayData(batch: *const ColumnChunk) []const u8 {
         return batch.bytes.items;
     }
 
     /// Definition level of each entry, or null for a flat column whose
     /// maximum definition level is 0 or 1, where `isNull` carries the same
     /// facts.
-    pub fn definitionLevels(batch: *const Batch) ?[]const u16 {
+    pub fn definitionLevels(batch: *const ColumnChunk) ?[]const u16 {
         if (batch.max_definition_level <= 1 and batch.max_repetition_level == 0) return null;
         return batch.def_levels.items;
     }
 
     /// Repetition level of each entry, or null for a flat column.
-    pub fn repetitionLevels(batch: *const Batch) ?[]const u16 {
+    pub fn repetitionLevels(batch: *const ColumnChunk) ?[]const u16 {
         if (batch.max_repetition_level == 0) return null;
         return batch.rep_levels.items;
     }
@@ -229,7 +229,7 @@ pub const Batch = struct {
     /// one level of repetition, such as `list<int32>`. Row `r` owns slots
     /// `offsets[r]..offsets[r + 1]`. The caller owns the result and frees it
     /// with `ListView.deinit`; the batch must outlive it.
-    pub fn listView(batch: *const Batch, allocator: std.mem.Allocator) error{ NotRepeated, UnsupportedNesting, OutOfMemory }!ListView {
+    pub fn listView(batch: *const ColumnChunk, allocator: std.mem.Allocator) error{ NotRepeated, UnsupportedNesting, OutOfMemory }!ListView {
         if (batch.max_repetition_level == 0) return error.NotRepeated;
         if (batch.max_repetition_level > 1) return error.UnsupportedNesting;
         const rows = batch.row_count;
@@ -276,7 +276,7 @@ fn largestIndex(indices: []const u32) u32 {
     return largest;
 }
 
-/// Row offsets of a repeated column, built by `Batch.listView`.
+/// Row offsets of a repeated column, built by `ColumnChunk.listView`.
 pub const ListView = struct {
     /// `rows + 1` offsets into the batch's value slots.
     offsets: []u32,
@@ -307,7 +307,7 @@ pub const ListView = struct {
 };
 
 test "[edge] - [batch]: counts packed Boolean values with a tail" {
-    var batch: Batch = .{ .physical_type = .boolean };
+    var batch: ColumnChunk = .{ .physical_type = .boolean };
     defer batch.value_bytes.deinit(std.testing.allocator);
     try batch.value_bytes.appendSlice(std.testing.allocator, &.{ 0b0000_0101, 0b1111_1111 });
     batch.value_count = 10;

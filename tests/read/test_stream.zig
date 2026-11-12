@@ -27,7 +27,7 @@ fn compare(reader: *zparq.Reader, group: usize, column: usize, row_sizes: []cons
     for (row_sizes) |rows| try compareRows(reader, &expected, group, column, rows);
 }
 
-fn compareRows(reader: *zparq.Reader, expected: *const zparq.Batch, group: usize, column: usize, rows: usize) !void {
+fn compareRows(reader: *zparq.Reader, expected: *const zparq.ColumnChunk, group: usize, column: usize, rows: usize) !void {
     var cursor = try zparq.ColumnCursor.init(reader, group, column, .{ .max_rows = rows });
     defer cursor.deinit();
     var offset: usize = 0;
@@ -51,7 +51,7 @@ fn compareRows(reader: *zparq.Reader, expected: *const zparq.Batch, group: usize
     }
     try std.testing.expectEqual(expected.rowCount(), offset);
     try std.testing.expectEqual(expected.null_count, nulls);
-    try std.testing.expectEqual(@as(?zparq.BatchView, null), try cursor.next());
+    try std.testing.expectEqual(@as(?zparq.ColumnView, null), try cursor.next());
 }
 
 fn readStreaming(allocator: std.mem.Allocator, bytes: []const u8) !void {

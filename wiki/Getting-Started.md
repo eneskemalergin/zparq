@@ -53,7 +53,7 @@ The module links libc and the codec libraries itself, so a program that imports 
 
 ## 3. Read every column
 
-`main.zig` opens the file named on the command line, reads each leaf column of the first row group into one reusable `Batch`, and prints the column's path, its row count, and its null count:
+`main.zig` opens the file named on the command line, reads each leaf column of the first row group into one reusable `ColumnChunk`, and prints the column's path, its row count, and its null count:
 
 ```zig
 const std = @import("std");
@@ -66,7 +66,7 @@ pub fn main(init: std.process.Init) !void {
     defer file.close(init.io);
     var reader = try zparq.openFile(init.gpa, init.io, file, .{});
     defer reader.deinit();
-    var batch: zparq.Batch = .{};
+    var batch: zparq.ColumnChunk = .{};
     defer batch.deinit(init.gpa);
     var buffer: [1024]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
@@ -112,6 +112,6 @@ A file of 12 bytes or more that is not Parquet, or one cut short so that its las
 ## Where next
 
 - [Inside a Parquet file](Inside-a-Parquet-File): what the footer, the column chunks, and the levels above are.
-- [Reading columns](Reading-Columns): the `Batch` the loop reads into, and the cursors that read a column page by page instead.
+- [Reading columns](Reading-Columns): the `ColumnChunk` the loop reads into, and the cursors that read a column page by page instead.
 - [Record batches](Record-Batches): reading several columns together as rows, which is what most consumers want.
 - [Writing files](Writing-Files): the other direction.

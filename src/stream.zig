@@ -33,10 +33,10 @@ pub const Dictionary = struct {
 };
 
 /// Borrowed row range of a spaced flat leaf. Storage belongs to the cursor.
-/// A dictionary batch (`Batch.dictionary`) is viewed through `indices` and
+/// A dictionary batch (`ColumnChunk.dictionary`) is viewed through `indices` and
 /// `dictionary`; its `byteArray` values are the entries those indices name.
 pub const View = struct {
-    batch: *const batch_mod.Batch,
+    batch: *const batch_mod.ColumnChunk,
     offset: usize,
     len: usize,
 
@@ -90,10 +90,10 @@ pub const View = struct {
         return bits.count(view.batch.booleanBitmap(), view.offset, view.len);
     }
 
-    /// Copies this view into independent storage, released with Batch.deinit.
-    pub fn copy(view: View, allocator: std.mem.Allocator) error{OutOfMemory}!batch_mod.Batch {
+    /// Copies this view into independent storage, released with ColumnChunk.deinit.
+    pub fn copy(view: View, allocator: std.mem.Allocator) error{OutOfMemory}!batch_mod.ColumnChunk {
         const source = view.batch;
-        var result: batch_mod.Batch = .{
+        var result: batch_mod.ColumnChunk = .{
             .physical_type = source.physical_type,
             .type_length = source.type_length,
             .max_definition_level = source.max_definition_level,
@@ -253,7 +253,7 @@ test "[failure] - [column cursor]: a page window cut short fails in the header o
     const gpa = std.testing.allocator;
     const writer = @import("writer.zig");
     const values = [_]i64{ 1, 2, 3 };
-    var batch: batch_mod.Batch = .{ .physical_type = .int64, .len = values.len, .value_count = values.len, .row_count = values.len };
+    var batch: batch_mod.ColumnChunk = .{ .physical_type = .int64, .len = values.len, .value_count = values.len, .row_count = values.len };
     defer batch.deinit(gpa);
     try batch.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&values));
     var output: std.Io.Writer.Allocating = .init(gpa);

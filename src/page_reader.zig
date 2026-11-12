@@ -54,14 +54,14 @@ pub const PageReader = struct {
     total: u64,
     scratch: decode.Scratch = .{},
     cursor: decode.Cursor = .{},
-    batch: batch_mod.Batch = .{},
+    batch: batch_mod.ColumnChunk = .{},
     stored: std.ArrayList(u8) = .empty,
     header_bytes: std.ArrayList(u8) = .empty,
     seen_dictionary: bool = false,
     seen_data: bool = false,
     /// Whether the bytes after the chunk's last value were checked (see `checkTail`).
     tail_checked: bool = false,
-    /// Decode the leaf's values into the window in dictionary form (see `Batch.dictionary`).
+    /// Decode the leaf's values into the window in dictionary form (see `ColumnChunk.dictionary`).
     dictionary: bool = false,
     /// Data page locations from the OffsetIndex, owned by the caller. Empty
     /// reads the chunk in order from its start. Set by `seek`, which then
@@ -385,16 +385,16 @@ pub fn readWhole(
     row_group: usize,
     column_index: usize,
     layout: batch_mod.Layout,
-    batch: *batch_mod.Batch,
+    batch: *batch_mod.ColumnChunk,
 ) Error!void {
     var pages = try PageReader.init(reader, row_group, column_index);
     defer pages.deinit();
     pages.allocator = allocator;
     pages.layout = layout;
     std.mem.swap(decode.Scratch, &pages.scratch, &reader.scratch);
-    std.mem.swap(batch_mod.Batch, &pages.batch, batch);
+    std.mem.swap(batch_mod.ColumnChunk, &pages.batch, batch);
     defer {
-        std.mem.swap(batch_mod.Batch, &pages.batch, batch);
+        std.mem.swap(batch_mod.ColumnChunk, &pages.batch, batch);
         std.mem.swap(decode.Scratch, &pages.scratch, &reader.scratch);
     }
     pages.rewind();

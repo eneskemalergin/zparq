@@ -20,7 +20,7 @@ const fields = [_]zparq.writer.Field{
     .{ .name = "i64", .physical_type = .int64 },
     .{ .name = "s", .physical_type = .byte_array, .utf8 = true },
 };
-// views: one BatchView per column, each covering the batch read with readColumnInto
+// views: one ColumnView per column, each covering the batch read with readColumnInto
 var writer = try zparq.writer.Writer.init(gpa, &sink.interface, &fields, .{ .compression = .zstd, .page_version = .v2 });
 defer writer.deinit();
 try writer.writeBatch(&views);

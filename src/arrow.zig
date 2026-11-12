@@ -1,7 +1,7 @@
 //! Arrow C Data exchange with independent array and schema releases, and the
 //! Arrow C stream of record batches.
 //!
-//! Export moves Batch storage without copying payloads. Import copies borrowed
+//! Export moves ColumnChunk storage without copying payloads. Import copies borrowed
 //! foreign buffers; callers must supply valid readable pointers and extents.
 //! Allocators used by exports must outlive the foreign consumer's release.
 
@@ -126,7 +126,7 @@ pub const Error = error{ UnsupportedType, UnsupportedNesting, UnsupportedFormat,
 
 const ArrayOwner = struct {
     allocator: std.mem.Allocator,
-    batch: batch_mod.Batch,
+    batch: batch_mod.ColumnChunk,
     buffers: [3]?*const anyopaque,
 };
 
@@ -140,7 +140,7 @@ const SchemaOwner = struct {
 /// empty; on failure it is unchanged. Release each descriptor exactly once.
 /// Byte arrays export as binary, preserving bytes without claiming UTF-8.
 /// allocator must be the allocator that owns batch's buffers.
-pub fn exportBatch(allocator: std.mem.Allocator, batch: *batch_mod.Batch, name: []const u8) Error!Export {
+pub fn exportBatch(allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, name: []const u8) Error!Export {
     if (std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidArray;
     if (batch.physical_type == .fixed_len_byte_array and batch.type_length == 0) return error.InvalidArray;
     if (batch.layout != .spaced) return error.DenseLayout;
@@ -208,7 +208,7 @@ fn releaseSchema(schema: *Schema) callconv(.c) void {
 /// Copies a primitive foreign array without taking its release responsibility.
 /// Buffer pointers must remain readable and unchanged until this call returns.
 /// Unaligned numeric and offset buffers are accepted and copied bytewise.
-pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *const Schema) Error!batch_mod.Batch {
+pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *const Schema) Error!batch_mod.ColumnChunk {
     if (array.release == null or schema.release == null or array.length < 0 or array.offset < 0 or array.null_count < -1 or array.null_count > array.length) return error.InvalidArray;
     if (array.n_children != 0 or schema.n_children != 0 or array.dictionary != null or schema.dictionary != null) return error.UnsupportedNesting;
     const format = std.mem.span(schema.format orelse return error.InvalidArray);
@@ -240,7 +240,7 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
         if (array.n_buffers < 3) return error.InvalidArray;
     } else if (array.n_buffers != (if (variable) @as(i64, 3) else 2)) return error.InvalidArray;
     const buffers = array.buffers orelse return error.InvalidArray;
-    var batch: batch_mod.Batch = .{
+    var batch: batch_mod.ColumnChunk = .{
         .physical_type = physical,
         .type_length = if (physical == .fixed_len_byte_array) @intCast(width) else 0,
         .len = count,
@@ -467,7 +467,7 @@ pub const Records = struct {
     /// rule of `writer.BufferedWriter`: level bytes, value bytes, and one
     /// validity byte per nullable slot. A failed record may leave partial
     /// entries; undo them with `rollback`.
-    pub fn shredRow(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.Batch, array: *const Array, row: usize) Error!usize {
+    pub fn shredRow(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.ColumnChunk, array: *const Array, row: usize) Error!usize {
         var context: Shred = .{ .allocator = allocator, .records = records, .leaves = leaves };
         try shredNode(&context, records.root, array, row, 0, 0);
         return context.cost;
@@ -546,7 +546,7 @@ pub const Records = struct {
     /// entry per row, in one pass per leaf. The caller checked `canShredFlat`
     /// and `flatFit`. Returns the logical bytes the rows add, by the cost rule of
     /// `shredRow`. A failed call may leave partial entries; the writer then fails.
-    pub fn shredFlat(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.Batch, array: *const Array, row: usize, count: usize) Error!usize {
+    pub fn shredFlat(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.ColumnChunk, array: *const Array, row: usize, count: usize) Error!usize {
         const root_index = try checkedAdd(try offsetOf(array), row);
         var cost: usize = 0;
         for (leaves, 0..) |*batch, leaf| {
@@ -557,7 +557,7 @@ pub const Records = struct {
     }
 
     /// Records the current lengths of every leaf in `marks`.
-    pub fn mark(leaves: []const batch_mod.Batch, marks: []Mark) void {
+    pub fn mark(leaves: []const batch_mod.ColumnChunk, marks: []Mark) void {
         for (leaves, marks) |leaf, *value| value.* = .{
             .len = leaf.len,
             .row_count = leaf.row_count,
@@ -573,7 +573,7 @@ pub const Records = struct {
     }
 
     /// Restores every leaf to the lengths recorded by `mark`.
-    pub fn rollback(leaves: []batch_mod.Batch, marks: []const Mark) void {
+    pub fn rollback(leaves: []batch_mod.ColumnChunk, marks: []const Mark) void {
         for (leaves, marks) |*leaf, value| {
             leaf.len = value.len;
             leaf.row_count = value.row_count;
@@ -871,7 +871,7 @@ fn exportNode(gpa: std.mem.Allocator, nodes: *std.ArrayList(metadata.SchemaNode)
 const Shred = struct {
     allocator: std.mem.Allocator,
     records: *const Records,
-    leaves: []batch_mod.Batch,
+    leaves: []batch_mod.ColumnChunk,
     cost: usize = 0,
 };
 
@@ -1115,7 +1115,7 @@ fn validityBitmap(array: *const Array) ?[*]const u8 {
 /// Shreds rows `first..first + count` of one flat leaf (see `Records.shredFlat`)
 /// and returns the logical bytes they add. `first` is the physical index of the
 /// first row in `child`.
-fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *batch_mod.Batch, leaf: usize, child: *const Array, first: usize, count: usize) Error!usize {
+fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, leaf: usize, child: *const Array, first: usize, count: usize) Error!usize {
     const column = records.columns[leaf];
     const node = records.leaf_nodes[leaf];
     if (child.dictionary != null) return error.UnsupportedFormat;

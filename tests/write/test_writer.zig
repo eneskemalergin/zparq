@@ -90,7 +90,7 @@ fn nestedRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.Options) 
 fn bufferedWrite(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating) !void {
     var source = try zparq.openBuffer(allocator, support.fixtures.flat_plain, .{});
     defer source.deinit();
-    var batches: [7]zparq.Batch = @splat(.{});
+    var batches: [7]zparq.ColumnChunk = @splat(.{});
     defer for (&batches) |*batch| batch.deinit(allocator);
     var fields: [7]zparq.writer.Field = undefined;
     for (&batches, &fields, source.metadata.columns, 0..) |*batch, *field, column, i| {
@@ -101,7 +101,7 @@ fn bufferedWrite(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating
     defer writer.deinit();
     var offset: usize = 0;
     for ([_]usize{ 1, 2, 5 }) |count| {
-        var views: [7]zparq.BatchView = undefined;
+        var views: [7]zparq.ColumnView = undefined;
         for (&views, &batches) |*view, *batch| view.* = .{ .batch = batch, .offset = offset, .len = count };
         try writer.append(&views);
         offset += count;
@@ -116,7 +116,7 @@ fn bufferedWrite(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating
 fn bufferedReadGroup(allocator: std.mem.Allocator, bytes: []const u8, index: usize) !void {
     var source = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer source.deinit();
-    var batches: [7]zparq.Batch = @splat(.{});
+    var batches: [7]zparq.ColumnChunk = @splat(.{});
     defer for (&batches) |*batch| batch.deinit(gpa);
     for (&batches, 0..) |*batch, i| batch.* = try source.readColumn(gpa, 0, i, .{});
     var reader = try zparq.openBuffer(allocator, bytes, .{});
@@ -461,7 +461,7 @@ test "[edge] - [writer]: writeBatch adds no row group for empty views" {
     defer output.deinit();
     var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{});
     defer writer.deinit();
-    const empty: zparq.BatchView = .{ .batch = &batch, .offset = 0, .len = 0 };
+    const empty: zparq.ColumnView = .{ .batch = &batch, .offset = 0, .len = 0 };
     try writer.writeBatch(&.{ empty, empty });
     try writer.finish();
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
@@ -480,7 +480,7 @@ test "[failure] - [writer]: writeBatch rejects column-count and length mismatche
     defer output.deinit();
     var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{});
     defer writer.deinit();
-    const full: zparq.BatchView = .{ .batch = &batch, .offset = 0, .len = 8 };
+    const full: zparq.ColumnView = .{ .batch = &batch, .offset = 0, .len = 8 };
     try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{full}));
     try std.testing.expectError(error.RowCountMismatch, writer.writeBatch(&.{ full, .{ .batch = &batch, .offset = 0, .len = 7 } }));
 
@@ -594,8 +594,8 @@ test "[unit] - [writer]: writes the PLAIN V1 bytes of three int32 values without
 }
 
 /// A spaced INT32 batch; `valid[i]` false makes row i null, and its value must be 0.
-fn nullableInt32(allocator: std.mem.Allocator, values: []const i32, valid: []const bool) !zparq.Batch {
-    var batch: zparq.Batch = .{ .physical_type = .int32, .max_definition_level = 1, .len = values.len, .value_count = values.len, .row_count = values.len };
+fn nullableInt32(allocator: std.mem.Allocator, values: []const i32, valid: []const bool) !zparq.ColumnChunk {
+    var batch: zparq.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = 1, .len = values.len, .value_count = values.len, .row_count = values.len };
     errdefer batch.deinit(allocator);
     try batch.validity_bits.appendNTimes(allocator, 0, (values.len + 7) / 8);
     var nulls: usize = 0;
@@ -609,16 +609,16 @@ fn nullableInt32(allocator: std.mem.Allocator, values: []const i32, valid: []con
 }
 
 /// A required batch of one fixed-width physical type.
-fn requiredBatch(allocator: std.mem.Allocator, physical: zparq.PhysicalType, values: anytype) !zparq.Batch {
-    var batch: zparq.Batch = .{ .physical_type = physical, .len = values.len, .value_count = values.len, .row_count = values.len };
+fn requiredBatch(allocator: std.mem.Allocator, physical: zparq.PhysicalType, values: anytype) !zparq.ColumnChunk {
+    var batch: zparq.ColumnChunk = .{ .physical_type = physical, .len = values.len, .value_count = values.len, .row_count = values.len };
     errdefer batch.deinit(allocator);
     try batch.value_bytes.appendSlice(allocator, std.mem.sliceAsBytes(values));
     return batch;
 }
 
 /// A required BYTE_ARRAY batch; each string is one value.
-fn stringBatch(allocator: std.mem.Allocator, strings: []const []const u8) !zparq.Batch {
-    var batch: zparq.Batch = .{ .physical_type = .byte_array, .len = strings.len, .value_count = strings.len, .row_count = strings.len };
+fn stringBatch(allocator: std.mem.Allocator, strings: []const []const u8) !zparq.ColumnChunk {
+    var batch: zparq.ColumnChunk = .{ .physical_type = .byte_array, .len = strings.len, .value_count = strings.len, .row_count = strings.len };
     errdefer batch.deinit(allocator);
     try batch.offsets.append(allocator, 0);
     for (strings) |value| {
@@ -752,7 +752,7 @@ test "[integration] - [writer]: JSON, ENUM, and BSON columns keep their annotati
     var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
     defer writer.deinit();
     try writer.beginRowGroup(2);
-    for ([_]*const zparq.Batch{ &doc, &kind, &blob }) |batch| {
+    for ([_]*const zparq.ColumnChunk{ &doc, &kind, &blob }) |batch| {
         try writer.appendLeaf(batch);
         try writer.endColumn();
     }
@@ -814,7 +814,7 @@ test "[integration] - [writer]: a UUID column reads back as 16-byte values" {
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
         0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
     };
-    var batch: zparq.Batch = .{ .physical_type = .fixed_len_byte_array, .type_length = 16, .len = 2, .value_count = 2, .row_count = 2 };
+    var batch: zparq.ColumnChunk = .{ .physical_type = .fixed_len_byte_array, .type_length = 16, .len = 2, .value_count = 2, .row_count = 2 };
     defer batch.deinit(gpa);
     try batch.value_bytes.appendSlice(gpa, &uuids);
     var output: std.Io.Writer.Allocating = .init(gpa);
@@ -1055,7 +1055,7 @@ test "[unit] - [writer statistics]: INT96 chunks carry null counts and no column
 }
 
 /// Checks that each row of a required byte-array batch holds the expected string.
-fn expectStrings(batch: *const zparq.Batch, expected: []const []const u8) !void {
+fn expectStrings(batch: *const zparq.ColumnChunk, expected: []const []const u8) !void {
     try std.testing.expectEqual(expected.len, batch.len);
     for (expected, 0..) |text, i| {
         try std.testing.expect(!batch.isNull(i));
@@ -1197,8 +1197,8 @@ test "[unit] - [writer dictionary]: the policy picks the fixed-width types and P
 }
 
 /// A nullable BYTE_ARRAY batch; `valid[i]` false makes row i null.
-fn nullableStrings(allocator: std.mem.Allocator, strings: []const []const u8, valid: []const bool) !zparq.Batch {
-    var batch: zparq.Batch = .{ .physical_type = .byte_array, .max_definition_level = 1, .len = strings.len, .value_count = strings.len, .row_count = strings.len };
+fn nullableStrings(allocator: std.mem.Allocator, strings: []const []const u8, valid: []const bool) !zparq.ColumnChunk {
+    var batch: zparq.ColumnChunk = .{ .physical_type = .byte_array, .max_definition_level = 1, .len = strings.len, .value_count = strings.len, .row_count = strings.len };
     errdefer batch.deinit(allocator);
     try batch.validity_bits.appendNTimes(allocator, 0, (strings.len + 7) / 8);
     try batch.offsets.append(allocator, 0);
@@ -1237,8 +1237,8 @@ test "[edge] - [writer dictionary]: an all-null column writes no dictionary page
 
 /// A nullable batch of one fixed-width physical type. `slots` holds one value
 /// per row, including the rows that are null.
-fn nullableFixed(allocator: std.mem.Allocator, physical: zparq.PhysicalType, slots: []const u8, valid: []const bool) !zparq.Batch {
-    var batch: zparq.Batch = .{ .physical_type = physical, .max_definition_level = 1, .len = valid.len, .value_count = valid.len, .row_count = valid.len };
+fn nullableFixed(allocator: std.mem.Allocator, physical: zparq.PhysicalType, slots: []const u8, valid: []const bool) !zparq.ColumnChunk {
+    var batch: zparq.ColumnChunk = .{ .physical_type = physical, .max_definition_level = 1, .len = valid.len, .value_count = valid.len, .row_count = valid.len };
     errdefer batch.deinit(allocator);
     try batch.validity_bits.appendNTimes(allocator, 0, (valid.len + 7) / 8);
     var nulls: usize = 0;
@@ -1282,7 +1282,7 @@ fn encodingRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.Options
         floats[i] = if (i % 6 == 0) -0.0 else @as(f64, @floatFromInt(i)) / 4.0;
         strings[i] = words[i % words.len];
     }
-    var columns = [_]zparq.Batch{
+    var columns = [_]zparq.ColumnChunk{
         try nullableFixed(gpa, .int32, std.mem.sliceAsBytes(&narrow), &valid),
         try nullableFixed(gpa, .int64, std.mem.sliceAsBytes(&wide), &valid),
         try nullableFixed(gpa, .double, std.mem.sliceAsBytes(&floats), &valid),
@@ -1459,7 +1459,7 @@ fn fixedEncodingRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.Op
         fixed[i * 3 + 1] = @truncate(i / 3);
         fixed[i * 3 + 2] = @truncate(i * 37);
     }
-    var columns = [_]zparq.Batch{
+    var columns = [_]zparq.ColumnChunk{
         try nullableFixed(gpa, .int32, std.mem.sliceAsBytes(&narrow), &valid),
         try nullableFixed(gpa, .int64, std.mem.sliceAsBytes(&wide), &valid),
         try nullableFixed(gpa, .fixed_len_byte_array, &fixed, &valid),

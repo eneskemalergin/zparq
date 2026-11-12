@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
     defer file.close(init.io);
     var reader = try zparq.openFile(init.gpa, init.io, file, .{});
     defer reader.deinit();
-    var batch: zparq.Batch = .{};
+    var batch: zparq.ColumnChunk = .{};
     defer batch.deinit(init.gpa);
     var buffer: [1024]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);

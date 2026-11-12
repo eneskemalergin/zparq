@@ -49,7 +49,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     else
         try zparq.openFile(allocator, io, file, .{});
     defer reader.deinit();
-    var batch: zparq.Batch = .{};
+    var batch: zparq.ColumnChunk = .{};
     defer batch.deinit(allocator);
     var buffer: [8192]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(io, &buffer);
@@ -129,7 +129,7 @@ fn writeRowRecords(allocator: std.mem.Allocator, writer: *std.Io.Writer, reader:
 
 /// Writes one root record of leaf `index`: the batch of a repeated leaf, or the
 /// one entry of a flat leaf's view.
-fn writeRowRecord(writer: *std.Io.Writer, group: usize, index: usize, row: usize, column: zparq.metadata.Column, view: zparq.BatchView) !void {
+fn writeRowRecord(writer: *std.Io.Writer, group: usize, index: usize, row: usize, column: zparq.metadata.Column, view: zparq.ColumnView) !void {
     try writer.print("{{\"group\":{d},\"column\":{d},\"row\":{d},\"path\":", .{ group, index, row });
     try std.json.Stringify.value(column.path, .{}, writer);
     if (view.batch.max_repetition_level != 0) return writeBatch(writer, view.batch);
@@ -244,7 +244,7 @@ fn writeGroupError(writer: *std.Io.Writer, group: usize, columns: []const zparq.
 /// arrive. The counts are totals over every batch.
 const Leaf = struct {
     /// Level entries are written when the leaf is nested, and repetition
-    /// levels when it is repeated: the same rule `Batch.definitionLevels` uses.
+    /// levels when it is repeated: the same rule `ColumnChunk.definitionLevels` uses.
     nested: bool,
     repeated: bool,
     values: std.Io.Writer.Allocating,
@@ -273,7 +273,7 @@ const Leaf = struct {
 
     /// A repeated leaf's batch holds its own level entries and rows. A flat
     /// leaf's view is a row range of the batch that holds it.
-    fn append(leaf: *Leaf, allocator: std.mem.Allocator, view: zparq.BatchView) !void {
+    fn append(leaf: *Leaf, allocator: std.mem.Allocator, view: zparq.ColumnView) !void {
         const batch = view.batch;
         if (leaf.repeated) {
             for (0..batch.valueCount()) |i| try leaf.appendSlot(batch, i);
@@ -296,7 +296,7 @@ const Leaf = struct {
         }
     }
 
-    fn appendSlot(leaf: *Leaf, batch: *const zparq.Batch, index: usize) !void {
+    fn appendSlot(leaf: *Leaf, batch: *const zparq.ColumnChunk, index: usize) !void {
         if (leaf.slots != 0) try leaf.values.writer.writeByte(',');
         leaf.slots += 1;
         if (batch.isNull(index)) try leaf.values.writer.writeAll("null") else try writeValue(&leaf.values.writer, batch, index);
@@ -317,7 +317,7 @@ const Leaf = struct {
     }
 };
 
-fn writeBatch(writer: *std.Io.Writer, batch: *const zparq.Batch) !void {
+fn writeBatch(writer: *std.Io.Writer, batch: *const zparq.ColumnChunk) !void {
     try writer.print(",\"physical\":{d},\"rows\":{d},\"entries\":{d},\"nulls\":{d},\"values\":[", .{
         compat.enumToInt(batch.physical_type), batch.rowCount(), batch.len, batch.null_count,
     });
@@ -332,7 +332,7 @@ fn writeBatch(writer: *std.Io.Writer, batch: *const zparq.Batch) !void {
     try writer.writeAll("}\n");
 }
 
-fn writeValue(writer: *std.Io.Writer, batch: *const zparq.Batch, index: usize) !void {
+fn writeValue(writer: *std.Io.Writer, batch: *const zparq.ColumnChunk, index: usize) !void {
     var buffer: [12]u8 = undefined;
     const bytes: []const u8 = switch (batch.physical_type) {
         .boolean => return writer.print("\"{d}\"", .{@intFromBool(batch.boolean(index))}),
