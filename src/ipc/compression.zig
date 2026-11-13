@@ -6,6 +6,7 @@
 //! libraries that page compression already links: LZ4 frames and Zstandard.
 
 const std = @import("std");
+const c = @import("../clib.zig");
 const format = @import("format.zig");
 
 pub const EncodeError = error{ OutOfMemory, CompressionFailed };
@@ -17,24 +18,10 @@ const zstd_level = 1;
 
 const stored: i64 = -1;
 
-extern fn ZSTD_compress(dst: [*]u8, dst_capacity: usize, src: [*]const u8, src_size: usize, level: c_int) usize;
-extern fn ZSTD_compressBound(src_size: usize) usize;
-extern fn ZSTD_decompress(dst: [*]u8, dst_capacity: usize, src: [*]const u8, compressed_size: usize) usize;
-extern fn ZSTD_isError(code: usize) c_uint;
-extern fn LZ4F_compressFrame(dst: [*]u8, dst_capacity: usize, src: [*]const u8, src_size: usize, preferences: ?*const anyopaque) usize;
-extern fn LZ4F_compressFrameBound(src_size: usize, preferences: ?*const anyopaque) usize;
-extern fn LZ4F_createDecompressionContext(context: *?*anyopaque, version: c_uint) usize;
-extern fn LZ4F_freeDecompressionContext(context: ?*anyopaque) usize;
-extern fn LZ4F_decompress(context: ?*anyopaque, dst: [*]u8, dst_size: *usize, src: [*]const u8, src_size: *usize, options: ?*const anyopaque) usize;
-extern fn LZ4F_isError(code: usize) c_uint;
-
-/// The LZ4 frame API version the library's headers name: LZ4F_VERSION.
-const lz4f_version = 100;
-
 fn compressBound(codec: format.BodyCodec, length: usize) usize {
     return switch (codec) {
-        .zstd => ZSTD_compressBound(length),
-        .lz4_frame => LZ4F_compressFrameBound(length, null),
+        .zstd => c.ZSTD_compressBound(length),
+        .lz4_frame => c.LZ4F_compressFrameBound(length, null),
     };
 }
 
@@ -42,12 +29,12 @@ fn compressBound(codec: format.BodyCodec, length: usize) usize {
 /// the compressed size.
 fn compressInto(codec: format.BodyCodec, dst: []u8, src: []const u8) EncodeError!usize {
     const size = switch (codec) {
-        .zstd => ZSTD_compress(dst.ptr, dst.len, src.ptr, src.len, zstd_level),
-        .lz4_frame => LZ4F_compressFrame(dst.ptr, dst.len, src.ptr, src.len, null),
+        .zstd => c.ZSTD_compress(dst.ptr, dst.len, src.ptr, src.len, zstd_level),
+        .lz4_frame => c.LZ4F_compressFrame(dst.ptr, dst.len, src.ptr, src.len, null),
     };
     const failed = switch (codec) {
-        .zstd => ZSTD_isError(size) != 0,
-        .lz4_frame => LZ4F_isError(size) != 0,
+        .zstd => c.ZSTD_isError(size) != 0,
+        .lz4_frame => c.LZ4F_isError(size) != 0,
     };
     if (failed) return error.CompressionFailed;
     return size;
@@ -57,8 +44,8 @@ fn compressInto(codec: format.BodyCodec, dst: []u8, src: []const u8) EncodeError
 fn decompressInto(codec: format.BodyCodec, dst: []u8, src: []const u8) DecodeError!void {
     switch (codec) {
         .zstd => {
-            const size = ZSTD_decompress(dst.ptr, dst.len, src.ptr, src.len);
-            if (ZSTD_isError(size) != 0 or size != dst.len) return error.InvalidBody;
+            const size = c.ZSTD_decompress(dst.ptr, dst.len, src.ptr, src.len);
+            if (c.ZSTD_isError(size) != 0 or size != dst.len) return error.InvalidBody;
         },
         .lz4_frame => try decompressFrame(dst, src),
     }
@@ -67,15 +54,15 @@ fn decompressInto(codec: format.BodyCodec, dst: []u8, src: []const u8) DecodeErr
 /// Decodes one LZ4 frame, which must end exactly at the end of `src` and fill `dst`.
 fn decompressFrame(dst: []u8, src: []const u8) DecodeError!void {
     var context: ?*anyopaque = null;
-    if (LZ4F_createDecompressionContext(&context, lz4f_version) != 0) return error.OutOfMemory;
-    defer _ = LZ4F_freeDecompressionContext(context);
+    if (c.LZ4F_createDecompressionContext(&context, c.lz4f_version) != 0) return error.OutOfMemory;
+    defer _ = c.LZ4F_freeDecompressionContext(context);
     var written: usize = 0;
     var consumed: usize = 0;
     while (true) {
         var out_size: usize = dst.len - written;
         var in_size: usize = src.len - consumed;
-        const hint = LZ4F_decompress(context, dst[written..].ptr, &out_size, src[consumed..].ptr, &in_size, null);
-        if (LZ4F_isError(hint) != 0) return error.InvalidBody;
+        const hint = c.LZ4F_decompress(context, dst[written..].ptr, &out_size, src[consumed..].ptr, &in_size, null);
+        if (c.LZ4F_isError(hint) != 0) return error.InvalidBody;
         written += out_size;
         consumed += in_size;
         if (hint == 0) break;
