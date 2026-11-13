@@ -222,7 +222,7 @@ test "[failure] - [Arrow IPC]: a compressed body whose decoded size passes the l
     const bytes = try fixtureIpcWith(gpa, support.fixtures.nested, .{}, .{ .compression = .zstd });
     defer gpa.free(bytes);
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{ .max_body_bytes = 64 });
+    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{ .max_message_body_bytes = 64 });
     defer reader.deinit();
     try std.testing.expectError(error.BodyTooLarge, reader.nextArray());
 }
@@ -330,7 +330,7 @@ test "[failure] - [Arrow IPC]: a body over the reader's limit is refused before 
     const bytes = try fixtureIpc(gpa, support.fixtures.flat_plain, .{});
     defer gpa.free(bytes);
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{ .max_body_bytes = 1 });
+    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{ .max_message_body_bytes = 1 });
     defer reader.deinit();
     try std.testing.expectError(error.BodyTooLarge, reader.nextArray());
 }
@@ -457,7 +457,7 @@ test "[failure] - [Arrow IPC]: a schema whose parsed fields pass the metadata li
     var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{});
     reader.deinit();
     var refused = std.Io.Reader.fixed(bytes);
-    try std.testing.expectError(error.MetadataTooLarge, zparq.ipc.StreamReader.init(gpa, &refused, .{ .max_metadata_bytes = bytes.len }));
+    try std.testing.expectError(error.MetadataTooLarge, zparq.ipc.StreamReader.init(gpa, &refused, .{ .max_message_metadata_bytes = bytes.len }));
 }
 
 test "[failure] - [Arrow IPC]: an offsets buffer whose interior leaves the value range is refused" {

@@ -13,7 +13,7 @@ const reader_mod = @import("reader.zig");
 const PageReader = page_reader.PageReader;
 
 /// The decode budget of a cursor when `ColumnCursorOptions.max_decode_bytes` is null.
-pub const default_decode_bytes: usize = 64 * 1024 * 1024;
+pub const default_cursor_decode_bytes: usize = 64 * 1024 * 1024;
 
 pub const ColumnCursorOptions = struct {
     max_rows: usize = 65_536,
@@ -22,7 +22,7 @@ pub const ColumnCursorOptions = struct {
     max_stored_page_bytes: usize = 64 * 1024 * 1024,
     /// Live requested page-output and decode scratch bytes, including capacity.
     /// Excludes stored-page/header buffers, reader metadata, and caller input.
-    /// Null selects `default_decode_bytes`.
+    /// Null selects `default_cursor_decode_bytes`.
     max_decode_bytes: ?usize = null,
     max_header_bytes: usize = 64 * 1024,
 };
@@ -39,20 +39,20 @@ pub const ColumnDictionary = struct {
 /// Borrowed row range of a spaced flat leaf. Storage belongs to the cursor.
 /// A dictionary batch (`ColumnChunk.dictionary`) is viewed through `indices` and
 /// `dictionary`; its `byteArray` values are the entries those indices name.
-pub const View = struct {
+pub const ColumnView = struct {
     batch: *const batch_mod.ColumnChunk,
     offset: usize,
     len: usize,
 
     /// The dictionary indices of a dictionary view, one per row of the view.
-    pub fn indices(view: View) ?[]const u32 {
+    pub fn indices(view: ColumnView) ?[]const u32 {
         if (!view.batch.dictionary) return null;
         return view.batch.dictionaryIndices()[view.offset..][0..view.len];
     }
 
     /// The entries of a dictionary view, which indices from `indices` name. A
     /// view with no entry referenced has one empty entry, as the Arrow export does.
-    pub fn dictionary(view: View) ?ColumnDictionary {
+    pub fn dictionary(view: ColumnView) ?ColumnDictionary {
         if (!view.batch.dictionary) return null;
         // A dictionary's entries are numbered from the batch's first slot.
         std.debug.assert(view.offset == 0);
@@ -62,21 +62,21 @@ pub const View = struct {
         return .{ .offsets = ends, .bytes = view.batch.bytes.items[0..ends[entries]] };
     }
 
-    pub fn isNull(view: View, index: usize) bool {
+    pub fn isNull(view: ColumnView, index: usize) bool {
         std.debug.assert(index < view.len);
         return view.batch.isNull(view.offset + index);
     }
 
-    pub fn values(view: View, comptime T: type) error{TypeMismatch}![]const T {
+    pub fn values(view: ColumnView, comptime T: type) error{TypeMismatch}![]const T {
         return (try view.batch.values(T))[view.offset..][0..view.len];
     }
 
-    pub fn boolean(view: View, index: usize) bool {
+    pub fn boolean(view: ColumnView, index: usize) bool {
         std.debug.assert(index < view.len);
         return view.batch.boolean(view.offset + index);
     }
 
-    pub fn byteArray(view: View, index: usize) []const u8 {
+    pub fn byteArray(view: ColumnView, index: usize) []const u8 {
         std.debug.assert(index < view.len);
         if (view.batch.dictionary) {
             if (view.isNull(index)) return &.{};
@@ -85,17 +85,17 @@ pub const View = struct {
         return view.batch.byteArray(view.offset + index);
     }
 
-    pub fn nullCount(view: View) usize {
+    pub fn nullCount(view: ColumnView) usize {
         const validity = view.batch.validity() orelse return 0;
         return view.len - bits.count(validity, view.offset, view.len);
     }
 
-    pub fn countTrue(view: View) usize {
+    pub fn countTrue(view: ColumnView) usize {
         return bits.count(view.batch.booleanBitmap(), view.offset, view.len);
     }
 
     /// Copies this view into independent storage, released with ColumnChunk.deinit.
-    pub fn copy(view: View, allocator: std.mem.Allocator) error{OutOfMemory}!batch_mod.ColumnChunk {
+    pub fn copy(view: ColumnView, allocator: std.mem.Allocator) error{OutOfMemory}!batch_mod.ColumnChunk {
         const source = view.batch;
         var result: batch_mod.ColumnChunk = .{
             .physical_type = source.physical_type,
@@ -198,7 +198,7 @@ pub const ColumnCursor = struct {
     /// Returns at most max_rows and max_output_bytes without copying values.
     /// A single oversized value returns OutputTooLarge. After any error, rewind,
     /// select, or destroy the cursor; successfully returned earlier views were valid.
-    pub fn next(cursor: *ColumnCursor) Error!?View {
+    pub fn next(cursor: *ColumnCursor) Error!?ColumnView {
         if (cursor.failed) return error.CursorFailed;
         errdefer cursor.failed = true;
         while (cursor.offset == cursor.pages.batch.valueCount()) {
@@ -236,7 +236,7 @@ pub const ColumnCursor = struct {
             }
         }
         if (count == 0) return error.OutputTooLarge;
-        const result: View = .{ .batch = batch, .offset = cursor.offset, .len = count };
+        const result: ColumnView = .{ .batch = batch, .offset = cursor.offset, .len = count };
         cursor.offset += count;
         return result;
     }
@@ -245,7 +245,7 @@ pub const ColumnCursor = struct {
         try cursor.pages.readWindow(.{
             .max_stored_page_bytes = cursor.options.max_stored_page_bytes,
             .max_header_bytes = cursor.options.max_header_bytes,
-            .max_decode_bytes = cursor.options.max_decode_bytes orelse default_decode_bytes,
+            .max_decode_bytes = cursor.options.max_decode_bytes orelse default_cursor_decode_bytes,
         }, cursor.options.max_rows);
         cursor.offset = 0;
     }

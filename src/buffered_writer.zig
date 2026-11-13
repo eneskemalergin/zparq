@@ -73,10 +73,10 @@ pub const BufferedWriter = struct {
         buffered.* = undefined;
     }
 
-    /// Appends aligned column views, splitting groups by rows and logical bytes.
+    /// Writes aligned column views, splitting groups by rows and logical bytes.
     /// Shape, required-null, and UTF-8 rejection leave existing buffered rows
     /// intact. Allocation, oversized-row, and emission errors poison the writer.
-    pub fn append(buffered: *BufferedWriter, views: []const stream.View) WriteError!void {
+    pub fn writeBatch(buffered: *BufferedWriter, views: []const stream.ColumnView) WriteError!void {
         if (buffered.state != .open) return error.InvalidState;
         if (views.len != buffered.columns.len) return error.InvalidBatch;
         const rows = views[0].len;
@@ -170,7 +170,7 @@ pub const BufferedWriter = struct {
         buffered.reserved = true;
     }
 
-    fn copyRow(buffered: *BufferedWriter, column: *batch_mod.ColumnChunk, view: stream.View, row: usize) WriteError!void {
+    fn copyRow(buffered: *BufferedWriter, column: *batch_mod.ColumnChunk, view: stream.ColumnView, row: usize) WriteError!void {
         const allocator = buffered.writer.allocator;
         const index = column.value_count;
         const absent = view.isNull(row);

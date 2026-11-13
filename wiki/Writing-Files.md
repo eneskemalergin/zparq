@@ -54,11 +54,11 @@ same as the source columns: True
 
 ## Small batches: BufferedWriter
 
-`writer.BufferedWriter` collects small aligned primitive batches into row groups. `append(column_views)` copies the rows, so the input can be reused at once; a group is written when it reaches `max_group_rows` (65,536) or `max_group_bytes` (64 MiB of logical storage), or when you call `flush()`. A single row that cannot fit the group's byte limit fails with `error.GroupTooLarge`. Nested and dense batches are refused.
+`writer.BufferedWriter` collects small aligned primitive batches into row groups. `writeBatch(column_views)` copies the rows, so the input can be reused at once; a group is written when it reaches `max_group_rows` (65,536) or `max_group_bytes` (64 MiB of logical storage), or when you call `flush()`. A single row that cannot fit the group's byte limit fails with `error.GroupTooLarge`. Nested and dense batches are refused.
 
 ## From Arrow
 
-`RecordWriter.init(allocator, sink, schema, options)` derives the Parquet schema from an Arrow struct schema, nesting included, and copies it, so the schema may be released after the call. `writeArray(array)` buffers the root records of a struct array; `writeStream(stream)` consumes an Arrow C stream of the same shape, such as `arrow.exportRecordStream` of a `RecordBatchReader`. A row group ends at `max_group_rows` root records (1,048,576, PyArrow's default group) or before the record that would take it past `max_group_bytes` (64 MiB); a record never spans two groups.
+`writer.RecordWriter.init(allocator, sink, schema, options)` derives the Parquet schema from an Arrow struct schema, nesting included, and copies it, so the schema may be released after the call. `writeArray(array)` buffers the root records of a struct array; `writeStream(stream)` consumes an Arrow C stream of the same shape, such as `arrow.exportRecordStream` of a `RecordBatchReader`. A row group ends at `max_group_rows` root records (1,048,576, PyArrow's default group) or before the record that would take it past `max_group_bytes` (64 MiB); a record never spans two groups.
 
 | Arrow      | Physical             | Annotation       |
 | ---------- | -------------------- | ---------------- |
@@ -103,25 +103,25 @@ same as the source columns: True
 
 The `writer.WriterOptions` of `Writer` apply to every writer; `RecordWriter` and `BufferedWriter` pass them through.
 
-| Option                  | Default         | Sets                               |
-| ----------------------- | --------------- | ---------------------------------- |
-| `compression`           | `.uncompressed` | page codec                         |
-| `compression_level`     | codec default   | codec level                        |
-| `page_version`          | `.v1`           | data page format                   |
-| `dictionary`            | `.byte_arrays`  | types with a dictionary            |
-| `dictionary_page_bytes` | 1 MiB           | dictionary bound                   |
-| `encodings`             | PLAIN           | non-dictionary pages               |
-| `max_page_rows`         | 8,192           | rows per page                      |
-| `max_page_bytes`        | 1 MiB           | payload per page, at most 2^31 - 1 |
-| `coalesce_pages`        | `false`         | join small appends                 |
-| `checksums`             | `true`          | page CRC-32                        |
-| `statistics`            | `true`          | chunk statistics                   |
-| `page_index`            | `true`          | ColumnIndex and OffsetIndex        |
-| `truncate_bounds`       | `null`          | cut long byte bounds               |
-| `max_bound_bytes`       | 4,096           | omit longer bounds                 |
+| Option                      | Default         | Sets                               |
+| --------------------------- | --------------- | ---------------------------------- |
+| `compression`               | `.uncompressed` | page codec                         |
+| `compression_level`         | codec default   | codec level                        |
+| `page_version`              | `.v1`           | data page format                   |
+| `dictionary`                | `.byte_arrays`  | types with a dictionary            |
+| `max_dictionary_page_bytes` | 1 MiB           | dictionary bound                   |
+| `encodings`                 | PLAIN           | non-dictionary pages               |
+| `max_page_rows`             | 8,192           | rows per page                      |
+| `max_page_bytes`            | 1 MiB           | payload per page, at most 2^31 - 1 |
+| `coalesce_pages`            | `false`         | join small appends                 |
+| `checksums`                 | `true`          | page CRC-32                        |
+| `statistics`                | `true`          | chunk statistics                   |
+| `page_index`                | `true`          | ColumnIndex and OffsetIndex        |
+| `truncate_bounds`           | `null`          | cut long byte bounds               |
+| `max_bound_bytes`           | 4,096           | omit longer bounds                 |
 
 - **Codecs.** Snappy, Gzip, Zstd, LZ4_RAW, Brotli, and LZ4 in its deprecated Hadoop framing (one frame per page). Zstd defaults to level 3 and Brotli to quality 4. A level on a codec that has none fails with `error.UnsupportedCompression`. LZ4_RAW is the format's successor for new files.
-- **Dictionaries.** `all` adds INT32, INT64, FLOAT, DOUBLE, and FIXED_LEN_BYTE_ARRAY to the byte arrays; BOOLEAN and INT96 are never dictionary encoded. A dictionary chunk starts with one PLAIN dictionary page. Once the dictionary passes `dictionary_page_bytes`, the page that crossed the bound stays dictionary encoded and every later page of the chunk uses the value encoding below. Until the dictionary is final, the writer holds the chunk's pages, so a dictionary chunk's memory grows with the pages before the fallback, or with the whole chunk when the bound is never reached.
+- **Dictionaries.** `all` adds INT32, INT64, FLOAT, DOUBLE, and FIXED_LEN_BYTE_ARRAY to the byte arrays; BOOLEAN and INT96 are never dictionary encoded. A dictionary chunk starts with one PLAIN dictionary page. Once the dictionary passes `max_dictionary_page_bytes`, the page that crossed the bound stays dictionary encoded and every later page of the chunk uses the value encoding below. Until the dictionary is final, the writer holds the chunk's pages, so a dictionary chunk's memory grows with the pages before the fallback, or with the whole chunk when the bound is never reached.
 - **Value encodings.** `encodings.integer` can be `delta_binary_packed` or `byte_stream_split` for INT32 and INT64, `encodings.byte_array` `delta_length_byte_array` or `delta_byte_array`, `encodings.float` `byte_stream_split` for FLOAT and DOUBLE, `encodings.fixed_len_byte_array` `delta_byte_array` or `byte_stream_split` for FIXED_LEN_BYTE_ARRAY, and `encodings.boolean` `rle`.
 
 ## Statistics and the page index

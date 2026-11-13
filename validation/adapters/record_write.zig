@@ -11,7 +11,7 @@ const zparq = @import("zparq");
 /// `args[0]` is the command name; the operands follow it.
 pub fn run(init: std.process.Init, args: []const []const u8) !void {
     if (args.len < 3) return error.InvalidArgument;
-    var options: zparq.RecordWriterOptions = .{};
+    var options: zparq.writer.RecordWriterOptions = .{};
     var index: usize = 3;
     while (index < args.len) : (index += 1) {
         if (std.mem.eql(u8, args[index], "--bare")) {
@@ -48,7 +48,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     var sink: std.Io.File.Writer = undefined;
     var counting = std.Io.Writer.Discarding.init(&buffer);
     if (destination) |output| sink = output.writerStreaming(init.io, &buffer);
-    var writer = try zparq.RecordWriter.init(init.gpa, if (discard) &counting.writer else &sink.interface, &schema, options);
+    var writer = try zparq.writer.RecordWriter.init(init.gpa, if (discard) &counting.writer else &sink.interface, &schema, options);
     defer writer.deinit();
     try writer.writeStream(&stream);
     try writer.finish();

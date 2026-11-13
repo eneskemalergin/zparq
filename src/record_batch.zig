@@ -102,7 +102,7 @@ pub const default_decode_leaf_bytes = 4 * 1024 * 1024;
 
 pub const Error = page_reader.Error || record.Error || metadata.Error || predicate.Error || error{ InvalidOptions, OutputTooLarge, CursorFailed, IndexTooLarge };
 
-/// Errors of `readRowGroup` and `readRowGroupColumns`. A group over its budget
+/// Errors of `readRowGroup` and `readRowGroupFields`. A group over its budget
 /// fails with `OutputTooLarge`, `PageTooLarge`, or `DecodeTooLarge`, and an
 /// invalid selection with `InvalidSchema`.
 pub const RowGroupError = Error;
@@ -139,7 +139,7 @@ pub const RecordBatch = struct {
     /// is a row range. For a repeated leaf, `len` is `rows` and the view's
     /// batch holds the level entries and values of those records; read it
     /// through `view.batch`, whose `rowCount()` equals `rows`.
-    columns: []const stream.View = &.{},
+    columns: []const stream.ColumnView = &.{},
 };
 
 const Limits = struct {
@@ -208,7 +208,7 @@ pub const RecordBatchReader = struct {
     step: decode.Scratch = .{},
     /// Stored bytes of the pages that a decode call reads and does not keep, shared by the leaves.
     payloads: std.ArrayList(u8) = .empty,
-    views: []stream.View,
+    views: []stream.ColumnView,
     groups: []usize,
     /// Index in `groups` of the next row group to find ranges in.
     group_pos: usize = 0,
@@ -845,7 +845,7 @@ pub const RecordBatchReader = struct {
         }
         const leaves = try allocator.alloc(Leaf, leaf_total);
         errdefer allocator.free(leaves);
-        const views = try allocator.alloc(stream.View, leaf_total);
+        const views = try allocator.alloc(stream.ColumnView, leaf_total);
         errdefer allocator.free(views);
         if (schema.len == 0) return error.InvalidSchema;
         const field_count = if (options.fields.len == 0) @as(usize, schema[0].num_children) else options.fields.len;
@@ -908,7 +908,7 @@ pub const RecordBatchReader = struct {
     }
 };
 
-/// Budget of `readRowGroup` and `readRowGroupColumns`, in bytes: the logical
+/// Budget of `readRowGroup` and `readRowGroupFields`, in bytes: the logical
 /// output of the group, one stored page, and the decode state are each bounded
 /// by it (the decode state by twice it). The group is read as one batch, so
 /// a larger group fails rather than being returned in parts.
@@ -917,22 +917,22 @@ const group_bytes = 1 << 30;
 /// Reads one row group as an Arrow struct array with one child per top-level
 /// field, in schema order. The result releases independently of the reader,
 /// and `allocator` must outlive it. A group over the group budget fails with
-/// `OutputTooLarge`; see `readRowGroupColumns`.
+/// `OutputTooLarge`; see `readRowGroupFields`.
 pub fn readRowGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize) RowGroupError!arrow.Export {
     return readGroup(allocator, reader, group, null, group_bytes);
 }
 
-/// Reads one row group with the top-level fields `columns`, in the order given.
+/// Reads one row group with the top-level fields `fields`, in the order given.
 /// Indices must be distinct, and only their physical leaves are decoded. An
 /// empty selection returns the row count with no fields. Schema annotations are
 /// validated before projection, including annotations on excluded fields. The
 /// group is one batch: when its logical output exceeds the group budget, the
 /// call fails with `OutputTooLarge` and returns no part of the group.
-pub fn readRowGroupColumns(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, columns: []const usize) RowGroupError!arrow.Export {
-    for (columns, 0..) |field, i| {
-        if (std.mem.indexOfScalar(usize, columns[0..i], field) != null) return error.InvalidSchema;
+pub fn readRowGroupFields(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: []const usize) RowGroupError!arrow.Export {
+    for (fields, 0..) |field, i| {
+        if (std.mem.indexOfScalar(usize, fields[0..i], field) != null) return error.InvalidSchema;
     }
-    return readGroup(allocator, reader, group, columns, group_bytes);
+    return readGroup(allocator, reader, group, fields, group_bytes);
 }
 
 /// Reads group `group` as one batch under `budget`. `fields` null selects every
@@ -1005,7 +1005,7 @@ fn wholeGroup(allocator: std.mem.Allocator, rows: u64) Error![]predicate.Interva
 
 /// The leaf range that `record.assemble` reads for one batch view. A flat view
 /// is its row range. A repeated view holds every entry and slot of its batch.
-fn columnOf(view: stream.View) record.Column {
+fn columnOf(view: stream.ColumnView) record.Column {
     if (view.batch.max_repetition_level != 0) return .ofBatch(view.batch);
     const end = view.offset + view.len;
     return .{ .batch = view.batch, .entry = view.offset, .entry_end = end, .slot = view.offset, .slot_end = end };

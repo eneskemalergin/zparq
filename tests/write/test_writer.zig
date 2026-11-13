@@ -103,7 +103,7 @@ fn bufferedWrite(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating
     for ([_]usize{ 1, 2, 5 }) |count| {
         var views: [7]zparq.ColumnView = undefined;
         for (&views, &batches) |*view, *batch| view.* = .{ .batch = batch, .offset = offset, .len = count };
-        try writer.append(&views);
+        try writer.writeBatch(&views);
         offset += count;
     }
     try writer.finish();
@@ -198,7 +198,7 @@ test "[integration] - [buffered writer]: byte limits split groups and sink failu
     defer output.deinit();
     var writer = try zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_rows = 10, .max_group_bytes = 10 });
     defer writer.deinit();
-    try writer.append(&.{.{ .batch = &batch, .offset = 0, .len = 8 }});
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 8 }});
     try writer.finish();
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
@@ -209,10 +209,10 @@ test "[integration] - [buffered writer]: byte limits split groups and sink failu
     var sink = std.Io.Writer.fixed(&storage);
     var failed = try zparq.writer.BufferedWriter.init(gpa, &sink, &fields, .{});
     defer failed.deinit();
-    try failed.append(&.{.{ .batch = &batch, .offset = 0, .len = 2 }});
+    try failed.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 2 }});
     try std.testing.expectError(error.WriteFailed, failed.flush());
     try std.testing.expectError(error.InvalidState, failed.finish());
-    try std.testing.expectError(error.InvalidState, failed.append(&.{.{ .batch = &batch, .offset = 0, .len = 1 }}));
+    try std.testing.expectError(error.InvalidState, failed.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 1 }}));
 }
 
 test "[integration] - [buffered writer]: oversized rows fail and empty input finalizes" {
@@ -225,10 +225,10 @@ test "[integration] - [buffered writer]: oversized rows fail and empty input fin
     defer output.deinit();
     var writer = try zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_bytes = 32 });
     defer writer.deinit();
-    try std.testing.expectError(error.InvalidBatch, writer.append(&.{}));
-    try writer.append(&.{.{ .batch = &batch, .offset = 0, .len = 1 }});
+    try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{}));
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 1 }});
     try std.testing.expectEqual(@as(usize, 1), writer.rows);
-    try std.testing.expectError(error.GroupTooLarge, writer.append(&.{.{ .batch = &batch, .offset = 7, .len = 1 }}));
+    try std.testing.expectError(error.GroupTooLarge, writer.writeBatch(&.{.{ .batch = &batch, .offset = 7, .len = 1 }}));
     try std.testing.expectError(error.InvalidState, writer.finish());
 
     var empty_output: std.Io.Writer.Allocating = .init(gpa);
@@ -250,10 +250,10 @@ test "[integration] - [buffered writer]: copies borrowed input and preserves row
     defer output.deinit();
     var writer = try zparq.writer.BufferedWriter.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .nullable = false, .utf8 = true }}, .{});
     defer writer.deinit();
-    try writer.append(&.{.{ .batch = &batch, .offset = 0, .len = 1 }});
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 1 }});
     batch.bytes.items[0] = 0xff;
-    try std.testing.expectError(error.InvalidBatch, writer.append(&.{.{ .batch = &batch, .offset = 0, .len = 1 }}));
-    try std.testing.expectError(error.InvalidBatch, writer.append(&.{.{ .batch = &batch, .offset = 1, .len = 1 }}));
+    try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 1 }}));
+    try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{.{ .batch = &batch, .offset = 1, .len = 1 }}));
     try std.testing.expectEqual(@as(usize, 1), writer.rows);
     try writer.finish();
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
@@ -420,7 +420,7 @@ test "[integration] - [nested writer]: preserves levels and records across page 
 test "[integration] - [nested writer]: dictionary pages fall back to PLAIN inside a chunk" {
     // A 16-byte bound passes on the first few distinct values, so the later
     // pages of the nested byte-array leaves are PLAIN.
-    const options: zparq.writer.WriterOptions = .{ .max_page_rows = 2, .dictionary = .all, .dictionary_page_bytes = 16 };
+    const options: zparq.writer.WriterOptions = .{ .max_page_rows = 2, .dictionary = .all, .max_dictionary_page_bytes = 16 };
     try nestedRoundtrip(gpa, options);
     try std.testing.checkAllAllocationFailures(gpa, nestedRoundtrip, .{options});
 }
@@ -536,8 +536,8 @@ test "[failure] - [buffered writer]: rejects zero group limits, nested and dense
     try std.testing.expectError(error.InvalidSchema, zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_bytes = 0 }));
     var writer = try zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{});
     defer writer.deinit();
-    try std.testing.expectError(error.UnsupportedNesting, writer.append(&.{.{ .batch = &repeated, .offset = 0, .len = 4 }}));
-    try std.testing.expectError(error.InvalidBatch, writer.append(&.{.{ .batch = &dense, .offset = 0, .len = 8 }}));
+    try std.testing.expectError(error.UnsupportedNesting, writer.writeBatch(&.{.{ .batch = &repeated, .offset = 0, .len = 4 }}));
+    try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{.{ .batch = &dense, .offset = 0, .len = 8 }}));
     try std.testing.expectEqual(@as(usize, 0), writer.rows);
 }
 
@@ -1089,7 +1089,7 @@ fn dictionaryRoundtrip(allocator: std.mem.Allocator, strings: []const []const u8
 }
 
 fn fallbackRoundtrip(allocator: std.mem.Allocator) !void {
-    try dictionaryRoundtrip(allocator, &distinct_strings, .{ .max_page_rows = 4, .dictionary_page_bytes = 32 });
+    try dictionaryRoundtrip(allocator, &distinct_strings, .{ .max_page_rows = 4, .max_dictionary_page_bytes = 32 });
 }
 
 test "[integration] - [writer dictionary]: byte arrays round-trip with index runs across pages" {
@@ -1118,7 +1118,7 @@ test "[integration] - [writer dictionary]: a dictionary past its bound falls bac
     defer batch.deinit(gpa);
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .nullable = false }}, .{ .max_page_rows = 4, .dictionary_page_bytes = 32 });
+    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .nullable = false }}, .{ .max_page_rows = 4, .max_dictionary_page_bytes = 32 });
     defer writer.deinit();
     try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = distinct_strings.len }});
     try writer.finish();
@@ -1159,8 +1159,8 @@ fn dictionaryPageLength(options: zparq.writer.WriterOptions) !i64 {
 test "[regression] - [writer dictionary]: coalesced pages keep the dictionary within its bound" {
     // One value per page crosses the 32-byte bound at the sixth entry. Coalesced
     // pages must stop the dictionary at the same entry, not at the whole column.
-    const per_value = try dictionaryPageLength(.{ .dictionary_page_bytes = 32, .max_page_rows = 1 });
-    const coalesced = try dictionaryPageLength(.{ .dictionary_page_bytes = 32, .coalesce_pages = true });
+    const per_value = try dictionaryPageLength(.{ .max_dictionary_page_bytes = 32, .max_page_rows = 1 });
+    const coalesced = try dictionaryPageLength(.{ .max_dictionary_page_bytes = 32, .coalesce_pages = true });
     try std.testing.expectEqual(per_value, coalesced);
 }
 
@@ -1322,9 +1322,9 @@ fn encodingRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.WriterO
 const encoding_cases = [_]zparq.writer.WriterOptions{
     .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_length_byte_array, .float = .byte_stream_split } },
     .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .byte_array = .delta_byte_array } },
-    .{ .max_page_rows = 5, .dictionary = .all, .dictionary_page_bytes = 24, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_byte_array, .float = .byte_stream_split } },
+    .{ .max_page_rows = 5, .dictionary = .all, .max_dictionary_page_bytes = 24, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_byte_array, .float = .byte_stream_split } },
     .{ .max_page_rows = 7, .dictionary = .off, .coalesce_pages = true, .encodings = .{ .float = .byte_stream_split, .integer = .delta_binary_packed } },
-    .{ .max_page_rows = 5, .compression = .snappy, .dictionary = .all, .dictionary_page_bytes = 24, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_length_byte_array, .float = .byte_stream_split, .boolean = .rle } },
+    .{ .max_page_rows = 5, .compression = .snappy, .dictionary = .all, .max_dictionary_page_bytes = 24, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_length_byte_array, .float = .byte_stream_split, .boolean = .rle } },
     .{ .max_page_rows = 5, .compression = .zstd, .page_version = .v2, .dictionary = .off, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_byte_array, .float = .byte_stream_split, .boolean = .rle } },
 };
 

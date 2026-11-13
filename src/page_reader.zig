@@ -255,7 +255,7 @@ pub const PageReader = struct {
             .options = .{
                 .verify_checksums = options.verify_checksums,
                 .max_page_bytes = options.max_uncompressed_page_bytes,
-                .max_decode_bytes = @min(options.max_decode_bytes orelse reader_mod.default_decode_bytes, limits.max_decode_bytes),
+                .max_decode_bytes = @min(options.max_decode_bytes orelse reader_mod.default_column_decode_bytes, limits.max_decode_bytes),
             },
         };
     }
@@ -406,6 +406,6 @@ fn wholeLimits(reader: *const reader_mod.Reader) Limits {
     return .{
         .max_stored_page_bytes = reader.options.max_uncompressed_page_bytes,
         .max_header_bytes = reader.options.max_header_bytes,
-        .max_decode_bytes = reader.options.max_decode_bytes orelse reader_mod.default_decode_bytes,
+        .max_decode_bytes = reader.options.max_decode_bytes orelse reader_mod.default_column_decode_bytes,
     };
 }

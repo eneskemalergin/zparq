@@ -122,7 +122,7 @@ Ratios appear only between rows timed in the same zebrac batch. A row from an ea
 
 ## Records
 
-`bench/scan --source file --reader records FILE FIELDS REPEATS` reads comma-separated top-level fields into one owned Arrow record per row group through `readRowGroupColumns`; `tools/bin/arrow-cpp-batches --records` does the same with Arrow C++. `rows` counts records, `nulls` counts null cells across the fields, and `acc` combines their reductions modulo 2^64. Check such readers with `tools/peers/smoke.py --record-scanner NAME COMMAND --fixture-dir NEW_DIRECTORY`.
+`bench/scan --source file --reader records FILE FIELDS REPEATS` reads comma-separated top-level fields into one owned Arrow record per row group through `readRowGroupFields`; `tools/bin/arrow-cpp-batches --records` does the same with Arrow C++. `rows` counts records, `nulls` counts null cells across the fields, and `acc` combines their reductions modulo 2^64. Check such readers with `tools/peers/smoke.py --record-scanner NAME COMMAND --fixture-dir NEW_DIRECTORY`.
 
 `bench/scan --source file --reader fields FILE FIELDS REPEATS` is the stream form. One `RecordBatchReader` covers the selected fields, and `arrow.exportRecordStream` exports it once per file. Every exported batch is read and reduced in the same way. The field stream takes a 1 GiB decode budget: the default 64 MiB refuses the 105 leaves of the ClickBench `hits` file, because every leaf holds its decoded page.
 

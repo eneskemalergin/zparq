@@ -247,7 +247,7 @@ fn readFilteredAndSelected(allocator: Allocator, reader: *zparq.Reader, top_leve
     for (reader.metadata.row_groups, 0..) |_, group| {
         for (0..top_level) |field| {
             const columns = [_]usize{field};
-            if (zparq.readRowGroupColumns(allocator, reader, group, &columns)) |value| {
+            if (zparq.readRowGroupFields(allocator, reader, group, &columns)) |value| {
                 var owned = value;
                 owned.deinit();
             } else |err| try passOom(err);

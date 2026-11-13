@@ -50,7 +50,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         while (offset < rows) {
             const count = @min(batch_rows, rows - offset);
             for (views, batches) |*view, *batch| view.* = .{ .batch = batch, .offset = offset, .len = count };
-            try writer.append(views);
+            try writer.writeBatch(views);
             offset += count;
         }
     }

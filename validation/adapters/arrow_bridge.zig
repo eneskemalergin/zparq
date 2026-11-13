@@ -149,7 +149,7 @@ export fn zparq_read_group(reader: *zparq.Reader, group: usize, array: *zparq.ar
 }
 
 export fn zparq_read_columns(reader: *zparq.Reader, group: usize, columns: [*]const usize, length: usize, array: *zparq.arrow.Array, schema: *zparq.arrow.Schema) c_int {
-    const result = zparq.readRowGroupColumns(std.heap.page_allocator, reader, group, columns[0..length]) catch return 1;
+    const result = zparq.readRowGroupFields(std.heap.page_allocator, reader, group, columns[0..length]) catch return 1;
     array.* = result.array;
     schema.* = result.schema;
     return 0;
@@ -160,7 +160,7 @@ export fn zparq_read_columns(reader: *zparq.Reader, group: usize, columns: [*]co
 export fn zparq_write_records(array: *const zparq.arrow.Array, schema: *const zparq.arrow.Schema, destination: [*]u8, capacity: usize, written: *usize) c_int {
     written.* = 0;
     var sink = std.Io.Writer.fixed(destination[0..capacity]);
-    var writer = zparq.RecordWriter.init(std.heap.page_allocator, &sink, schema, .{}) catch return 2;
+    var writer = zparq.writer.RecordWriter.init(std.heap.page_allocator, &sink, schema, .{}) catch return 2;
     defer writer.deinit();
     writer.writeArray(array) catch return 3;
     writer.finish() catch return 4;

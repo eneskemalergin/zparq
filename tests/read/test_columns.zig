@@ -369,7 +369,7 @@ test "[failure] - [columns]: a chunk of a row group with no rows refuses values 
     reader.metadata.row_groups[0].columns[1].num_values = 0;
     try std.testing.expectError(error.InvalidMetadata, reader.readColumn(gpa, 0, 1, .{}));
     try std.testing.expectError(error.InvalidMetadata, reader.readColumn(gpa, 0, 1, .{ .layout = .dense }));
-    try std.testing.expectError(error.InvalidMetadata, zparq.readRowGroupColumns(gpa, &reader, 0, &.{1}));
+    try std.testing.expectError(error.InvalidMetadata, zparq.readRowGroupFields(gpa, &reader, 0, &.{1}));
     try std.testing.expectError(error.InvalidMetadata, zparq.ColumnCursor.init(&reader, 0, 1, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 }));
     const fields = [_]usize{1};
     try std.testing.expectError(error.InvalidMetadata, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &fields }));

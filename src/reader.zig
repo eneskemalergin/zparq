@@ -19,7 +19,7 @@ pub const MAGIC = "PAR1";
 pub const MAGIC_ENCRYPTED = "PARE";
 
 /// The whole-column decode budget when `ReaderOptions.max_decode_bytes` is null.
-pub const default_decode_bytes: usize = 1024 * 1024 * 1024;
+pub const default_column_decode_bytes: usize = 1024 * 1024 * 1024;
 
 /// Footer, page, and optional per-column limits. These do not bound RSS.
 pub const ReaderOptions = struct {
@@ -39,7 +39,7 @@ pub const ReaderOptions = struct {
     /// including retained capacity and overlapping allocations during growth.
     /// Excludes metadata, chunk bytes, allocator overhead, and the input.
     /// An existing chunk above this limit must be freed before reuse. Null
-    /// selects `default_decode_bytes`, which bounds the reservation a chunk's
+    /// selects `default_column_decode_bytes`, which bounds the reservation a chunk's
     /// footer count asks for before any page is read.
     max_decode_bytes: ?usize = null,
     verify_checksums: bool = true,

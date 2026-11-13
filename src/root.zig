@@ -45,7 +45,7 @@ pub const predicate = struct {
 };
 pub const writer = @import("writer.zig");
 pub const readRowGroup = @import("record_batch.zig").readRowGroup;
-pub const readRowGroupColumns = @import("record_batch.zig").readRowGroupColumns;
+pub const readRowGroupFields = @import("record_batch.zig").readRowGroupFields;
 pub const RowGroupError = @import("record_batch.zig").RowGroupError;
 
 pub const Reader = reader.Reader;
@@ -60,13 +60,11 @@ pub const ColumnChunk = batch.ColumnChunk;
 pub const Layout = batch.Layout;
 pub const ColumnCursor = @import("stream.zig").ColumnCursor;
 pub const ColumnCursorOptions = @import("stream.zig").ColumnCursorOptions;
-pub const ColumnView = @import("stream.zig").View;
+pub const ColumnView = @import("stream.zig").ColumnView;
 pub const ColumnDictionary = @import("stream.zig").ColumnDictionary;
 pub const RecordBatchReader = @import("record_batch.zig").RecordBatchReader;
 pub const RecordBatch = @import("record_batch.zig").RecordBatch;
 pub const RecordBatchReaderOptions = @import("record_batch.zig").RecordBatchReaderOptions;
-pub const RecordWriter = @import("record_writer.zig").RecordWriter;
-pub const RecordWriterOptions = @import("record_writer.zig").RecordWriterOptions;
 
 pub const PhysicalType = metadata.PhysicalType;
 pub const LogicalType = metadata.LogicalType;

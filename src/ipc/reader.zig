@@ -21,9 +21,9 @@ const format = @import("format.zig");
 
 pub const ReaderOptions = struct {
     /// The metadata bytes of one message, checked before they are read.
-    max_metadata_bytes: usize = 64 * 1024 * 1024,
+    max_message_metadata_bytes: usize = 64 * 1024 * 1024,
     /// The body bytes of one message, checked before they are read.
-    max_body_bytes: usize = 256 * 1024 * 1024,
+    max_message_body_bytes: usize = 256 * 1024 * 1024,
 };
 
 pub const Error = error{
@@ -172,7 +172,7 @@ pub const StreamReader = struct {
         if (frame.message.kind != .schema) return error.InvalidStream;
         // The parsed fields are charged to the message limit: a field costs more
         // in memory than the few bytes it takes in the message.
-        var budget: budget_mod.Budget = .{ .used = 0, .limit = options.max_metadata_bytes };
+        var budget: budget_mod.Budget = .{ .used = 0, .limit = options.max_message_metadata_bytes };
         var charge: budget_mod.Allocator = .{ .backing = self.arena.allocator(), .budget = &budget };
         self.fields = format.decodeFields(charge.allocator(), frame.message.header) catch |err| {
             return if (err == error.OutOfMemory and budget.denied) error.MetadataTooLarge else err;
@@ -249,12 +249,12 @@ pub const StreamReader = struct {
         if (marker != continuation) return error.InvalidStream;
         const length = try self.takeU32();
         if (length == 0) return null;
-        if (length > self.options.max_metadata_bytes) return error.MetadataTooLarge;
+        if (length > self.options.max_message_metadata_bytes) return error.MetadataTooLarge;
         if (length % 8 != 0) return error.InvalidStream;
         const metadata = try self.readBytes(length);
         errdefer self.allocator.free(metadata);
         const message = try format.readMessage(metadata);
-        if (message.body_length > self.options.max_body_bytes) return error.BodyTooLarge;
+        if (message.body_length > self.options.max_message_body_bytes) return error.BodyTooLarge;
         const body_length: usize = @intCast(message.body_length);
         if (body_length % 8 != 0) return error.InvalidStream;
         const body = try Body.wrap(self.allocator, try self.readBytes(body_length));
@@ -304,7 +304,7 @@ pub const StreamReader = struct {
     /// the decoded body. The caller owns one reference.
     fn batchBody(self: *StreamReader, frame: *Frame, view: format.BatchView, batch: Batch) Error!*Body {
         const codec = view.codec orelse return frame.body.retain();
-        const bytes = try compression.decodeBody(self.allocator, codec, frame.body.bytes, batch.buffers, self.options.max_body_bytes);
+        const bytes = try compression.decodeBody(self.allocator, codec, frame.body.bytes, batch.buffers, self.options.max_message_body_bytes);
         return Body.wrap(self.allocator, bytes);
     }
 

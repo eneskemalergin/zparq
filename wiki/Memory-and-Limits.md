@@ -61,7 +61,7 @@ A dictionary field is charged its plain output plus 4 bytes per row, and a view 
 
 ## Whole row groups
 
-`readRowGroup` and `readRowGroupColumns` return one row group as one Arrow struct array. They read the group as a single record batch under a fixed budget of 1 GiB, which is part of the library and not an option:
+`readRowGroup` and `readRowGroupFields` return one row group as one Arrow struct array. They read the group as a single record batch under a fixed budget of 1 GiB, which is part of the library and not an option:
 
 | Budget covers              | At the limit     |
 | -------------------------- | ---------------- |
@@ -73,17 +73,17 @@ A group over the budget fails with that error and returns none of its rows. Read
 
 ## Writers
 
-| Option                  | Default   | Applies to              |
-| ----------------------- | --------- | ----------------------- |
-| `max_page_rows`         | 8,192     | every page              |
-| `max_page_bytes`        | 1 MiB     | every page              |
-| `dictionary_page_bytes` | 1 MiB     | every dictionary        |
-| `max_footer_bytes`      | 64 MiB    | the footer              |
-| `max_row_groups`        | 65,536    | the file                |
-| `max_group_rows`        | 65,536    | `BufferedWriter` groups |
-| `max_group_bytes`       | 64 MiB    | `BufferedWriter` groups |
-| `max_group_rows`        | 1,048,576 | `RecordWriter` groups   |
-| `max_group_bytes`       | 64 MiB    | `RecordWriter` groups   |
+| Option                      | Default   | Applies to              |
+| --------------------------- | --------- | ----------------------- |
+| `max_page_rows`             | 8,192     | every page              |
+| `max_page_bytes`            | 1 MiB     | every page              |
+| `max_dictionary_page_bytes` | 1 MiB     | every dictionary        |
+| `max_footer_bytes`          | 64 MiB    | the footer              |
+| `max_row_groups`            | 65,536    | the file                |
+| `max_group_rows`            | 65,536    | `BufferedWriter` groups |
+| `max_group_bytes`           | 64 MiB    | `BufferedWriter` groups |
+| `max_group_rows`            | 1,048,576 | `RecordWriter` groups   |
+| `max_group_bytes`           | 64 MiB    | `RecordWriter` groups   |
 
 - Page limits split larger appends across pages. Only a single value larger than `max_page_bytes` fails, with `error.PageTooLarge`. With `coalesce_pages`, small appends are copied into one bounded pending page first.
 - A dictionary-encoded chunk holds its pages until the dictionary is final, so its memory grows with the pages before the fallback, or with the whole chunk when the dictionary never reaches its bound.
@@ -92,7 +92,7 @@ A group over the budget fails with that error and returns none of its rows. Read
 
 ## Arrow IPC
 
-The IPC reader bounds one message's metadata by `max_metadata_bytes` (64 MiB, `error.MetadataTooLarge`), and it charges the parsed schema fields to the same bound and its body by `max_body_bytes` (256 MiB, `error.BodyTooLarge`), checked before the bytes are read; for a compressed body the limit also applies to the decoded size of its buffers, and the stored bytes and the decoded buffers are held together, so one message peaks at up to twice `max_body_bytes`.
+The IPC reader bounds one message's metadata by `max_message_metadata_bytes` (64 MiB, `error.MetadataTooLarge`), and it charges the parsed schema fields to the same bound and its body by `max_message_body_bytes` (256 MiB, `error.BodyTooLarge`), checked before the bytes are read; for a compressed body the limit also applies to the decoded size of its buffers, and the stored bytes and the decoded buffers are held together, so one message peaks at up to twice `max_message_body_bytes`.
 
 ## Outside every limit
 

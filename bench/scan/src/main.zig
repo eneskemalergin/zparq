@@ -209,7 +209,7 @@ fn scanRecords(allocator: std.mem.Allocator, reader: *zparq.Reader, names: []con
     for (0..repeats) |_| {
         result = .{};
         for (0..reader.metadata.row_groups.len) |group| {
-            var record = try zparq.readRowGroupColumns(allocator, reader, group, fields.indices.items);
+            var record = try zparq.readRowGroupFields(allocator, reader, group, fields.indices.items);
             defer record.deinit();
             result.rows += @intCast(record.array.length);
             const kinds = try kindsOf(allocator, &record.schema, fields.indices.items.len);

@@ -80,7 +80,7 @@ fn writeFile(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating) !v
     var writer = try zparq.writer.BufferedWriter.init(allocator, &output.writer, &fields, .{ .max_group_rows = 4 });
     defer writer.deinit();
     var views = [_]zparq.ColumnView{ .{ .batch = &text, .offset = 0, .len = rows }, .{ .batch = &blobs, .offset = 0, .len = rows } };
-    try writer.append(&views);
+    try writer.writeBatch(&views);
     try writer.finish();
 }
 

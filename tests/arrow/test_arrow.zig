@@ -134,9 +134,9 @@ fn expectSameRows(schema: *const zparq.arrow.Schema, expected: *const zparq.arro
     try std.testing.expectEqualSlices(u8, values_e[start * width ..][0 .. len * width], values_s[0 .. len * width]);
 }
 
-/// Checks that the stream's batches of `group`, concatenated, equal `readRowGroupColumns` over the same fields.
+/// Checks that the stream's batches of `group`, concatenated, equal `readRowGroupFields` over the same fields.
 fn expectStreamMatchesRecords(allocator: std.mem.Allocator, reader: *zparq.Reader, group: usize, fields: []const usize) !void {
-    var expected = try zparq.readRowGroupColumns(allocator, reader, group, fields);
+    var expected = try zparq.readRowGroupFields(allocator, reader, group, fields);
     defer expected.deinit();
     var records = try zparq.RecordBatchReader.init(allocator, reader, .{ .fields = fields, .row_groups = &.{group}, .max_rows = 1000 });
     defer records.deinit();
@@ -303,7 +303,7 @@ test "[integration] - [Arrow stream]: a column without nulls exports no validity
     try std.testing.expectEqual(@as(i64, 858), url_nulls);
 }
 
-test "[integration] - [Arrow stream]: every fixture streams the same arrays as readRowGroupColumns" {
+test "[integration] - [Arrow stream]: every fixture streams the same arrays as readRowGroupFields" {
     inline for (comptime support.fixtureNames()) |name| {
         var reader = try zparq.openBuffer(gpa, @field(support.fixtures, name), .{});
         defer reader.deinit();
@@ -459,7 +459,7 @@ test "[integration] - [Arrow stream]: a released batch's block serves the next b
 test "[integration] - [Arrow stream]: held arrays keep their values while later batches decode" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer reader.deinit();
-    var expected = try zparq.readRowGroupColumns(gpa, &reader, 0, &.{ 0, 1 });
+    var expected = try zparq.readRowGroupFields(gpa, &reader, 0, &.{ 0, 1 });
     defer expected.deinit();
     var records = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 1 });
     defer records.deinit();
@@ -484,7 +484,7 @@ test "[integration] - [Arrow stream]: held arrays keep their values while later 
 test "[integration] - [Arrow stream]: arrays released between next, rewind, and deinit leave no storage" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer reader.deinit();
-    var expected = try zparq.readRowGroupColumns(gpa, &reader, 0, &.{ 0, 1 });
+    var expected = try zparq.readRowGroupFields(gpa, &reader, 0, &.{ 0, 1 });
     defer expected.deinit();
     var records = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 2 });
     var first = (try records.nextArray()) orelse return error.TestUnexpectedResult;
@@ -697,18 +697,18 @@ test "[integration] - [Arrow records]: detached children survive parent and read
 test "[integration] - [Arrow records]: projects reordered fields without decoding excluded leaves" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer reader.deinit();
-    var reordered = try zparq.readRowGroupColumns(gpa, &reader, 0, &.{ 1, 0 });
+    var reordered = try zparq.readRowGroupFields(gpa, &reader, 0, &.{ 1, 0 });
     defer reordered.deinit();
     try std.testing.expectEqualStrings("point", std.mem.span(reordered.schema.children.?[0].name.?));
     try std.testing.expectEqualStrings("list_i32", std.mem.span(reordered.schema.children.?[1].name.?));
     try std.testing.expectEqual(@as(i64, 4), reordered.array.length);
     reader.metadata.row_groups[0].columns[0].codec = .brotli;
-    var projected = try zparq.readRowGroupColumns(gpa, &reader, 0, &.{1});
+    var projected = try zparq.readRowGroupFields(gpa, &reader, 0, &.{1});
     defer projected.deinit();
     try std.testing.expectEqual(@as(i64, 1), projected.array.n_children);
-    try std.testing.expectError(error.InvalidSchema, zparq.readRowGroupColumns(gpa, &reader, 0, &.{ 1, 1 }));
-    try std.testing.expectError(error.ColumnOutOfRange, zparq.readRowGroupColumns(gpa, &reader, 0, &.{2}));
-    var empty = try zparq.readRowGroupColumns(gpa, &reader, 0, &.{});
+    try std.testing.expectError(error.InvalidSchema, zparq.readRowGroupFields(gpa, &reader, 0, &.{ 1, 1 }));
+    try std.testing.expectError(error.ColumnOutOfRange, zparq.readRowGroupFields(gpa, &reader, 0, &.{2}));
+    var empty = try zparq.readRowGroupFields(gpa, &reader, 0, &.{});
     defer empty.deinit();
     try std.testing.expectEqual(@as(i64, 4), empty.array.length);
     try std.testing.expectEqual(@as(i64, 0), empty.array.n_children);
@@ -855,7 +855,7 @@ test "[failure] - [Arrow records]: refuses unsupported group annotations and leg
     try std.testing.expectError(error.UnsupportedLogicalType, zparq.readRowGroup(gpa, &reader, 0));
     // The excluded list still fails the projection of the point field alone.
     schema[1].logical_type = .json;
-    try std.testing.expectError(error.UnsupportedLogicalType, zparq.readRowGroupColumns(gpa, &reader, 0, &.{1}));
+    try std.testing.expectError(error.UnsupportedLogicalType, zparq.readRowGroupFields(gpa, &reader, 0, &.{1}));
     schema[1].logical_type = .list;
     schema[4].logical_type = null;
 

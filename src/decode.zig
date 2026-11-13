@@ -1524,32 +1524,6 @@ test "[unit] - [validity]: a grown bitmap keeps no bits past its last slot" {
     try std.testing.expectEqual(@as(u8, 0x49), batch.validity_bits.items[0]);
 }
 
-/// Appends `values` as RLE/bit-packed hybrid runs of `width` bits. A run of
-/// eight or more equal values becomes an RLE run at a group boundary; the
-/// other values are packed in groups of eight, and the last group is padded.
-fn encodeHybridForTest(gpa: std.mem.Allocator, out: *std.ArrayList(u8), values: []const u32, width: u8) !void {
-    var pending: std.ArrayList(u32) = .empty;
-    defer pending.deinit(gpa);
-    var i: usize = 0;
-    while (i < values.len) {
-        var run: usize = 1;
-        while (i + run < values.len and values[i + run] == values[i]) run += 1;
-        if (run >= 8 and pending.items.len % 8 == 0) {
-            try packGroupsForTest(gpa, out, pending.items, width);
-            pending.clearRetainingCapacity();
-            var header: u64 = @as(u64, run) << 1;
-            while (header >= 0x80) : (header >>= 7) try out.append(gpa, @as(u8, @truncate(header)) | 0x80);
-            try out.append(gpa, @truncate(header));
-            for (0..(@as(usize, width) + 7) / 8) |b| try out.append(gpa, @truncate(values[i] >> @intCast(8 * b)));
-            i += run;
-        } else {
-            try pending.append(gpa, values[i]);
-            i += 1;
-        }
-    }
-    try packGroupsForTest(gpa, out, pending.items, width);
-}
-
 fn packGroupsForTest(gpa: std.mem.Allocator, out: *std.ArrayList(u8), values: []const u32, width: u8) !void {
     if (values.len == 0) return;
     const groups = (values.len + 7) / 8;
@@ -1613,9 +1587,9 @@ test "[property] - [dictionary gather]: block gather matches a per-slot referenc
                 index.* = random.uintLessThan(u32, @intCast(dict_count));
             }
         }
-        var encoded: std.ArrayList(u8) = .empty;
-        defer encoded.deinit(gpa);
-        try encodeHybridForTest(gpa, &encoded, indices, index_width);
+        var encoded: std.Io.Writer.Allocating = .init(gpa);
+        defer encoded.deinit();
+        try rle.encodeHybrid(u32, &encoded.writer, indices, index_width);
 
         // Reference: slot by slot, with the indices in order.
         const want = try gpa.alloc(u8, slots * width);
@@ -1632,7 +1606,7 @@ test "[property] - [dictionary gather]: block gather matches a per-slot referenc
         }
         const got = try gpa.alloc(u8, slots * width);
         defer gpa.free(got);
-        var decoder = try rle.Decoder.init(encoded.items, index_width);
+        var decoder = try rle.Decoder.init(encoded.written(), index_width);
         const range: BitRange = .{ .bits = validity, .start = offset, .len = slots };
         const validity_range: ?BitRange = if (slots == present) null else range;
         switch (width) {

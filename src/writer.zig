@@ -32,6 +32,9 @@ const crc32 = @import("crc32.zig");
 pub const BufferedWriter = @import("buffered_writer.zig").BufferedWriter;
 pub const BufferedWriterOptions = @import("buffered_writer.zig").BufferedWriterOptions;
 pub const BufferedWriteError = @import("buffered_writer.zig").WriteError;
+pub const RecordWriter = @import("record_writer.zig").RecordWriter;
+pub const RecordWriterOptions = @import("record_writer.zig").RecordWriterOptions;
+pub const RecordWriteError = @import("record_writer.zig").WriteError;
 
 pub const Field = struct {
     name: []const u8,
@@ -92,7 +95,7 @@ pub const WriterOptions = struct {
     /// Value encodings of pages that are not dictionary encoded.
     encodings: Encodings = .{},
     /// Dictionary encoding of value pages. A column's first pages use it until
-    /// its dictionary passes `dictionary_page_bytes`; the rest of the column
+    /// its dictionary passes `max_dictionary_page_bytes`; the rest of the column
     /// chunk uses `encodings`. PyArrow and parquet-rs enable dictionaries by
     /// default for every type, so `all` matches them; this default covers byte
     /// arrays only.
@@ -100,7 +103,7 @@ pub const WriterOptions = struct {
     /// Bound on the dictionary page, in PLAIN bytes. A page that leaves the
     /// dictionary past the bound is still dictionary encoded; later pages use
     /// `encodings`. The default, 1 MiB, is PyArrow's and parquet-rs's default.
-    dictionary_page_bytes: usize = 1024 * 1024,
+    max_dictionary_page_bytes: usize = 1024 * 1024,
     /// Combines small appends into bounded pages, trading one extra value copy
     /// and retained page storage for fewer page headers and compressor resets.
     coalesce_pages: bool = false,
@@ -343,7 +346,7 @@ pub const Writer = struct {
         }
         if (fields.len == 0 or fields.len > std.math.maxInt(i32) or options.max_page_rows == 0 or options.max_page_rows > std.math.maxInt(i32) or options.max_page_bytes < 8 or options.max_page_bytes > std.math.maxInt(i32)) return error.InvalidSchema;
         if (options.truncate_bounds == 0) return error.InvalidSchema;
-        if (options.dictionary_page_bytes == 0 or options.dictionary_page_bytes > std.math.maxInt(i32)) return error.InvalidSchema;
+        if (options.max_dictionary_page_bytes == 0 or options.max_dictionary_page_bytes > std.math.maxInt(i32)) return error.InvalidSchema;
         for (fields, 0..) |field, i| {
             if (field.name.len == 0 or field.name.len > std.math.maxInt(i32)) return error.InvalidSchema;
             for (fields[0..i]) |other| if (std.mem.eql(u8, field.name, other.name)) return error.InvalidSchema;
@@ -439,7 +442,7 @@ pub const Writer = struct {
     /// Appends rows to the current column, splitting pages by rows and bytes.
     /// Validation before emission leaves the writer usable. Any error after
     /// emission starts leaves it failed; no footer may then be written.
-    pub fn appendColumn(writer: *Writer, view: stream.View) WriteError!void {
+    pub fn appendColumn(writer: *Writer, view: stream.ColumnView) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
         const batch = view.batch;
         const field = writer.fields[writer.column];
@@ -712,7 +715,7 @@ pub const Writer = struct {
         writer.column_data_offset = null;
     }
 
-    fn appendBuffered(writer: *Writer, view: stream.View, field: Field) WriteError!void {
+    fn appendBuffered(writer: *Writer, view: stream.ColumnView, field: Field) WriteError!void {
         const pending = &writer.pending;
         const allocator = writer.allocator;
         const width: usize = switch (field.physical_type) {
@@ -733,7 +736,7 @@ pub const Writer = struct {
             // The PLAIN bytes of a run's present values bound what the run adds to the
             // dictionary, so a run is cut before those bytes would pass the room left.
             const plain: usize = if (absent) 0 else length;
-            const dictionary_room: usize = if (writer.dict_enabled) writer.options.dictionary_page_bytes -| writer.dictionary.bytes() else std.math.maxInt(usize);
+            const dictionary_room: usize = if (writer.dict_enabled) writer.options.max_dictionary_page_bytes -| writer.dictionary.bytes() else std.math.maxInt(usize);
             if (pending.len == writer.options.max_page_rows or (pending.len != 0 and (cost > writer.options.max_page_bytes - writer.pending_bytes or writer.pending_plain + plain > dictionary_room))) try writer.flushPending(field);
             if (pending.len == 0) {
                 pending.physical_type = field.physical_type;
@@ -784,7 +787,7 @@ pub const Writer = struct {
     }
 
     /// Writes one row group from aligned borrowed column views.
-    pub fn writeBatch(writer: *Writer, columns: []const stream.View) WriteError!void {
+    pub fn writeBatch(writer: *Writer, columns: []const stream.ColumnView) WriteError!void {
         if (writer.state != .ready) return error.InvalidState;
         if (columns.len != writer.fields.len) return error.InvalidBatch;
         for (columns) |column| if (column.len != columns[0].len) return error.RowCountMismatch;
@@ -910,7 +913,7 @@ pub const Writer = struct {
         writer.state = .finished;
     }
 
-    fn writePage(writer: *Writer, view: stream.View, field: Field, capacity: usize) WriteError!void {
+    fn writePage(writer: *Writer, view: stream.ColumnView, field: Field, capacity: usize) WriteError!void {
         try writer.payload.ensureTotalCapacityPrecise(capacity);
         try writer.header.ensureTotalCapacityPrecise(128);
         writer.payload.clearRetainingCapacity();
@@ -1022,7 +1025,7 @@ pub const Writer = struct {
     /// Writes the PLAIN bytes of a page of present byte-array values: each value
     /// is its four-byte length and its bytes. The page's bytes are reserved once
     /// and filled in order, without a write call per value.
-    fn writePlainByteArrays(writer: *Writer, out: *std.Io.Writer, view: stream.View) WriteError!void {
+    fn writePlainByteArrays(writer: *Writer, out: *std.Io.Writer, view: stream.ColumnView) WriteError!void {
         const offsets = view.batch.byteArrayOffsets()[view.offset..][0 .. view.len + 1];
         const data = view.batch.byteArrayData();
         const total = std.math.add(usize, 4 * view.len, @as(usize, offsets[view.len] - offsets[0])) catch return error.PageTooLarge;
@@ -1191,7 +1194,7 @@ pub const Writer = struct {
     /// dictionary encoded, so the dictionary page may exceed the bound by the
     /// values of that one page.
     fn afterDataPage(writer: *Writer, used_dictionary: bool) WriteError!void {
-        if (!used_dictionary or writer.dictionary.bytes() <= writer.options.dictionary_page_bytes) return;
+        if (!used_dictionary or writer.dictionary.bytes() <= writer.options.max_dictionary_page_bytes) return;
         writer.dict_enabled = false;
         try writer.flushStaged();
     }
