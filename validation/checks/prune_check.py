@@ -18,6 +18,7 @@ Run with the pinned PyArrow from the repository root:
 """
 
 import argparse
+import hashlib
 import csv
 import functools
 import math
@@ -216,6 +217,17 @@ def corpus_files(corpus: str, real: str, tier: str) -> list:
     return [os.path.join(real, row["file"]) for row in rows if TIERS[row["tier"]] <= TIERS[tier]]
 
 
+def claim(directory: str, path: str) -> bool:
+    """Claims one input file for this process: True for the first claimant only,
+    since creating the claim file fails when it already exists."""
+    marker = os.path.join(directory, hashlib.sha256(os.path.abspath(path).encode()).hexdigest())
+    try:
+        os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        return False
+    return True
+
+
 def selftest() -> int:
     """Negative controls: a missing match and a foreign row must each fail the comparison."""
     all_rows = [(str(i),) for i in range(10)]
@@ -248,6 +260,7 @@ def main() -> int:
     parser.add_argument("--real", help="directory of the corpus files")
     parser.add_argument("--tier", choices=sorted(TIERS), default="quick")
     parser.add_argument("--shard", default="0/1", help="K/N: check only every Nth input file, starting at K")
+    parser.add_argument("--claims", help="directory shared by the shards: each file goes to the first shard that claims it, largest files first; overrides the K/N split")
     parser.add_argument("files", nargs="*")
     args = parser.parse_args()
     if args.selftest:
@@ -267,7 +280,7 @@ def main() -> int:
         parser.error("--shard takes K/N with 0 <= K < N")
     if not files:
         parser.error("no input files")
-    files = files[shard::shards]
+    files = files[shard::shards] if args.claims is None else sorted(files, key=lambda path: (-os.path.getsize(path), path))
     os.makedirs(args.directory, exist_ok=True)
     try:
         import duckdb
@@ -276,7 +289,11 @@ def main() -> int:
     failures = 0
     made = []
     try:
+        checked = 0
         for source in files:
+            if args.claims is not None and not claim(args.claims, source):
+                continue
+            checked += 1
             name = os.path.splitext(os.path.basename(source))[0]
             # Each file draws its cases from its own seed, so a file's cases are the
             # same whichever shard checks it.
@@ -302,7 +319,7 @@ def main() -> int:
         for destination in made:
             if os.path.exists(destination):
                 os.remove(destination)
-    print(f"{'PASS' if failures == 0 else 'FAIL'} prune checks files={len(files)} shard={shard}/{shards} failures={failures}")
+    print(f"{'PASS' if failures == 0 else 'FAIL'} prune checks files={checked} shard={shard}/{shards} failures={failures}")
     return 0 if failures == 0 else 1
 
 

@@ -477,9 +477,11 @@ for mode in "${modes[@]}"; do
       parallel_stage ingestion "$python" "$safe/bin/zparq-ingest" "$bin/arrow-cpp-rewrite" -- "$python" -B "$checks/check_ingestion.py" --ingest "$safe/bin/zparq-ingest" --rewrite "$safe/bin/zparq-rewrite" --cpp "$bin/arrow-cpp-rewrite" --directory "$output/ingestion" "${flat_fixtures[@]}"
       parallel_stage ipc "$python" "$safe/bin/zparq-ipc-write" "$safe/bin/zparq-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zparq-ipc-write" --rewrite "$safe/bin/zparq-ipc-rewrite" --directory "$output/ipc" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage record-writer "$python" "$safe/bin/zparq-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zparq-record-write" --directory "$output/record-writer" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zparq-dump "$safe/bin/zparq-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
-      # The prune cases split by input file into one stage per job, so they run side by side.
+      # The prune cases run as one stage per job, side by side; the stages take the input
+      # files from one shared list, largest first, so each takes more while the others work.
+      mkdir -p "$output/prune-claims"
       for ((shard = 0; shard < jobs; shard++)); do
-        parallel_stage "prune-$((shard + 1))" "$python" "$safe/bin/zparq-prune" "$safe/bin/zparq-rewrite" "$real_dir/corpus.tsv" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zparq-prune" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/prune-$((shard + 1))" --shard "$shard/$jobs" --cases 24 --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick "${fixtures[@]}" "${inputs[@]}"
+        parallel_stage "prune-$((shard + 1))" "$python" "$safe/bin/zparq-prune" "$safe/bin/zparq-rewrite" "$real_dir/corpus.tsv" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zparq-prune" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/prune-$((shard + 1))" --shard "$shard/$jobs" --claims "$output/prune-claims" --cases 24 --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick "${fixtures[@]}" "${inputs[@]}"
       done
       parallel_stage leaks "$safe/bin/validate" -- "$safe/bin/validate" leaks --max-failures 2000 "${fixtures[@]}" "${inputs[@]}"
       parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${inputs[@]}"
