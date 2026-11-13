@@ -7,6 +7,7 @@ const support = @import("../support.zig");
 const gpa = std.testing.allocator;
 
 const all_fixtures = .{
+    support.fixtures.brotli_v1,
     support.fixtures.zstd_v1,
     support.fixtures.zstd_v2,
     support.fixtures.delta_length_byte_array,

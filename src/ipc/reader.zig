@@ -400,7 +400,7 @@ const Context = struct {
             },
             .int, .float, .decimal, .date, .time, .timestamp, .fixed_binary => {
                 buffers[0] = try ctx.validity(length, nulls);
-                buffers[1] = try ctx.fixed(length, try fixedWidth(field.type));
+                buffers[1] = try ctx.fixed(length, try format.fixedWidth(field.type));
                 count = 2;
             },
             .binary, .utf8, .large_binary, .large_utf8 => {
@@ -462,7 +462,7 @@ const Context = struct {
     /// dictionary, and its entries as the dictionary's own descriptor.
     fn describeDictionary(ctx: *Context, field: *const format.Field, dictionary: format.Dictionary, length: usize, nulls: usize) Error!*arrow.Array {
         const entry = findDictionary(ctx.dictionaries, dictionary.id) orelse return error.InvalidStream;
-        const width = try fixedWidth(dictionary.index);
+        const width = try format.fixedWidth(dictionary.index);
         const signed = dictionary.index.int.signed;
         const valid_ptr = try ctx.validity(length, nulls);
         const indices = try ctx.fixed(length, width);
@@ -656,24 +656,6 @@ fn checkViews(views: []const u8, sizes: []const i64) Error!void {
     }
 }
 
-fn fixedWidth(t: format.Type) Error!usize {
-    return switch (t) {
-        .bool => error.UnsupportedType,
-        .int => |int| int.bits / 8,
-        .float => |precision| switch (precision) {
-            .half => 2,
-            .single => 4,
-            .double => 8,
-        },
-        .decimal => |decimal| @intCast(@divExact(decimal.bits, 8)),
-        .date => |unit| if (unit == .day) 4 else 8,
-        .time => |time| @intCast(@divExact(time.bits, 8)),
-        .timestamp => 8,
-        .fixed_binary => |width| @intCast(width),
-        else => error.UnsupportedType,
-    };
-}
-
 fn copyBatch(allocator: std.mem.Allocator, view: format.BatchView) Error!Batch {
     const length = std.math.cast(usize, view.length) orelse return error.Overflow;
     try view.nodes.requireExtent(16);
@@ -794,10 +776,7 @@ fn streamOwner(stream: *arrow.Stream) *StreamOwner {
     return @ptrCast(@alignCast(stream.private_data.?));
 }
 
-/// C Stream status for an error: 5 (EIO) or 12 (ENOMEM).
-fn streamStatus(err: anyerror) c_int {
-    return if (err == error.OutOfMemory) 12 else 5;
-}
+const streamStatus = arrow.streamStatus;
 
 fn streamSchema(stream: *arrow.Stream, schema: *arrow.Schema) callconv(.c) c_int {
     schema.* = .{};
@@ -843,12 +822,7 @@ fn releaseStream(stream: *arrow.Stream) callconv(.c) void {
 
 fn releaseArray(array: *arrow.Array) callconv(.c) void {
     const block: *Block = @ptrCast(@alignCast(array.private_data.?));
-    if (array.children) |children| for (children[0..@intCast(array.n_children)]) |child| {
-        if (child.release) |release| release(child);
-    };
-    if (array.dictionary) |dictionary| {
-        if (dictionary.release) |release| release(dictionary);
-    }
+    arrow.releaseChildren(array);
     array.release = null;
     array.private_data = null;
     block.release();
@@ -856,12 +830,7 @@ fn releaseArray(array: *arrow.Array) callconv(.c) void {
 
 fn releaseSchema(schema: *arrow.Schema) callconv(.c) void {
     const block: *Block = @ptrCast(@alignCast(schema.private_data.?));
-    if (schema.children) |children| for (children[0..@intCast(schema.n_children)]) |child| {
-        if (child.release) |release| release(child);
-    };
-    if (schema.dictionary) |dictionary| {
-        if (dictionary.release) |release| release(dictionary);
-    }
+    arrow.releaseChildren(schema);
     schema.release = null;
     schema.private_data = null;
     block.release();

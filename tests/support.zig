@@ -6,6 +6,7 @@ const std = @import("std");
 const zparq = @import("zparq");
 
 pub const fixtures = struct {
+    pub const brotli_v1 = @embedFile("data/brotli_v1.parquet");
     pub const byte_stream_split = @embedFile("data/byte_stream_split.parquet");
     pub const delta_byte_array = @embedFile("data/delta_byte_array.parquet");
     pub const delta_fixed = @embedFile("data/delta_fixed.parquet");

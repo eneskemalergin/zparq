@@ -465,12 +465,7 @@ const BlockOwner = struct {
 
 fn releaseArray(array: *arrow.Array) callconv(.c) void {
     const owner: *BlockOwner = @ptrCast(@alignCast(array.private_data.?));
-    if (array.children) |children| for (children[0..@intCast(array.n_children)]) |child| {
-        if (child.release) |release| release(child);
-    };
-    if (array.dictionary) |dictionary| {
-        if (dictionary.release) |release| release(dictionary);
-    }
+    arrow.releaseChildren(array);
     array.release = null;
     array.private_data = null;
     owner.release();
@@ -1613,12 +1608,7 @@ fn exportSchemaNode(owner: *SchemaOwner, node: *const Node) Error!arrow.Schema {
 
 fn releaseSchema(schema: *arrow.Schema) callconv(.c) void {
     const owner: *SchemaOwner = @ptrCast(@alignCast(schema.private_data.?));
-    if (schema.children) |children| for (children[0..@intCast(schema.n_children)]) |child| {
-        if (child.release) |release| release(child);
-    };
-    if (schema.dictionary) |dictionary| {
-        if (dictionary.release) |release| release(dictionary);
-    }
+    arrow.releaseChildren(schema);
     schema.release = null;
     schema.private_data = null;
     owner.release();

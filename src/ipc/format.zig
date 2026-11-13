@@ -646,3 +646,22 @@ test "[failure] - [format]: unknown and invalid formats are named errors" {
     try std.testing.expectError(error.InvalidSchema, fromFormat("d:39,2"));
     try std.testing.expectError(error.InvalidSchema, fromFormat("tsx:UTC"));
 }
+
+/// The byte width of one value of a fixed-width type.
+pub fn fixedWidth(t: Type) error{UnsupportedType}!usize {
+    return switch (t) {
+        .bool => error.UnsupportedType,
+        .int => |int| int.bits / 8,
+        .float => |precision| switch (precision) {
+            .half => 2,
+            .single => 4,
+            .double => 8,
+        },
+        .decimal => |decimal| @intCast(@divExact(decimal.bits, 8)),
+        .date => |unit| if (unit == .day) 4 else 8,
+        .time => |time| @intCast(@divExact(time.bits, 8)),
+        .timestamp => 8,
+        .fixed_binary => |width| @intCast(width),
+        else => error.UnsupportedType,
+    };
+}

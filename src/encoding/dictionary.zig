@@ -27,16 +27,6 @@ pub fn gather(comptime T: type, dictionary: []const T, indices: []const u32, out
     }
 }
 
-/// Gathers fixed-width byte values of `width` bytes.
-pub fn gatherFixedBytes(dictionary: []const u8, width: usize, indices: []const u32, out: []u8) Error!void {
-    std.debug.assert(out.len == indices.len * width);
-    const entries = if (width == 0) 0 else dictionary.len / width;
-    for (indices, 0..) |index, i| {
-        if (index >= entries) return error.CorruptPage;
-        @memcpy(out[i * width ..][0..width], dictionary[index * width ..][0..width]);
-    }
-}
-
 /// Largest index in `values`, reduced eight lanes at a time.
 pub fn maxIndex(values: []const u32) u32 {
     const Lanes = @Vector(8, u32);

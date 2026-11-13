@@ -89,6 +89,10 @@ test "[integration] - [plain columns]: preserves physical values and nulls in un
     for ([_][]const u8{ flat_plain, snappy_v1, snappy_v2 }) |bytes| try expectFlatColumns(bytes);
 }
 
+test "[integration] - [plain columns]: preserves physical values and nulls in Brotli pages" {
+    try expectFlatColumns(support.fixtures.brotli_v1);
+}
+
 test "[integration] - [encoded columns]: preserves independently written Gzip and byte-stream-split values" {
     try expectFlatColumns(support.fixtures.gzip_v1);
     try expectFlatColumns(support.fixtures.gzip_v2);

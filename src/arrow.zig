@@ -68,8 +68,8 @@ fn recordOwner(stream: *Stream) *RecordStreamOwner {
     return @ptrCast(@alignCast(stream.private_data.?));
 }
 
-/// C Stream status for an error: 5 (EIO) or 12 (ENOMEM), as the flat stream used.
-fn streamStatus(err: anyerror) c_int {
+/// C Stream status for an error: 5 (EIO) or 12 (ENOMEM).
+pub fn streamStatus(err: anyerror) c_int {
     return if (err == error.OutOfMemory) 12 else 5;
 }
 
@@ -1075,13 +1075,24 @@ fn offsetOf(array: *const Array) Error!usize {
 }
 
 /// `a + b` for a foreign offset or length; an overflowing sum is an invalid array.
-fn checkedAdd(a: usize, b: usize) Error!usize {
+pub fn checkedAdd(a: usize, b: usize) error{InvalidArray}!usize {
     return std.math.add(usize, a, b) catch error.InvalidArray;
 }
 
 /// `a * b` for a foreign count or width; an overflowing product is an invalid array.
-fn checkedMul(a: usize, b: usize) Error!usize {
+pub fn checkedMul(a: usize, b: usize) error{InvalidArray}!usize {
     return std.math.mul(usize, a, b) catch error.InvalidArray;
+}
+
+/// Releases the children and dictionary of an `Array` or `Schema` whose
+/// producer owns them, as the C Data release callback must before it returns.
+pub fn releaseChildren(descriptor: anytype) void {
+    if (descriptor.children) |children| for (children[0..@intCast(descriptor.n_children)]) |child| {
+        if (child.release) |release| release(child);
+    };
+    if (descriptor.dictionary) |dictionary| {
+        if (dictionary.release) |release| release(dictionary);
+    }
 }
 
 fn childrenMatch(array: *const Array, count: usize) bool {

@@ -341,7 +341,7 @@ const Layout = struct {
         try self.nodes.append(self.allocator, .{ .length = @intCast(length), .null_count = @intCast(nulls) });
         if (field.dictionary) |dictionary| {
             try self.validity(array, start, length, nulls);
-            try self.fixed(array, start, length, try fixedWidth(dictionary.index));
+            try self.fixed(array, start, length, try format.fixedWidth(dictionary.index));
             const values = array.dictionary orelse return error.InvalidArray;
             var value = field.*;
             value.dictionary = null;
@@ -355,7 +355,7 @@ const Layout = struct {
             },
             .int, .float, .decimal, .date, .time, .timestamp, .fixed_binary => {
                 try self.validity(array, start, length, nulls);
-                try self.fixed(array, start, length, try fixedWidth(field.type));
+                try self.fixed(array, start, length, try format.fixedWidth(field.type));
             },
             .binary, .utf8 => try self.variable(array, start, length, nulls, false),
             .large_binary, .large_utf8 => try self.variable(array, start, length, nulls, true),
@@ -559,15 +559,8 @@ fn offsetAt(raw: [*]const u8, index: usize, wide: bool) WriteError!i64 {
     return std.mem.readInt(i32, raw[at..][0..4], .little);
 }
 
-/// `a + b` for a foreign offset or length; an overflowing sum is an invalid array.
-fn checkedAdd(a: usize, b: usize) WriteError!usize {
-    return std.math.add(usize, a, b) catch error.InvalidArray;
-}
-
-/// `a * b` for a foreign count or width; an overflowing product is an invalid array.
-fn checkedMul(a: usize, b: usize) WriteError!usize {
-    return std.math.mul(usize, a, b) catch error.InvalidArray;
-}
+const checkedAdd = arrow.checkedAdd;
+const checkedMul = arrow.checkedMul;
 
 /// The number of nulls among `length` values from `start`. A whole array with a
 /// known count reports that count; anything else counts the bitmap.
@@ -578,24 +571,6 @@ fn nullCount(array: *const arrow.Array, start: usize, length: usize) WriteError!
     const raw = try bufferAt(array, 0) orelse return 0;
     const end_bytes = (start + length + 7) / 8;
     return length - bits.count(raw[0..end_bytes], start, length);
-}
-
-fn fixedWidth(t: format.Type) WriteError!usize {
-    return switch (t) {
-        .bool => error.UnsupportedType,
-        .int => |int| int.bits / 8,
-        .float => |precision| switch (precision) {
-            .half => 2,
-            .single => 4,
-            .double => 8,
-        },
-        .decimal => |decimal| @intCast(@divExact(decimal.bits, 8)),
-        .date => |unit| if (unit == .day) 4 else 8,
-        .time => |time| @intCast(@divExact(time.bits, 8)),
-        .timestamp => 8,
-        .fixed_binary => |width| @intCast(width),
-        else => error.UnsupportedType,
-    };
 }
 
 // --- The schema ---
