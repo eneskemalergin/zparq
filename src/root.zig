@@ -76,6 +76,7 @@ pub const Codec = metadata.Codec;
 test {
     _ = @import("encoding/delta.zig");
     _ = @import("logical.zig");
+    _ = @import("record_test.zig");
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(batch);
     std.testing.refAllDecls(bits);

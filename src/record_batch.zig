@@ -940,7 +940,7 @@ pub fn readRowGroupFields(allocator: std.mem.Allocator, reader: *reader_mod.Read
 fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: ?[]const usize, budget: usize) RowGroupError!arrow.Export {
     if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
     const rows = std.math.cast(usize, reader.metadata.row_groups[group].num_rows) orelse return error.OffsetOverflow;
-    if (rows == 0 or (fields != null and fields.?.len == 0)) return record.readEmptyGroup(allocator, reader, group, fields);
+    if (rows == 0 or (fields != null and fields.?.len == 0)) return readEmptyGroup(allocator, reader, group, fields);
     const groups = [_]usize{group};
     var records = try RecordBatchReader.init(allocator, reader, .{
         .fields = fields orelse &.{},
@@ -957,6 +957,31 @@ fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: us
     if (std.math.cast(usize, result.array.length) != rows) return error.OutputTooLarge;
     if (try records.next()) |_| return error.InvalidMetadata;
     return result;
+}
+
+/// Builds the struct array of a row group that has no rows or no selected
+/// fields, which a record stream does not return. Each selected leaf is read
+/// whole; a group without rows has only empty chunks. `selection` null selects
+/// every field. The descriptors release independently of the reader.
+fn readEmptyGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, selection: ?[]const usize) Error!arrow.Export {
+    if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
+    var plan = try record.Plan.init(allocator, reader.metadata.schema, reader.metadata.columns.len, selection, &.{}, &.{});
+    defer plan.deinit();
+    const batches = try allocator.alloc(batch_mod.ColumnChunk, plan.leaf_columns.len);
+    @memset(batches, .{});
+    defer {
+        for (batches) |*batch| batch.deinit(allocator);
+        allocator.free(batches);
+    }
+    for (plan.leaf_columns, batches, plan.columns) |leaf, *batch, *column| {
+        batch.* = try reader.readColumn(allocator, group, leaf, .{});
+        column.* = .ofBatch(batch);
+    }
+    const rows = std.math.cast(usize, reader.metadata.row_groups[group].num_rows) orelse return error.OffsetOverflow;
+    var array = try record.assemble(allocator, &plan, rows, null, &.{});
+    errdefer if (array.release) |release| release(&array);
+    const schema = try plan.exportSchema(allocator);
+    return .{ .array = array, .schema = schema };
 }
 
 /// Checks the filter terms and returns the leaf of each term's field. A field
