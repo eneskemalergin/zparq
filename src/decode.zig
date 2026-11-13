@@ -266,8 +266,7 @@ fn reserveInner(ctx: Context, batch: *ColumnChunk, entries: usize) Error!void {
 pub fn checkTrailingPage(header: page.Header) Error!void {
     switch (header.page_type) {
         .index_page => {},
-        .data_page => if (header.data.?.num_values != 0) return error.CorruptPage,
-        .data_page_v2 => if (header.data_v2.?.num_values != 0) return error.CorruptPage,
+        .data_page, .data_page_v2 => if (header.valueCount() != 0) return error.CorruptPage,
         else => return error.CorruptPage,
     }
 }
@@ -338,7 +337,7 @@ pub fn finishDataPage(cursor: *Cursor) Error!void {
 }
 
 fn decodeDictionaryInner(ctx: Context, header: page.Header, payload: []const u8, dictionary_output: bool) Error!void {
-    const info = header.dictionary.?;
+    const info = header.dictionary orelse return error.CorruptPage;
     if (info.encoding != .plain and info.encoding != .plain_dictionary) return error.UnsupportedEncoding;
     const body = try decompress(ctx, payload, header.uncompressed_size);
     const count: usize = info.num_values;
@@ -399,7 +398,7 @@ fn startDataPageInner(ctx: Context, cursor: *Cursor, current: page.Page) Error!u
     var count: usize = 0;
     switch (header.page_type) {
         .data_page => {
-            const info = header.data.?;
+            const info = header.data orelse return error.CorruptPage;
             const n: usize = info.num_values;
             count = n;
             try checkEncoding(column.physical_type, info.encoding);
@@ -410,7 +409,7 @@ fn startDataPageInner(ctx: Context, cursor: *Cursor, current: page.Page) Error!u
             try beginValues(ctx, cursor, body[pos..], info.encoding, n);
         },
         .data_page_v2 => {
-            const info = header.data_v2.?;
+            const info = header.data_v2 orelse return error.CorruptPage;
             const n: usize = info.num_values;
             count = n;
             try checkEncoding(column.physical_type, info.encoding);

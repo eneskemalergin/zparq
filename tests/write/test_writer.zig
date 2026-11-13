@@ -549,7 +549,7 @@ test "[unit] - [writer]: writes the PLAIN V1 bytes of three int32 values without
     // the level bits 1, 1, 1 with five zero pad bits = 0x07, then the values), the
     // FileMetaData footer (one optional INT32 column `x`, 3 rows, then field 6,
     // created_by, as a length byte and "zparq version X.Y.Z", and the stop byte),
-    // the footer length, and the magic. The CRC32 was computed with zlib.
+    // the footer length, and the magic.
     const header = [_]u8{
         0x05, 0x02, 0x00, 0x05, 0x04, 0x24, 0x05, 0x06, 0x24, 0x05, 0x08, 0x9d, 0xf1,
         0xbc, 0xf1, 0x0a, 0x0c, 0x0a, 0x05, 0x02, 0x06, 0x05, 0x04, 0x00, 0x05, 0x06,

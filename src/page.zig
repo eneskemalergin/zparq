@@ -50,6 +50,16 @@ pub const Header = struct {
     data: ?DataPage = null,
     data_v2: ?DataPageV2 = null,
     dictionary: ?DictionaryPage = null,
+
+    /// The values a data page declares; 0 for other page types. `parseHeader`
+    /// rejects a data page without its header struct.
+    pub fn valueCount(header: Header) u32 {
+        return switch (header.page_type) {
+            .data_page => if (header.data) |info| info.num_values else 0,
+            .data_page_v2 => if (header.data_v2) |info| info.num_values else 0,
+            else => 0,
+        };
+    }
 };
 
 pub const Page = struct {

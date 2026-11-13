@@ -315,15 +315,10 @@ fn commonPrefix(a: []const u8, b: []const u8) usize {
     return n;
 }
 
-fn putUleb(out: *std.Io.Writer, value: u64) std.Io.Writer.Error!void {
-    var rest = value;
-    while (rest >= 0x80) : (rest >>= 7) try out.writeByte(@as(u8, @truncate(rest)) | 0x80);
-    try out.writeByte(@intCast(rest));
-}
+const putUleb = thrift.writeUleb;
 
 fn putZigzag(out: *std.Io.Writer, value: anytype) std.Io.Writer.Error!void {
-    const wide: i64 = value;
-    try putUleb(out, @bitCast((wide << 1) ^ (wide >> 63)));
+    try thrift.writeZigzag(out, value);
 }
 
 test "[unit] - [delta encoder]: a block round-trips through the decoder" {

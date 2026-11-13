@@ -86,7 +86,7 @@ test "[integration] - [column cursor]: page slices preserve values and null posi
 test "[failure] - [column cursor]: releases partial state on allocation failures" {
     // Each failure point reopens the file, so the sweep costs grow with the
     // allocation count. One plain, one dictionary, one Snappy, and one Zstd
-    // fixture cover the page paths; validation's leaks mode samples the rest.
+    // fixture cover the page paths.
     const swept = .{ support.fixtures.flat_plain, support.fixtures.dictionary_v2, support.fixtures.snappy_v1, support.fixtures.zstd_v1 };
     inline for (swept) |bytes| try std.testing.checkAllAllocationFailures(gpa, readStreaming, .{@as([]const u8, bytes)});
 }

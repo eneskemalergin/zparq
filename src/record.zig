@@ -5,7 +5,7 @@
 //! `rows` root records. The descriptors and the buffers that are built here
 //! live in one allocation, the block. The root descriptor's `release` frees the
 //! block after the last descriptor of the tree is released, so the array does
-//! not refer to the plan, the reader, or the batches it was built from.
+//! not refer to the `Plan`, the reader, or the batches it was built from.
 //!
 //! A flat leaf with a value layout that Arrow shares (booleans, byte arrays,
 //! and fixed-width values that need no conversion) is adopted: the array takes
@@ -1613,8 +1613,6 @@ fn releaseSchema(schema: *arrow.Schema) callconv(.c) void {
     schema.private_data = null;
     owner.release();
 }
-
-// --- Tests ---
 
 const test_rows = 9;
 const test_leaves = 14;

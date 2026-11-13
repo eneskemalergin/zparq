@@ -215,7 +215,7 @@ test "[failure] - [Arrow IPC file]: every truncation is read or refused without 
     for (0..file.len) |length| {
         _ = readFileRows(gpa, file[0..length]) catch {};
     }
-    try std.testing.expectEqual(@as(usize, 0), readFileRows(gpa, file[0..0]) catch 0);
+    try std.testing.expectError(error.InvalidStream, readFileRows(gpa, file[0..0]));
 }
 
 test "[failure] - [Arrow IPC]: a compressed body whose decoded size passes the limit is refused" {
@@ -527,8 +527,8 @@ test "[fuzz] - [Arrow IPC]: damaged streams read rows or a named error without a
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const seeds = try ipcSeeds(arena.allocator(), .stream);
-    // Each seed is valid before it is damaged, so a dictionary or view stream that
-    // no longer reads fails here rather than passing as a damaged input.
+    // Each seed must read before it is damaged, so a dictionary or view stream
+    // that fails to read fails here rather than passing as a damaged input.
     for (seeds.inputs) |input| _ = try readRows(gpa, input);
     try std.testing.fuzz(seeds, damageIpcStream, .{ .corpus = &.{ "", "\x00\x01\x02", "\xff\x80\x7f\x00" } });
 }

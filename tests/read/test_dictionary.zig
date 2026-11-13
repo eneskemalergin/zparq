@@ -232,8 +232,7 @@ fn streamDictionaryFixture(allocator: std.mem.Allocator) !void {
     var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
     // One dictionary field in one batch: each allocation of the dictionary path
-    // fails once. The sweep over every field and batch boundary runs in
-    // validation's leaks stage.
+    // fails once.
     var stream = try zparq.RecordBatchReader.init(allocator, &reader, .{ .fields = &.{0}, .dictionary_fields = &.{0} });
     defer stream.deinit();
     while (try stream.nextArray()) |array| {

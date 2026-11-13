@@ -8,6 +8,7 @@
 //! parquet-rs and Arrow C++, so asking for more values after it is corrupt.
 
 const std = @import("std");
+const thrift = @import("thrift.zig");
 
 const bits = @import("bits.zig");
 
@@ -362,11 +363,7 @@ fn equalRun(comptime T: type, values: []const T, cap: usize) usize {
     return n;
 }
 
-fn writeUleb(out: *std.Io.Writer, value: u64) std.Io.Writer.Error!void {
-    var rest = value;
-    while (rest >= 128) : (rest >>= 7) try out.writeByte(@as(u8, @truncate(rest)) | 0x80);
-    try out.writeByte(@intCast(rest));
-}
+const writeUleb = thrift.writeUleb;
 
 fn writeRleRun(out: *std.Io.Writer, value: anytype, count: usize, bit_width: u8) std.Io.Writer.Error!void {
     try writeUleb(out, @as(u64, count) << 1);
@@ -424,7 +421,8 @@ test "[unit] - [rle encoder]: booleans round-trip behind a length prefix" {
 }
 
 test "[property] - [rle encoder]: encoded values decode back at every width and run shape" {
-    var prng = std.Random.DefaultPrng.init(0x5eed);
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     var out_buffer: [4096]u8 = undefined;
     var values: [700]u32 = undefined;

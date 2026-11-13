@@ -128,12 +128,7 @@ pub const PageReader = struct {
                 else => |other| other,
             };
             if (header.compressed_size > pages.end - pages.pos) return error.Truncated;
-            const values: u64 = switch (header.page_type) {
-                .data_page => header.data.?.num_values,
-                .data_page_v2 => header.data_v2.?.num_values,
-                else => 0,
-            };
-            if (values != 0) return error.InvalidMetadata;
+            if (header.valueCount() != 0) return error.InvalidMetadata;
             pages.pos += header.compressed_size;
         }
     }
@@ -319,11 +314,7 @@ pub const PageReader = struct {
             },
         };
         pages.pos += payload.len;
-        const count: u64 = switch (header.page_type) {
-            .data_page => header.data.?.num_values,
-            .data_page_v2 => header.data_v2.?.num_values,
-            else => 0,
-        };
+        const count: u64 = header.valueCount();
         if (count > pages.remaining) return error.CorruptPage;
         const options = pages.context(limits).options;
         switch (header.page_type) {

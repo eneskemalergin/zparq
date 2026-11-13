@@ -1,4 +1,5 @@
-//! Thrift compact protocol reader for Parquet footers and page headers.
+//! Thrift compact protocol reader and writer for Parquet footers and page
+//! headers.
 //!
 //! The reader borrows its input and never allocates. Every varint, length,
 //! and element count is checked against the bytes that remain, so malformed
@@ -222,6 +223,61 @@ fn unzigzag(comptime T: type, raw: @Int(.unsigned, @bitSizeOf(T))) T {
     const U = @TypeOf(raw);
     return @bitCast((raw >> 1) ^ (@as(U, 0) -% (raw & 1)));
 }
+
+/// Writes an unsigned LEB128 varint, as the compact protocol and the Parquet
+/// RLE and delta encodings store lengths and counts.
+pub fn writeUleb(out: *std.Io.Writer, value: u64) std.Io.Writer.Error!void {
+    var rest = value;
+    while (rest >= 0x80) : (rest >>= 7) try out.writeByte(@as(u8, @truncate(rest)) | 0x80);
+    try out.writeByte(@intCast(rest));
+}
+
+/// Writes a signed value as a zigzag varint.
+pub fn writeZigzag(out: *std.Io.Writer, value: i64) std.Io.Writer.Error!void {
+    try writeUleb(out, @as(u64, @bitCast(value << 1)) ^ @as(u64, @bitCast(value >> 63)));
+}
+
+/// Thrift compact protocol writer for footers and page headers. It writes
+/// field headers in long form (type byte, then the zigzag field id).
+pub const Writer = struct {
+    out: *std.Io.Writer,
+
+    pub fn unsigned(c: *Writer, value: u64) std.Io.Writer.Error!void {
+        try writeUleb(c.out, value);
+    }
+    pub fn signed(c: *Writer, value: i64) std.Io.Writer.Error!void {
+        try writeZigzag(c.out, value);
+    }
+    pub fn field(c: *Writer, id: i16, kind: u8) std.Io.Writer.Error!void {
+        try c.out.writeByte(kind);
+        try c.signed(id);
+    }
+    pub fn integer(c: *Writer, id: i16, value: i32) std.Io.Writer.Error!void {
+        try c.field(id, 5);
+        try c.signed(value);
+    }
+    pub fn long(c: *Writer, id: i16, value: i64) std.Io.Writer.Error!void {
+        try c.field(id, 6);
+        try c.signed(value);
+    }
+    pub fn string(c: *Writer, value: []const u8) std.Io.Writer.Error!void {
+        try c.unsigned(value.len);
+        try c.out.writeAll(value);
+    }
+    pub fn binary(c: *Writer, id: i16, value: []const u8) std.Io.Writer.Error!void {
+        try c.field(id, 8);
+        try c.string(value);
+    }
+    pub fn list(c: *Writer, length: usize, kind: u8) std.Io.Writer.Error!void {
+        if (length < 15) try c.out.writeByte((@as(u8, @intCast(length)) << 4) | kind) else {
+            try c.out.writeByte(0xf0 | kind);
+            try c.unsigned(length);
+        }
+    }
+    pub fn stop(c: *Writer) std.Io.Writer.Error!void {
+        try c.out.writeByte(0);
+    }
+};
 
 test "[edge] - [thrift]: decodes zigzag varints at the i32 and i64 limits" {
     // Compact protocol zigzag: 0 -> 0, -1 -> 1, 1 -> 2, maxInt(i32) -> 0xfffffffe.

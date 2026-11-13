@@ -15,6 +15,7 @@
 //! (INT96) carry null counts only.
 
 const std = @import("std");
+const thrift = @import("thrift.zig");
 const builtin = @import("builtin");
 const codec = @import("codec.zig");
 const metadata = @import("metadata.zig");
@@ -823,7 +824,7 @@ pub const Writer = struct {
         try compact.field(2, 9);
         if (writer.schema) |schema| {
             try compact.list(schema.len, 12);
-            for (schema) |node| try compact.schemaNode(node);
+            for (schema) |node| try writeSchemaNode(&compact, node);
         } else {
             try compact.list(writer.fields.len + 1, 12);
             try compact.binary(4, "schema");
@@ -1221,7 +1222,7 @@ pub const Writer = struct {
                 try delta.encodeFixedByteArray(writer.allocator, out, plain, field.type_length, count)
             else
                 try delta.encodeByteArray(writer.allocator, out, plain, count),
-            .byte_stream_split => try byte_stream_split.encode(writer.allocator, out, plain, fixedValueBytes(field) orelse unreachable),
+            .byte_stream_split => try byte_stream_split.encode(writer.allocator, out, plain, fixedValueBytes(field) orelse return error.UnsupportedType),
             .rle => try rle.encodeBooleans(writer.allocator, &writer.payload, plain, count),
             else => unreachable,
         }
@@ -1723,116 +1724,77 @@ fn finishLevels(payload: *std.Io.Writer.Allocating, section: LevelSection, prefi
     return payload.written().len - section.start;
 }
 
-const Compact = struct {
-    out: *std.Io.Writer,
+const Compact = thrift.Writer;
 
-    fn schemaNode(c: *Compact, node: metadata.SchemaNode) WriteError!void {
-        if (node.physical_type) |physical| try c.integer(1, compat.enumToInt(physical));
-        if (node.type_length) |length| try c.integer(2, length);
-        if (node.repetition) |repetition| try c.integer(3, compat.enumToInt(repetition));
-        try c.binary(4, node.name);
-        if (node.isGroup()) try c.integer(5, @intCast(node.num_children));
-        const converted = node.converted_type orelse if (node.logical_type) |logical| metadata.convertedOf(logical) else null;
-        if (converted) |value| try c.integer(6, compat.enumToInt(value));
-        // A DECIMAL annotation carries its scale and precision as fields too.
-        const logical_decimal: ?metadata.Decimal = if (node.logical_type) |logical| switch (logical) {
-            .decimal => |value| value,
-            else => null,
-        } else null;
-        if (node.scale orelse if (logical_decimal) |value| value.scale else null) |scale| try c.integer(7, scale);
-        if (node.precision orelse if (logical_decimal) |value| value.precision else null) |precision| try c.integer(8, precision);
-        if (node.field_id) |id| try c.integer(9, id);
-        if (node.logical_type) |logical_type| {
-            try c.field(10, 12);
-            switch (logical_type) {
-                .string, .map, .list, .@"enum", .date, .unknown, .json, .bson, .float16, .uuid => {
-                    const id: i16 = switch (logical_type) {
-                        .string => 1,
-                        .map => 2,
-                        .list => 3,
-                        .@"enum" => 4,
-                        .date => 6,
-                        .unknown => 11,
-                        .json => 12,
-                        .bson => 13,
-                        .uuid => 14,
-                        .float16 => 15,
-                        else => unreachable,
-                    };
-                    try c.field(id, 12);
-                    try c.stop();
-                },
-                .decimal => |decimal| {
-                    try c.field(5, 12);
-                    try c.integer(1, decimal.scale);
-                    try c.integer(2, decimal.precision);
-                    try c.stop();
-                },
-                .integer => |integer_value| {
-                    try c.field(10, 12);
-                    try c.field(1, 3);
-                    try c.out.writeByte(integer_value.bit_width);
-                    try c.field(2, if (integer_value.signed) 1 else 2);
-                    try c.stop();
-                },
-                .time, .timestamp => |time| {
-                    try c.field(if (logical_type == .time) 7 else 8, 12);
-                    try c.field(1, if (time.adjusted_to_utc) 1 else 2);
-                    try c.field(2, 12);
-                    try c.field(switch (time.unit) {
-                        .millis => 1,
-                        .micros => 2,
-                        .nanos => 3,
-                    }, 12);
-                    try c.stop();
-                    try c.stop();
-                    try c.stop();
-                },
-                else => return error.UnsupportedType,
-            }
-            try c.stop();
+/// Writes one `SchemaElement` of the footer.
+fn writeSchemaNode(c: *Compact, node: metadata.SchemaNode) WriteError!void {
+    if (node.physical_type) |physical| try c.integer(1, compat.enumToInt(physical));
+    if (node.type_length) |length| try c.integer(2, length);
+    if (node.repetition) |repetition| try c.integer(3, compat.enumToInt(repetition));
+    try c.binary(4, node.name);
+    if (node.isGroup()) try c.integer(5, @intCast(node.num_children));
+    const converted = node.converted_type orelse if (node.logical_type) |logical| metadata.convertedOf(logical) else null;
+    if (converted) |value| try c.integer(6, compat.enumToInt(value));
+    // A DECIMAL annotation carries its scale and precision as fields too.
+    const logical_decimal: ?metadata.Decimal = if (node.logical_type) |logical| switch (logical) {
+        .decimal => |value| value,
+        else => null,
+    } else null;
+    if (node.scale orelse if (logical_decimal) |value| value.scale else null) |scale| try c.integer(7, scale);
+    if (node.precision orelse if (logical_decimal) |value| value.precision else null) |precision| try c.integer(8, precision);
+    if (node.field_id) |id| try c.integer(9, id);
+    if (node.logical_type) |logical_type| {
+        try c.field(10, 12);
+        switch (logical_type) {
+            .string, .map, .list, .@"enum", .date, .unknown, .json, .bson, .float16, .uuid => {
+                const id: i16 = switch (logical_type) {
+                    .string => 1,
+                    .map => 2,
+                    .list => 3,
+                    .@"enum" => 4,
+                    .date => 6,
+                    .unknown => 11,
+                    .json => 12,
+                    .bson => 13,
+                    .uuid => 14,
+                    .float16 => 15,
+                    else => unreachable,
+                };
+                try c.field(id, 12);
+                try c.stop();
+            },
+            .decimal => |decimal| {
+                try c.field(5, 12);
+                try c.integer(1, decimal.scale);
+                try c.integer(2, decimal.precision);
+                try c.stop();
+            },
+            .integer => |integer_value| {
+                try c.field(10, 12);
+                try c.field(1, 3);
+                try c.out.writeByte(integer_value.bit_width);
+                try c.field(2, if (integer_value.signed) 1 else 2);
+                try c.stop();
+            },
+            .time, .timestamp => |time| {
+                try c.field(if (logical_type == .time) 7 else 8, 12);
+                try c.field(1, if (time.adjusted_to_utc) 1 else 2);
+                try c.field(2, 12);
+                try c.field(switch (time.unit) {
+                    .millis => 1,
+                    .micros => 2,
+                    .nanos => 3,
+                }, 12);
+                try c.stop();
+                try c.stop();
+                try c.stop();
+            },
+            else => return error.UnsupportedType,
         }
         try c.stop();
     }
-
-    fn unsigned(c: *Compact, value: u64) std.Io.Writer.Error!void {
-        var rest = value;
-        while (rest >= 128) : (rest >>= 7) try c.out.writeByte(@as(u8, @truncate(rest)) | 0x80);
-        try c.out.writeByte(@intCast(rest));
-    }
-    fn signed(c: *Compact, value: i64) std.Io.Writer.Error!void {
-        try c.unsigned(@as(u64, @bitCast(value << 1)) ^ @as(u64, @bitCast(value >> 63)));
-    }
-    fn field(c: *Compact, id: i16, kind: u8) std.Io.Writer.Error!void {
-        try c.out.writeByte(kind);
-        try c.signed(id);
-    }
-    fn integer(c: *Compact, id: i16, value: i32) std.Io.Writer.Error!void {
-        try c.field(id, 5);
-        try c.signed(value);
-    }
-    fn long(c: *Compact, id: i16, value: i64) std.Io.Writer.Error!void {
-        try c.field(id, 6);
-        try c.signed(value);
-    }
-    fn string(c: *Compact, value: []const u8) std.Io.Writer.Error!void {
-        try c.unsigned(value.len);
-        try c.out.writeAll(value);
-    }
-    fn binary(c: *Compact, id: i16, value: []const u8) std.Io.Writer.Error!void {
-        try c.field(id, 8);
-        try c.string(value);
-    }
-    fn list(c: *Compact, length: usize, kind: u8) std.Io.Writer.Error!void {
-        if (length < 15) try c.out.writeByte((@as(u8, @intCast(length)) << 4) | kind) else {
-            try c.out.writeByte(0xf0 | kind);
-            try c.unsigned(length);
-        }
-    }
-    fn stop(c: *Compact) std.Io.Writer.Error!void {
-        try c.out.writeByte(0);
-    }
-};
+    try c.stop();
+}
 
 fn expectHybrid(levels: []const u16, bit_width: u8, expected: []const u8) !void {
     var buf: [256]u8 = undefined;
