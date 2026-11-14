@@ -62,7 +62,7 @@ The full rule:
 - A repeated leaf's view holds copied levels and values for its rows. Read it through `view.batch`, with `definitionLevels`, `repetitionLevels`, and `listView` as on [Reading columns](Reading-Columns#lists-and-nesting); its `offset` is 0.
 - The batch and its views are valid until the next `next()`, `rewind()`, or `deinit()`. Copy what must outlive the call.
 
-The allocator passed to `init` owns the stream's storage, and the reader must outlive the stream. `rewind()` starts again at the first selected row group and keeps the page buffers. After an error, `next()`, `nextArray()`, `nextArrow()`, and `arrowSchema()` return `error.CursorFailed` until the stream is rewound or destroyed.
+The allocator passed to `init` owns the stream's batches and the windows that exported arrays adopt; page bytes, decode scratch, and codec state use the reader's `gpa`. The reader must outlive the stream. `rewind()` starts again at the first selected row group and keeps the page buffers. After an error, `next()`, `nextArray()`, `nextArrow()`, and `arrowSchema()` return `error.CursorFailed` until the stream is rewound or destroyed.
 
 ## Byte arrays as dictionaries or views
 

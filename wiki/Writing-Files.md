@@ -97,7 +97,7 @@ same as the source columns: True
 - `d:P,S`, with a precision P from 1 to 38, becomes DECIMAL with precision P and scale S, in the narrowest fixed-length array that holds P digits. `+l` and `+L` become the standard three-level LIST, and `+m` a MAP whose key is not null.
 - A child with Arrow's nullable flag becomes OPTIONAL. A null in a required child fails with `error.InvalidArray`.
 - A timestamp with any zone is written as UTC-adjusted; the zone's name is not stored. Times are written as UTC-adjusted.
-- Dictionary and view arrays, null arrays, and every other format fail at `init` with `error.UnsupportedFormat`.
+- Dictionary arrays, null arrays, and every other format fail at `init` with `error.UnsupportedFormat`.
 
 ## Options
 

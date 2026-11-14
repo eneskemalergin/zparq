@@ -229,5 +229,5 @@ Accepted Arrow formats and the Parquet types they become:
 - `+l`, `+L`: LIST, three levels
 - `+m`: MAP, with a non-null key
 
-Arrow nullability flags give the Parquet repetition: a child with the nullable flag is OPTIONAL. A null in a required child fails with `InvalidArray`. A zone name is not stored; the file records only that the instant is UTC. Time values are UTC-adjusted. Dictionary and view arrays (`vu`, `vz`), null arrays, and other formats fail with `UnsupportedFormat` at `init`.
+Arrow nullability flags give the Parquet repetition: a child with the nullable flag is OPTIONAL. A null in a required child fails with `InvalidArray`. A zone name is not stored; the file records only that the instant is UTC. Time values are UTC-adjusted. Dictionary arrays, null arrays, and other formats fail with `UnsupportedFormat` at `init`.
 

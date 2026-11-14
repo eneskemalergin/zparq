@@ -11,9 +11,10 @@
 //! never split across batches.
 //!
 //! The batch and its views are valid until the next `next`, `rewind`, or
-//! `deinit`. The stream borrows the reader, which must outlive it. Its storage,
-//! including the windows that exported arrays adopt, uses the allocator given
-//! to `init`. Limits: `max_rows` and `max_output_bytes` bound
+//! `deinit`. The stream borrows the reader, which must outlive it. Its batches
+//! and the windows that exported arrays adopt use the allocator given to
+//! `init`; page bytes, decode scratch, and codec state use the reader's `gpa`.
+//! Limits: `max_rows` and `max_output_bytes` bound
 //! each batch (output counted per level entry and value slot), `max_decode_bytes`
 //! is one budget for every leaf's windows, pages, and scratch, and the stored
 //! page and header limits apply to each leaf. A window holds about one batch of

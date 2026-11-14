@@ -78,6 +78,7 @@ test {
     _ = @import("logical.zig");
     _ = @import("record_test.zig");
     _ = @import("writer_stats.zig");
+    _ = @import("page_index.zig");
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(batch);
     std.testing.refAllDecls(bits);
