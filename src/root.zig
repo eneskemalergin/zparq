@@ -77,6 +77,7 @@ test {
     _ = @import("encoding/delta.zig");
     _ = @import("logical.zig");
     _ = @import("record_test.zig");
+    _ = @import("writer_stats.zig");
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(batch);
     std.testing.refAllDecls(bits);
