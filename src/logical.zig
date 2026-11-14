@@ -23,13 +23,6 @@ pub fn int96ToUnixNanos(value: [12]u8) error{TimestampOutOfRange}!i64 {
     return std.math.cast(i64, nanos) orelse error.TimestampOutOfRange;
 }
 
-/// Converts a FLOAT16 value (a 2-byte FIXED_LEN_BYTE_ARRAY holding an IEEE
-/// half-precision number, little-endian) to f32. The conversion is exact.
-pub fn float16ToF32(value: [2]u8) f32 {
-    const half: f16 = @bitCast(std.mem.readInt(u16, &value, .little));
-    return @floatCast(half);
-}
-
 /// Converts the big-endian two's complement value in the first `width` bytes of
 /// `window`, with 1 <= width <= 8, to i128. One load replaces the byte loop:
 /// the arithmetic shift drops the bytes past `width` and sign-fills the rest.
@@ -73,13 +66,6 @@ test "[unit] - [int96]: converts Spark timestamps and rejects out-of-range days"
     std.mem.writeInt(i32, value[8..12], UNIX_EPOCH_JULIAN_DAY, .little);
     std.mem.writeInt(i64, value[0..8], NANOS_PER_DAY, .little);
     try std.testing.expectError(error.TimestampOutOfRange, int96ToUnixNanos(value));
-}
-
-test "[unit] - [float16]: converts half-precision values exactly" {
-    try std.testing.expectEqual(@as(f32, 1.0), float16ToF32(.{ 0x00, 0x3c }));
-    try std.testing.expectEqual(@as(f32, -2.0), float16ToF32(.{ 0x00, 0xc0 }));
-    try std.testing.expectEqual(@as(f32, 65504.0), float16ToF32(.{ 0xff, 0x7b }));
-    try std.testing.expect(std.math.isNan(float16ToF32(.{ 0x01, 0x7e })));
 }
 
 test "[edge] - [int96]: checks the final timestamp at both i64 limits" {

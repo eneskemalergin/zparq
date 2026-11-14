@@ -244,14 +244,6 @@ pub const MsbDecoder = struct {
     }
 };
 
-/// Decodes `out.len` values of the deprecated `BIT_PACKED` encoding and
-/// returns the number of bytes consumed.
-pub fn decodeBitPackedMsb(comptime T: type, bytes: []const u8, bit_width: u8, out: []T) Error!usize {
-    var d = try MsbDecoder.init(bytes, bit_width);
-    try d.decode(T, out);
-    return (d.bit_pos + 7) / 8;
-}
-
 /// Checks that the runs of a level section cover `count` values, the page's
 /// `num_values`. A bit-packed run holds whole groups of eight, so the final
 /// bit-packed run may carry values past `count` as padding; those values are
@@ -667,14 +659,4 @@ test "[property] - [rle hybrid]: grouped unpacking matches one-at-a-time decodin
             }
         }
     }
-}
-
-test "[unit] - [bit packed msb]: decodes the deprecated level encoding" {
-    // Encodings.md: values 0..7 with bit width 3 pack MSB first as
-    // 0x05 0x39 0x77.
-    var out: [8]u8 = undefined;
-    const used = try decodeBitPackedMsb(u8, &.{ 0x05, 0x39, 0x77, 0xff }, 3, &out);
-    try std.testing.expectEqual(@as(usize, 3), used);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, &out);
-    try std.testing.expectError(error.CorruptPage, decodeBitPackedMsb(u8, &.{ 0x05, 0x39 }, 3, &out));
 }

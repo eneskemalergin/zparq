@@ -106,11 +106,6 @@ pub const Reader = struct {
         return @bitCast(try r.readByte());
     }
 
-    pub fn readDouble(r: *Reader) Error!f64 {
-        const raw = try r.readFixed(8);
-        return @bitCast(std.mem.readInt(u64, raw[0..8], .little));
-    }
-
     /// Returns a slice that borrows from the reader's input.
     pub fn readBinary(r: *Reader) Error![]const u8 {
         const len = try r.readVarint();

@@ -1,7 +1,7 @@
-//! Decodes dictionary-encoded data pages: a one-byte bit width followed by
-//! RLE/bit-packed hybrid indices into the chunk's dictionary page.
-//!
-//! An index at or past the end of the dictionary returns
+//! Dictionary-encoded data pages: a one-byte bit width followed by RLE/bit-packed
+//! hybrid indices into the chunk's dictionary page. This file gathers byte-array
+//! values through the indices and writes indices; fixed-width gathers are among
+//! the decoder's kernels. An index at or past the end of the dictionary returns
 //! `error.CorruptPage`.
 
 const std = @import("std");
@@ -10,22 +10,6 @@ const plain = @import("plain.zig");
 const rle = @import("../rle.zig");
 
 pub const Error = error{ CorruptPage, OutOfMemory };
-
-/// Decodes `out.len` indices from a data page's value bytes.
-pub fn decodeIndices(src: []const u8, out: []u32) Error!void {
-    if (out.len == 0) return;
-    if (src.len == 0) return error.CorruptPage;
-    var decoder = try rle.Decoder.init(src[1..], src[0]);
-    try decoder.decode(u32, out);
-}
-
-pub fn gather(comptime T: type, dictionary: []const T, indices: []const u32, out: []T) Error!void {
-    std.debug.assert(indices.len == out.len);
-    for (indices, out) |index, *slot| {
-        if (index >= dictionary.len) return error.CorruptPage;
-        slot.* = dictionary[index];
-    }
-}
 
 /// Largest index in `values`, reduced eight lanes at a time.
 pub fn maxIndex(values: []const u32) u32 {
@@ -287,40 +271,6 @@ test "[edge] - [dictionary encoder]: fixed-width values compare by bit pattern" 
     try std.testing.expectEqual(@as(usize, 32), b.bytes());
 }
 
-test "[unit] - [dictionary encoder]: indices decode back through the reader's decoder" {
-    // One entry needs no index bits: the width byte is 0, and five zero-width
-    // values are one bit-packed group, so the header is (1 << 1) | 1.
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    const zeros: [5]u32 = @splat(0);
-    try encodeIndices(&out.writer, &zeros, 1);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 3 }, out.written());
-    var decoded: [5]u32 = undefined;
-    try decodeIndices(out.written(), &decoded);
-    try std.testing.expectEqualSlices(u32, &zeros, &decoded);
-
-    // Long runs, a literal stretch, and 300 entries (9 index bits).
-    var indices: [700]u32 = undefined;
-    for (&indices, 0..) |*index, i| index.* = if (i < 300) 7 else @intCast((i * 37) % 300);
-    out.clearRetainingCapacity();
-    try encodeIndices(&out.writer, &indices, 300);
-    var back: [700]u32 = undefined;
-    try decodeIndices(out.written(), &back);
-    try std.testing.expectEqualSlices(u32, &indices, &back);
-}
-
-test "[unit] - [dictionary]: gathers values through RLE and bit-packed indices" {
-    // Bit width 2; RLE run of three 1s; one bit-packed group 0,2,1,0,...
-    var indices: [6]u32 = undefined;
-    try decodeIndices(&.{ 2, 0x06, 0x01, 0x03, 0x18, 0x00 }, &indices);
-    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 1, 0, 2, 1 }, &indices);
-
-    var out: [6]i64 = undefined;
-    try gather(i64, &.{ 10, 20, 30 }, &indices, &out);
-    try std.testing.expectEqualSlices(i64, &.{ 20, 20, 20, 10, 30, 20 }, &out);
-    try std.testing.expectError(error.CorruptPage, gather(i64, &.{ 10, 20 }, &indices, &out));
-}
-
 test "[unit] - [dictionary]: gathers byte arrays into one buffer" {
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(std.testing.allocator);
@@ -380,4 +330,32 @@ test "[unit] - [dictionary]: byte arrays gather through fixed windows of 8, 16 a
 
     const longer = "q" ++ @as([33]u8, @splat('z'));
     try expectByteGather(longer, &.{ 1, longer.len }, .{ 1, 0, 1, 1, 0, 1, 0, 0 });
+}
+
+test "[unit] - [dictionary encoder]: indices decode back through the reader's decoder" {
+    // One entry needs no index bits: the width byte is 0, and five zero-width
+    // values are one bit-packed group, so the header is (1 << 1) | 1.
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const zeros: [5]u32 = @splat(0);
+    try encodeIndices(&out.writer, &zeros, 1);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 3 }, out.written());
+    var decoded: [5]u32 = undefined;
+    try decodeWritten(out.written(), &decoded);
+    try std.testing.expectEqualSlices(u32, &zeros, &decoded);
+
+    // Long runs, a literal stretch, and 300 entries (9 index bits).
+    var indices: [700]u32 = undefined;
+    for (&indices, 0..) |*index, i| index.* = if (i < 300) 7 else @intCast((i * 37) % 300);
+    out.clearRetainingCapacity();
+    try encodeIndices(&out.writer, &indices, 300);
+    var back: [700]u32 = undefined;
+    try decodeWritten(out.written(), &back);
+    try std.testing.expectEqualSlices(u32, &indices, &back);
+}
+
+/// Decodes indices written by `encodeIndices`: the width byte, then the hybrid runs.
+fn decodeWritten(src: []const u8, out: []u32) !void {
+    var decoder = try rle.Decoder.init(src[1..], src[0]);
+    try decoder.decode(u32, out);
 }

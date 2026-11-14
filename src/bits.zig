@@ -1,8 +1,9 @@
 //! LSB-first bitmap operations used for validity bitmaps and boolean values.
 //!
 //! Bit `i` of a bitmap is bit `i % 8` of byte `i / 8`, the order Parquet
-//! bit-packing and Arrow validity bitmaps both use. Callers size the
-//! bitmaps; every function asserts that the bit ranges it touches fit.
+//! bit-packing and Arrow validity bitmaps both use. Callers size the bitmaps so
+//! that every bit range fits; debug builds assert it, and release builds do not
+//! check it.
 
 const std = @import("std");
 
