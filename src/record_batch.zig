@@ -52,10 +52,10 @@ const PageReader = page_reader.PageReader;
 
 /// Most entries one step adds to a leaf's window. Bounds how far a window
 /// overshoots the batch when the batch is cut by the output limit.
-const MAX_STEP = 8192;
+const max_step = 8192;
 
 /// Entries a step adds to an empty window, before the window has a record cost to go by.
-const FIRST_STEP = 256;
+const first_step = 256;
 
 pub const RecordBatchReaderOptions = struct {
     /// Top-level field indices in output order. Empty selects every field.
@@ -684,7 +684,7 @@ pub const RecordBatchReader = struct {
                 continue;
             }
             if (leaf.pages.pending() == 0) return error.InvalidMetadata;
-            _ = try stream_reader.fillLeaf(index, MAX_STEP);
+            _ = try stream_reader.fillLeaf(index, max_step);
         }
     }
 
@@ -1157,12 +1157,12 @@ fn checkRecordStarts(leaves: []const Leaf) Error!void {
     }
 }
 
-/// Entries to add to a leaf's window: at most `want` and `MAX_STEP`, and, once
+/// Entries to add to a leaf's window: at most `want` and `max_step`, and, once
 /// the batch has `complete` records, at most `room` (see `RecordBatchReader.stepRoom`).
 fn stepEntries(leaf: *Leaf, want: usize, complete: usize, room: usize) usize {
     const records = completeRecords(leaf, want);
-    if (records == 0 or complete == 0) return @min(want, FIRST_STEP);
-    return @min(want, MAX_STEP, @max(1, room));
+    if (records == 0 or complete == 0) return @min(want, first_step);
+    return @min(want, max_step, @max(1, room));
 }
 
 /// Records complete in every leaf's window, at most `limit`.

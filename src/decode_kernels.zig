@@ -11,7 +11,7 @@ const rle = @import("rle.zig");
 const Error = @import("decode.zig").Error;
 /// Indices decoded per call of the index decoder. The gather reads them from a
 /// stack buffer of this size, so no array of the step's indices is built.
-const BLOCK = dictionary.BLOCK;
+const index_block = dictionary.index_block;
 
 pub const BitRange = struct {
     bits: []const u8,
@@ -139,7 +139,7 @@ pub fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_
     // checked against `dict_count`. The slot at `have` is kept at zero, so the
     // branch-free gather below may read it; no other slot is read before it is
     // written, so the buffer is not zeroed on each call.
-    var buf: [BLOCK + 1]u32 = undefined;
+    var buf: [index_block + 1]u32 = undefined;
     var pos: usize = 0;
     var have: usize = 0;
     buf[have] = 0;
@@ -155,7 +155,7 @@ pub fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_
             std.mem.copyForwards(u32, buf[0 .. have - pos], buf[pos..have]);
             have -= pos;
             pos = 0;
-            const block = @min(BLOCK - have, undecoded);
+            const block = @min(index_block - have, undecoded);
             try decoder.decode(u32, buf[have..][0..block]);
             if (dictionary.maxIndex(buf[have..][0..block]) >= dict_count) return error.CorruptPage;
             have += block;
@@ -216,7 +216,7 @@ pub fn gatherDense(comptime width: usize, region: []u8, dict: []const u8, dict_c
     // next slot: that slot is written after it, so the byte is overwritten. The
     // column's last slot has no next slot, so it takes the exact 7-byte copy.
     const word_moves = width == 7 and dict.len > dict_count * width;
-    var buf: [BLOCK]u32 = undefined;
+    var buf: [index_block]u32 = undefined;
     var i: usize = 0;
     while (i < present) {
         if (try decoder.takeRepeated(present - i)) |run| {
@@ -224,7 +224,7 @@ pub fn gatherDense(comptime width: usize, region: []u8, dict: []const u8, dict_c
             fillSlots(width, out[i..][0..run.count], entries[run.value]);
             i += run.count;
         } else {
-            const take = @min(BLOCK, present - i);
+            const take = @min(index_block, present - i);
             try decoder.decode(u32, buf[0..take]);
             if (dictionary.maxIndex(buf[0..take]) >= dict_count) return error.CorruptPage;
             const moves = if (word_moves) (if (i + take == present) take - 1 else take) else 0;

@@ -14,7 +14,7 @@ const bits = @import("bits.zig");
 
 pub const Error = error{CorruptPage};
 
-pub const MAX_BIT_WIDTH = 32;
+pub const max_bit_width = 32;
 
 /// A run of one repeated value, as returned by `Decoder.takeRepeated`.
 pub const Repeated = struct { value: u32, count: usize };
@@ -34,7 +34,7 @@ pub const Decoder = struct {
     phase: u3 = 0,
 
     pub fn init(bytes: []const u8, bit_width: u8) Error!Decoder {
-        if (bit_width > MAX_BIT_WIDTH) return error.CorruptPage;
+        if (bit_width > max_bit_width) return error.CorruptPage;
         return .{ .bytes = bytes, .bit_width = @intCast(bit_width) };
     }
 
@@ -119,7 +119,7 @@ pub const Decoder = struct {
         var i: usize = 0;
         while (i < dest.len and d.phase != 0) : (i += 1) dest[i] = @truncate(d.readPacked());
         switch (d.bit_width) {
-            inline 1...MAX_BIT_WIDTH => |width| {
+            inline 1...max_bit_width => |width| {
                 while (dest.len - i >= 8) : (i += 8) {
                     const rest = d.bytes[d.bit_pos >> 3 ..];
                     if (rest.len >= width + 8) {
@@ -221,7 +221,7 @@ pub const MsbDecoder = struct {
     bit_pos: usize = 0,
 
     pub fn init(bytes: []const u8, bit_width: u8) Error!MsbDecoder {
-        if (bit_width > MAX_BIT_WIDTH) return error.CorruptPage;
+        if (bit_width > max_bit_width) return error.CorruptPage;
         return .{ .bytes = bytes, .bit_width = bit_width };
     }
 
@@ -634,7 +634,7 @@ test "[property] - [rle hybrid]: grouped unpacking matches one-at-a-time decodin
     const random = prng.random();
     var encoded: [1 + 40 * 32 + 16]u8 = undefined;
     var fast: [320]u32 = undefined;
-    for (1..MAX_BIT_WIDTH + 1) |width| {
+    for (1..max_bit_width + 1) |width| {
         for (0..20) |_| {
             const groups = random.intRangeAtMost(usize, 1, 40);
             random.bytes(&encoded);

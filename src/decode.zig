@@ -234,7 +234,7 @@ const Counts = struct {
 };
 
 /// Entries counted per step when a page is counted for BYTE_STREAM_SPLIT.
-const COUNT_STEP = 4096;
+const count_step = 4096;
 
 /// Reserves the batch buffers for a whole chunk of `entries` entries, so a chunk
 /// whose footer count overstates its size fails against the decode budget before
@@ -557,7 +557,7 @@ fn beginValues(ctx: Context, cursor: *Cursor, body: []const u8, encoding: metada
             // The index bit width is the section's first byte. It is read here,
             // not with the first index, so a page whose values are all null
             // still refuses a width that no decoder can use.
-            if (body.len > 0 and body[0] > rle.MAX_BIT_WIDTH) return error.CorruptPage;
+            if (body.len > 0 and body[0] > rle.max_bit_width) return error.CorruptPage;
         },
         .byte_stream_split => {
             if (column.max_definition_level == 0) {
@@ -580,7 +580,7 @@ fn countPresent(ctx: Context, levels: *Levels, n: usize, max_level: u16) Error!u
     var total: usize = 0;
     var left = n;
     while (left > 0) {
-        const m = @min(left, COUNT_STEP);
+        const m = @min(left, count_step);
         try ctx.scratch.levels.resize(ctx.scratch_allocator, m);
         const out = ctx.scratch.levels.items;
         try levels.decode(out, max_level);
@@ -930,9 +930,9 @@ fn byteArrayStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRan
         .plain_dictionary, .rle_dictionary => if (present > 0) {
             if (ctx.scratch.dict_count == 0) return error.CorruptPage;
             const decoder = try indexDecoder(step);
-            // The windowed gather reads up to `dictionary.WINDOW` bytes past an entry's
+            // The windowed gather reads up to `dictionary.copy_window` bytes past an entry's
             // start, so it takes the dictionary's spare capacity as well.
-            try ctx.scratch.dict_values.ensureUnusedCapacity(ctx.scratch_allocator, dictionary.WINDOW);
+            try ctx.scratch.dict_values.ensureUnusedCapacity(ctx.scratch_allocator, dictionary.copy_window);
             try dictionary.gatherByteArrays(ctx.allocator, ctx.scratch.dict_ends.items, ctx.scratch.dict_values.allocatedSlice(), decoder, dense_ends, &batch.bytes);
         },
         else => return error.UnsupportedEncoding,
@@ -1047,8 +1047,8 @@ fn gatherDictionary(step: Step, region: []u8, width: usize, present: usize, vali
     const ctx = step.ctx;
     if (present == 0) return @memset(region, 0);
     if (ctx.scratch.dict_count == 0) return error.CorruptPage;
-    // The gathers read up to `dictionary.WINDOW` bytes past an entry's start, so they take the spare capacity too.
-    try ctx.scratch.dict_values.ensureUnusedCapacity(ctx.scratch_allocator, dictionary.WINDOW);
+    // The gathers read up to `dictionary.copy_window` bytes past an entry's start, so they take the spare capacity too.
+    try ctx.scratch.dict_values.ensureUnusedCapacity(ctx.scratch_allocator, dictionary.copy_window);
     const dict = ctx.scratch.dict_values.allocatedSlice();
     const count = ctx.scratch.dict_count;
     switch (width) {
@@ -1309,7 +1309,7 @@ test "[property] - [dictionary gather]: block gather matches a per-slot referenc
             present += @intFromBool(valid);
         }
         // Indices fit the index bit width, and the dictionary holds every index.
-        const index_width: u8 = random.intRangeAtMost(u8, 1, rle.MAX_BIT_WIDTH);
+        const index_width: u8 = random.intRangeAtMost(u8, 1, rle.max_bit_width);
         const dict_count = random.intRangeAtMost(usize, 1, @min(2048, @as(usize, 1) << @intCast(index_width)));
         const indices = try gpa.alloc(u32, present);
         defer gpa.free(indices);

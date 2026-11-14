@@ -15,8 +15,8 @@ const page_reader = @import("page_reader.zig");
 
 const ColumnChunk = batch_mod.ColumnChunk;
 
-pub const MAGIC = "PAR1";
-pub const MAGIC_ENCRYPTED = "PARE";
+pub const file_magic = "PAR1";
+pub const encrypted_magic = "PARE";
 
 /// The whole-column decode budget when `ReaderOptions.max_decode_bytes` is null.
 pub const default_column_decode_bytes: usize = 1024 * 1024 * 1024;
@@ -72,7 +72,7 @@ pub const ReadError = decode.Error || std.Io.File.ReadPositionalError || error{
 /// Bytes a legacy file's chunk may read past its declared end. parquet-mr
 /// before 1.2.9 left the dictionary page header out of `total_compressed_size`
 /// (PARQUET-816), so the last page of such a chunk can end this far past it.
-const LEGACY_CHUNK_PADDING = 100;
+const legacy_chunk_padding = 100;
 
 /// Where a column chunk lies in the file, validated against its metadata.
 pub const ChunkSpan = struct {
@@ -189,7 +189,7 @@ pub const Reader = struct {
         if (start > data_end) return error.InvalidMetadata;
         const declared = std.math.add(u64, start, @intCast(chunk.total_compressed_size)) catch return error.InvalidMetadata;
         if (declared > data_end) return error.InvalidMetadata;
-        const padding: u64 = if (needsLegacyPadding(meta.created_by)) LEGACY_CHUNK_PADDING else 0;
+        const padding: u64 = if (needsLegacyPadding(meta.created_by)) legacy_chunk_padding else 0;
         const end = @min(data_end, declared +| padding, start +| reader.options.max_chunk_bytes);
         return .{ .chunk = chunk, .start = start, .declared = declared, .end = end };
     }
@@ -257,7 +257,7 @@ pub const Source = union(enum) {
 /// Opens a file held in `bytes`. The reader borrows `bytes` until `deinit`.
 pub fn openBuffer(gpa: std.mem.Allocator, bytes: []const u8, options: ReaderOptions) OpenError!Reader {
     const footer_len = try checkTail(bytes.len, bytes[bytes.len -| 8..], options);
-    if (!std.mem.eql(u8, bytes[0..4], MAGIC)) return error.InvalidMagic;
+    if (!std.mem.eql(u8, bytes[0..4], file_magic)) return error.InvalidMagic;
     const footer = bytes[bytes.len - 8 - footer_len ..][0..footer_len];
 
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -283,7 +283,7 @@ pub fn openFile(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, options: 
     const footer_len = try checkTail(size, &tail, options);
     var head: [4]u8 = undefined;
     try readExact(io, file, &head, 0);
-    if (!std.mem.eql(u8, &head, MAGIC)) return error.InvalidMagic;
+    if (!std.mem.eql(u8, &head, file_magic)) return error.InvalidMagic;
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -305,12 +305,12 @@ pub fn openFile(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, options: 
 fn checkTail(size: u64, tail: []const u8, options: ReaderOptions) OpenError!u32 {
     // Leading magic, footer length, and trailing magic.
     if (size < 12 or tail.len < 8) {
-        if (tail.len >= 4 and std.mem.eql(u8, tail[tail.len - 4 ..], MAGIC_ENCRYPTED)) return error.Encrypted;
+        if (tail.len >= 4 and std.mem.eql(u8, tail[tail.len - 4 ..], encrypted_magic)) return error.Encrypted;
         return error.Truncated;
     }
     const magic = tail[tail.len - 4 ..];
-    if (std.mem.eql(u8, magic, MAGIC_ENCRYPTED)) return error.Encrypted;
-    if (!std.mem.eql(u8, magic, MAGIC)) return error.InvalidMagic;
+    if (std.mem.eql(u8, magic, encrypted_magic)) return error.Encrypted;
+    if (!std.mem.eql(u8, magic, file_magic)) return error.InvalidMagic;
     const footer_len = std.mem.readInt(u32, tail[tail.len - 8 ..][0..4], .little);
     if (footer_len > options.max_footer_bytes) return error.FooterTooLarge;
     if (footer_len > size - 12) return error.Truncated;

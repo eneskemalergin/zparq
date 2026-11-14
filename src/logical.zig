@@ -8,8 +8,8 @@
 const std = @import("std");
 
 /// Julian day number of 1970-01-01.
-pub const UNIX_EPOCH_JULIAN_DAY = 2_440_588;
-pub const NANOS_PER_DAY: i64 = 86_400 * std.time.ns_per_s;
+pub const unix_epoch_julian_day = 2_440_588;
+pub const nanos_per_day: i64 = 86_400 * std.time.ns_per_s;
 
 /// Converts an INT96 timestamp (nanoseconds of the day as a little-endian
 /// i64, then the Julian day as a little-endian i32, as Spark and Impala
@@ -17,9 +17,9 @@ pub const NANOS_PER_DAY: i64 = 86_400 * std.time.ns_per_s;
 pub fn int96ToUnixNanos(value: [12]u8) error{TimestampOutOfRange}!i64 {
     const nanos_of_day = std.mem.readInt(i64, value[0..8], .little);
     const julian_day = std.mem.readInt(i32, value[8..12], .little);
-    if (nanos_of_day < 0 or nanos_of_day >= NANOS_PER_DAY) return error.TimestampOutOfRange;
-    const days = @as(i64, julian_day) - UNIX_EPOCH_JULIAN_DAY;
-    const nanos = @as(i128, days) * NANOS_PER_DAY + nanos_of_day;
+    if (nanos_of_day < 0 or nanos_of_day >= nanos_per_day) return error.TimestampOutOfRange;
+    const days = @as(i64, julian_day) - unix_epoch_julian_day;
+    const nanos = @as(i128, days) * nanos_per_day + nanos_of_day;
     return std.math.cast(i64, nanos) orelse error.TimestampOutOfRange;
 }
 
@@ -63,8 +63,8 @@ test "[unit] - [int96]: converts Spark timestamps and rejects out-of-range days"
 
     std.mem.writeInt(i32, value[8..12], std.math.maxInt(i32), .little);
     try std.testing.expectError(error.TimestampOutOfRange, int96ToUnixNanos(value));
-    std.mem.writeInt(i32, value[8..12], UNIX_EPOCH_JULIAN_DAY, .little);
-    std.mem.writeInt(i64, value[0..8], NANOS_PER_DAY, .little);
+    std.mem.writeInt(i32, value[8..12], unix_epoch_julian_day, .little);
+    std.mem.writeInt(i64, value[0..8], nanos_per_day, .little);
     try std.testing.expectError(error.TimestampOutOfRange, int96ToUnixNanos(value));
 }
 
@@ -80,8 +80,8 @@ test "[edge] - [int96]: checks the final timestamp at both i64 limits" {
     };
     for (timestamps) |nanos| {
         var value: [12]u8 = undefined;
-        const day = @divFloor(nanos, NANOS_PER_DAY) + UNIX_EPOCH_JULIAN_DAY;
-        std.mem.writeInt(i64, value[0..8], @intCast(@mod(nanos, NANOS_PER_DAY)), .little);
+        const day = @divFloor(nanos, nanos_per_day) + unix_epoch_julian_day;
+        std.mem.writeInt(i64, value[0..8], @intCast(@mod(nanos, nanos_per_day)), .little);
         std.mem.writeInt(i32, value[8..12], @intCast(day), .little);
         if (std.math.cast(i64, nanos)) |expected| {
             try std.testing.expectEqual(expected, try int96ToUnixNanos(value));

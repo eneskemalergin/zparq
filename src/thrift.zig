@@ -4,7 +4,7 @@
 //! The reader borrows its input and never allocates. Every varint, length,
 //! and element count is checked against the bytes that remain, so malformed
 //! or truncated input returns `error.InvalidThrift` in every build mode.
-//! Nesting is bounded by `MAX_DEPTH`, so skipping unknown fields cannot
+//! Nesting is bounded by `max_depth`, so skipping unknown fields cannot
 //! exhaust the stack.
 
 const std = @import("std");
@@ -12,7 +12,7 @@ const compat = @import("compat.zig");
 
 pub const Error = error{InvalidThrift};
 
-pub const MAX_DEPTH = 64;
+pub const max_depth = 64;
 
 /// Compact protocol type ids. A struct field of type bool carries its value
 /// in the field header (`bool_true` or `bool_false`); a list element of type
@@ -169,7 +169,7 @@ pub const Reader = struct {
     /// Increments the nesting depth. The caller decrements `depth` when the
     /// nested struct or collection ends.
     pub fn enter(r: *Reader) Error!void {
-        if (r.depth >= MAX_DEPTH) return error.InvalidThrift;
+        if (r.depth >= max_depth) return error.InvalidThrift;
         r.depth += 1;
     }
 
@@ -350,8 +350,8 @@ test "[failure] - [thrift]: rejects lengths and counts past the end of input" {
 }
 
 test "[failure] - [thrift]: bounds nesting depth while skipping" {
-    // MAX_DEPTH + 1 nested structs, each opened by field 1 of type struct.
-    const bytes = @as([MAX_DEPTH + 1]u8, @splat(0x1c)) ++ @as([MAX_DEPTH + 2]u8, @splat(0x00));
+    // max_depth + 1 nested structs, each opened by field 1 of type struct.
+    const bytes = @as([max_depth + 1]u8, @splat(0x1c)) ++ @as([max_depth + 2]u8, @splat(0x00));
     var r = Reader.init(&bytes);
     try std.testing.expectError(error.InvalidThrift, r.skipStruct());
 }

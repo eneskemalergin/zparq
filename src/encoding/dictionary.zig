@@ -26,7 +26,7 @@ pub fn maxIndex(values: []const u32) u32 {
 }
 
 /// Indices decoded per call of the index decoder by `gatherByteArrays`.
-pub const BLOCK = 1024;
+pub const index_block = 1024;
 
 /// Where a dictionary entry's bytes are: an offset into the dictionary's bytes,
 /// and its length.
@@ -35,7 +35,7 @@ const Span = struct { from: u32, len: u32 };
 /// Bytes read from an entry's start by the windowed copy of `gatherByteArrays`.
 /// An entry of at most this length is copied whole; the bytes past its end
 /// are overwritten by the next entry or left in the spare capacity.
-pub const WINDOW = 32;
+pub const copy_window = 32;
 
 /// Copies each span's entry into `region` as a `window`-byte move, which
 /// writes past the entry's end into the next value's place, and writes the
@@ -55,11 +55,11 @@ fn copyWindows(comptime window: usize, region: []u8, dictionary_bytes: []const u
 /// copies them. Appends the values to `bytes` and writes their end offsets to
 /// `ends`.
 ///
-/// A block whose entries are all at most `WINDOW` bytes, and whose window
+/// A block whose entries are all at most `copy_window` bytes, and whose window
 /// reads stay inside `dictionary_bytes`, copies each entry as one fixed
 /// window, so no entry takes a length-dependent path. `dictionary_bytes` may
 /// hold capacity past its last entry for those reads: the caller passes the
-/// dictionary's allocated slice, at least `WINDOW` bytes longer than its entries.
+/// dictionary's allocated slice, at least `copy_window` bytes longer than its entries.
 pub fn gatherByteArrays(
     allocator: std.mem.Allocator,
     dictionary_ends: []const u32,
@@ -68,11 +68,11 @@ pub fn gatherByteArrays(
     ends: []u32,
     bytes: *std.ArrayList(u8),
 ) Error!void {
-    var indices: [BLOCK]u32 = undefined;
-    var spans: [BLOCK]Span = undefined;
+    var indices: [index_block]u32 = undefined;
+    var spans: [index_block]Span = undefined;
     var done: usize = 0;
     while (done < ends.len) {
-        const n = @min(BLOCK, ends.len - done);
+        const n = @min(index_block, ends.len - done);
         const block = indices[0..n];
         try decoder.decode(u32, block);
         // One comparison of the block's largest index replaces a check per value.
@@ -91,9 +91,9 @@ pub fn gatherByteArrays(
         }
         const start = bytes.items.len;
         if (total > std.math.maxInt(u32) - start) return error.CorruptPage;
-        if (longest <= WINDOW and @as(usize, last_from) + WINDOW <= dictionary_bytes.len) {
-            try bytes.ensureUnusedCapacity(allocator, total + WINDOW);
-            const region = bytes.addManyAsSliceAssumeCapacity(total + WINDOW);
+        if (longest <= copy_window and @as(usize, last_from) + copy_window <= dictionary_bytes.len) {
+            try bytes.ensureUnusedCapacity(allocator, total + copy_window);
+            const region = bytes.addManyAsSliceAssumeCapacity(total + copy_window);
             const ends_block = ends[done..][0..n];
             // The narrowest window that holds the block's longest entry, so short
             // values write few bytes beyond their own.
@@ -102,7 +102,7 @@ pub fn gatherByteArrays(
             } else if (longest <= 16) {
                 copyWindows(16, region, dictionary_bytes, spans[0..n], ends_block, start);
             } else {
-                copyWindows(WINDOW, region, dictionary_bytes, spans[0..n], ends_block, start);
+                copyWindows(copy_window, region, dictionary_bytes, spans[0..n], ends_block, start);
             }
             bytes.shrinkRetainingCapacity(start + total);
         } else {
@@ -289,7 +289,7 @@ test "[unit] - [dictionary]: gathers byte arrays into one buffer" {
 
 /// Gathers one bit-packed group of eight indices and checks the bytes and end
 /// offsets against a slice of each entry. The dictionary is gathered twice: with
-/// `WINDOW` spare bytes after it, which takes the fixed-window copy, and without.
+/// `copy_window` spare bytes after it, which takes the fixed-window copy, and without.
 fn expectByteGather(dictionary: []const u8, ends: []const u32, indices: [8]u8) !void {
     const gpa = std.testing.allocator;
     var expected: std.ArrayList(u8) = .empty;
@@ -306,7 +306,7 @@ fn expectByteGather(dictionary: []const u8, ends: []const u32, indices: [8]u8) !
     @memcpy(encoded[1..], &indices);
     var padded: [128]u8 = @splat(0);
     @memcpy(padded[0..dictionary.len], dictionary);
-    for ([_][]const u8{ padded[0 .. dictionary.len + WINDOW], dictionary }) |source| {
+    for ([_][]const u8{ padded[0 .. dictionary.len + copy_window], dictionary }) |source| {
         var decoder = try rle.Decoder.init(&encoded, 8);
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(gpa);
