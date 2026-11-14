@@ -256,7 +256,7 @@ fn reserveInner(ctx: Context, batch: *ColumnChunk, entries: usize) Error!void {
             if (batch.offsets.items.len == 0) batch.offsets.appendAssumeCapacity(0);
         },
         else => {
-            const len = std.math.mul(usize, entries, valueWidth(batch)) catch return error.ChunkTooLarge;
+            const len = std.math.mul(usize, entries, try valueWidth(batch)) catch return error.ChunkTooLarge;
             try batch.value_bytes.ensureTotalCapacity(allocator, len);
         },
     }
@@ -487,14 +487,14 @@ fn columnWidth(column: Column) usize {
 }
 
 /// Byte width of one fixed-width value slot.
-fn valueWidth(batch: *const ColumnChunk) usize {
+fn valueWidth(batch: *const ColumnChunk) Error!usize {
     return switch (batch.physical_type) {
         .int32, .float => 4,
         .int64, .double => 8,
         .int96 => 12,
         .fixed_len_byte_array => batch.type_length,
         .boolean, .byte_array => 0,
-        _ => unreachable,
+        _ => error.UnsupportedPhysicalType,
     };
 }
 
@@ -946,7 +946,7 @@ fn fixedStep(step: Step, counts: Counts, validity: ?BitRange) Error!void {
     const cursor = step.cursor;
     const slots = counts.slots;
     const present = counts.present;
-    const width = valueWidth(batch);
+    const width = try valueWidth(batch);
     const region = try addSlice(ctx.allocator, &batch.value_bytes, slots * width);
     switch (cursor.encoding) {
         .plain => {

@@ -739,7 +739,7 @@ pub const RecordBatchReader = struct {
     /// Recomputes the footprint of every leaf. Called where leaves change in
     /// bulk: when a row group starts and when a batch compacts or returns.
     fn totalFootprint(stream_reader: *RecordBatchReader) void {
-        var total: u128 = @as(u128, stream_reader.remap.capacity) * @sizeOf(u32) + stream_reader.step.stepBytes() + stream_reader.index_bytes.capacity + stream_reader.offset_bytes.capacity;
+        var total: u128 = @as(u128, stream_reader.remap.capacity) * @sizeOf(u32) + stream_reader.step.stepBytes() + stream_reader.index_bytes.capacity + stream_reader.offset_bytes.capacity + @as(u128, stream_reader.ranges.capacity) * @sizeOf(predicate.Interval);
         for (stream_reader.leaves) |*leaf| total += footprint(leaf);
         stream_reader.retained = total;
     }

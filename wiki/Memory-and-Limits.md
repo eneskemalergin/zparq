@@ -52,7 +52,7 @@ For a stream over a file, the peak of requested live bytes is bounded by:
 - $`S_l`$: the stored bytes of leaf $`l`$'s current page, at most `max_stored_page_bytes`. A buffer source stores nothing, so $`S_l = 0`$.
 - $`H`$: one leaf's header buffer, at most `max_header_bytes`.
 - $`L`$: the stream's fixed state for one leaf: its page reader, two batches, and a view.
-- $`D`$: `max_decode_bytes`: the retained decode state of every leaf, the released storage kept for reuse, and the decode temporaries the leaves take in turn. A filtered stream's index bytes and parsed OffsetIndex locations count here too.
+- $`D`$: `max_decode_bytes`: the retained decode state of every leaf, the released storage kept for reuse, and the decode temporaries the leaves take in turn. A filtered stream's index bytes, parsed OffsetIndex locations, and the row ranges that may match its filter count here too.
 - $`O`$: the copied rows of one batch, at most `max_output_bytes`, and their retained capacity.
 
 The leaves share one stored-page buffer for compressed v1 pages and for dictionaries they do not keep, so the sum over $`S_l`$ overstates that part. Flat rows an Arrow array takes over add nothing to $`O`$: they belong to the array until it is released, outside the stream's limits.

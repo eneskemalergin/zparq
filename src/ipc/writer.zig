@@ -200,7 +200,7 @@ pub const StreamWriter = struct {
         defer self.allocator.free(metadata);
         const offset = self.position;
         try self.emit(metadata, layout.pieces.items);
-        if (self.kind == .file) try self.record_blocks.append(self.allocator, block(offset, metadata.len, spans.body_length));
+        if (self.kind == .file) try self.record_blocks.append(self.allocator, try block(offset, metadata.len, spans.body_length));
     }
 
     fn writeDictionary(self: *StreamWriter, pending: Pending) WriteError!void {
@@ -223,7 +223,7 @@ pub const StreamWriter = struct {
         defer self.allocator.free(metadata);
         const offset = self.position;
         try self.emit(metadata, layout.pieces.items);
-        if (self.kind == .file) try self.dictionary_blocks.append(self.allocator, block(offset, metadata.len, spans.body_length));
+        if (self.kind == .file) try self.dictionary_blocks.append(self.allocator, try block(offset, metadata.len, spans.body_length));
     }
 
     /// For a file: whether the dictionary `id` was written with these values,
@@ -252,8 +252,14 @@ pub const StreamWriter = struct {
         return false;
     }
 
-    fn block(offset: u64, metadata_length: usize, body_length: i64) format.Block {
-        return .{ .offset = @intCast(offset), .metadata_length = @intCast(8 + metadata_length), .body_length = body_length };
+    /// The footer entry of one message. Offsets and lengths past the format's
+    /// signed fields fail with `Overflow`.
+    fn block(offset: u64, metadata_length: usize, body_length: i64) WriteError!format.Block {
+        return .{
+            .offset = std.math.cast(i64, offset) orelse return error.Overflow,
+            .metadata_length = std.math.cast(i32, 8 + metadata_length) orelse return error.Overflow,
+            .body_length = body_length,
+        };
     }
 
     /// Replaces the body pieces with their compressed form, when the writer compresses.

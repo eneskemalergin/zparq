@@ -116,8 +116,10 @@ pub const Pool = struct {
         return pool.allocator.alignedAlloc(u8, .@"64", size);
     }
 
+    /// Keeps `block` as the spare when the pool is open and the block, with the
+    /// batches held, fits `byte_limit`; frees it otherwise.
     pub fn give(pool: *Pool, block: []align(64) u8) void {
-        if (!pool.open) return pool.allocator.free(block);
+        if (!pool.open or pool.batch_bytes + block.len > pool.byte_limit) return pool.allocator.free(block);
         if (pool.spare) |spare| {
             if (spare.len >= block.len) return pool.allocator.free(block);
             pool.allocator.free(spare);
