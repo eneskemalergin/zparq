@@ -740,40 +740,7 @@ class HarnessTests(unittest.TestCase):
                 },
             )
             reports = root / "reports"
-            args = argparse.Namespace(
-                data_dir=data,
-                manifest=[],
-                tier=[],
-                tool=[],
-                case=["no-such-case"],
-                python=DEFAULT_PYTHON,
-                zebrac="zebrac",
-                cache_dir=root / "cache",
-                report_dir=reports,
-                no_lock=False,
-                verbose=0,
-                quiet=True,
-                repeats=3,
-                warmup=1,
-                min_samples=5,
-                max_samples=8,
-                duration=2000,
-                timeout=900,
-                check_timeout=180,
-                helper_timeout=120,
-                build_timeout=1800,
-                rebuild=False,
-                no_build=True,
-                force=False,
-                force_tool=[],
-                force_case=[],
-                no_cache=False,
-                ignore_host=False,
-                check_only=True,
-                dry_run=False,
-                max_load=None,
-                require_all=False,
-            )
+            args = run_namespace(root, data, "zebrac", case=["no-such-case"], check_only=True, no_build=True)
             with self.assertRaisesRegex(HarnessError, "no cases matched"):
                 with contextlib.redirect_stdout(io.StringIO()):
                     cmd_run(args)
@@ -1232,40 +1199,23 @@ def stub_scan_tool(root, tool_id, output_line, *, baseline=False):
 
 
 def run_namespace(root, data, zebrac, **changes):
-    values = {
-        "data_dir": data,
-        "manifest": [],
-        "tier": [],
-        "tool": [],
-        "case": ["benches_tiny-int64"],
-        "python": DEFAULT_PYTHON,
-        "zebrac": str(zebrac),
-        "cache_dir": root / "cache",
-        "report_dir": root / "reports",
-        "verbose": 0,
-        "quiet": True,
-        "repeats": 3,
-        "warmup": 1,
-        "min_samples": 3,
-        "max_samples": 3,
-        "duration": 100,
-        "timeout": 60,
-        "check_timeout": 60,
-        "helper_timeout": 120,
-        "build_timeout": 120,
-        "rebuild": False,
-        "no_build": False,
-        "force": False,
-        "force_tool": [],
-        "force_case": [],
-        "no_cache": False,
-        "ignore_host": False,
-        "check_only": False,
-        "dry_run": False,
-        "build_only": False,
-        "max_load": None,
-        "require_all": False,
-    }
+    """The options of `run` for a test: the parser's defaults, then a scratch tree,
+    a zebrac stub, and short timing settings, then CHANGES."""
+    values = vars(build_parser().parse_args(["run"]))
+    values.update(
+        data_dir=data,
+        case=["benches_tiny-int64"],
+        cache_dir=root / "cache",
+        report_dir=root / "reports",
+        zebrac=str(zebrac),
+        quiet=True,
+        min_samples=3,
+        max_samples=3,
+        duration=100,
+        timeout=60,
+        check_timeout=60,
+        build_timeout=120,
+    )
     values.update(changes)
     return argparse.Namespace(**values)
 

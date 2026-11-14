@@ -19,6 +19,8 @@ import zlib
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from parquet_common import buffer_view
+
 BATCH_ROWS = 65_536
 
 
@@ -48,12 +50,6 @@ def file_order(names, wanted):
     return [name for name in names if name in selected]
 
 
-def _view(buffer, size):
-    if buffer is None or size == 0:
-        return b""
-    return memoryview(buffer)[:size]
-
-
 def _plain(array):
     """The array with the offset and view layouts of the digest's reference: 32-bit offsets, no views."""
     kind = array.type
@@ -80,23 +76,23 @@ class FieldDigest:
         array = _plain(array)
         rows = len(array)
         valid = pc.is_valid(array)
-        self.validity.update(_view(pc.cast(valid, pa.uint8()).buffers()[1], rows))
+        self.validity.update(buffer_view(pc.cast(valid, pa.uint8()).buffers()[1], rows))
         self.rows += rows
         self.nulls += array.null_count
         present = pc.filter(array, valid)
         count = len(present)
         kind = present.type
         if pa.types.is_boolean(kind):
-            self.values.update(_view(pc.cast(present, pa.uint8()).buffers()[1], count))
+            self.values.update(buffer_view(pc.cast(present, pa.uint8()).buffers()[1], count))
         elif pa.types.is_string(kind) or pa.types.is_binary(kind):
             lengths = pc.cast(pc.binary_length(present), pa.uint32())
-            self.lengths.update(_view(lengths.buffers()[1], 4 * count))
+            self.lengths.update(buffer_view(lengths.buffers()[1], 4 * count))
             total = int(pc.sum(lengths).as_py() or 0)
-            self.values.update(_view(present.buffers()[2], total))
+            self.values.update(buffer_view(present.buffers()[2], total))
         elif pa.types.is_dictionary(kind) or pa.types.is_nested(kind) or kind.bit_width % 8:
             raise Unsupported(f"no digest for the type {kind} of {self.name}")
         else:
-            self.values.update(_view(present.buffers()[1], count * (kind.bit_width // 8)))
+            self.values.update(buffer_view(present.buffers()[1], count * (kind.bit_width // 8)))
 
     def line(self):
         return " ".join(

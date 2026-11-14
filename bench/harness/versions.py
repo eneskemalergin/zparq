@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
-from .constants import INSTALLS, PINNED_ZIG
+from .constants import INSTALLS, ZIG_VERSION
 from .model import HostInfo
 from .process import command_first_line
 
@@ -32,9 +33,11 @@ def pinned_version_warnings(
     python_versions_value: dict[str, Any], host: HostInfo, python_path: Path
 ) -> list[str]:
     warnings: list[str] = []
-    zig_version = command_first_line(["zig", "version"], memo=True)
-    if zig_version and zig_version != PINNED_ZIG:
-        warnings.append(f"Zig {zig_version} differs from pinned {PINNED_ZIG}")
+    # The compiler that builds bench/scan: ZPARQ_ZIG, zig by default.
+    zig = os.environ.get("ZPARQ_ZIG", "zig")
+    zig_version = command_first_line([zig, "version"], memo=True)
+    if zig_version and zig_version != ZIG_VERSION:
+        warnings.append(f"Zig {zig_version} differs from pinned {ZIG_VERSION}")
     if python_versions_value.get("python") is None:
         warnings.append(f"Python environment is not usable: {python_path}; run: bash tools/install.sh build python")
     if host.load1 > max(1.0, host.cpu_count * 0.5):

@@ -4,8 +4,8 @@
 #   bash validation/run.sh [MODE...] [options] [-- INPUT.parquet...]
 #
 # Modes (default: integration):
-#   dev          the development check: the builds, the conformance outcomes, and the
-#                quick real-world tier (its selftest, values, memory, and time against
+#   dev          the development check: the builds, the conformance outcomes, the bench
+#                harness's tests, and the quick real-world tier (its selftest, values, memory, and time against
 #                PyArrow; the time ratios are reported, not enforced, since the machine
 #                is shared), then a table of each file's time and peak against PyArrow's
 #   integration  comparator self-tests, unit-test time budget, values against
@@ -120,7 +120,7 @@ corpus=$(realpath -e "$root/tools/.local/installs/parquet-testing/current" 2>/de
 real_dir=$(realpath -m -- "${ZPARQ_REAL_DATA:-$root/tools/.local/installs/real-data/current}")
 
 # Stages that do not run zparq's binaries: they run whatever the build failed.
-build_free="selftest unit-budget tools-check tools-test coverage consumer"
+build_free="selftest unit-budget tools-check tools-test coverage consumer bench-test"
 build_failed=0
 last_state=""
 
@@ -404,6 +404,16 @@ conformance_outcomes() {
   "$1" conformance-record "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" conformance --zparq "$safe/bin/zparq-dump" --zparq-layout record --parquet-rs "$bin/parquet-rs-dump" --corpus "$corpus" --expected "$validation/conformance/expected.tsv" --overrides "$validation/conformance/expected-record.tsv"
 }
 
+# The record-writer and ipc stages, declared by dev and by integration. record-writer
+# takes the same files in both modes; ipc takes the files of its mode.
+record_writer_stage() {
+  parallel_stage record-writer "$python" "$safe/bin/zparq-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zparq-record-write" --directory "$output/record-writer" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zparq-dump "$safe/bin/zparq-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
+}
+
+ipc_stage() {
+  parallel_stage ipc "$python" "$safe/bin/zparq-ipc-write" "$safe/bin/zparq-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zparq-ipc-write" --rewrite "$safe/bin/zparq-ipc-rewrite" --directory "$output/ipc" "$@"
+}
+
 # The development table: each file's time and peak against PyArrow's, from the logs of
 # real-time and real-memory. A file that is not timed shows dashes in the time columns.
 dev_summary() {
@@ -447,8 +457,9 @@ for mode in "${modes[@]}"; do
       fast_build_stage
       conformance_outcomes parallel_stage
       real_checks parallel_stage
-      parallel_stage record-writer "$python" "$safe/bin/zparq-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zparq-record-write" --directory "$output/record-writer" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zparq-dump "$safe/bin/zparq-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
-      parallel_stage ipc "$python" "$safe/bin/zparq-ipc-write" "$safe/bin/zparq-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zparq-ipc-write" --rewrite "$safe/bin/zparq-ipc-rewrite" --directory "$output/ipc" "${record_fixtures[@]}"
+      parallel_stage bench-test "$python" -- "$python" -B "$root/bench/bench_test.py"
+      record_writer_stage
+      ipc_stage "${record_fixtures[@]}"
       parallel_stage prune "$python" "$safe/bin/zparq-prune" "$safe/bin/zparq-rewrite" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zparq-prune" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/prune" --cases 12 "$root/tests/data/pruning.parquet"
       time_flags=(--report-only)
       real_time
@@ -475,8 +486,8 @@ for mode in "${modes[@]}"; do
       parallel_stage writer-2049 "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zparq-rewrite" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/writer-2049" --rows 2049
       parallel_stage records "$python" "$safe/lib/libzparq_interop.so" -- "$python" -B "$checks/record_check.py" --library "$safe/lib/libzparq_interop.so" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/records"
       parallel_stage ingestion "$python" "$safe/bin/zparq-ingest" "$bin/arrow-cpp-rewrite" -- "$python" -B "$checks/check_ingestion.py" --ingest "$safe/bin/zparq-ingest" --rewrite "$safe/bin/zparq-rewrite" --cpp "$bin/arrow-cpp-rewrite" --directory "$output/ingestion" "${flat_fixtures[@]}"
-      parallel_stage ipc "$python" "$safe/bin/zparq-ipc-write" "$safe/bin/zparq-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zparq-ipc-write" --rewrite "$safe/bin/zparq-ipc-rewrite" --directory "$output/ipc" "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage record-writer "$python" "$safe/bin/zparq-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zparq-record-write" --directory "$output/record-writer" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zparq-dump "$safe/bin/zparq-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
+      ipc_stage "${fixtures[@]}" "${inputs[@]}"
+      record_writer_stage
       # The prune cases run as one stage per job, side by side; the stages take the input
       # files from one shared list, largest first, so each takes more while the others work.
       mkdir -p "$output/prune-claims"

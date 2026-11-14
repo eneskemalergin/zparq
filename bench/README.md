@@ -32,7 +32,7 @@ python3 bench/bench.py run --manifest bench/manifests/dictionary.json
 python3 bench/bench.py history --limit 10
 python3 bench/bench.py gc --keep-runs 20 --yes     # drop older reports and stale cache entries
 python3 bench/bench.py clean --yes                 # drop the caches, keep reports
-python3 bench/bench_test.py                        # the harness's own tests
+python3 bench/bench_test.py                        # the harness's own tests; validation/run.sh dev runs them too
 ```
 
 Without a manifest, the harness reads every `benches_*.parquet` under `data/bench` with the columns `int64`, `float64`, `string`, and `bool`. [Manifests](manifests/README.md) select cases, tiers, and output groups.

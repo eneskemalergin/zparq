@@ -67,6 +67,9 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "peers" / "py"))
+from parquet_common import ALLOCATOR_TUNABLES, buffer_view, page_header  # noqa: E402
+
 BATCH_ROWS = 65_536
 MIB = 1 << 20
 # The default limits of docs/api.md: the decode budget, the output per batch,
@@ -100,12 +103,8 @@ class Failure(Exception):
 
 # --- zparq: the adapter's outcome and digests -------------------------------
 
-# Every zparq process this module starts runs with two glibc tunables: its large
-# page bodies are fresh allocations, so huge pages cut their fault cost, and a
-# 32 MiB mmap threshold serves bodies below it from the heap, which keeps freed
-# memory for the next page instead of unmapping it (validation/README.md). The
-# peers' environments are not changed.
-ALLOCATOR_TUNABLES = "glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=33554432"
+# Every zparq process this module starts runs with the allocator tunables of
+# parquet_common (validation/README.md). The peers' environments are not changed.
 
 
 def zparq_env():
@@ -158,12 +157,6 @@ def parse_field(line):
 # --- PyArrow: the same digests from its batches ------------------------------
 
 
-def _view(buffer, size):
-    if buffer is None or size == 0:
-        return b""
-    return memoryview(buffer)[:size]
-
-
 def canonical(value, sink):
     """The canonical form of stream.zig for one value of a nested or flat field:
     N for null, T or F, i<decimal>; for integers, d<hex bits>; for floats,
@@ -213,7 +206,7 @@ class Column:
     def add(self, array):
         rows = len(array)
         valid = pc.is_valid(array)
-        self.validity.update(_view(pc.cast(valid, pa.uint8()).buffers()[1], rows))
+        self.validity.update(buffer_view(pc.cast(valid, pa.uint8()).buffers()[1], rows))
         self.rows += rows
         self.nulls += array.null_count
         if pa.types.is_nested(array.type):
@@ -230,16 +223,16 @@ class Column:
         count = len(present)
         kind = present.type
         if pa.types.is_boolean(kind):
-            self.values.update(_view(pc.cast(present, pa.uint8()).buffers()[1], count))
+            self.values.update(buffer_view(pc.cast(present, pa.uint8()).buffers()[1], count))
         elif pa.types.is_string(kind) or pa.types.is_binary(kind):
             lengths = pc.cast(pc.binary_length(present), pa.uint32())
-            self.lengths.update(_view(lengths.buffers()[1], 4 * count))
+            self.lengths.update(buffer_view(lengths.buffers()[1], 4 * count))
             total = int(pc.sum(lengths).as_py() or 0)
-            self.values.update(_view(present.buffers()[2], total))
+            self.values.update(buffer_view(present.buffers()[2], total))
         elif pa.types.is_dictionary(kind) or pa.types.is_nested(kind) or kind.bit_width % 8:
             raise Failure(f"no digest for the type {kind} of {self.name}")
         else:
-            self.values.update(_view(present.buffers()[1], count * (kind.bit_width // 8)))
+            self.values.update(buffer_view(present.buffers()[1], count * (kind.bit_width // 8)))
 
     def key(self, index):
         return (index, self.name, self.rows, self.nulls, self.validity.hexdigest(), self.lengths.hexdigest(), self.values.hexdigest())
@@ -266,81 +259,12 @@ def compare_fields(zparq, pyarrow):
 # --- layout: what the memory bound is computed from --------------------------
 
 
-def _varint(buf, p):
-    shift = result = 0
-    while True:
-        byte = buf[p]
-        p += 1
-        result |= (byte & 0x7F) << shift
-        shift += 7
-        if not byte & 0x80:
-            return result, p
-
-
-def _zigzag(value):
-    return (value >> 1) ^ -(value & 1)
-
-
-def _thrift_value(buf, p, kind):
-    if kind in (1, 2):
-        return kind == 1, p
-    if kind == 3:
-        return buf[p], p + 1
-    if kind in (4, 5, 6):
-        value, p = _varint(buf, p)
-        return _zigzag(value), p
-    if kind == 7:
-        return None, p + 8
-    if kind == 8:
-        size, p = _varint(buf, p)
-        return bytes(buf[p:p + size]), p + size
-    if kind in (9, 10):
-        header = buf[p]
-        p += 1
-        size, element = header >> 4, header & 0x0F
-        if size == 15:
-            size, p = _varint(buf, p)
-        items = []
-        for _ in range(size):
-            item, p = _thrift_value(buf, p, element)
-            items.append(item)
-        return items, p
-    if kind == 12:
-        return _thrift_struct(buf, p)
-    raise Failure(f"unknown thrift type {kind}")
-
-
-def _thrift_struct(buf, p):
-    fields, last = {}, 0
-    while True:
-        header = buf[p]
-        p += 1
-        if header == 0:
-            return fields, p
-        kind, delta = header & 0x0F, header >> 4
-        if delta:
-            field_id = last + delta
-        else:
-            raw, p = _varint(buf, p)
-            field_id = _zigzag(raw)
-        last = field_id
-        value, p = _thrift_value(buf, p, kind)
-        fields[field_id] = value
-
-
 def read_page_header(handle, position):
     """The PageHeader at POSITION: its fields and its length in bytes."""
-    window = 512
-    while True:
-        handle.seek(position)
-        buf = handle.read(window)
-        try:
-            fields, end = _thrift_struct(buf, 0)
-            return fields, end
-        except IndexError:
-            if len(buf) < window or window >= HEADER_BUDGET:
-                raise Failure(f"page header at {position} does not fit {window} bytes")
-            window *= 2
+    try:
+        return page_header(handle, position, HEADER_BUDGET)
+    except ValueError as error:
+        raise Failure(str(error)) from error
 
 
 class Layout:
