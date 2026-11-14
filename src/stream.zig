@@ -133,13 +133,7 @@ pub const ColumnView = struct {
             @memset(result.value_bytes.items, 0);
             bits.copy(result.value_bytes.items, 0, source.value_bytes.items, view.offset, view.len);
         } else {
-            const width: usize = switch (source.physical_type) {
-                .int32, .float => 4,
-                .int64, .double => 8,
-                .int96 => 12,
-                .fixed_len_byte_array => source.type_length,
-                else => unreachable,
-            };
+            const width = source.physical_type.fixedWidth(source.type_length).?;
             try result.value_bytes.appendSlice(allocator, source.value_bytes.items[view.offset * width ..][0 .. view.len * width]);
         }
         if (source.max_definition_level > 1) try result.def_levels.appendSlice(allocator, source.def_levels.items[view.offset..][0..view.len]);
@@ -209,13 +203,8 @@ pub const ColumnCursor = struct {
         var count = available;
         const budget = cursor.options.max_output_bytes;
         const batch = &cursor.pages.batch;
-        const width: usize = switch (batch.physical_type) {
-            .boolean => 0,
-            .int32, .float => 4,
-            .int64, .double => 8,
-            .int96 => 12,
-            .fixed_len_byte_array => batch.type_length,
-            .byte_array => 0,
+        const width: usize = batch.physical_type.fixedWidth(batch.type_length) orelse switch (batch.physical_type) {
+            .boolean, .byte_array => 0,
             else => return error.UnsupportedPhysicalType,
         };
         if (batch.physical_type == .byte_array) {

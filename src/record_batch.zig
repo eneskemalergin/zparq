@@ -1248,12 +1248,8 @@ fn stepRecord(leaf: *const Leaf, from: Cursor) Error!Cursor {
 }
 
 fn fixedWidth(batch: *const ColumnChunk) Error!usize {
-    return switch (batch.physical_type) {
+    return batch.physical_type.fixedWidth(batch.type_length) orelse switch (batch.physical_type) {
         .boolean => 1,
-        .int32, .float => 4,
-        .int64, .double => 8,
-        .int96 => 12,
-        .fixed_len_byte_array => batch.type_length,
         else => error.UnsupportedPhysicalType,
     };
 }

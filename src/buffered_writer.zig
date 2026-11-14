@@ -38,12 +38,8 @@ pub const BufferedWriter = struct {
         var minimum: usize = 0;
         var base: usize = 0;
         for (fields) |field| {
-            const width: usize = switch (field.physical_type) {
+            const width: usize = field.physical_type.fixedWidth(field.type_length) orelse switch (field.physical_type) {
                 .boolean => 1,
-                .int32, .float => 4,
-                .int64, .double => 8,
-                .int96 => 12,
-                .fixed_len_byte_array => field.type_length,
                 .byte_array => 4,
                 else => return error.UnsupportedType,
             };
@@ -97,12 +93,8 @@ pub const BufferedWriter = struct {
         for (0..rows) |row| {
             var cost: usize = 0;
             for (views, buffered.writer.fields) |view, field| {
-                const width: usize = switch (field.physical_type) {
+                const width: usize = field.physical_type.fixedWidth(field.type_length) orelse switch (field.physical_type) {
                     .boolean => 1,
-                    .int32, .float => 4,
-                    .int64, .double => 8,
-                    .int96 => 12,
-                    .fixed_len_byte_array => field.type_length,
                     .byte_array => std.math.add(usize, 4, if (view.isNull(row)) 0 else view.byteArray(row).len) catch return error.GroupTooLarge,
                     else => return error.UnsupportedType,
                 };
@@ -156,13 +148,7 @@ pub const BufferedWriter = struct {
                 .byte_array => try column.offsets.ensureTotalCapacityPrecise(allocator, count + 1),
                 .boolean => try column.value_bytes.ensureTotalCapacityPrecise(allocator, (count + 7) / 8),
                 else => {
-                    const width: usize = switch (column.physical_type) {
-                        .int32, .float => 4,
-                        .int64, .double => 8,
-                        .int96 => 12,
-                        .fixed_len_byte_array => column.type_length,
-                        else => unreachable,
-                    };
+                    const width = column.physical_type.fixedWidth(column.type_length).?;
                     try column.value_bytes.ensureTotalCapacityPrecise(allocator, count * width);
                 },
             }
@@ -187,13 +173,7 @@ pub const BufferedWriter = struct {
                 bits.set(column.value_bytes.items, index, !absent and view.boolean(row));
             },
             else => {
-                const width: usize = switch (column.physical_type) {
-                    .int32, .float => 4,
-                    .int64, .double => 8,
-                    .int96 => 12,
-                    .fixed_len_byte_array => column.type_length,
-                    else => unreachable,
-                };
+                const width = column.physical_type.fixedWidth(column.type_length).?;
                 if (absent) column.value_bytes.appendNTimesAssumeCapacity(0, width) else column.value_bytes.appendSliceAssumeCapacity(view.batch.value_bytes.items[(view.offset + row) * width ..][0..width]);
             },
         }

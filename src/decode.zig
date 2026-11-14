@@ -477,24 +477,14 @@ fn decompress(ctx: Context, payload: []const u8, uncompressed_size: usize) Error
 
 /// Byte width of one fixed-width value of `column`, or 0 for byte arrays and booleans.
 fn columnWidth(column: Column) usize {
-    return switch (column.physical_type) {
-        .int32, .float => 4,
-        .int64, .double => 8,
-        .int96 => 12,
-        .fixed_len_byte_array => std.math.cast(usize, column.type_length) orelse 0,
-        else => 0,
-    };
+    return column.physical_type.fixedWidth(std.math.cast(usize, column.type_length) orelse 0) orelse 0;
 }
 
 /// Byte width of one fixed-width value slot.
 fn valueWidth(batch: *const ColumnChunk) Error!usize {
-    return switch (batch.physical_type) {
-        .int32, .float => 4,
-        .int64, .double => 8,
-        .int96 => 12,
-        .fixed_len_byte_array => batch.type_length,
+    return batch.physical_type.fixedWidth(batch.type_length) orelse switch (batch.physical_type) {
         .boolean, .byte_array => 0,
-        _ => error.UnsupportedPhysicalType,
+        else => error.UnsupportedPhysicalType,
     };
 }
 

@@ -27,6 +27,19 @@ pub const PhysicalType = enum(i32) {
     byte_array = 6,
     fixed_len_byte_array = 7,
     _,
+
+    /// Bytes of one value of a fixed-width type: 4, 8, or 12, or
+    /// `type_length` for FIXED_LEN_BYTE_ARRAY. Null for BOOLEAN, which is
+    /// bit-packed, for BYTE_ARRAY, and for a type the format does not define.
+    pub fn fixedWidth(physical: PhysicalType, type_length: usize) ?usize {
+        return switch (physical) {
+            .int32, .float => 4,
+            .int64, .double => 8,
+            .int96 => 12,
+            .fixed_len_byte_array => type_length,
+            else => null,
+        };
+    }
 };
 
 pub const Repetition = enum(i32) {

@@ -455,12 +455,8 @@ pub const Writer = struct {
         }
         errdefer writer.state = .failed;
         // Byte-array widths are read per entry; every other type has one width.
-        const fixed_width: usize = switch (batch.physical_type) {
+        const fixed_width: usize = batch.physical_type.fixedWidth(batch.type_length) orelse switch (batch.physical_type) {
             .boolean => 1,
-            .int32, .float => 4,
-            .int64, .double => 8,
-            .int96 => 12,
-            .fixed_len_byte_array => batch.type_length,
             .byte_array => 0,
             else => return error.UnsupportedType,
         };
@@ -553,13 +549,7 @@ pub const Writer = struct {
                         try writer.observe(.byte_array, writer.orders[writer.column], bytes);
                     },
                     else => {
-                        const width: usize = switch (batch.physical_type) {
-                            .int32, .float => 4,
-                            .int64, .double => 8,
-                            .int96 => 12,
-                            .fixed_len_byte_array => batch.type_length,
-                            else => unreachable,
-                        };
+                        const width = batch.physical_type.fixedWidth(batch.type_length).?;
                         const bytes = batch.value_bytes.items[current_slot * width ..][0..width];
                         try writer.observe(batch.physical_type, writer.orders[writer.column], bytes);
                         try writer.putValue(out, use_dictionary, bytes);
@@ -639,11 +629,7 @@ pub const Writer = struct {
     fn appendBuffered(writer: *Writer, view: stream.ColumnView, field: Field) WriteError!void {
         const pending = &writer.pending;
         const allocator = writer.allocator;
-        const width: usize = switch (field.physical_type) {
-            .int32, .float => 4,
-            .int64, .double => 8,
-            .int96 => 12,
-            .fixed_len_byte_array => field.type_length,
+        const width: usize = field.physical_type.fixedWidth(field.type_length) orelse switch (field.physical_type) {
             .boolean => 1,
             .byte_array => 0,
             else => return error.UnsupportedType,
@@ -865,13 +851,7 @@ pub const Writer = struct {
         const out = if (staged) &writer.plain_values.writer else &writer.payload.writer;
         const bulk = builtin.cpu.arch.endian() == .little and view.nullCount() == 0 and field.physical_type != .boolean and field.physical_type != .byte_array and !use_dictionary;
         if (bulk) {
-            const width: usize = switch (field.physical_type) {
-                .int32, .float => 4,
-                .int64, .double => 8,
-                .int96 => 12,
-                .fixed_len_byte_array => field.type_length,
-                else => unreachable,
-            };
+            const width = field.physical_type.fixedWidth(field.type_length).?;
             const order = writer.orders[writer.column];
             if (order != .none) for (0..view.len) |i| {
                 const start = (view.offset + i) * width;
@@ -1369,14 +1349,8 @@ pub const Writer = struct {
 /// The PLAIN size of one value of a fixed-width field, or null for a byte array
 /// or a type the writer does not take.
 fn fixedValueBytes(field: Field) ?usize {
-    return switch (field.physical_type) {
-        .boolean => 1,
-        .int32, .float => 4,
-        .int64, .double => 8,
-        .int96 => 12,
-        .fixed_len_byte_array => field.type_length,
-        else => null,
-    };
+    if (field.physical_type == .boolean) return 1;
+    return field.physical_type.fixedWidth(field.type_length);
 }
 
 /// Whether the option's dictionary policy covers the field's type. BOOLEAN
