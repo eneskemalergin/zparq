@@ -42,7 +42,7 @@ same as the Parquet file: True
 
 `read_ipc.py` opens the file with PyArrow 25.0.1, prints its batch count, row count, and schema, and compares the table with PyArrow's own reading of `pruning.parquet`. One batch per row group, because `max_rows` is 1000 and a batch never spans two row groups.
 
-- `writeArray(array)` writes one record batch and borrows the array for the call. `writeStream(stream)` writes every batch of an Arrow C stream and releases each array after writing it.
+- `writeArray(array)` writes one record batch and borrows the array for the call. A root struct with nulls fails with `error.InvalidArray`: an IPC record batch has no validity for its rows. `writeStream(stream)` writes every batch of an Arrow C stream and releases each array after writing it.
 - `finish()` writes the end marker, and for a file the footer, then flushes the sink. `deinit()` only frees storage.
 - A writer that fails stays failed: no later call succeeds, and the output has no end marker or footer.
 - `compression` (default `null`) compresses every buffer as one Zstandard frame at level 1 (`.zstd`) or one LZ4 frame (`.lz4_frame`). A buffer that does not shrink is stored as it is.

@@ -37,7 +37,7 @@ const predicate_mod = @import("predicate.zig");
 /// The filter terms that `RecordBatchReaderOptions.filter` takes. The rest of
 /// `predicate.zig` is internal.
 pub const predicate = struct {
-    pub const Value = predicate_mod.Value;
+    pub const Literal = predicate_mod.Literal;
     pub const Range = predicate_mod.Range;
     pub const Op = predicate_mod.Op;
     pub const Term = predicate_mod.Term;

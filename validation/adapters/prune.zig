@@ -193,7 +193,7 @@ fn parseTerm(arena: std.mem.Allocator, fields: []const Field, spec: []const u8) 
     return .{ .field = field, .op = op_value };
 }
 
-fn literal(arena: std.mem.Allocator, kind: Kind, token: []const u8) !predicate.Value {
+fn literal(arena: std.mem.Allocator, kind: Kind, token: []const u8) !predicate.Literal {
     return switch (kind.physical) {
         .int32, .int64 => if (kind.unsigned)
             .{ .unsigned = try std.fmt.parseInt(u64, token, 10) }

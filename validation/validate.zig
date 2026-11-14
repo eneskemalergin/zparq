@@ -220,7 +220,7 @@ fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: 
 /// another kind than the column's is refused, and the matching one reads, so the
 /// page index can seek past the pages a greater-than literal rules out.
 fn readFilteredAndSelected(allocator: Allocator, reader: *zparq.Reader, top_level: usize) !void {
-    const literals = [_]zparq.predicate.Value{ .{ .signed = 1 }, .{ .unsigned = 1 }, .{ .float = 0.5 }, .{ .bytes = "m" } };
+    const literals = [_]zparq.predicate.Literal{ .{ .signed = 1 }, .{ .unsigned = 1 }, .{ .float = 0.5 }, .{ .bytes = "m" } };
     for (0..top_level) |field| {
         for (literals) |literal| {
             const filter = [_]zparq.predicate.Term{.{ .field = field, .op = .{ .gt = literal } }};

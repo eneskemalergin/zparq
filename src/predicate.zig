@@ -24,7 +24,7 @@ const std = @import("std");
 const metadata = @import("metadata.zig");
 
 /// A literal of a term.
-pub const Value = union(enum) {
+pub const Literal = union(enum) {
     signed: i64,
     unsigned: u64,
     float: f64,
@@ -32,14 +32,14 @@ pub const Value = union(enum) {
 };
 
 /// Inclusive bounds of a `between` term.
-pub const Range = struct { lo: Value, hi: Value };
+pub const Range = struct { lo: Literal, hi: Literal };
 
 pub const Op = union(enum) {
-    eq: Value,
-    lt: Value,
-    le: Value,
-    gt: Value,
-    ge: Value,
+    eq: Literal,
+    lt: Literal,
+    le: Literal,
+    gt: Literal,
+    ge: Literal,
     between: Range,
     is_null,
     is_not_null,
@@ -111,7 +111,7 @@ fn integerMax(physical: metadata.PhysicalType, unsigned: bool) i128 {
 }
 
 /// The value of an integer literal of either sign.
-fn integerLiteral(value: Value) ?i128 {
+fn integerLiteral(value: Literal) ?i128 {
     return switch (value) {
         .signed => |s| s,
         .unsigned => |u| u,
@@ -119,7 +119,7 @@ fn integerLiteral(value: Value) ?i128 {
     };
 }
 
-fn checkValue(column: Column, value: Value) Error!void {
+fn checkValue(column: Column, value: Literal) Error!void {
     switch (column.physical) {
         // A literal of the other sign must be within the leaf's range, so a
         // negative literal never matches an unsigned leaf.
@@ -153,7 +153,7 @@ pub const Bounds = struct {
 
 /// Compares a stored bound with a literal. Null when the bound cannot be
 /// compared: a wrong length or a NaN.
-fn compareBound(column: Column, bytes: []const u8, value: Value) ?std.math.Order {
+fn compareBound(column: Column, bytes: []const u8, value: Literal) ?std.math.Order {
     switch (column.physical) {
         .int32 => {
             if (bytes.len != 4) return null;
@@ -200,25 +200,25 @@ fn compareBound(column: Column, bytes: []const u8, value: Value) ?std.math.Order
 
 // Each helper answers "may this bound allow the comparison"; an unknown bound allows it.
 
-fn minAtMost(column: Column, min: ?[]const u8, value: Value) bool {
+fn minAtMost(column: Column, min: ?[]const u8, value: Literal) bool {
     const bound = min orelse return true;
     const order = compareBound(column, bound, value) orelse return true;
     return order != .gt;
 }
 
-fn minBelow(column: Column, min: ?[]const u8, value: Value) bool {
+fn minBelow(column: Column, min: ?[]const u8, value: Literal) bool {
     const bound = min orelse return true;
     const order = compareBound(column, bound, value) orelse return true;
     return order == .lt;
 }
 
-fn maxAtLeast(column: Column, max: ?[]const u8, value: Value) bool {
+fn maxAtLeast(column: Column, max: ?[]const u8, value: Literal) bool {
     const bound = max orelse return true;
     const order = compareBound(column, bound, value) orelse return true;
     return order != .lt;
 }
 
-fn maxAbove(column: Column, max: ?[]const u8, value: Value) bool {
+fn maxAbove(column: Column, max: ?[]const u8, value: Literal) bool {
     const bound = max orelse return true;
     const order = compareBound(column, bound, value) orelse return true;
     return order == .gt;

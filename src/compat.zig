@@ -14,7 +14,7 @@ pub fn enumToInt(e: anytype) @typeInfo(@TypeOf(e)).@"enum".tag_type {
 
 /// The value of enum `E` for the integer `raw`: `@enumFromInt` on both versions.
 /// Zig 0.17's formatter rewrites that builtin to `@fromBackingInt`, which Zig
-/// 0.16 lacks.
+/// 0.16 lacks. `raw` must name a value of `E` unless `E` is non-exhaustive.
 pub fn enumFromInt(comptime E: type, raw: anytype) E {
     return @enumFromInt(raw);
 }

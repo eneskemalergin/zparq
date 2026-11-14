@@ -85,6 +85,7 @@ A group over the budget fails with that error and returns none of its rows. Read
 | `max_group_rows`            | 1,048,576 | `RecordWriter` groups   |
 | `max_group_bytes`           | 64 MiB    | `RecordWriter` groups   |
 
+- `max_page_rows` and `max_page_bytes` are at most 2^31 - 1, the largest count a page header stores.
 - Page limits split larger appends across pages. Only a single value larger than `max_page_bytes` fails, with `error.PageTooLarge`. With `coalesce_pages`, small appends are copied into one bounded pending page first.
 - A dictionary-encoded chunk holds its pages until the dictionary is final, so its memory grows with the pages before the fallback, or with the whole chunk when the dictionary never reaches its bound.
 - The footer is capped by `max_footer_bytes` (`error.FooterTooLarge`). Its parsed form, the tables of row groups, column chunks, paths, and key-value pairs, is charged to `max_metadata_bytes` (`error.MetadataTooLarge`) before each allocation, so a small footer cannot make the reader allocate far more than the budget.
