@@ -24,6 +24,8 @@
 #                read in the spaced layout and through the default reader
 #   coverage     line coverage of the unit tests with kcov
 #   tools        the installed peers and tools/install.sh itself
+#   consumer     the package fetched as a user's project would fetch it, built and read
+#                (part of integration; alone, it checks a second compiler)
 #   real         the real-world corpus (the real-data peer, tiers in its corpus.tsv):
 #                each file streamed with the default options through the default
 #                reader, values against PyArrow, peak memory and growth against the
@@ -72,7 +74,7 @@ modes=() inputs=()
 usage() { sed -n '2,/^set -uo/{/^set -uo/!p}' "$0" | sed 's/^# \{0,1\}//'; }
 while (( $# )); do
   case $1 in
-    dev | integration | conformance | mutate | coverage | tools | real | peers | release) modes+=("$1"); shift ;;
+    dev | integration | conformance | mutate | coverage | tools | real | peers | release | consumer) modes+=("$1"); shift ;;
     --output) output=$2; shift 2 ;;
     --seed) seed=$2; shift 2 ;;
     --duration) duration=$2; shift 2 ;;
@@ -419,6 +421,25 @@ ipc_stage() {
 # draws its cases from its own seed. PREFIX names the stages (PREFIX-1 to PREFIX-N), TIER
 # is the corpus tier, and SCOPE is written (each file as written) or all (with its
 # page-indexed copies); the files follow.
+# Runs one `validate` subcommand as `jobs` stages, PREFIX-1 to PREFIX-N, each over its
+# share of the files: the files are dealt out largest first, so the shards take about
+# the same time. Each file is still checked in full; only the wall time is split.
+validate_shards() {
+  local prefix=$1 shard file i
+  local -a args=() files=() sorted=() part=()
+  shift
+  while [[ $1 != -- ]]; do args+=("$1"); shift; done
+  shift
+  files=("$@")
+  mapfile -t sorted < <(for file in "${files[@]}"; do printf '%s\t%s\n' "$(stat -c %s -- "$file")" "$file"; done | sort -t$'\t' -k1,1nr | cut -f2)
+  for ((shard = 0; shard < jobs; shard++)); do
+    part=()
+    for ((i = shard; i < ${#sorted[@]}; i += jobs)); do part+=("${sorted[i]}"); done
+    (( ${#part[@]} )) || continue
+    parallel_stage "$prefix-$((shard + 1))" "$safe/bin/validate" -- "$safe/bin/validate" "${args[@]}" "${part[@]}"
+  done
+}
+
 prune_stages() {
   local prefix=$1 tier_name=$2 scope=$3 shard
   local -a variants=()
@@ -481,6 +502,9 @@ for mode in "${modes[@]}"; do
       time_flags=(--report-only)
       real_time
       ;;
+    consumer)
+      parallel_stage consumer "$validation/consumer/build.zig" -- consumer
+      ;;
     tools)
       stage tools-check "$root/tools/install.sh" -- bash "$root/tools/install.sh" check all
       stage tools-test "$root/tools/install.sh" -- bash "$checks/tools_test.sh"
@@ -506,10 +530,10 @@ for mode in "${modes[@]}"; do
       ipc_stage "${fixtures[@]}" "${inputs[@]}"
       record_writer_stage
       prune_stages prune quick written "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage leaks "$safe/bin/validate" -- "$safe/bin/validate" leaks --max-failures 2000 "${fixtures[@]}" "${inputs[@]}"
+      validate_shards leaks leaks --max-failures 2000 -- "${fixtures[@]}" "${inputs[@]}"
       parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${inputs[@]}"
       parallel_stage single-stream "$safe/bin/validate" -- "$safe/bin/validate" single-stream "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage corrupt "$safe/bin/validate" -- "$safe/bin/validate" corrupt --max-offsets 4000 "${fixtures[@]}" "${inputs[@]}"
+      validate_shards corrupt corrupt --max-offsets 4000 -- "${fixtures[@]}" "${inputs[@]}"
       parallel_stage consumer "$validation/consumer/build.zig" -- consumer
       ;;
     conformance)
