@@ -46,8 +46,12 @@ Reading a column gives physical values whatever the annotation. The annotation m
 | FILE                    | physical | no         |
 | FINITE_VECTOR           | physical | no         |
 
-- ENUM and JSON read as UTF-8 strings, and BSON as binary. An ENUM, JSON, or BSON converted type reads the same way. ENUM and JSON are written from UTF-8 values, which are checked, and BSON from bytes. Arrow has no ENUM or BSON type, so an Arrow field names them with the extension `parquet.enum` or `parquet.bson`; JSON takes the Arrow extension `arrow.json`.
-- VARIANT, GEOMETRY, GEOGRAPHY, FILE, and FINITE_VECTOR read their physical type. Their own meaning is not read yet.
+- ENUM and JSON read as UTF-8 strings, and BSON as binary. An ENUM, JSON, or BSON converted type reads the same way. ENUM and JSON are written from UTF-8 values, which are checked, and BSON from bytes. Arrow has no ENUM or BSON type, so an Arrow field names them with the extension `parquet.enum` or `parquet.bson`; JSON takes the Arrow extension `arrow.json`. A name that needs the other storage type fails with `error.InvalidSchema`, and so does an ENUM, JSON, or BSON annotation on a column that is not BYTE_ARRAY.
+- VARIANT, GEOMETRY, GEOGRAPHY, FILE, and FINITE_VECTOR read their physical type. Their own meaning is not read yet, and a group with the VARIANT annotation is a struct.
+- An unrecognized annotation does not fail a read. The column reads its physical type, and a group with one is a struct. Arrow export follows the same rule.
+- A UUID annotation on FIXED_LEN_BYTE_ARRAY(16) reads as fixed-size binary of 16 bytes (`w:16`). On any other physical type the column reads its physical type.
+- An UNKNOWN annotation reads as an Arrow null array (`n`) of the column's rows, all null, with no validity buffer. A value present in the column fails with `error.InvalidMetadata`, and an UNKNOWN leaf under a repeated field fails with `error.UnsupportedNesting`.
+- `initSchema` writes the ConvertedType that matches each logical annotation, which readers that predate logical types look for. A DECIMAL node without its own scale and precision takes them from the annotation.
 
 - DECIMAL converts to Decimal128 and must fit it; from Arrow, `d:P,S` with P up to 38 is written. TIMESTAMP keeps whether it is adjusted to UTC, but not a zone name.
 - A schema may nest at most 64 levels deep; a deeper one fails at open with `SchemaTooDeep`.
@@ -85,6 +89,8 @@ Reading a column gives physical values whatever the annotation. The annotation m
 
 - LZ4 is the deprecated Hadoop framing. A page is read as Hadoop frames when they account for all its bytes, and as one raw block otherwise. zparq writes one Hadoop frame per page; LZ4_RAW is the successor.
 - Gzip and Zstd accept concatenated members and frames and check their content checksums. A Zstd frame that needs a dictionary is refused.
+- Gzip pages are inflated by the system libdeflate, Zstd pages by libzstd, and Brotli pages by libbrotlidec, which holds the static dictionary of RFC 7932. A malformed or truncated Brotli stream, or bytes after its end, fails with `error.CorruptCompressedData`.
+- An LZ4 block must follow the LZ4 end-of-block rule: it ends with at least five literals, as every LZ4 encoder writes it.
 
 ## Pages and metadata
 
@@ -129,7 +135,7 @@ How each Arrow type moves: out of a Parquet file (through the record stream or `
 
 - Views and dictionaries come out of Parquet only for flat byte-array fields named in `view_fields` and `dictionary_fields` ([Record batches](Record-Batches#byte-arrays-as-dictionaries-or-views)).
 - `*` Large types come out of Parquet with the `large_offsets` option of `RecordBatchReader` ([Record batches](Record-Batches#as-arrow)); the default output keeps 32-bit offsets.
-- Null, duration, interval, union, fixed-size list, run-end encoded, and list view arrays are refused everywhere, as are delta dictionaries in IPC.
+- Duration, interval, union, fixed-size list, run-end encoded, and list view arrays are refused everywhere. Null arrays are refused by `RecordWriter` and IPC; the one null array that Parquet produces is an UNKNOWN column. Delta dictionaries are refused in IPC.
 - Arrow date64 and time32 in seconds are refused by `RecordWriter`; Parquet's TIME has no seconds unit.
 - `arrow.importArray` copies one primitive array (booleans, 32 and 64-bit integers, floats, binary, UTF-8, and fixed-size binary) into a `ColumnChunk`.
 

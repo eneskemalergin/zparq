@@ -16,7 +16,7 @@ Three calls produce Arrow arrays from a reader. They differ in how much they hol
 
 **`arrow.exportRecordStream(records)`** wraps a `RecordBatchReader` as an Arrow C stream and takes ownership of it. Each `get_next` returns one owned struct array, `get_schema` the struct schema, and the end is an array whose `release` is null, which is distinct from an empty array. Calls on one stream must be serialized.
 
-**`readRowGroup(allocator, &reader, group)`** builds a whole row group as one struct array, and `readRowGroupFields` builds only the top-level fields you list, in your order, decoding only their leaves. It is not incremental: the row group's leaves and the rebuilt arrays are all in memory at once. The group is read as one batch under a fixed budget of 1 GiB, and a larger group fails with `OutputTooLarge` rather than returning part of it; [Memory and limits](Memory-and-Limits#whole-row-groups) gives the budget.
+**`readRowGroup(allocator, &reader, group)`** builds a whole row group as one struct array, and `readRowGroupFields` builds only the top-level fields you list, in your order, decoding only their leaves. It is not incremental: the row group's leaves and the rebuilt arrays are all in memory at once. The group is read as one batch under a fixed budget of 1 GiB, and a larger group fails with `OutputTooLarge` rather than returning part of it; [Memory and limits](Memory-and-Limits#whole-row-groups) gives the budget. `readRowGroupFields` validates the schema annotations before it projects, including those of the fields it leaves out.
 
 **`arrow.exportBatch(allocator, &batch, name)`** hands one flat spaced `ColumnChunk` over as an array without copying its payload. On success the batch is left empty; on failure it is unchanged.
 
@@ -59,14 +59,14 @@ struct format=+s rows=4
 
 ## Into zparq
 
-- `arrow.importArray(allocator, &array, &schema)` copies a primitive array into a `ColumnChunk`: booleans (`b`), 32- and 64-bit integers, signed or unsigned (`i`, `I`, `l`, `L`), floats (`f`, `g`), binary and UTF-8 (`z`, `u`), binary and UTF-8 views (`vz`, `vu`), and fixed-size binary (`w:N`). A view's value is copied from its data buffer or from the view itself. Sliced and unaligned input is accepted. It does not take the producer's release responsibility, and the caller guarantees the pointers are readable for the call. Integers keep their bits; the `ColumnChunk` stores physical values, so an unsigned array comes back as the same bits in a signed type.
+- `arrow.importArray(allocator, &array, &schema)` copies a primitive array into a `ColumnChunk`: booleans (`b`), 32- and 64-bit integers, signed or unsigned (`i`, `I`, `l`, `L`), floats (`f`, `g`), binary and UTF-8 (`z`, `u`), binary and UTF-8 views (`vz`, `vu`), and fixed-size binary (`w:N`). A view's value is copied from its data buffer or from the view itself. Sliced and unaligned input is accepted. It does not take the producer's release responsibility, and the caller guarantees the pointers are readable for the call; metadata validation cannot prove that the pointers are safe. A null view slot is empty. Integers keep their bits; the `ColumnChunk` stores physical values, so an unsigned array comes back as the same bits in a signed type.
 - Struct arrays, nested or flat, go into a Parquet file through `RecordWriter`; [Writing files](Writing-Files#from-arrow) lists the formats it takes and the Parquet types they become.
 
 ## Who frees what
 
 An exported array and its schema release independently, in either order, and both stay valid after the reader and the stream are destroyed. The allocator given to the reader or the stream must outlive every array and schema they produced.
 
-An array's descriptors and its copied buffers are one block; the windows it took over from the stream are separate and owned by the array. When an array is released, its block and windows go back to the stream, which reuses them for the next batch when they are large enough. The stream keeps at most one block and one window per selected leaf, within the decode budget its own windows leave; once the stream is destroyed, released storage is freed instead. A consumer that holds several arrays at once pays for each of them, outside the stream's limits.
+An array's descriptors and its copied buffers are one block; the windows it took over from the stream are separate and owned by the array. When an array is released, its block and windows go back to the stream, which reuses them for the next batch when they are large enough. The stream keeps at most one block and one window per selected leaf, within the decode budget its own windows leave; once the stream is destroyed, released storage is freed instead. A child moved out of an array stays alive when the parent's release callback is cleared at the move. A consumer that holds several arrays at once pays for each of them, outside the stream's limits.
 
 ## Where next
 

@@ -37,7 +37,7 @@ stream.zig) must be equal to PyArrow's. The digests do not depend on batch
 boundaries, so the two streams need not be cut the same way.
 
 Memory: the peak of the process (VmHWM) must stay under a bound computed from
-the file's layout and the memory formula of docs/api.md, and the RSS of the last
+the file's layout and the memory formula of wiki/Memory-and-Limits.md, and the RSS of the last
 quarter of the run must not exceed the first quarter's by more than the slack.
 The peak must also be under the recorded multiple of PyArrow's peak.
 
@@ -298,7 +298,7 @@ class Layout:
         self.stored = sum(self.largest)
 
     def bound(self):
-        """The peak RSS bound of docs/api.md under the default limits: the parsed
+        """The peak RSS bound of wiki/Memory-and-Limits.md under the default limits: the parsed
         footer (F), the stored pages (S) and headers (H) of every leaf, the
         per-leaf stream state (L), the decode and output budgets, and the slack."""
         return (

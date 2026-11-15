@@ -54,6 +54,8 @@ Values are physical. An integer compares exactly with an integer leaf: a non-neg
 - `error.UnsupportedPredicate`: a comparison on a BOOLEAN, INT96, or FIXED_LEN_BYTE_ARRAY leaf, on a DECIMAL byte array, with a NaN literal, or on a field that is repeated or inside a group.
 - `error.ColumnOutOfRange`: a field index out of range.
 
+Each selected leaf's ColumnIndex and OffsetIndex are read first. Each index is at most `max_index_bytes` (`error.IndexTooLarge`), and its parsed form is charged to the same bound. A location must start inside its chunk, and its rows must lie inside the row group, or the call fails with `error.InvalidMetadata`.
+
 ## When nothing is skipped
 
 Pruning only ever leaves out data that cannot match. Where the file does not say enough, zparq reads:

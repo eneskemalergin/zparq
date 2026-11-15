@@ -97,7 +97,7 @@ pub const RecordBatchReaderOptions = struct {
 
 /// Default decode budget: a base for one page at the default page limit, plus
 /// a share for each selected leaf's other pages, dictionary, and window. See
-/// docs/api.md.
+/// wiki/Memory-and-Limits.md.
 pub const default_decode_base_bytes = 64 * 1024 * 1024;
 pub const default_decode_leaf_bytes = 4 * 1024 * 1024;
 

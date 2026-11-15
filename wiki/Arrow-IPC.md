@@ -56,7 +56,7 @@ same as the Parquet file: True
 
 Every message is checked before its arrays are returned: flatbuffer offsets and tables against the metadata, buffer extents against the body, offsets for order and for their end against the data they index, null counts against the validity bitmap, view references against their data buffers, and dictionary indices against the dictionary. A violation is a named error, and no part of the batch is returned.
 
-`max_message_metadata_bytes` (64 MiB by default) bounds one message's metadata and the parsed schema fields, and `max_message_body_bytes` (256 MiB) one message's body as stored and, for a compressed body, the decoded size of its buffers. Sizes are checked before the bytes are read. Each message body is one allocation; the arrays of a batch point into it, and it is freed when the last of them is released.
+`max_message_metadata_bytes` (64 MiB by default) bounds one message's metadata and the parsed schema fields, and `max_message_body_bytes` (256 MiB) one message's body as stored and, for a compressed body, the decoded size of its buffers. Sizes are checked before the bytes are read, and the reader grows its buffers only as input arrives. Each message body is one allocation; the arrays of a batch point into it, and it is freed when the last of them is released.
 
 ## Dictionaries
 
