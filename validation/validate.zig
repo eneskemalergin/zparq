@@ -34,6 +34,11 @@
 //!     limits, must read every row group of a file that every column reads on
 //!     its own. A file the stream refuses while every column reads is a FAIL.
 //!
+//!   validate stats FILE...
+//!     Each FLOAT, DOUBLE, or FLOAT16 column chunk that carries an nan_count
+//!     statistic must decode to that many NaN values, nulls excluded. A file
+//!     with no such statistic is skipped: nothing was checked.
+//!
 //! One line per file goes to stdout: "pass", "skip", or "FAIL", then the file and
 //! the counts. The exit status is 1 when any file fails, 3 when a file was
 //! skipped and none failed, and 2 on a usage error.
@@ -84,6 +89,8 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
             verdict(try sources(w, init.gpa, io, path, bytes))
         else if (std.mem.eql(u8, args[0], "single-stream"))
             verdict(try singleStream(w, init.gpa, path, bytes))
+        else if (std.mem.eql(u8, args[0], "stats"))
+            try nanStatistics(w, init.gpa, path, bytes)
         else
             return usage();
         switch (outcome) {
@@ -106,7 +113,7 @@ fn verdict(ok: bool) Outcome {
 }
 
 pub fn usage() u8 {
-    std.debug.print("usage: validate leaks [--max-failures N] [--forced-leak] FILE... | validate corrupt [--max-offsets N] FILE... | validate sources FILE... | validate single-stream FILE...\n", .{});
+    std.debug.print("usage: validate leaks [--max-failures N] [--forced-leak] FILE... | validate corrupt [--max-offsets N] FILE... | validate sources FILE... | validate single-stream FILE... | validate stats FILE...\n", .{});
     return 2;
 }
 
@@ -668,6 +675,83 @@ fn everyColumnReads(gpa: Allocator, reader: *zparq.Reader) !bool {
     return true;
 }
 
+/// Each float chunk that carries an nan_count statistic must decode to that many
+/// NaN values (nulls are not values). FLOAT16 is a two-byte fixed-length column
+/// annotated as such, read as IEEE binary16.
+fn nanStatistics(w: *Io.Writer, gpa: Allocator, path: []const u8, bytes: []const u8) !Outcome {
+    var reader = zparq.openBuffer(gpa, bytes, .{}) catch |err| {
+        try passOom(err);
+        return skipFile(w, path, "not opened, so no statistic was checked");
+    };
+    defer reader.deinit();
+    var batch: zparq.ColumnChunk = .{};
+    defer batch.deinit(gpa);
+    var compared: usize = 0;
+    var absent: usize = 0;
+    var nans: usize = 0;
+    var failed = false;
+    for (reader.metadata.row_groups, 0..) |row_group, group| {
+        for (reader.metadata.columns, 0..) |column, index| {
+            const float16 = isFloat16(reader.metadata.schema, column);
+            if (!float16 and column.physical_type != .float and column.physical_type != .double) continue;
+            const expected = (row_group.columns[index].statistics orelse {
+                absent += 1;
+                continue;
+            }).nan_count orelse {
+                absent += 1;
+                continue;
+            };
+            if (reader.readColumnInto(gpa, group, index, .{ .layout = .dense }, &batch)) |_| {} else |err| {
+                try passOom(err);
+                try w.print("FAIL\t{s}\tgroup {d} column {d}: cannot read: {t}\n", .{ path, group, index, err });
+                failed = true;
+                continue;
+            }
+            const decoded = try countNans(&batch, float16);
+            compared += 1;
+            nans += decoded;
+            if (decoded != expected) {
+                try w.print("FAIL\t{s}\tgroup {d} column {d}: {d} NaN values decoded, nan_count {d}\n", .{ path, group, index, decoded, expected });
+                failed = true;
+            }
+        }
+    }
+    if (failed) return .fail;
+    if (compared == 0) return skipFile(w, path, "no float chunk carries nan_count");
+    try w.print("pass\t{s}\tnan_count equals the decoded NaNs in {d} chunks ({d} NaN values); {d} float chunks carry no statistic\n", .{ path, compared, nans, absent });
+    return .pass;
+}
+
+fn isFloat16(schema: []const zparq.metadata.SchemaNode, column: zparq.metadata.Column) bool {
+    if (column.physical_type != .fixed_len_byte_array or column.type_length != 2) return false;
+    const logical = schema[column.node].logical_type orelse return false;
+    return std.meta.activeTag(logical) == .float16;
+}
+
+/// The NaN values among the present values of a dense batch. A FLOAT16 batch holds
+/// two little-endian bytes per value: a NaN has an all-ones exponent and a nonzero fraction.
+fn countNans(batch: *const zparq.ColumnChunk, float16: bool) !usize {
+    var nans: usize = 0;
+    if (float16) {
+        const halves = batch.value_bytes.items[0 .. batch.value_count * 2];
+        for (0..batch.value_count) |i| {
+            const bits = std.mem.readInt(u16, halves[2 * i ..][0..2], .little);
+            if (bits & 0x7c00 == 0x7c00 and bits & 0x03ff != 0) nans += 1;
+        }
+        return nans;
+    }
+    switch (batch.physical_type) {
+        .float => for (try batch.values(f32)) |value| {
+            if (std.math.isNan(value)) nans += 1;
+        },
+        .double => for (try batch.values(f64)) |value| {
+            if (std.math.isNan(value)) nans += 1;
+        },
+        else => unreachable,
+    }
+    return nans;
+}
+
 fn sameRecordBatch(a: *const zparq.RecordBatch, b: *const zparq.RecordBatch) bool {
     if (a.rows != b.rows or a.columns.len != b.columns.len) return false;
     for (a.columns, b.columns) |x, y| if (!sameView(x, y)) return false;
@@ -745,6 +829,21 @@ test "[unit] - sameView: an altered value in a flat view is a difference" {
     try std.testing.expect(sameView(.{ .batch = &first, .offset = 0, .len = 2 }, .{ .batch = &second, .offset = 0, .len = 2 }));
     second.value_bytes.items[4] = 3;
     try std.testing.expect(!sameView(.{ .batch = &first, .offset = 0, .len = 2 }, .{ .batch = &second, .offset = 0, .len = 2 }));
+}
+
+test "[unit] - countNans: float NaNs count, infinities do not" {
+    var batch: zparq.ColumnChunk = .{ .physical_type = .float, .value_count = 3 };
+    defer batch.deinit(std.testing.allocator);
+    const values = [3]f32{ std.math.nan(f32), std.math.inf(f32), 1.5 };
+    try batch.value_bytes.appendSlice(std.testing.allocator, std.mem.sliceAsBytes(&values));
+    try std.testing.expectEqual(@as(usize, 1), try countNans(&batch, false));
+}
+
+test "[unit] - countNans: a float16 NaN has a nonzero fraction, infinity does not" {
+    var batch: zparq.ColumnChunk = .{ .physical_type = .fixed_len_byte_array, .value_count = 4 };
+    defer batch.deinit(std.testing.allocator);
+    try batch.value_bytes.appendSlice(std.testing.allocator, &.{ 0x01, 0x7c, 0x00, 0x7c, 0x01, 0xfc, 0xff, 0x7f });
+    try std.testing.expectEqual(@as(usize, 3), try countNans(&batch, true));
 }
 
 test "[unit] - refusalAgrees: a file must be refused with the buffer's error" {

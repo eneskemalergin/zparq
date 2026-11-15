@@ -474,6 +474,7 @@ for mode in "${modes[@]}"; do
       conformance_outcomes parallel_stage
       real_checks parallel_stage
       parallel_stage bench-test "$python" -- "$python" -B "$root/bench/bench_test.py"
+      parallel_stage stats "$corpus/data/floating_orders_nan_count.parquet" -- "$safe/bin/validate" stats "$corpus/data/floating_orders_nan_count.parquet"
       record_writer_stage
       ipc_stage "${record_fixtures[@]}"
       parallel_stage prune "$python" "$safe/bin/zparq-prune" "$safe/bin/zparq-rewrite" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zparq-prune" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/prune" --cases 12 "$root/tests/data/pruning.parquet"
