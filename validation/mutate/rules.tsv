@@ -34,3 +34,4 @@ peer-column-error	EOF: Invalid page header	parquet-rs reads to the declared end 
 peer-column-error	EOF: Not enough bytes to decode	a footer change turns a required group into an optional one, a valid value; zparq reads the page under that level encoding and parquet-rs runs out of bytes. The page has no checksum, so the changed level is not detected
 peer-crash	range start must not be greater than end	parquet-rs panics on a damaged DELTA_BYTE_ARRAY page; zparq refuses or reads the column. The data page has no checksum, so a value changed by a flipped bit in it is not detected
 peer-crash	range end index	parquet-rs panics on a damaged DELTA_BINARY_PACKED page; zparq refuses or reads the column. The data page has no checksum, so a value changed by a flipped bit in it is not detected
+peer-crash	bit_util.rs	parquet-rs panics on an assertion while unpacking bit-packed values past the end of a damaged page; zparq refuses the page with CorruptPage

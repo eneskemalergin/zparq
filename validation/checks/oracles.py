@@ -371,12 +371,15 @@ def explained(result, rules, original, peer=None, record=None):
     called only when needed. A column that PyArrow reads differently or refuses is
     still zparq's reading when parquet-rs reads it exactly as zparq does and the
     record layout refuses its top-level field when it assembles the arrays: no
-    record a reader gets holds a value of that field.
+    record a reader gets holds a value of that field. When parquet-rs crashed and
+    PyArrow refuses the column, no peer reads it, and the record layout's refusal
+    of its field is the check.
     """
     if result.outcome == "crash":
         return False
     readable = {key: column for key, column in result.zparq.columns.items() if "error" not in column}
     matched = original is not None and matches_original(result, original)
+    peer_crashed = "peer-crash" in result.outcome.split(",")
     cache = {}
 
     def verdicts():
@@ -410,6 +413,10 @@ def explained(result, rules, original, peer=None, record=None):
             if verdict == "refused" and original is not None and original.columns.get(key) == column:
                 continue
             if verdict in ("differ", "refused") and read_alike(key, column) and column["path"][0] in refused_fields():
+                continue
+            # parquet-rs crashed and PyArrow refuses, so no peer reads the column;
+            # the default reader refuses its field, so no record holds its values.
+            if verdict == "refused" and peer_crashed and column["path"][0] in refused_fields():
                 continue
             return False
         return True
