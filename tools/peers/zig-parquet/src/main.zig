@@ -62,15 +62,10 @@ fn scan(allocator: std.mem.Allocator, bytes: []const u8, name: []const u8, bytes
     const groups = reader.getNumRowGroups();
     var kind: Kind = .int64;
     for (0..groups) |group| {
-        var result = try parquet.readRowGroupAsArrow(
-            allocator,
-            reader.getSource(),
-            reader.metadata,
-            group,
-            &indices,
-        );
+        var result = try reader.readColumns(group, .{ .columns = &indices });
         defer result.deinit();
-        kind = try kindOf(result.schema.children.?[index]);
+        // The schema holds only the selected columns, so the one read is its child 0.
+        kind = try kindOf(result.schema.children.?[0]);
         const array = &result.arrays[0];
         rows += array.length;
         nulls += array.null_count;

@@ -196,11 +196,14 @@ recipe_zig_parquet_depends() { :; }
 recipe_zig_parquet_check_depends() { printf 'python\n'; }
 recipe_zig_parquet_programs() { printf 'zig-parquet-scan\nzig-parquet-c-scan\n'; }
 recipe_zig_parquet_adapter() { printf 'zig-parquet'; }
-recipe_zig_parquet_pins() { printf '%s\n' "$ZIG_PARQUET_SOURCE" "$ZIG_PARQUET_SHA256" "zig $ZIG_VERSION"; zig version; }
+# ZIG_PARQUET_ZIG names the compiler that builds it (zig by default): a 0.17 release, which zig-parquet 0.3.0 needs.
+# The build refuses any compiler but the pinned release, so the identity names
+# that release rather than whichever compiler the shell finds.
+recipe_zig_parquet_pins() { printf '%s\n' "$ZIG_PARQUET_SOURCE" "$ZIG_PARQUET_SHA256" "zig $ZIG_PARQUET_ZIG_VERSION" "$ZIG_PARQUET_ZIG_VERSION"; }
 recipe_zig_parquet_build() {
-  local prefix=$1 work=$2 archive codecs
-  require zig tar
-  [[ $(zig version) == "$ZIG_VERSION" ]] || fail "zig-parquet builds with zig $ZIG_VERSION; found $(zig version)"
+  local prefix=$1 work=$2 archive codecs zig_bin=${ZIG_PARQUET_ZIG:-zig}
+  require "$zig_bin" tar
+  [[ $("$zig_bin" version) == "$ZIG_PARQUET_ZIG_VERSION" ]] || fail "zig-parquet builds with zig $ZIG_PARQUET_ZIG_VERSION; $zig_bin is $("$zig_bin" version)"
   archive=$(fetch "$ZIG_PARQUET_SOURCE" "$ZIG_PARQUET_SHA256" "zig-parquet-$ZIG_PARQUET_COMMIT.tar.gz")
   mkdir -p -- "$work/zig-parquet-src"
   # The build reads only the package's zig-parquet directory; the test corpora and the CLI stay in the archive.
@@ -208,7 +211,7 @@ recipe_zig_parquet_build() {
   copy_adapter zig-parquet "$work/adapter"
   mkdir -p -- "$prefix/bin"
   for codecs in zig-only c-only; do
-    (cd -- "$work/adapter" && zig build -j"$JOBS" -Doptimize=ReleaseFast -Dcodecs="$codecs" --prefix "$work/out-$codecs" --cache-dir "$work/zig-cache")
+    (cd -- "$work/adapter" && "$zig_bin" build -j"$JOBS" -Doptimize=ReleaseFast -Dcodecs="$codecs" --prefix "$work/out-$codecs" --cache-dir "$work/zig-cache")
   done
   cp -- "$work/out-zig-only/bin/zig-parquet-scan" "$prefix/bin/zig-parquet-scan"
   cp -- "$work/out-c-only/bin/zig-parquet-scan" "$prefix/bin/zig-parquet-c-scan"

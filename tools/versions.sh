@@ -10,13 +10,15 @@ DUCKDB_VERSION=1.5.5
 # parquet-rs is pinned by tools/peers/parquet-rs/Cargo.lock.
 PARQUET_RS_VERSION=57.3.1
 
-# The Zig release that builds zig-parquet and the adapter. Another release fails the build.
+# The Zig release that zparq is built with. bench/ warns when another one builds it.
 ZIG_VERSION=0.16.0
 
-ZIG_PARQUET_VERSION=0.2.0
-ZIG_PARQUET_COMMIT=38dec45c665037f2092db1464676afb8406a90d4
+ZIG_PARQUET_VERSION=0.3.0
+ZIG_PARQUET_COMMIT=c5e0fdffdd471bc8ecb6262e7a87ade597b384e0
 ZIG_PARQUET_SOURCE="https://github.com/akeating/zig-parquet/archive/$ZIG_PARQUET_COMMIT.tar.gz"
-ZIG_PARQUET_SHA256=ed5ec67ade8a969685664d3d9b746143f57f54d8bf48a078ec3a0aaa5624017c
+ZIG_PARQUET_SHA256=2809f202f7eed7096ceb04398bbd5d8282e985a3feb42471343989458a02b701
+# The Zig release that builds zig-parquet and its adapter. Another release fails the build.
+ZIG_PARQUET_ZIG_VERSION=0.17.1
 
 PARQUET_GLIB_VERSION=23.0.1
 PARQUET_GLIB_RPMS=(
