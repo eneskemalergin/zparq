@@ -1,6 +1,6 @@
 # Getting started
 
-The shortest useful zparq program opens a Parquet file and reads each of its columns. This walk-through builds that program, runs it on two small files from the repository's `tests/data`, and shows what it prints.
+In this walk-through you build a program that opens a Parquet file and prints each column's path, row count, and null count. It runs on two small files from the repository's `tests/data`.
 
 ## 1. Install Zig and the codec libraries
 
@@ -11,7 +11,7 @@ sudo dnf install libzstd-devel brotli-devel lz4-devel libdeflate-devel
 ```
 
 - `libzstd-devel`: Zstd pages, and Zstd buffers in Arrow IPC.
-- `brotli-devel`: Brotli pages, read and written.
+- `brotli-devel`: Brotli pages.
 - `lz4-devel`: LZ4 and LZ4_RAW pages, and LZ4 frames in Arrow IPC.
 - `libdeflate-devel`: Gzip pages.
 
@@ -53,7 +53,7 @@ The module links libc and the codec libraries itself, so a program that imports 
 
 ## 3. Read every column
 
-`main.zig` opens the file named on the command line, reads each leaf column of the first row group into one reusable `ColumnChunk`, and prints the column's path, its row count, and its null count:
+`main.zig` opens the file named on the command line, reads each leaf column of the first row group into one reusable [`ColumnChunk`](Reading-Columns#the-columnchunk), and prints the column's path, row count, and null count:
 
 ```zig
 const std = @import("std");
@@ -79,7 +79,7 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-`openFile` reads only the magic bytes at the start and the footer at the end, which lists every column chunk and where it lies. The file stays open and borrowed until `reader.deinit()`. Each `readColumnInto` then reads one column chunk, decodes it into `batch`, and keeps the batch's buffers for the next column, so the batch grows only when a column needs more entries or more bytes than any before it.
+`openFile` reads the footer, and the file stays open and borrowed until `reader.deinit()` ([Inside a Parquet file](Inside-a-Parquet-File) explains what the footer holds). Each `readColumnInto` decodes one column chunk into `batch` and keeps the batch's buffers for the next column, so the batch grows only when a column needs more than any before it.
 
 ## 4. Run it
 
@@ -96,7 +96,7 @@ s rows=8 nulls=2
 flba rows=8 nulls=2
 ```
 
-Each column has one value slot per row, and the null count is the number of rows without a value. The `f64` column holds a NaN and the `f32` column an infinity and a negative zero; those are values, not nulls, and zparq keeps their bits as the file stores them.
+Each column has one value slot per row, and the null count is the number of rows without a value. The `f64` column holds a NaN and the `f32` column an infinity and a negative zero. Those are values, not nulls, and zparq returns their bits as the file stores them ([Coverage](Coverage#physical-types)).
 
 `nested_strings.parquet` holds one column of four lists of strings: `null`, `[]`, `[null]`, and `["a", null, "bb"]`.
 
@@ -107,11 +107,9 @@ items.list.element rows=4 nulls=4
 
 The path names the leaf, the strings inside the list, not the list itself. Its null count is 4 although only two strings are null: the null list, the empty list, and the two null strings are each an entry without a value. [Inside a Parquet file](Inside-a-Parquet-File#levels) shows the six entries those four rows become.
 
-A file of 12 bytes or more that is not Parquet, or one cut short so that its last four bytes are no longer `PAR1`, fails at `openFile` with `error.InvalidMagic`, before any column is read; a shorter file fails with `error.Truncated`.
-
 ## Where next
 
-- [Inside a Parquet file](Inside-a-Parquet-File): what the footer, the column chunks, and the levels above are.
-- [Reading columns](Reading-Columns): the `ColumnChunk` the loop reads into, and the cursors that read a column page by page instead.
-- [Record batches](Record-Batches): reading several columns together as rows, which is what most consumers want.
+- [Reading columns](Reading-Columns): the `ColumnChunk` this loop reads into, and the cursors that read a column page by page.
+- [Record batches](Record-Batches): several columns read together as rows, which most programs want.
+- [Filters and pruning](Filters-and-Pruning): skipping row groups and pages that a filter rules out.
 - [Writing files](Writing-Files): the other direction.

@@ -1,6 +1,6 @@
 # zparq
 
-zparq is a Zig library that reads and writes Apache Parquet files and hands their columns to anything that speaks Arrow. It runs in the caller's thread, allocates through the caller's allocator (the codec libraries keep their own small state), and reads from the buffer or open file the caller gives it; it opens nothing and starts no threads of its own.
+zparq is a Zig library for Apache Parquet and Arrow. It reads a Parquet file into the columns or rows you ask for, hands them to Arrow code, and writes Parquet back. It opens nothing on its own and starts no threads: you give it the bytes or the file, the allocator, and the sink.
 
 ```mermaid
 flowchart TB
@@ -20,31 +20,15 @@ flowchart TB
 
 <p align="center"><sub><b>Figure 1.</b> The thick lines are the usual path: a file opened by a <code>Reader</code>, streamed as batches of whole records, handed out as Arrow arrays, and written back as Parquet.</sub></p>
 
-## Start here
+## What do you want to do?
 
-- [Getting started](Getting-Started): add zparq to a Zig project and read your first file.
+- [Getting started](Getting-Started): build a program that reads every column of a file.
+- [Reading columns](Reading-Columns): read one column whole, or page by page.
+- [Record batches](Record-Batches): stream several columns as rows, in batches of whole records.
+- [Filters and pruning](Filters-and-Pruning): skip the row groups and pages a filter rules out.
+- [Arrow exchange](Arrow-Exchange): export arrays and streams to Arrow code, or import them.
+- [Arrow IPC](Arrow-IPC): write and read Arrow streams and files.
+- [Writing files](Writing-Files): write Parquet from columns, primitive batches, or Arrow arrays.
+- [Memory and limits](Memory-and-Limits): every buffer's limit, the error it returns, and what it leaves out.
 
-## The file
-
-- [Inside a Parquet file](Inside-a-Parquet-File): row groups, column chunks, pages, and the definition and repetition levels that carry nulls and lists.
-
-## Reading
-
-- [Reading columns](Reading-Columns): one column at a time, as a whole chunk or page by page.
-- [Record batches](Record-Batches): rows of several columns at once, in batches that never split a record.
-- [Filters and pruning](Filters-and-Pruning): which row groups and pages a filter lets the reader skip, and what it still returns.
-
-## Arrow
-
-- [Arrow exchange](Arrow-Exchange): Arrow C Data arrays and streams, in and out, and who frees what.
-- [Arrow IPC](Arrow-IPC): Arrow streams and files on disk or on a socket.
-
-## Writing
-
-- [Writing files](Writing-Files): three writers, their options, and the files they produce.
-
-## Running it
-
-- [Memory and limits](Memory-and-Limits): every buffer zparq keeps, its limit, and what the limit leaves out.
-- [Errors](Errors): the named errors, whose fault each one is, and what state a failure leaves.
-- [Coverage](Coverage): the types, encodings, codecs, and Arrow formats zparq reads and writes, and how that is checked.
+For background, [Inside a Parquet file](Inside-a-Parquet-File) explains the file's structure before any call, [Errors](Errors) lists the named failures, and [Coverage](Coverage) lists what zparq reads and writes.

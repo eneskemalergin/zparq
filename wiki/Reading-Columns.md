@@ -1,28 +1,28 @@
 # Reading columns
 
-A leaf column of one row group can be read in three sizes: the whole column chunk at once, a page's worth at a time, or one root record at a time. All three share one value decoder, so they return the same values; they differ in how much they hold and how long what they return stays valid.
+Read one column when you need its values and nothing else. A leaf column of one row group comes back in one of three sizes: the whole column chunk at once, one page at a time, or one root record at a time. All three share one value decoder, so the values match. The sizes differ in how much they hold and how long what they return stays valid.
 
-| Call                         | Returns                    | Repeated leaves | Holds at most          |
-| ---------------------------- | -------------------------- | --------------- | ---------------------- |
-| `readColumn`                 | owned `ColumnChunk`        | yes             | the decoded chunk      |
-| `readColumnInto`             | into your `ColumnChunk`    | yes             | the decoded chunk      |
-| `ColumnCursor.next`          | borrowed view         | no              | the largest page       |
-| `RecordBatchReader.next`     | borrowed batch        | yes             | one batch of records   |
+| Call                     | Returns                | Repeated leaves | Holds at most        |
+| ------------------------ | ---------------------- | --------------- | -------------------- |
+| `readColumn`             | owned `ColumnChunk`    | yes             | the decoded chunk    |
+| `readColumnInto`         | your `ColumnChunk`     | yes             | the decoded chunk    |
+| `ColumnCursor.next`      | borrowed `ColumnView`  | no              | the largest page     |
+| `RecordBatchReader.next` | borrowed `RecordBatch` | yes             | one batch of records |
 
-The runs on this page come from one small program that opens the file as [Getting started](Getting-Started) does and then calls the code shown; the files are from the repository's `tests/data`.
+The runs on this page come from the example program that [Getting started](Getting-Started) builds, on the repository's `tests/data` files.
 
 ## The ColumnChunk
 
-A `ColumnChunk` holds the decoded values of one leaf column: its physical values, never converted to a logical type, with nulls and levels beside them.
+A `ColumnChunk` holds the decoded values of one leaf column. They are physical values, never converted to a logical type, with nulls and levels beside them.
 
-- `values(T)` returns the values as `[]const T` for a fixed-width type: `i32` or `u32` for INT32, `i64` or `u64` for INT64, `f32`, `f64`, or `[12]u8` for INT96. Any other `T` is a compile error; a supported `T` that does not match the physical type fails with `error.TypeMismatch`. `isNull(i)` is true when slot `i` holds no value.
-- Byte arrays are one byte buffer with `valueCount() + 1` offsets; `byteArray(i)` returns slot `i`. A null slot is an empty slice.
-- Booleans are a bitmap, with row 0 in the lowest bit of the first byte; `boolean(i)` reads one, and `countTrue()` counts the true values, with null slots counting as false.
-- `rowCount()` is the number of rows and `null_entries` the number of level entries without a value.
+- `values(T)` returns `[]const T` for a fixed-width type: `i32` or `u32` for INT32, `i64` or `u64` for INT64, `f32`, `f64`, or `[12]u8` for INT96. Any other `T` is a compile error, and a supported `T` that does not match the physical type fails with `error.TypeMismatch`. `isNull(i)` is true when slot `i` holds no value.
+- Byte arrays are one byte buffer with `valueCount() + 1` offsets. `byteArray(i)` returns slot `i`, an empty slice when the slot is null.
+- Booleans are a bitmap with row 0 in the lowest bit of the first byte. `boolean(i)` reads one, and `countTrue()` counts them, with null slots counting as false.
+- `rowCount()` is the number of rows, and `null_entries` the number of level entries without a value.
 
-The layout is chosen in the read options. `.spaced`, the default and Arrow's layout, gives one slot per row of a flat column, with null slots holding zero or an empty value. `.dense` gives one slot per present value, in order, for a caller that walks the levels itself.
+The read options choose the layout. `.spaced`, the default and Arrow's layout, gives one slot per row of a flat column, and a null slot holds zero or an empty value. `.dense` gives one slot per present value, for a caller that walks the levels itself.
 
-`readColumn` allocates a new `ColumnChunk` each time. `readColumnInto` decodes into a batch you keep and reuse, and the batch keeps its buffers' capacity, so reading many chunks into one batch allocates only when a chunk needs more entries or more bytes than any before it.
+`readColumn` allocates a new chunk each time. `readColumnInto` decodes into a batch you keep, and the batch keeps its capacity, so reading many chunks into one batch allocates only when a chunk needs more than any before it.
 
 ## Lists and nesting
 
@@ -55,9 +55,9 @@ row 2: [null]
 row 3: ["a", null, "bb"]
 ```
 
-Six level entries, one per row for the first three rows and three for the last, become four slots: one for the null string of row 2 and three for row 3. The null list and the empty list have no slot; `listView` tells them apart, and gives every other row its range of slots. [Inside a Parquet file](Inside-a-Parquet-File#levels) explains the two level columns.
+Six level entries, one per row for the first three rows and three for the last, become four slots: one for the null string of row 2 and three for row 3. The null list and the empty list have no slot. `listView` tells them apart and gives every other row its range of slots. [Inside a Parquet file](Inside-a-Parquet-File#levels) explains the two level columns.
 
-`listView` covers one level of lists and fails with `error.UnsupportedNesting` for a deeper leaf, such as a list of lists; `definitionLevels()` and `repetitionLevels()` return the levels for a caller that rebuilds deeper nesting itself. For whole records rebuilt as Arrow structs, lists, and maps, see [Arrow exchange](Arrow-Exchange#a-whole-row-group).
+`listView` covers one level of lists. A deeper leaf, such as a list of lists, fails with `error.UnsupportedNesting`; `definitionLevels()` and `repetitionLevels()` return the levels for a caller that rebuilds deeper nesting itself. Whole records rebuilt as Arrow structs, lists, and maps are in [Arrow exchange](Arrow-Exchange#a-whole-row-group).
 
 ## Page by page
 
@@ -82,16 +82,16 @@ view rows=256 ids 512 to 767
 view rows=232 ids 768 to 999
 ```
 
-Each view here is one page: 300 rows were allowed, but every view stopped at its page's end. The cursor keeps the largest page, dictionary, and scratch it has seen and reuses them, so its memory follows the page size, not the row group size.
+Each view here is one page. The cursor allowed 300 rows, but every view stopped at its page's end. The cursor keeps the largest page, dictionary, and scratch it has seen and reuses them, so its memory follows the page size, not the row group size ([Memory and limits](Memory-and-Limits#cursors)).
 
-- A view expires at the cursor's next call. `view.copy(allocator)` returns an independent `ColumnChunk` to keep.
-- `rewind()` restarts the same chunk; `select(group, column)` moves the cursor to another chunk of the same reader and keeps its buffers.
-- A repeated leaf fails with `error.UnsupportedNesting`; read it with a `RecordBatchReader` or as a whole chunk.
-- After an error, rewind, reselect, or destroy the cursor; every other call fails with `error.CursorFailed`.
+- A view is valid until the cursor's next call. `view.copy(allocator)` returns an independent `ColumnChunk` to keep.
+- `rewind()` restarts the same chunk. `select(group, column)` moves the cursor to another chunk of the same reader and keeps its buffers.
+- A repeated leaf fails with `error.UnsupportedNesting`. Read it with a `RecordBatchReader` or as a whole chunk.
+- After an error, rewind, reselect, or destroy the cursor. Every other call fails with `error.CursorFailed`.
 
 ## Record by record
 
-A repeated leaf is read one root record at a time through a `RecordBatchReader` with `max_rows = 1`. Each `next()` returns a batch of one record: `columns[0].batch` holds all of that record's entries, even when they cross a page boundary. The batch is borrowed and valid until the next call:
+A repeated leaf is read one root record at a time: a `RecordBatchReader` with `max_rows = 1`. Each `next()` returns a batch of one record, and `columns[0].batch` holds all of that record's entries, even when they cross a page boundary. The batch is borrowed as a cursor view is.
 
 ```zig
 var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .max_rows = 1 });
@@ -112,8 +112,4 @@ record 2: entries=1 definition: 2
 record 3: entries=3 definition: 3 2 3
 ```
 
-A record is never split. One that does not fit `max_output_bytes` fails with `error.OutputTooLarge` rather than coming back in pieces. The row count is checked when the chunk ends, so read through to the final `null` before treating the column as complete.
-
-## Where the limits are
-
-Every cursor has its own limits on returned rows and bytes, on stored pages, on headers, and on decoding. [Memory and limits](Memory-and-Limits) lists them with their defaults.
+A column is complete only when `next()` has returned `null`, so read through to that final null. The row count is checked at the end of the chunk. [Record batches](Record-Batches) has the rules for records that do not fit a batch.
