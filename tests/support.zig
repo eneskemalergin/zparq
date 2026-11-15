@@ -22,6 +22,7 @@ pub const fixtures = struct {
     pub const gzip_v2 = @embedFile("data/gzip_v2.parquet");
     pub const int96 = @embedFile("data/int96.parquet");
     pub const logical_types = @embedFile("data/logical_types.parquet");
+    pub const timestamp_units = @embedFile("data/timestamp_units.parquet");
     pub const nested = @embedFile("data/nested.parquet");
     pub const nested_strings = @embedFile("data/nested_strings.parquet");
     pub const struct_list = @embedFile("data/struct_list.parquet");

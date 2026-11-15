@@ -660,3 +660,15 @@ test "[property] - [rle hybrid]: grouped unpacking matches one-at-a-time decodin
         }
     }
 }
+
+test "[unit] - [bit packed msb]: decodes the deprecated level encoding" {
+    // Encodings.md: values 0..7 with bit width 3 pack MSB first as
+    // 0x05 0x39 0x77.
+    var out: [8]u8 = undefined;
+    var decoder = try MsbDecoder.init(&.{ 0x05, 0x39, 0x77, 0xff }, 3);
+    try decoder.decode(u8, &out);
+    try std.testing.expectEqual(@as(usize, 24), decoder.bit_pos);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, &out);
+    var short = try MsbDecoder.init(&.{ 0x05, 0x39 }, 3);
+    try std.testing.expectError(error.CorruptPage, short.decode(u8, &out));
+}

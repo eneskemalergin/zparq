@@ -6,8 +6,10 @@
 //!     the default `RecordBatchReader` at its default batch size
 //!     and at one record per batch; filtered and seeked streams, row groups
 //!     with chosen fields, the Arrow C Data stream, cursor selection and view
-//!     copies, and IPC streams and files written and read back) from a buffer
-//!     and from a file, and requires no leaked bytes. The same reads then run
+//!     copies, IPC streams and files written and read back with the zstd and
+//!     LZ4 body codecs, the record stream written through `RecordWriter` and
+//!     read back, and flat columns exported to and imported from Arrow arrays)
+//!     from a buffer and from a file, and requires no leaked bytes. The same reads then run
 //!     under a small decode budget, which refuses some pages. With --forced-leak,
 //!     each read keeps one allocation, a negative control that the check must fail.
 //!     Then fails each allocation in turn, up to N failure points per file
@@ -219,7 +221,64 @@ fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: 
     try selectEveryColumn(allocator, &reader);
     try ipcRoundTrip(allocator, &reader, .stream, null);
     try ipcRoundTrip(allocator, &reader, .file, .zstd);
+    try ipcRoundTrip(allocator, &reader, .stream, .lz4_frame);
+    try recordWriteRoundTrip(allocator, &reader);
+    try flatArrowRoundTrip(allocator, &reader);
     return decoded;
+}
+
+/// Writes the record stream through `RecordWriter` into memory, then reads the
+/// written bytes back as a record stream.
+fn recordWriteRoundTrip(allocator: Allocator, reader: *const zparq.Reader) !void {
+    var records = zparq.RecordBatchReader.init(allocator, reader, .{}) catch |err| return passOom(err);
+    var source = zparq.arrow.exportRecordStream(records) catch |err| {
+        records.deinit();
+        return passOom(err);
+    };
+    defer if (source.release) |release| release(&source);
+    var schema: zparq.arrow.Schema = .{};
+    if (source.get_schema.?(&source, &schema) != 0) return;
+    defer if (schema.release) |release| release(&schema);
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    var writer = zparq.writer.RecordWriter.init(allocator, &output.writer, &schema, .{}) catch |err| return passOom(err);
+    defer writer.deinit();
+    writer.writeStream(&source) catch |err| return passOom(err);
+    writer.finish() catch |err| return passOom(err);
+
+    var written = zparq.openBuffer(allocator, output.written(), .{}) catch |err| return passOom(err);
+    defer written.deinit();
+    var stream = zparq.RecordBatchReader.init(allocator, &written, .{}) catch |err| return passOom(err);
+    defer stream.deinit();
+    while (stream.next() catch |err| blk: {
+        try passOom(err);
+        break :blk null;
+    }) |_| {}
+}
+
+/// Exports each flat column of the first row group as an Arrow array and imports
+/// the array back. A column the export refuses is skipped.
+fn flatArrowRoundTrip(allocator: Allocator, reader: *zparq.Reader) !void {
+    if (reader.metadata.row_groups.len == 0) return;
+    for (0..reader.metadata.columns.len) |column| {
+        var batch: zparq.ColumnChunk = .{};
+        defer batch.deinit(allocator);
+        reader.readColumnInto(allocator, 0, column, .{ .layout = .spaced }, &batch) catch |err| {
+            try passOom(err);
+            continue;
+        };
+        var exported = zparq.arrow.exportBatch(allocator, &batch, "value") catch |err| {
+            try passOom(err);
+            continue;
+        };
+        defer exported.deinit();
+        var copied = zparq.arrow.importArray(allocator, &exported.array, &exported.schema) catch |err| {
+            try passOom(err);
+            continue;
+        };
+        copied.deinit(allocator);
+    }
 }
 
 /// Filtered and seeked streams, and whole row groups with a chosen set of fields.

@@ -172,7 +172,7 @@ For ordered columns:
 1. Call `endColumn()` after exactly that many rows. Repeat in schema order.
 1. Call `finish()` after all groups. This writes the footer and flushes the sink.
 
-The footer's `created_by` is `zparq version X.Y.Z`, the package version that `zparq.version` also holds, so a reader can tell which release wrote a file. Written files are standard Parquet with no zparq-specific metadata.
+The footer's `created_by` is `zparq version X.Y.Z`, the package version that `zparq.version` also holds, so a reader can tell which release wrote a file. Written files are standard Parquet with no zparq-specific metadata: the footer holds no key-value metadata.
 
 `writeBatch` is a convenience that writes one row group from aligned column views. Empty batches add no group. Finishing without groups produces an empty schema-valid file.
 

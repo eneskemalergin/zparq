@@ -828,6 +828,50 @@ test "[integration] - [columns]: an index page after a chunk's last values ends 
     }
 }
 
+test "[integration] - [columns]: an index page before the first data page is skipped by both readers" {
+    // The chunk of flat_plain.parquet's last column is one data page of 8 values, and
+    // it is the last chunk of the file. The index page goes in front of that page,
+    // inside the chunk's declared size. Whole reads and cursors must both return the
+    // values of the unspliced file.
+    const column = 6;
+    var original = try zparq.openBuffer(gpa, flat_plain, .{});
+    defer original.deinit();
+    const start: usize = @intCast(original.metadata.row_groups[0].columns[column].data_page_offset);
+    const size: usize = @intCast(original.metadata.row_groups[0].columns[column].total_compressed_size);
+    var expected = try original.readColumn(gpa, 0, column, .{});
+    defer expected.deinit(gpa);
+
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(gpa);
+    try file.appendSlice(gpa, flat_plain[0..start]);
+    try file.appendSlice(gpa, &index_page);
+    try file.appendSlice(gpa, flat_plain[start..]);
+
+    var reader = try zparq.openBuffer(gpa, file.items, .{});
+    defer reader.deinit();
+    reader.metadata.row_groups[0].columns[column].total_compressed_size = @intCast(size + index_page.len);
+    var batch = try reader.readColumn(gpa, 0, column, .{});
+    defer batch.deinit(gpa);
+    try std.testing.expectEqual(expected.rowCount(), batch.rowCount());
+    try std.testing.expectEqual(expected.null_entries, batch.null_entries);
+    for (0..batch.rowCount()) |i| {
+        try std.testing.expectEqual(expected.isNull(i), batch.isNull(i));
+        if (!batch.isNull(i)) try std.testing.expectEqualStrings(expected.byteArray(i), batch.byteArray(i));
+    }
+
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, column, .{ .max_rows = 3 });
+    defer cursor.deinit();
+    var offset: usize = 0;
+    while (try cursor.next()) |view| {
+        for (0..view.len) |i| {
+            try std.testing.expectEqual(expected.isNull(offset + i), view.isNull(i));
+            if (!view.isNull(i)) try std.testing.expectEqualStrings(expected.byteArray(offset + i), view.byteArray(i));
+        }
+        offset += view.len;
+    }
+    try std.testing.expectEqual(expected.rowCount(), offset);
+}
+
 const PageSeed = struct { file: []const u8 };
 
 fn damagePages(seed: PageSeed, smith: *std.testing.Smith) anyerror!void {

@@ -862,3 +862,62 @@ test "[failure] - [Arrow records]: refuses unsupported group annotations and leg
     schema[2].repetition = .required;
     try std.testing.expectError(error.UnsupportedNesting, zparq.readRowGroup(gpa, &reader, 0));
 }
+
+fn expectChildFormat(reader: *zparq.Reader, child: usize, expected: []const u8) !void {
+    var record = try zparq.readRowGroup(gpa, reader, 0);
+    defer record.deinit();
+    try std.testing.expectEqualStrings(expected, std.mem.span(record.schema.children.?[child].format.?));
+}
+
+test "[unit] - [Arrow records]: legacy converted time and timestamp types read as UTC-adjusted Arrow types" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    try std.testing.expectEqualStrings("i32", reader.metadata.schema[2].name);
+    try std.testing.expectEqualStrings("i64", reader.metadata.schema[3].name);
+    reader.metadata.schema[2].converted_type = .time_millis;
+    try expectChildFormat(&reader, 1, "ttm");
+    reader.metadata.schema[3].converted_type = .time_micros;
+    try expectChildFormat(&reader, 2, "ttu");
+    reader.metadata.schema[3].converted_type = .timestamp_millis;
+    try expectChildFormat(&reader, 2, "tsm:UTC");
+    reader.metadata.schema[3].converted_type = .timestamp_micros;
+    try expectChildFormat(&reader, 2, "tsu:UTC");
+}
+
+test "[failure] - [Arrow records]: a converted INTERVAL column is refused by name" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    try std.testing.expectEqualStrings("flba", reader.metadata.schema[7].name);
+    reader.metadata.schema[7].converted_type = .interval;
+    try std.testing.expectError(error.UnsupportedLogicalType, zparq.readRowGroup(gpa, &reader, 0));
+}
+
+test "[integration] - [Arrow timestamps]: exports each unit with its UTC flag and exact values" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.timestamp_units, .{});
+    defer reader.deinit();
+    var record = try zparq.readRowGroup(gpa, &reader, 0);
+    defer record.deinit();
+    const formats = [_][]const u8{ "tsm:", "tsm:UTC", "tsu:", "tsn:UTC" };
+    try std.testing.expectEqual(@as(i64, formats.len), record.schema.n_children);
+    const expected = [_][4]?i64{
+        .{ 1_000, null, -1, 86_400_000 },
+        .{ -2_000, null, 0, 1_700_000_000_000 },
+        .{ 1_500_000, null, -1, 0 },
+        .{ 1, null, -1, 1_000_000_000 },
+    };
+    for (formats, expected, 0..) |format, column, i| {
+        try std.testing.expectEqualStrings(format, std.mem.span(record.schema.children.?[i].format.?));
+        const child = record.array.children.?[i];
+        try std.testing.expectEqual(@as(i64, 4), child.length);
+        try std.testing.expectEqual(@as(i64, 1), child.null_count);
+        const validity: [*]const u8 = @ptrCast(child.buffers.?[0].?);
+        const values: [*]align(1) const i64 = @ptrCast(child.buffers.?[1].?);
+        for (column, 0..) |value, row| {
+            if (value) |v| {
+                try std.testing.expectEqual(v, values[row]);
+            } else {
+                try std.testing.expectEqual(@as(u8, 0), (validity[0] >> @intCast(row)) & 1);
+            }
+        }
+    }
+}

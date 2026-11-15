@@ -340,6 +340,47 @@ test "[edge] - [writer]: finalizes an empty schema-valid file" {
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
     try std.testing.expectEqual(@as(i64, 0), reader.metadata.num_rows);
+    try std.testing.expectEqual(@as(usize, 0), reader.metadata.key_value_metadata.len);
+}
+
+/// Writes one row group of two int32 columns with `compression` and returns the file.
+fn twoColumnFile(compression: zparq.Codec) !std.Io.Writer.Allocating {
+    var batch = try nullableInt32(gpa, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, &.{ true, true, false, true, true, true, true, true });
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    errdefer output.deinit();
+    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{ .{ .name = "x", .physical_type = .int32 }, .{ .name = "y", .physical_type = .int32 } }, .{ .compression = compression });
+    defer writer.deinit();
+    try writer.beginRowGroup(8);
+    try writer.appendColumn(.{ .batch = &batch, .offset = 0, .len = 8 });
+    try writer.endColumn();
+    try writer.appendColumn(.{ .batch = &batch, .offset = 0, .len = 8 });
+    try writer.endColumn();
+    try writer.finish();
+    return output;
+}
+
+test "[unit] - [writer metadata]: chunk and row-group sizes count the uncompressed pages" {
+    var plain = try twoColumnFile(.uncompressed);
+    defer plain.deinit();
+    var snappy = try twoColumnFile(.snappy);
+    defer snappy.deinit();
+    var plain_reader = try zparq.openBuffer(gpa, plain.written(), .{});
+    defer plain_reader.deinit();
+    var snappy_reader = try zparq.openBuffer(gpa, snappy.written(), .{});
+    defer snappy_reader.deinit();
+    const plain_group = plain_reader.metadata.row_groups[0];
+    const snappy_group = snappy_reader.metadata.row_groups[0];
+    var sum: i64 = 0;
+    for (plain_group.columns, snappy_group.columns) |plain_chunk, snappy_chunk| {
+        // Without a codec the stored pages are the uncompressed pages.
+        try std.testing.expectEqual(plain_chunk.total_compressed_size, plain_chunk.total_uncompressed_size);
+        // The same pages compressed keep their uncompressed size.
+        try std.testing.expectEqual(plain_chunk.total_uncompressed_size, snappy_chunk.total_uncompressed_size);
+        sum += plain_chunk.total_uncompressed_size;
+    }
+    try std.testing.expectEqual(sum, plain_group.total_byte_size);
+    try std.testing.expectEqual(sum, snappy_group.total_byte_size);
 }
 
 test "[integration] - [writer]: rejects nulls in required columns without emitting a page" {

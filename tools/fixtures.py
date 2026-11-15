@@ -142,6 +142,12 @@ def main() -> None:
         "decimal": pa.array([Decimal("-123.45"), None, Decimal("0"), Decimal("999999.99")], pa.decimal128(20, 2)),
         "half": pa.array([0.5, None, -2.0, 65504.0], pa.float16()),
     }), compression="zstd", use_dictionary=False, store_schema=False)
+    write("timestamp_units.parquet", pa.table({
+        "ms": pa.array([1_000, None, -1, 86_400_000], pa.timestamp("ms")),
+        "ms_utc": pa.array([-2_000, None, 0, 1_700_000_000_000], pa.timestamp("ms", "UTC")),
+        "us": pa.array([1_500_000, None, -1, 0], pa.timestamp("us")),
+        "ns_utc": pa.array([1, None, -1, 1_000_000_000], pa.timestamp("ns", "UTC")),
+    }), compression="none", use_dictionary=False, store_schema=False)
     write("int96.parquet", pa.table({"timestamp": pa.array([-1, None, 0, 1_000_000_000_000_000_000], pa.timestamp("ns"))}),
           compression="none", use_dictionary=False, store_schema=False, use_deprecated_int96_timestamps=True)
     for version in (1, 2):

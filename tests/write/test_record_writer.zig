@@ -840,3 +840,33 @@ test "[failure] - [record writer]: a decimal128 value past its precision's width
     built_wide.build("d:9,2", &wide, 1);
     try std.testing.expectError(error.DecimalOutOfRange, writeRows(gpa, &built_wide.root, &.{built_wide.root_array}, .{}));
 }
+
+test "[unit] - [record writer]: millisecond and local microsecond timestamps round trip" {
+    const instants = [_]i64{ 0, -86_400_000, 1_700_000_000_123 };
+    for ([_][:0]const u8{ "tsm:", "tsm:UTC", "tsu:" }) |format| {
+        var built: SingleColumn = .{};
+        built.build(format, &instants, 3);
+        try expectRoundTrip(&built);
+    }
+}
+
+test "[unit] - [record writer]: large binary with 64-bit offsets round trips bytes that are not UTF-8" {
+    const offsets = [_]i64{ 0, 2, 2, 5 };
+    const data = [_]u8{ 0xff, 0x00, 0xc3, 0x28, 0xfe };
+    const buffers = [_]?*const anyopaque{ null, &offsets, &data };
+    var field: Arrow.Schema = .{ .format = "Z", .name = "blob", .flags = 0 };
+    var children = [_]*Arrow.Schema{&field};
+    var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    var column: Arrow.Array = .{ .length = 3, .n_buffers = 3, .buffers = &buffers };
+    var array_children = [_]*Arrow.Array{&column};
+    const root_array: Arrow.Array = .{ .length = 3, .n_buffers = 0, .n_children = 1, .children = &array_children };
+    const expected = try dumpAll(gpa, &root, &root_array);
+    defer gpa.free(expected);
+    var output = try writeRows(gpa, &root, &.{root_array}, .{});
+    defer output.deinit();
+    var groups: std.ArrayList(usize) = .empty;
+    defer groups.deinit(gpa);
+    const actual = try readBack(gpa, output.written(), &groups);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
