@@ -1,7 +1,8 @@
 """Checks that a filtered RecordBatchReader returns every row a filter matches.
 
 For each input file and each variant of it (the file as written, and copies
-rewritten with a page index by PyArrow, DuckDB, and zparq), random filters
+rewritten with a page index by PyArrow, DuckDB, and zparq; --as-written keeps
+only the file as written), random filters
 on flat top-level fields are run through `zparq-prune`. PyArrow evaluates the
 same filter on the same file. The check requires:
 
@@ -256,6 +257,7 @@ def main() -> int:
     parser.add_argument("--cases", type=int, default=6)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--selftest", action="store_true", help="only the negative controls")
+    parser.add_argument("--as-written", action="store_true", help="check each file as written, without its page-indexed copies")
     parser.add_argument("--corpus", help="real-world corpus table; its files of --tier are checked too")
     parser.add_argument("--real", help="directory of the corpus files")
     parser.add_argument("--tier", choices=sorted(TIERS), default="quick")
@@ -299,13 +301,15 @@ def main() -> int:
             # same whichever shard checks it.
             rng = random.Random(f"{args.seed}:{name}")
             failures += check_variant(args.prune, source, f"{name} as written", args.cases, rng)
-            variants = [
-                ("pyarrow-index", with_index_pyarrow),
-                ("pyarrow-v2-index", functools.partial(with_index_pyarrow, page_version="2.0")),
-                ("zparq-index", functools.partial(with_index_zparq, args.rewrite)),
-            ]
-            if duckdb is not None:
-                variants.append(("duckdb-index", functools.partial(with_index_duckdb, duckdb)))
+            variants = []
+            if not args.as_written:
+                variants = [
+                    ("pyarrow-index", with_index_pyarrow),
+                    ("pyarrow-v2-index", functools.partial(with_index_pyarrow, page_version="2.0")),
+                    ("zparq-index", functools.partial(with_index_zparq, args.rewrite)),
+                ]
+                if duckdb is not None:
+                    variants.append(("duckdb-index", functools.partial(with_index_duckdb, duckdb)))
             for label, make in variants:
                 destination = os.path.join(args.directory, f"{name}-{label}.parquet")
                 try:

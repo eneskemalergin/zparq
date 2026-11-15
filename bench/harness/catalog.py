@@ -6,7 +6,7 @@ import argparse
 import os
 import subprocess
 from collections.abc import Iterable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .constants import (
@@ -45,13 +45,6 @@ def capabilities(
         max_repetition_level=max_repetition_level,
     )
 
-def peer_tool(tool_id: str, label: str, family: str, output: str, caps: Capabilities, program: str, peer: str, notes: str,
-              flags: tuple[str, ...] = ()) -> Tool:
-    """A scanner that tools/install.sh built, checked, and published in tools/bin."""
-    binary = TOOLS_BIN / program
-    return Tool(id=tool_id, label=label, family=family, output=output, capabilities=caps,
-                command_prefix=[str(binary), *flags], binary=binary, source_paths=[], peer=peer, notes=notes)
-
 def baseline_tool(tool_id: str, label: str, binary: Path, command_prefix: list[str], notes: str) -> Tool:
     """A process that does no reading: its wall time is the startup cost of its runtime."""
     return Tool(id=tool_id, label=label, family="baseline", output="startup",
@@ -65,159 +58,195 @@ def fast_mode(zig: str) -> str:
     return "fast" if minor >= 17 else "ReleaseFast"
 
 
+# The capability sets of the readers. The native readers take each column's reading
+# from its physical and Arrow types, so any column name is in their scope.
+NATIVE_CAPS = capabilities(
+    codecs=STANDARD_CODECS,
+    encodings={"PLAIN", "PLAIN_DICTIONARY", "RLE_DICTIONARY", "RLE", "BIT_PACKED", "BYTE_STREAM_SPLIT", "DELTA_BINARY_PACKED", "DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"},
+    physical_types=PHYSICAL_TYPES,
+    columns={ANY_COLUMN},
+    reductions=ALL_REDUCTIONS,
+)
+ZIG_CAPS = capabilities(
+    codecs=STANDARD_CODECS - {"LZ4"},
+    encodings=STANDARD_ENCODINGS,
+    physical_types=PHYSICAL_TYPES,
+    columns={ANY_COLUMN},
+    reductions=ALL_REDUCTIONS,
+)
+LIB_CAPS = capabilities(
+    codecs=STANDARD_CODECS,
+    encodings=STANDARD_ENCODINGS,
+    physical_types=PHYSICAL_TYPES,
+    columns={ANY_COLUMN},
+    reductions=ALL_REDUCTIONS,
+)
+# DuckDB's SQL names the four standard columns and has no aggregate that sums
+# the bytes of a value, so it takes only the scalar reductions.
+DUCKDB_CAPS = capabilities(
+    codecs=STANDARD_CODECS,
+    encodings=STANDARD_ENCODINGS,
+    physical_types=PHYSICAL_TYPES,
+    columns=DEFAULT_COLUMNS,
+    reductions=SCALAR_REDUCTIONS,
+)
+RECORDS_NATIVE_CAPS = replace(NATIVE_CAPS, reductions=frozenset({REDUCTION_RECORDS}))
+RECORDS_LIB_CAPS = replace(LIB_CAPS, reductions=frozenset({REDUCTION_RECORDS}))
+
+# All zparq modes share bench/scan's one binary and one build.
+NATIVE_BINARY = BENCH / "scan" / "zig-out" / "bin" / "parquet_scan"
+NATIVE_CWD = BENCH / "scan"
+NATIVE_SOURCES = [
+    ROOT / "src",
+    ROOT / "build.zig",
+    ROOT / "build.zig.zon",
+    BENCH / "scan" / "src",
+    BENCH / "scan" / "build.zig",
+    BENCH / "scan" / "build.zig.zon",
+]
+
+# How a reader runs. SCAN is a mode of bench/scan, selected by its flags. PEER is a
+# scanner that tools/install.sh built and published in tools/bin; `program` names it
+# and `peer` names the installation. PYTHON is a script of tools/peers/py that the
+# pinned Python runs.
+SCAN, PEER, PYTHON = "scan", "peer", "python"
+
+
+@dataclass(frozen=True)
+class Reader:
+    id: str
+    label: str
+    family: str
+    output: str
+    caps: Capabilities
+    notes: str
+    kind: str
+    program: str = ""
+    flags: tuple[str, ...] = ()
+    peer: str = ""
+
+
+READERS = (
+    Reader(
+        "zparq-arrow", "zparq owned Arrow/file", "pure Zig", "arrow_array", NATIVE_CAPS,
+        "Primitive physical Arrow arrays with independent release, positional input, reused metadata; strings export as binary.",
+        SCAN, flags=("--source", "file", "--reader", "arrow"),
+    ),
+    Reader(
+        "zparq", "zparq dense/buffer/reopen", "pure Zig", "dense_batch", NATIVE_CAPS,
+        "Dense aggregate, preloaded buffer, Reader reopened per scan, packed Boolean reducer.",
+        SCAN, flags=("--bool-reduce", "packed"),
+    ),
+    Reader(
+        "zparq-reuse", "zparq dense/file/reuse", "pure Zig", "dense_batch", NATIVE_CAPS,
+        "Dense aggregate, positional file, Reader and ColumnChunk reused, packed Boolean reducer.",
+        SCAN, flags=("--layout", "dense", "--source", "file", "--reader", "reuse", "--bool-reduce", "packed"),
+    ),
+    Reader(
+        "zparq-spaced", "zparq spaced/file/reuse", "pure Zig", "spaced_leaf", NATIVE_CAPS,
+        "Spaced physical values, positional file, Reader and ColumnChunk reused, packed Boolean reducer.",
+        SCAN, flags=("--layout", "spaced", "--source", "file", "--reader", "reuse", "--bool-reduce", "packed"),
+    ),
+    Reader(
+        "zparq-spaced-buffer", "zparq spaced/buffer/reuse", "pure Zig", "spaced_leaf", NATIVE_CAPS,
+        "Spaced physical values, preloaded buffer, Reader and ColumnChunk reused, packed Boolean reducer.",
+        SCAN, flags=("--layout", "spaced", "--source", "buffer", "--reader", "reuse", "--bool-reduce", "packed"),
+    ),
+    Reader(
+        "zparq-stream", "zparq spaced/file/page cursor", "pure Zig", "spaced_leaf", NATIVE_CAPS,
+        "Borrowed spaced page slices, positional input, packed Boolean reduction; page buffers reused across groups and scans.",
+        SCAN, flags=("--source", "file", "--reader", "stream"),
+    ),
+    Reader(
+        "zparq-records", "zparq records/file", "pure Zig", "record_batch", RECORDS_NATIVE_CAPS,
+        "Top-level fields read into one owned Arrow record per row group, positional input.",
+        SCAN, flags=("--source", "file", "--reader", "records"),
+    ),
+    Reader(
+        "zparq-fields", "zparq fields/file stream", "pure Zig", "record_batch", RECORDS_NATIVE_CAPS,
+        "One record stream over the selected fields per file, exported and fully read; positional input.",
+        SCAN, flags=("--source", "file", "--reader", "fields"),
+    ),
+    Reader(
+        "arrow-cpp-batches", "Apache Arrow C++ file batches", "Apache C++", "arrow_array", LIB_CAPS,
+        "Owned Arrow batches, positional input, reused metadata, 65536-row request, page checksums enabled.",
+        PEER, program="arrow-cpp-batches", peer="arrow-cpp",
+    ),
+    Reader(
+        "arrow-cpp-batches-records", "Apache Arrow C++ record batches", "Apache C++", "record_batch", RECORDS_LIB_CAPS,
+        "Owned record batches of the top-level fields, positional input.",
+        PEER, program="arrow-cpp-batches", peer="arrow-cpp", flags=("--records",),
+    ),
+    Reader(
+        "zig-parquet", "zig-parquet (pure Zig codecs)", "pure Zig", "arrow_array", ZIG_CAPS,
+        "zig-parquet reader with its pure-Zig codec path.",
+        PEER, program="zig-parquet-scan", peer="zig-parquet",
+    ),
+    Reader(
+        "zig-parquet-c", "zig-parquet (C codecs)", "pure Zig + C codecs", "arrow_array", ZIG_CAPS,
+        "zig-parquet reader with its C codecs.",
+        PEER, program="zig-parquet-c-scan", peer="zig-parquet",
+    ),
+    Reader(
+        "parquet-rs", "parquet-rs", "Rust", "arrow_array", LIB_CAPS,
+        "parquet-rs and arrow-rs, projected record batches.",
+        PEER, program="parquet-rs-scan", peer="parquet-rs",
+    ),
+    Reader(
+        "arrow-cpp", "Apache Arrow C++", "Apache C++", "dense_leaf_levels", LIB_CAPS,
+        "libparquet column reader, one thread.",
+        PEER, program="arrow-cpp-scan", peer="arrow-cpp",
+    ),
+    Reader(
+        "parquet-glib", "parquet-glib", "Apache C", "arrow_table", LIB_CAPS,
+        "parquet-glib Arrow table reader, one thread.",
+        PEER, program="parquet-glib-scan", peer="parquet-glib",
+    ),
+    Reader(
+        "pyarrow", "PyArrow", "Python API", "arrow_table", LIB_CAPS,
+        "PyArrow table read with use_threads=False, one CPU thread and one I/O thread.",
+        PYTHON, program="arrow_scan.py",
+    ),
+    Reader(
+        "duckdb", "DuckDB", "SQL engine", "sql", DUCKDB_CAPS,
+        "SQL aggregate, SET threads=1, DuckDB opens the path itself.",
+        PYTHON, program="duckdb_scan.py",
+    ),
+)
+
+
 def make_tools(args: argparse.Namespace) -> list[Tool]:
     py = Path(args.python)
     # The Zig command that builds bench/scan: ZPARQ_ZIG, zig by default.
     zig = os.environ.get("ZPARQ_ZIG", "zig")
-
-    # The readers below take each column's reading from its physical and Arrow
-    # types, so any column name is in their scope. DuckDB names its columns in SQL.
-    native_caps = capabilities(
-        codecs=STANDARD_CODECS,
-        encodings={"PLAIN", "PLAIN_DICTIONARY", "RLE_DICTIONARY", "RLE", "BIT_PACKED", "BYTE_STREAM_SPLIT", "DELTA_BINARY_PACKED", "DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"},
-        physical_types=PHYSICAL_TYPES,
-        columns={ANY_COLUMN},
-        reductions=ALL_REDUCTIONS,
-    )
-    zig_caps = capabilities(
-        codecs=STANDARD_CODECS - {"LZ4"},
-        encodings=STANDARD_ENCODINGS,
-        physical_types=PHYSICAL_TYPES,
-        columns={ANY_COLUMN},
-        reductions=ALL_REDUCTIONS,
-    )
-    lib_caps = capabilities(
-        codecs=STANDARD_CODECS,
-        encodings=STANDARD_ENCODINGS,
-        physical_types=PHYSICAL_TYPES,
-        columns={ANY_COLUMN},
-        reductions=ALL_REDUCTIONS,
-    )
-    # DuckDB's SQL names the four standard columns and has no aggregate that sums
-    # the bytes of a value, so it takes only the scalar reductions.
-    duckdb_caps = capabilities(
-        codecs=STANDARD_CODECS,
-        encodings=STANDARD_ENCODINGS,
-        physical_types=PHYSICAL_TYPES,
-        columns=DEFAULT_COLUMNS,
-        reductions=SCALAR_REDUCTIONS,
-    )
-
-    native_binary = BENCH / "scan" / "zig-out" / "bin" / "parquet_scan"
     native_build = [zig, "build", f"-Doptimize={fast_mode(zig)}"]
-    native_cwd = BENCH / "scan"
-    native_sources = [
-        ROOT / "src",
-        ROOT / "build.zig",
-        ROOT / "build.zig.zon",
-        BENCH / "scan" / "src",
-        BENCH / "scan" / "build.zig",
-        BENCH / "scan" / "build.zig.zon",
-    ]
 
-    records_native = replace(native_caps, reductions=frozenset({REDUCTION_RECORDS}))
-    records_lib = replace(lib_caps, reductions=frozenset({REDUCTION_RECORDS}))
+    tools: list[Tool] = []
+    for reader in READERS:
+        if reader.kind == SCAN:
+            tools.append(Tool(
+                id=reader.id, label=reader.label, family=reader.family, output=reader.output,
+                capabilities=reader.caps,
+                command_prefix=[*ZPARQ_LAUNCHER, str(NATIVE_BINARY), *reader.flags],
+                binary=NATIVE_BINARY, build_cmd=native_build, build_key="zparq", build_cwd=NATIVE_CWD,
+                compiler_cmd=[zig, "version"], source_paths=NATIVE_SOURCES, notes=reader.notes,
+            ))
+        elif reader.kind == PEER:
+            binary = TOOLS_BIN / reader.program
+            tools.append(Tool(
+                id=reader.id, label=reader.label, family=reader.family, output=reader.output,
+                capabilities=reader.caps, command_prefix=[str(binary), *reader.flags], binary=binary,
+                source_paths=[], peer=reader.peer, notes=reader.notes,
+            ))
+        else:
+            script = PEERS / "py" / reader.program
+            tools.append(Tool(
+                id=reader.id, label=reader.label, family=reader.family, output=reader.output,
+                capabilities=reader.caps, command_prefix=[str(py), str(script)], binary=None,
+                source_paths=[script], peer="python", notes=reader.notes,
+            ))
 
-    def scan_tool(tool_id: str, label: str, output: str, flags: list[str], notes: str,
-                  caps: Capabilities = native_caps) -> Tool:
-        """One zparq mode of bench/scan. All modes share one binary and one build."""
-        return Tool(
-            id=tool_id,
-            label=label,
-            family="pure Zig",
-            output=output,
-            capabilities=caps,
-            command_prefix=[*ZPARQ_LAUNCHER, str(native_binary), *flags],
-            binary=native_binary,
-            build_cmd=native_build,
-            build_key="zparq",
-            build_cwd=native_cwd,
-            compiler_cmd=[zig, "version"],
-            source_paths=native_sources,
-            notes=notes,
-        )
-
-    tools: list[Tool] = [
-        scan_tool(
-            "zparq-arrow", "zparq owned Arrow/file", "arrow_array",
-            ["--source", "file", "--reader", "arrow"],
-            "Primitive physical Arrow arrays with independent release, positional input, reused metadata; strings export as binary.",
-        ),
-        scan_tool(
-            "zparq", "zparq dense/buffer/reopen", "dense_batch", ["--bool-reduce", "packed"],
-            "Dense aggregate, preloaded buffer, Reader reopened per scan, packed Boolean reducer.",
-        ),
-        scan_tool(
-            "zparq-reuse", "zparq dense/file/reuse", "dense_batch",
-            ["--layout", "dense", "--source", "file", "--reader", "reuse", "--bool-reduce", "packed"],
-            "Dense aggregate, positional file, Reader and ColumnChunk reused, packed Boolean reducer.",
-        ),
-        scan_tool(
-            "zparq-spaced", "zparq spaced/file/reuse", "spaced_leaf",
-            ["--layout", "spaced", "--source", "file", "--reader", "reuse", "--bool-reduce", "packed"],
-            "Spaced physical values, positional file, Reader and ColumnChunk reused, packed Boolean reducer.",
-        ),
-        scan_tool(
-            "zparq-spaced-buffer", "zparq spaced/buffer/reuse", "spaced_leaf",
-            ["--layout", "spaced", "--source", "buffer", "--reader", "reuse", "--bool-reduce", "packed"],
-            "Spaced physical values, preloaded buffer, Reader and ColumnChunk reused, packed Boolean reducer.",
-        ),
-        scan_tool(
-            "zparq-stream", "zparq spaced/file/page cursor", "spaced_leaf",
-            ["--source", "file", "--reader", "stream"],
-            "Borrowed spaced page slices, positional input, packed Boolean reduction; page buffers reused across groups and scans.",
-        ),
-        scan_tool(
-            "zparq-records", "zparq records/file", "record_batch",
-            ["--source", "file", "--reader", "records"],
-            "Top-level fields read into one owned Arrow record per row group, positional input.",
-            caps=records_native,
-        ),
-        scan_tool(
-            "zparq-fields", "zparq fields/file stream", "record_batch",
-            ["--source", "file", "--reader", "fields"],
-            "One record stream over the selected fields per file, exported and fully read; positional input.",
-            caps=records_native,
-        ),
-        peer_tool("arrow-cpp-batches", "Apache Arrow C++ file batches", "Apache C++", "arrow_array", lib_caps, "arrow-cpp-batches", "arrow-cpp",
-                  "Owned Arrow batches, positional input, reused metadata, 65536-row request, page checksums enabled."),
-        peer_tool("arrow-cpp-batches-records", "Apache Arrow C++ record batches", "Apache C++", "record_batch", records_lib,
-                  "arrow-cpp-batches", "arrow-cpp",
-                  "Owned record batches of the top-level fields, positional input.", flags=("--records",)),
-        peer_tool("zig-parquet", "zig-parquet (pure Zig codecs)", "pure Zig", "arrow_array", zig_caps, "zig-parquet-scan", "zig-parquet",
-                  "zig-parquet reader with its pure-Zig codec path."),
-        peer_tool("zig-parquet-c", "zig-parquet (C codecs)", "pure Zig + C codecs", "arrow_array", zig_caps, "zig-parquet-c-scan", "zig-parquet",
-                  "zig-parquet reader with its C codecs."),
-        peer_tool("parquet-rs", "parquet-rs", "Rust", "arrow_array", lib_caps, "parquet-rs-scan", "parquet-rs",
-                  "parquet-rs and arrow-rs, projected record batches."),
-        peer_tool("arrow-cpp", "Apache Arrow C++", "Apache C++", "dense_leaf_levels", lib_caps, "arrow-cpp-scan", "arrow-cpp",
-                  "libparquet column reader, one thread."),
-        peer_tool("parquet-glib", "parquet-glib", "Apache C", "arrow_table", lib_caps, "parquet-glib-scan", "parquet-glib",
-                  "parquet-glib Arrow table reader, one thread."),
-        Tool(
-            id="pyarrow",
-            label="PyArrow",
-            family="Python API",
-            output="arrow_table",
-            capabilities=lib_caps,
-            command_prefix=[str(py), str(PEERS / "py" / "arrow_scan.py")],
-            binary=None,
-            source_paths=[PEERS / "py" / "arrow_scan.py"],
-            peer="python",
-            notes="PyArrow table read with use_threads=False, one CPU thread and one I/O thread.",
-        ),
-        Tool(
-            id="duckdb",
-            label="DuckDB",
-            family="SQL engine",
-            output="sql",
-            capabilities=duckdb_caps,
-            command_prefix=[str(py), str(PEERS / "py" / "duckdb_scan.py")],
-            binary=None,
-            source_paths=[PEERS / "py" / "duckdb_scan.py"],
-            peer="python",
-            notes="SQL aggregate, SET threads=1, DuckDB opens the path itself.",
-        ),
+    tools += [
         baseline_tool(
             "startup-native", "startup: native process", Path("/bin/true"), ["/bin/true"],
             "Exec of a program that returns at once. The startup share of every native row.",
@@ -235,7 +264,6 @@ def make_tools(args: argparse.Namespace) -> list[Tool]:
             "Interpreter start and the DuckDB import that duckdb_scan.py makes. The startup share of the DuckDB row.",
         ),
     ]
-
     return tools
 
 def tool_supports(tool: Tool, case: Case) -> list[str]:

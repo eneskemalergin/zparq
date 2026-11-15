@@ -414,6 +414,22 @@ ipc_stage() {
   parallel_stage ipc "$python" "$safe/bin/zparq-ipc-write" "$safe/bin/zparq-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zparq-ipc-write" --rewrite "$safe/bin/zparq-ipc-rewrite" --directory "$output/ipc" "$@"
 }
 
+# The prune stages: one per job, side by side. They take their input files from one
+# shared list, largest first, so each takes more while the others work, and each file
+# draws its cases from its own seed. PREFIX names the stages (PREFIX-1 to PREFIX-N), TIER
+# is the corpus tier, and SCOPE is written (each file as written) or all (with its
+# page-indexed copies); the files follow.
+prune_stages() {
+  local prefix=$1 tier_name=$2 scope=$3 shard
+  local -a variants=()
+  shift 3
+  [[ $scope == written ]] && variants=(--as-written)
+  mkdir -p "$output/$prefix-claims"
+  for ((shard = 0; shard < jobs; shard++)); do
+    parallel_stage "$prefix-$((shard + 1))" "$python" "$safe/bin/zparq-prune" "$safe/bin/zparq-rewrite" "$real_dir/corpus.tsv" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zparq-prune" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/$prefix-$((shard + 1))" --shard "$shard/$jobs" --claims "$output/$prefix-claims" "${variants[@]}" --cases 24 --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier "$tier_name" "$@"
+  done
+}
+
 # The development table: each file's time and peak against PyArrow's, from the logs of
 # real-time and real-memory. A file that is not timed shows dashes in the time columns.
 dev_summary() {
@@ -488,12 +504,7 @@ for mode in "${modes[@]}"; do
       parallel_stage ingestion "$python" "$safe/bin/zparq-ingest" "$bin/arrow-cpp-rewrite" -- "$python" -B "$checks/check_ingestion.py" --ingest "$safe/bin/zparq-ingest" --rewrite "$safe/bin/zparq-rewrite" --cpp "$bin/arrow-cpp-rewrite" --directory "$output/ingestion" "${flat_fixtures[@]}"
       ipc_stage "${fixtures[@]}" "${inputs[@]}"
       record_writer_stage
-      # The prune cases run as one stage per job, side by side; the stages take the input
-      # files from one shared list, largest first, so each takes more while the others work.
-      mkdir -p "$output/prune-claims"
-      for ((shard = 0; shard < jobs; shard++)); do
-        parallel_stage "prune-$((shard + 1))" "$python" "$safe/bin/zparq-prune" "$safe/bin/zparq-rewrite" "$real_dir/corpus.tsv" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zparq-prune" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/prune-$((shard + 1))" --shard "$shard/$jobs" --claims "$output/prune-claims" --cases 24 --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick "${fixtures[@]}" "${inputs[@]}"
-      done
+      prune_stages prune quick written "${fixtures[@]}" "${inputs[@]}"
       parallel_stage leaks "$safe/bin/validate" -- "$safe/bin/validate" leaks --max-failures 2000 "${fixtures[@]}" "${inputs[@]}"
       parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${inputs[@]}"
       parallel_stage single-stream "$safe/bin/validate" -- "$safe/bin/validate" single-stream "${fixtures[@]}" "${inputs[@]}"
@@ -524,6 +535,7 @@ for mode in "${modes[@]}"; do
       real_time
       real_dictionary
       real_view
+      prune_stages prune-real "$real_tier" all "${fixtures[@]}"
       if [[ $real_tier == full ]]; then
         stage real-cold "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- "${real_check[@]}" cold "${real_timed[@]}"
       fi
