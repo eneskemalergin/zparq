@@ -40,7 +40,8 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from real_data import ZPARQ_ENV, Failure, sampled  # noqa: E402
+from real_data import ZPARQ_ENV, Failure  # noqa: E402
+from timing import ratio_text, seconds_text, sampled  # noqa: E402
 
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
@@ -294,11 +295,11 @@ def report(path, summary, names):
     for name in names:
         seconds, peak = summary[name]
         print(
-            f"  {name:<12}{seconds:>9.3f}{seconds / zparq_time:>8.2f}"
-            f"{peak // 1024:>10}{peak / zparq_peak:>12.2f}"
+            f"  {name:<12}{seconds_text(seconds):>9}{ratio_text(seconds / zparq_time):>8}"
+            f"{peak // 1024:>10}{ratio_text(peak / zparq_peak):>12}"
         )
     fastest = min(summary[name][0] for name in names if name != "zparq")
-    print(f"  zparq over the fastest peer: {zparq_time / fastest:.2f}")
+    print(f"  zparq over the fastest peer: {ratio_text(zparq_time / fastest)}")
     return zparq_time / fastest
 
 
@@ -354,8 +355,8 @@ def measure(args, peers, startup, recorded, names):
             if bound == "-":
                 raise Failure("no fastest-peer bound in expected.tsv")
             if fastest_ratio > float(bound):
-                raise Failure(f"zparq {fastest_ratio:.2f} times the fastest peer, over {bound}")
-            print(f"PASS {name}: zparq {fastest_ratio:.2f} times the fastest peer (max {bound})")
+                raise Failure(f"zparq {ratio_text(fastest_ratio)} times the fastest peer, over {bound}")
+            print(f"PASS {name}: zparq {ratio_text(fastest_ratio)} times the fastest peer (max {bound})")
             checks += 1
         except Failure as error:
             problems += 1
@@ -376,14 +377,14 @@ def measure(args, peers, startup, recorded, names):
             peak_ratio = peak / zparq_peak
             wrong = []
             if not float(low) <= ratio <= float(high):
-                wrong.append(f"time ratio {ratio:.2f} outside the recorded {low} to {high}")
+                wrong.append(f"time ratio {ratio_text(ratio)} outside the recorded {low} to {high}")
             if peak_ratio > float(peak_max):
-                wrong.append(f"peak ratio {peak_ratio:.2f} over the recorded {peak_max}")
+                wrong.append(f"peak ratio {ratio_text(peak_ratio)} over the recorded {peak_max}")
             if wrong:
                 problems += 1
                 print(f"FAIL {key}: {'; '.join(wrong)}")
                 continue
-            print(f"PASS {key}: time ratio {ratio:.2f} ({low} to {high}), peak ratio {peak_ratio:.2f} (max {peak_max})")
+            print(f"PASS {key}: time ratio {ratio_text(ratio)} ({low} to {high}), peak ratio {ratio_text(peak_ratio)} (max {peak_max})")
             checks += 1
     print(f"checks={checks} failures={problems}")
     return 1 if problems else 0

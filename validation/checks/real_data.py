@@ -59,8 +59,6 @@ import statistics
 import struct
 import subprocess
 import sys
-import tempfile
-import time
 import zlib
 
 import pyarrow as pa
@@ -69,6 +67,9 @@ import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "peers" / "py"))
 from parquet_common import ALLOCATOR_TUNABLES, buffer_view, page_header  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from timing import TIMEOUT, ratio_text, seconds_text, sampled, timed  # noqa: E402
 
 BATCH_ROWS = 65_536
 MIB = 1 << 20
@@ -93,7 +94,6 @@ MAX_REPEAT = 4096
 MIN_SINGLE_SECONDS = 0.001
 STARTUP_RUNS = 3
 TIERS = ["quick", "standard", "full"]
-TIMEOUT = 1800
 FIXTURES = ["flat_plain", "snappy_v1", "gzip_v1", "zstd_v1", "byte_stream_split", "delta_byte_array"]
 
 
@@ -311,72 +311,6 @@ class Layout:
         )
 
 
-# --- sampled runs --------------------------------------------------------------
-
-
-class Sampled:
-    def __init__(self, returncode, wall, peak_kib, rss_kib, output):
-        self.returncode = returncode
-        self.wall = wall
-        self.peak_kib = peak_kib
-        self.rss_kib = rss_kib
-        self.output = output
-
-    def growth_kib(self):
-        """The last quarter's highest RSS over the first quarter's highest."""
-        quarter = len(self.rss_kib) // 4
-        if quarter == 0:
-            return 0
-        return max(self.rss_kib[-quarter:]) - max(self.rss_kib[:quarter])
-
-
-def _sample(pid, marker):
-    """RSS and high-water mark of PID, or None before it runs MARKER: a forked
-    child shows its parent's memory until it execs, and the kernel's rusage
-    of a child carries that parent's high-water mark too."""
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as handle:
-            if handle.read() != marker:
-                return None
-        with open(f"/proc/{pid}/status") as handle:
-            text = handle.read()
-    except FileNotFoundError:
-        return None
-    fields = {line.split(":")[0]: int(line.split()[1]) for line in text.splitlines() if line.startswith(("VmRSS:", "VmHWM:"))}
-    return fields.get("VmRSS", 0), fields.get("VmHWM", 0)
-
-
-def sampled(argv, interval=0.005, env=None):
-    """Runs ARGV with environment ENV (the caller's when None) and samples its RSS
-    every INTERVAL seconds once it runs. The peak is the highest kernel
-    high-water mark seen, which only ever rises."""
-    start = time.perf_counter()
-    marker = b"".join(os.fsencode(part) + b"\0" for part in argv)
-    rss, peak = [], 0
-    with tempfile.TemporaryFile() as output:
-        proc = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT, env=env)
-        while True:
-            done, status, _ = os.wait4(proc.pid, os.WNOHANG)
-            if done:
-                break
-            sample = _sample(proc.pid, marker)
-            if sample:
-                rss.append(sample[0])
-                peak = max(peak, sample[1])
-            time.sleep(interval)
-        proc.returncode = os.waitstatus_to_exitcode(status)
-        wall = time.perf_counter() - start
-        output.seek(0)
-        text = output.read().decode(errors="replace")
-    return Sampled(proc.returncode, wall, max([peak] + rss), rss, text)
-
-
-def timed(argv, env=None):
-    start = time.perf_counter()
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=env)
-    return time.perf_counter() - start, proc
-
-
 # --- stages ---------------------------------------------------------------------
 
 
@@ -563,14 +497,14 @@ def stage_time(args):
                 # A report-only run shows the ratio and leaves the bound to the timed
                 # stage that enforces it; the run still passes.
                 print(
-                    f"OVER {name}: median {statistics.median(ours):.4f} s against PyArrow {statistics.median(theirs):.4f} s "
-                    f"per stream, ratio {ratio:.3f} over the bound {seconds_ratio:.2f} (report only)"
+                    f"OVER {name}: median {seconds_text(statistics.median(ours))} s against PyArrow {seconds_text(statistics.median(theirs))} s "
+                    f"per stream, ratio {ratio_text(ratio)} over the bound {seconds_ratio:.2f} (report only)"
                 )
                 checks += 1
                 continue
             print(
-                f"PASS {name}: median {statistics.median(ours):.4f} s against PyArrow {statistics.median(theirs):.4f} s "
-                f"per stream (startup removed, {repeats} per sample), ratio {ratio:.3f} "
+                f"PASS {name}: median {seconds_text(statistics.median(ours))} s against PyArrow {seconds_text(statistics.median(theirs))} s "
+                f"per stream (startup removed, {repeats} per sample), ratio {ratio_text(ratio)} "
                 f"(max {seconds_ratio:.2f}, {ratio / TARGET_TIME:.1f}x the {TARGET_TIME:.2f} target)"
             )
             checks += 1
