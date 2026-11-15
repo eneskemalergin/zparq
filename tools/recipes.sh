@@ -196,12 +196,23 @@ recipe_zig_parquet_depends() { :; }
 recipe_zig_parquet_check_depends() { printf 'python\n'; }
 recipe_zig_parquet_programs() { printf 'zig-parquet-scan\nzig-parquet-c-scan\n'; }
 recipe_zig_parquet_adapter() { printf 'zig-parquet'; }
-# ZIG_PARQUET_ZIG names the compiler that builds it (zig by default): a 0.17 release, which zig-parquet 0.3.0 needs.
+# ZIG_PARQUET_ZIG names the compiler that builds it; by default the first of `zig`
+# and `zigXYY` (for example `zig017`) on PATH whose version is the pinned release.
 # The build refuses any compiler but the pinned release, so the identity names
 # that release rather than whichever compiler the shell finds.
 recipe_zig_parquet_pins() { printf '%s\n' "$ZIG_PARQUET_SOURCE" "$ZIG_PARQUET_SHA256" "zig $ZIG_PARQUET_ZIG_VERSION" "$ZIG_PARQUET_ZIG_VERSION"; }
+zig_parquet_zig() {
+  local release=$ZIG_PARQUET_ZIG_VERSION candidate minor
+  [[ -n ${ZIG_PARQUET_ZIG:-} ]] && { printf '%s' "$ZIG_PARQUET_ZIG"; return; }
+  minor=${release#*.}; minor=${minor%%.*}
+  for candidate in zig "zig0$minor"; do
+    command -v "$candidate" >/dev/null 2>&1 && [[ $("$candidate" version 2>/dev/null) == "$release" ]] && { printf '%s' "$candidate"; return; }
+  done
+  printf 'zig'
+}
 recipe_zig_parquet_build() {
-  local prefix=$1 work=$2 archive codecs zig_bin=${ZIG_PARQUET_ZIG:-zig}
+  local prefix=$1 work=$2 archive codecs zig_bin
+  zig_bin=$(zig_parquet_zig)
   require "$zig_bin" tar
   [[ $("$zig_bin" version) == "$ZIG_PARQUET_ZIG_VERSION" ]] || fail "zig-parquet builds with zig $ZIG_PARQUET_ZIG_VERSION; $zig_bin is $("$zig_bin" version)"
   archive=$(fetch "$ZIG_PARQUET_SOURCE" "$ZIG_PARQUET_SHA256" "zig-parquet-$ZIG_PARQUET_COMMIT.tar.gz")
