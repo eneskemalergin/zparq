@@ -27,6 +27,7 @@ import os
 import random
 import struct
 import subprocess
+import tempfile
 import sys
 
 import pyarrow as pa
@@ -72,14 +73,35 @@ def scalar(value, field_type: pa.DataType):
     return pa.scalar(value, type=field_type)
 
 
-def pick(rng: random.Random, values: list):
+class Values:
+    """The non-null, non-NaN values of a column, kept as one Arrow array: a
+    literal is drawn from it without turning the column into Python objects."""
+
+    def __init__(self, array: pa.Array):
+        self.array = array
+
+    def __len__(self):
+        return len(self.array)
+
+    def __bool__(self):
+        return len(self.array) > 0
+
+
+def sample_values(column) -> Values:
+    array = column.combine_chunks().drop_null()
+    if pa.types.is_floating(array.type):
+        array = array.filter(pc.invert(pc.is_nan(array)))
+    return Values(array)
+
+
+def pick(rng: random.Random, values: Values):
     """A literal: the smallest or largest value half the time, so bounds are tested at their edges."""
     choice = rng.random()
     if choice < 0.25:
-        return min(values)
+        return pc.min(values.array).as_py()
     if choice < 0.5:
-        return max(values)
-    return rng.choice(values)
+        return pc.max(values.array).as_py()
+    return values.array[rng.randrange(len(values))].as_py()
 
 
 class Case:
@@ -94,7 +116,7 @@ class Case:
             field_type = column.type
             op = rng.choice(OPS)
             # A NaN literal is rejected by design, so only non-null, non-NaN values are sampled.
-            values = [v for v in column.to_pylist() if v is not None and not (isinstance(v, float) and math.isnan(v))]
+            values = sample_values(column)
             if op in ("isnull", "notnull") or not values:
                 if not values:
                     op = "isnull"
@@ -124,21 +146,43 @@ def is_subsequence(needle, haystack) -> bool:
     return all(item in iterator for item in needle)
 
 
+def row_key(cells) -> int:
+    """A row's fingerprint: the hash of its encoded cells. Rows are compared by
+    fingerprint, so a file's rows need not be held as Python strings."""
+    return hash(tuple(cells))
+
+
 def run_prune(prune: str, path: str, fields: list, terms: list):
+    """The fingerprints of the rows zparq-prune returns, in order, or None and the reason."""
     command = [prune, "--fields", ",".join(str(f) for f in fields)]
     for term in terms:
         command += ["--filter", term]
     command.append(path)
-    done = subprocess.run(command, capture_output=True, text=True, timeout=600)
-    if done.returncode != 0:
-        return None, done.stderr.strip()
-    lines = done.stdout.splitlines()
-    if not lines or not lines[0].startswith("fields "):
-        return None, done.stdout.strip()[:200]
-    refused = [line for line in lines if line.startswith("refused ")]
+    with tempfile.TemporaryFile("w+") as errors:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors, text=True)
+        rows, first, refused = [], None, None
+        try:
+            for line in process.stdout:
+                line = line.rstrip("\n")
+                if first is None:
+                    first = line
+                    continue
+                if line.startswith("refused "):
+                    refused = refused or line
+                    continue
+                rows.append(row_key(line.split("\t")))
+            process.wait(timeout=600)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            return None, "zparq-prune timed out"
+        if process.returncode != 0:
+            errors.seek(0)
+            return None, errors.read().strip()
+    if first is None or not first.startswith("fields "):
+        return None, (first or "")[:200]
     if refused:
-        return None, refused[0]
-    rows = [tuple(line.split("\t")) for line in lines[1:]]
+        return None, refused
     return rows, None
 
 
@@ -146,22 +190,31 @@ def check_variant(prune: str, path: str, label: str, cases: int, rng: random.Ran
     table = pq.read_table(path)
     candidates = [i for i, field in enumerate(table.schema) if supported(field.type)]
     # A field that zparq refuses on an unfiltered read is a decoder gap, reported
-    # here and left out: the check is about what a filter skips.
-    fields = []
-    for index in candidates:
-        rows, error = run_prune(prune, path, [index], [])
-        if rows is None:
-            print(f"SKIP {label} field {index}: zparq refuses the unfiltered read: {error}")
-        else:
-            fields.append(index)
+    # here and left out: the check is about what a filter skips. One read of every
+    # candidate settles the common case; the fields are probed one by one only
+    # when that read fails.
+    fields = list(candidates)
+    whole = run_prune(prune, path, fields, [])[0] if fields else None
+    if fields and whole is None:
+        fields = []
+        for index in candidates:
+            rows, error = run_prune(prune, path, [index], [])
+            if rows is None:
+                print(f"SKIP {label} field {index}: zparq refuses the unfiltered read: {error}")
+            else:
+                fields.append(index)
     if not fields:
         print(f"SKIP {label}: no field that zparq reads")
         return 0
-    if run_prune(prune, path, fields, [])[0] is None:
+    if whole is None and run_prune(prune, path, fields, [])[0] is None:
         print(f"SKIP {label}: zparq refuses the unfiltered read of these fields {fields}")
         return 0
-    columns = [[encode(v, table.schema.field(i).type) for v in table.column(i).to_pylist()] for i in fields]
-    all_rows = list(zip(*columns))
+    # The file's rows as fingerprints, built a slice at a time.
+    types = [table.schema.field(i).type for i in fields]
+    all_rows = []
+    for batch in table.select(fields).to_batches(max_chunksize=65_536):
+        columns = [[encode(v, t) for v in batch.column(k).to_pylist()] for k, t in enumerate(types)]
+        all_rows.extend(row_key(cells) for cells in zip(*columns))
     failures = 0
     for _ in range(cases):
         case = Case(rng, table, fields)

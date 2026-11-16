@@ -29,6 +29,7 @@ from pathlib import Path
 import random
 import shutil
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -58,11 +59,19 @@ class Run:
         self.status = "ok"
         self.columns = {}
         self.error = ""
+        # The dump goes to a temporary file and is parsed a line at a time, so only
+        # the parsed columns are held, not the dump's text as well.
+        output = tempfile.TemporaryFile()
         try:
-            result = capture(limited(argv), timeout)
+            result = subprocess.run([str(part) for part in limited(argv)], stdout=output, stderr=subprocess.PIPE, timeout=timeout)
         except subprocess.TimeoutExpired:
+            output.close()
             self.status = "timeout"
             return
+        with output:
+            self._read(result, output)
+
+    def _read(self, result, output):
         stderr = result.stderr.decode("utf-8", "replace").strip()
         if result.returncode < 0 or result.returncode >= 100:
             self.status = "crash"
@@ -76,8 +85,9 @@ class Run:
         # A dump that exits cleanly but prints something other than its JSON lines
         # is a crash of that reader, so one damaged case cannot end a campaign.
         try:
-            for line in result.stdout.decode("utf-8", "replace").splitlines():
-                entry = json.loads(line)
+            output.seek(0)
+            for raw in output:
+                entry = json.loads(raw.decode("utf-8", "replace"))
                 self.columns[(entry["group"], entry["column"])] = entry
         except (ValueError, KeyError, TypeError) as error:
             self.status = "crash"

@@ -1,6 +1,6 @@
 //! In-process validation of the zparq module on whole files.
 //!
-//!   validate leaks [--max-failures N] [--forced-leak] FILE...
+//!   validate leaks [--max-failures N] [--part K/N] [--forced-leak] FILE...
 //!     Reads every column of every row group through each public read path
 //!     (whole columns in both layouts, the column cursor, record export, and
 //!     the default `RecordBatchReader` at its default batch size
@@ -16,7 +16,7 @@
 //!     (spread evenly when there are more), and requires every run to end in
 //!     an error or a result, with no leak and no crash.
 //!
-//!   validate corrupt [--max-offsets N] FILE...
+//!   validate corrupt [--max-offsets N] [--part K/N] FILE...
 //!     Flips each byte of the file in turn (the leading magic, the pages, the
 //!     footer, its length, and the trailing magic; up to N offsets per file,
 //!     spread evenly), with checksums verified and with them ignored under
@@ -41,6 +41,10 @@
 //!     statistic must decode to that many NaN values, nulls excluded. A file
 //!     with no such statistic is skipped: nothing was checked.
 //!
+//! With `--part K/N`, leaks and corrupt run only the failure points or offsets
+//! whose position modulo N is K, so N processes with parts 0/N to N-1/N split one
+//! sweep between them and together run each case once.
+//!
 //! One line per file goes to stdout: "pass", "skip", or "FAIL", then the file and
 //! the counts. The exit status is 1 when any file fails, 3 when a file was
 //! skipped and none failed, and 2 on a usage error.
@@ -59,10 +63,15 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
     const io = init.io;
     var max_failures: usize = 2000;
     var forced_leak = false;
+    var part: Part = .{};
     var first: usize = 1;
     while (first < args.len and std.mem.startsWith(u8, args[first], "--")) : (first += 1) {
         if (std.mem.eql(u8, args[first], "--forced-leak")) {
             forced_leak = true;
+        } else if (std.mem.eql(u8, args[first], "--part")) {
+            first += 1;
+            if (first >= args.len) return usage();
+            part = Part.parse(args[first]) orelse return usage();
         } else if (std.mem.eql(u8, args[first], "--max-failures") or std.mem.eql(u8, args[first], "--max-offsets")) {
             first += 1;
             if (first >= args.len) return usage();
@@ -84,9 +93,9 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
         };
         defer init.gpa.free(bytes);
         const outcome: Outcome = if (std.mem.eql(u8, args[0], "leaks"))
-            verdict(try leaks(w, io, path, bytes, max_failures, forced_leak))
+            verdict(try leaks(w, io, path, bytes, max_failures, forced_leak, part))
         else if (std.mem.eql(u8, args[0], "corrupt"))
-            try corrupt(w, init.gpa, io, path, bytes, max_failures)
+            try corrupt(w, init.gpa, io, path, bytes, max_failures, part)
         else if (std.mem.eql(u8, args[0], "sources"))
             verdict(try sources(w, init.gpa, io, path, bytes))
         else if (std.mem.eql(u8, args[0], "single-stream"))
@@ -115,7 +124,7 @@ fn verdict(ok: bool) Outcome {
 }
 
 pub fn usage() u8 {
-    std.debug.print("usage: validate leaks [--max-failures N] [--forced-leak] FILE... | validate corrupt [--max-offsets N] FILE... | validate sources FILE... | validate single-stream FILE... | validate stats FILE...\n", .{});
+    std.debug.print("usage: validate leaks [--max-failures N] [--part K/N] [--forced-leak] FILE... | validate corrupt [--max-offsets N] [--part K/N] FILE... | validate sources FILE... | validate single-stream FILE... | validate stats FILE...\n", .{});
     return 2;
 }
 
@@ -465,7 +474,7 @@ fn failurePoint(i: usize, points: usize, allocations: usize) usize {
     return (i + 1) * allocations / points - 1;
 }
 
-fn leaks(w: *Io.Writer, io: Io, path: []const u8, bytes: []const u8, max_failures: usize, forced_leak: bool) !bool {
+fn leaks(w: *Io.Writer, io: Io, path: []const u8, bytes: []const u8, max_failures: usize, forced_leak: bool, part: Part) !bool {
     const input: Input = .{ .bytes = bytes, .io = io, .path = path, .forced_leak = forced_leak };
     var allocations: usize = 0;
     for ([_]bool{ false, true }) |from_file| {
@@ -498,7 +507,10 @@ fn leaks(w: *Io.Writer, io: Io, path: []const u8, bytes: []const u8, max_failure
     }
     const points = @min(allocations, max_failures);
     var tried: usize = 0;
+    var run_points: usize = 0;
     while (tried < points) : (tried += 1) {
+        if (!part.owns(tried)) continue;
+        run_points += 1;
         const index = failurePoint(tried, points, allocations);
         for ([_]bool{ false, true }) |from_file| {
             var debug: std.heap.DebugAllocator(.{}) = .init;
@@ -510,11 +522,11 @@ fn leaks(w: *Io.Writer, io: Io, path: []const u8, bytes: []const u8, max_failure
             }
         }
     }
-    try w.print("pass\t{s}\tallocations={d} failure_points={d}\n", .{ path, allocations, tried });
+    try w.print("pass\t{s}\tallocations={d} failure_points={d}\n", .{ path, allocations, run_points });
     return true;
 }
 
-fn corrupt(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []const u8, max_offsets: usize) !Outcome {
+fn corrupt(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []const u8, max_offsets: usize, part: Part) !Outcome {
     if (bytes.len < 12) return skipFile(w, path, "too short to have pages");
     // The footer length is read as a usize: a length that does not fit in front
     // of the trailer is a skip, not an overflow.
@@ -532,7 +544,10 @@ fn corrupt(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []con
         .{ .verify_checksums = false, .max_decode_bytes = 1024 * 1024, .max_uncompressed_page_bytes = 1024 * 1024 },
     };
     var decoded: usize = 0;
+    var flipped: usize = 0;
     for (0..offsets) |i| {
+        if (!part.owns(i)) continue;
+        flipped += 1;
         const offset = if (offsets == bytes.len) i else i * bytes.len / offsets;
         copy[offset] ^= 0xff;
         defer copy[offset] ^= 0xff;
@@ -546,9 +561,28 @@ fn corrupt(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []con
             decoded += try count;
         }
     }
-    try w.print("pass\t{s}\toffsets={d} decoded_columns={d}\n", .{ path, offsets, decoded });
+    try w.print("pass\t{s}\toffsets={d} decoded_columns={d}\n", .{ path, flipped, decoded });
     return .pass;
 }
+
+/// One part of a sweep, `--part K/N`: the cases whose position modulo `count` is
+/// `index`. The N parts of a sweep together run each case once.
+const Part = struct {
+    index: usize = 0,
+    count: usize = 1,
+
+    fn parse(text: []const u8) ?Part {
+        const slash = std.mem.indexOfScalar(u8, text, '/') orelse return null;
+        const index = std.fmt.parseInt(usize, text[0..slash], 10) catch return null;
+        const count = std.fmt.parseInt(usize, text[slash + 1 ..], 10) catch return null;
+        if (count == 0 or index >= count) return null;
+        return .{ .index = index, .count = count };
+    }
+
+    fn owns(part: Part, case: usize) bool {
+        return case % part.count == part.index;
+    }
+};
 
 fn skipFile(w: *Io.Writer, path: []const u8, reason: []const u8) !Outcome {
     try w.print("skip\t{s}\t{s}\n", .{ path, reason });

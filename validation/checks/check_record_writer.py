@@ -13,6 +13,7 @@ overwritten.
 
 import argparse
 import csv
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -95,24 +96,38 @@ def duckdb_columns(int96):
 
 
 def parquet_rs_leaves(dump, path):
-    """parquet-rs's values of each leaf of `path`, keyed by the leaf's path. The
-    dump has one entry per row group and leaf; the groups of a leaf are joined, so
-    the layout of the row groups does not matter."""
-    result = subprocess.run([str(dump), str(path)], capture_output=True, text=True, check=True, timeout=600)
-    leaves = {}
-    for line in result.stdout.splitlines():
-        if not line.strip():
-            continue
-        entry = json.loads(line)
-        key = tuple(entry["path"])
-        if key not in leaves:
-            leaves[key] = entry
-            continue
-        joined = leaves[key]
-        joined["rows"] += entry["rows"]
-        for field in ("values", "definition_levels", "repetition_levels"):
-            joined[field] = joined[field] + entry[field]
+    """A digest of parquet-rs's reading of each leaf of `path`, keyed by the leaf's
+    path (`summarize`). The dump is read a line at a time, so a file's values are
+    never held whole."""
+    with subprocess.Popen([str(dump), str(path)], stdout=subprocess.PIPE, text=True) as process:
+        leaves = summarize(json.loads(line) for line in process.stdout if line.strip())
+        if process.wait(timeout=600) != 0:
+            raise subprocess.CalledProcessError(process.returncode, [str(dump), str(path)])
     return leaves
+
+
+def summarize(entries):
+    """Each leaf's row count, physical type, and digests of its levels and values,
+    from dump entries (one per row group and leaf). Each element is hashed on its
+    own, so the digests do not depend on how the rows are cut into groups. `number`
+    hashes the values as integers (INT64 little-endian, INT96 as Unix nanoseconds,
+    FIXED_LEN_BYTE_ARRAY big-endian), so two storages of one value compare equal."""
+    leaves = {}
+    for entry in entries:
+        key = tuple(entry["path"])
+        leaf = leaves.get(key)
+        if leaf is None:
+            leaf = leaves[key] = {"rows": 0, "physical": entry["physical"], "definition_levels": hashlib.sha256(),
+                                  "repetition_levels": hashlib.sha256(), "values": hashlib.sha256(), "number": hashlib.sha256()}
+        leaf["rows"] += entry["rows"]
+        for field in ("definition_levels", "repetition_levels", "values"):
+            leaf[field].update("".join(f"{item}\x1f" for item in entry[field] or ()).encode())
+        convert = {PARQUET_RS_INT64: int64_value, PARQUET_RS_INT96: int96_nanoseconds,
+                   PARQUET_RS_FIXED_LEN_BYTE_ARRAY: lambda text: int.from_bytes(bytes.fromhex(text), "big", signed=True)}.get(entry["physical"])
+        if convert is not None:
+            leaf["number"].update("".join(f"{convert(item)}\x1f" for item in entry["values"]).encode())
+    return {key: {**leaf, **{field: leaf[field].hexdigest() for field in ("definition_levels", "repetition_levels", "values", "number")}}
+            for key, leaf in leaves.items()}
 
 
 def int96_nanoseconds(hex_text):
@@ -128,7 +143,7 @@ def int64_value(hex_text):
 
 
 def compare_leaves(expected, actual):
-    """What differs between two readings of leaves, keyed by path, or None. Levels,
+    """What differs between two summaries of leaves, keyed by path, or None. Levels,
     row counts, and leaves must match. Two storages of the same values are compared
     as values: an INT96 leaf as nanoseconds against the INT64 nanoseconds written
     for it, and an INT64 leaf (a DECIMAL's unscaled value) against the big-endian
@@ -141,17 +156,14 @@ def compare_leaves(expected, actual):
             return f"{key}: rows {leaf['rows']} != {other['rows']}"
         if (leaf["definition_levels"], leaf["repetition_levels"]) != (other["definition_levels"], other["repetition_levels"]):
             return f"{key}: levels differ"
-        if (leaf["physical"], other["physical"]) == (PARQUET_RS_INT96, PARQUET_RS_INT64):
-            values = [int96_nanoseconds(value) for value in leaf["values"]]
-            actual_values = [int64_value(value) for value in other["values"]]
-        elif (leaf["physical"], other["physical"]) == (PARQUET_RS_INT64, PARQUET_RS_FIXED_LEN_BYTE_ARRAY):
-            values = [int64_value(value) for value in leaf["values"]]
-            actual_values = [int.from_bytes(bytes.fromhex(value), "big", signed=True) for value in other["values"]]
+        pair = (leaf["physical"], other["physical"])
+        if pair in ((PARQUET_RS_INT96, PARQUET_RS_INT64), (PARQUET_RS_INT64, PARQUET_RS_FIXED_LEN_BYTE_ARRAY)):
+            field = "number"
         elif leaf["physical"] == other["physical"]:
-            values, actual_values = leaf["values"], other["values"]
+            field = "values"
         else:
             return f"{key}: physical type {leaf['physical']} != {other['physical']}"
-        if values != actual_values:
+        if leaf[field] != other[field]:
             return f"{key}: values differ"
     return None
 
@@ -170,7 +182,7 @@ def parquet_rs_difference(dump, source, target):
 
 def dump_leaf(physical, values, rows=None, definition=(), repetition=()):
     """A parquet-rs dump entry for the selftest."""
-    return {"path": ["timestamp"], "physical": physical, "values": list(values),
+    return {"path": ["t"], "physical": physical, "values": list(values),
             "rows": len(definition) if rows is None else rows,
             "definition_levels": list(definition), "repetition_levels": list(repetition)}
 
@@ -184,22 +196,22 @@ def selftest() -> int:
                                   ("0000ba1dd2050000c26a2500", 10**18)):
         if int96_nanoseconds(hex_text) != nanoseconds:
             failures.append(f"INT96 {hex_text} is not {nanoseconds} ns")
-    expected = {("t",): dump_leaf(PARQUET_RS_INT96, ["ffff4e91944e00008b3d2500", "00000000000000008c3d2500"], definition=(1, 1))}
-    agreeing = {("t",): dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0000000000000000"], definition=(1, 1))}
+    expected = summarize([dump_leaf(PARQUET_RS_INT96, ["ffff4e91944e00008b3d2500", "00000000000000008c3d2500"], definition=(1, 1))])
+    agreeing = summarize([dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0000000000000000"], definition=(1, 1))])
     if compare_leaves(expected, agreeing) is not None:
         failures.append("an INT96 leaf and its INT64 nanoseconds were reported different")
-    decimal = {("t",): dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0500000000000000"], definition=(1, 1))}
-    same_decimal = {("t",): dump_leaf(PARQUET_RS_FIXED_LEN_BYTE_ARRAY, ["ffffffffffffffff", "0000000000000005"], definition=(1, 1))}
+    decimal = summarize([dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0500000000000000"], definition=(1, 1))])
+    same_decimal = summarize([dump_leaf(PARQUET_RS_FIXED_LEN_BYTE_ARRAY, ["ffffffffffffffff", "0000000000000005"], definition=(1, 1))])
     if compare_leaves(decimal, same_decimal) is not None:
         failures.append("a DECIMAL's INT64 value and its big-endian bytes were reported different")
-    if compare_leaves(decimal, {("t",): dump_leaf(PARQUET_RS_FIXED_LEN_BYTE_ARRAY, ["ffffffffffffffff", "0000000000000006"], definition=(1, 1))}) is None:
+    if compare_leaves(decimal, summarize([dump_leaf(PARQUET_RS_FIXED_LEN_BYTE_ARRAY, ["ffffffffffffffff", "0000000000000006"], definition=(1, 1))])) is None:
         failures.append("a changed DECIMAL value was not reported")
     controls = {
-        "a changed INT64 value": {("t",): dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0000000000000001"], definition=(1, 1))},
-        "a changed level": {("t",): dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0000000000000000"], definition=(1, 0))},
-        "a changed row count": {("t",): dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0000000000000000"], rows=3, definition=(1, 1))},
-        "a changed physical type": {("t",): dump_leaf(PARQUET_RS_INT32, ["ffffffff", "00000000"], definition=(1, 1))},
-        "a missing leaf": {},
+        "a changed INT64 value": summarize([dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0000000000000001"], definition=(1, 1))]),
+        "a changed level": summarize([dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0000000000000000"], definition=(1, 0))]),
+        "a changed row count": summarize([dump_leaf(PARQUET_RS_INT64, ["ffffffffffffffff", "0000000000000000"], rows=3, definition=(1, 1))]),
+        "a changed physical type": summarize([dump_leaf(PARQUET_RS_INT32, ["ffffffff", "00000000"], definition=(1, 1))]),
+        "a missing leaf": summarize([]),
     }
     for name, actual in controls.items():
         if compare_leaves(expected, actual) is None:
@@ -226,6 +238,7 @@ def main():
     parser.add_argument("--oracles", type=Path, help="checks/oracles.py, which compares parquet-rs with zparq on the outputs")
     parser.add_argument("--zparq-dump", type=Path)
     parser.add_argument("--parquet-rs-dump", type=Path)
+    parser.add_argument("--part", default="0/1", help="K/N: check the inputs whose position, largest file first, is K modulo N")
     parser.add_argument("inputs", nargs="*", type=Path)
     args = parser.parse_args()
     inputs = list(args.inputs)
@@ -235,6 +248,11 @@ def main():
         inputs += corpus_files(args.corpus, args.real, args.tier)
     if not inputs:
         parser.error("no input files")
+    part, parts = (int(value) for value in args.part.split("/"))
+    if parts < 1 or not 0 <= part < parts:
+        parser.error("--part needs K/N with 0 <= K < N")
+    # Largest first, so the parts hold about the same number of bytes.
+    inputs = sorted(inputs, key=lambda path: path.stat().st_size, reverse=True)[part::parts]
     if args.parquet_rs_dump is None:
         parser.error("--parquet-rs-dump is needed to compare the outputs with parquet-rs")
     args.directory.mkdir(parents=True, exist_ok=True)
@@ -269,6 +287,10 @@ def main():
         print(f"PASS {source.name}: PyArrow and DuckDB, {metadata.num_row_groups} row groups", flush=True)
     connection.close()
     outputs = [result["output"] for result in results]
+    # The cross-check below runs in a child process in this one's memory budget, so
+    # the Arrow memory this process keeps pooled is handed back first.
+    expected = actual = None
+    pa.default_memory_pool().release_unused()
     if args.oracles:
         if args.zparq_dump is None or args.parquet_rs_dump is None:
             parser.error("--oracles needs --zparq-dump and --parquet-rs-dump")

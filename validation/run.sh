@@ -409,7 +409,10 @@ conformance_outcomes() {
 # The record-writer and ipc stages, declared by dev and by integration. record-writer
 # takes the same files in both modes; ipc takes the files of its mode.
 record_writer_stage() {
-  parallel_stage record-writer "$python" "$safe/bin/zparq-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zparq-record-write" --directory "$output/record-writer" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zparq-dump "$safe/bin/zparq-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
+  local part
+  for ((part = 0; part < jobs; part++)); do
+  parallel_stage "record-writer-$((part + 1))" "$python" "$safe/bin/zparq-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zparq-record-write" --directory "$output/record-writer-$((part + 1))" --part "$part/$jobs" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zparq-dump "$safe/bin/zparq-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
+  done
 }
 
 ipc_stage() {
@@ -421,22 +424,18 @@ ipc_stage() {
 # draws its cases from its own seed. PREFIX names the stages (PREFIX-1 to PREFIX-N), TIER
 # is the corpus tier, and SCOPE is written (each file as written) or all (with its
 # page-indexed copies); the files follow.
-# Runs one `validate` subcommand as `jobs` stages, PREFIX-1 to PREFIX-N, each over its
-# share of the files: the files are dealt out largest first, so the shards take about
-# the same time. Each file is still checked in full; only the wall time is split.
+# Runs one `validate` sweep as `jobs` stages, PREFIX-1 to PREFIX-N. Each stage reads
+# every file and runs its part of the cases (`--part K/N`: the failure points or byte
+# offsets whose position modulo N is K), so the stages together run each case once
+# and take about the same time.
 validate_shards() {
-  local prefix=$1 shard file i
-  local -a args=() files=() sorted=() part=()
+  local prefix=$1 shard
+  local -a args=()
   shift
   while [[ $1 != -- ]]; do args+=("$1"); shift; done
   shift
-  files=("$@")
-  mapfile -t sorted < <(for file in "${files[@]}"; do printf '%s\t%s\n' "$(stat -c %s -- "$file")" "$file"; done | sort -t$'\t' -k1,1nr | cut -f2)
   for ((shard = 0; shard < jobs; shard++)); do
-    part=()
-    for ((i = shard; i < ${#sorted[@]}; i += jobs)); do part+=("${sorted[i]}"); done
-    (( ${#part[@]} )) || continue
-    parallel_stage "$prefix-$((shard + 1))" "$safe/bin/validate" -- "$safe/bin/validate" "${args[@]}" "${part[@]}"
+    parallel_stage "$prefix-$((shard + 1))" "$safe/bin/validate" -- "$safe/bin/validate" "${args[@]}" --part "$shard/$jobs" "$@"
   done
 }
 
@@ -590,7 +589,7 @@ fi
 # writer, ingestion, and record checks wrote, and the consumer's archive, are kept only
 # so that a failed run can be diagnosed.
 if [[ $state == pass ]]; then
-  for file in "$output"/writer/*.parquet "$output"/writer-2049/*.parquet "$output"/ingestion/*.parquet "$output"/record-writer/*.parquet "$output"/records/*.parquet "$output"/ipc/*.arrow; do
+  for file in "$output"/writer/*.parquet "$output"/writer-2049/*.parquet "$output"/ingestion/*.parquet "$output"/record-writer*/*.parquet "$output"/records/*.parquet "$output"/ipc/*.arrow; do
     [[ -f $file ]] && rm -f -- "$file"
   done
   rm -f -- "$output/consumer/zparq.tar.gz"
