@@ -90,14 +90,16 @@ pub const RecordWriter = struct {
         const get_schema = stream.get_schema orelse return error.StreamFailed;
         const get_next = stream.get_next orelse return error.StreamFailed;
         var schema: arrow.Schema = .{};
-        if (get_schema(stream, &schema) != 0) return error.StreamFailed;
+        const schema_status = get_schema(stream, &schema);
+        if (schema_status != 0) return arrow.streamFailure(schema_status);
         defer if (schema.release) |release| release(&schema);
         var records = try arrow.Records.init(self.allocator, &schema);
         defer records.deinit();
         if (!arrow.sameShape(&records, &self.records)) return error.InvalidSchema;
         while (true) {
             var array: arrow.Array = .{};
-            if (get_next(stream, &array) != 0) return error.StreamFailed;
+            const next_status = get_next(stream, &array);
+            if (next_status != 0) return arrow.streamFailure(next_status);
             if (array.release == null) break;
             defer if (array.release) |release| release(&array);
             try self.writeArray(&array);

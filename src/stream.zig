@@ -95,7 +95,7 @@ pub const ColumnView = struct {
     }
 
     /// Copies this view into independent storage, released with ColumnChunk.deinit.
-    pub fn copy(view: ColumnView, allocator: std.mem.Allocator) error{OutOfMemory}!batch_mod.ColumnChunk {
+    pub fn copy(view: ColumnView, allocator: std.mem.Allocator) error{ OutOfMemory, UnsupportedPhysicalType }!batch_mod.ColumnChunk {
         const source = view.batch;
         var result: batch_mod.ColumnChunk = .{
             .physical_type = source.physical_type,
@@ -133,7 +133,7 @@ pub const ColumnView = struct {
             @memset(result.value_bytes.items, 0);
             bits.copy(result.value_bytes.items, 0, source.value_bytes.items, view.offset, view.len);
         } else {
-            const width = source.physical_type.fixedWidth(source.type_length).?;
+            const width = source.physical_type.fixedWidth(source.type_length) orelse return error.UnsupportedPhysicalType;
             try result.value_bytes.appendSlice(allocator, source.value_bytes.items[view.offset * width ..][0 .. view.len * width]);
         }
         if (source.max_definition_level > 1) try result.def_levels.appendSlice(allocator, source.def_levels.items[view.offset..][0..view.len]);
@@ -266,4 +266,14 @@ test "[failure] - [column cursor]: a page window cut short fails in the header o
     try cursor.select(0, 0);
     cursor.pages.end = cursor.pages.start + total - 1;
     try std.testing.expectError(error.Truncated, cursor.next());
+}
+
+test "[failure] - [column view]: a copy of a physical type with no fixed width is refused" {
+    const gpa = std.testing.allocator;
+    var batch: batch_mod.ColumnChunk = .{ .physical_type = @enumFromInt(42), .len = 1, .value_count = 1, .row_count = 1 };
+    defer batch.deinit(gpa);
+    try batch.value_bytes.appendSlice(gpa, &.{ 1, 2, 3, 4 });
+    const view: ColumnView = .{ .batch = &batch, .offset = 0, .len = 1 };
+    const copied: error{ OutOfMemory, UnsupportedPhysicalType }!batch_mod.ColumnChunk = view.copy(gpa);
+    try std.testing.expectError(error.UnsupportedPhysicalType, copied);
 }

@@ -136,7 +136,8 @@ pub const WriterOptions = struct {
     page_index: bool = true,
     /// Byte-array bounds longer than this are truncated and marked inexact:
     /// min keeps a prefix, max keeps a prefix with its last byte raised. Null
-    /// keeps every bound whole.
+    /// keeps every bound whole. Decimal bounds are never truncated: a prefix of
+    /// a signed big-endian number is not a bound on it.
     truncate_bounds: ?usize = null,
     /// Bounds longer than this many bytes after truncation are not written.
     /// The page index is then omitted for the chunk.
@@ -313,7 +314,9 @@ pub const Writer = struct {
     pub fn initSchema(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: []const metadata.SchemaNode, options: WriterOptions) WriteError!Writer {
         if (schema.len == 0 or !schema[0].isGroup()) return error.InvalidSchema;
         for (schema) |node| if (node.logical_type) |annotation| switch (annotation) {
-            .string, .map, .list, .date, .unknown, .float16, .uuid, .decimal, .integer, .time, .timestamp => {},
+            .string, .map, .list, .date, .unknown, .decimal, .integer, .time, .timestamp => {},
+            .float16 => if (node.physical_type != .fixed_len_byte_array or node.type_length != 2) return error.InvalidSchema,
+            .uuid => if (node.physical_type != .fixed_len_byte_array or node.type_length != 16) return error.InvalidSchema,
             .@"enum", .json, .bson => if (node.physical_type != .byte_array) return error.InvalidSchema,
             else => return error.UnsupportedType,
         };
@@ -1172,11 +1175,14 @@ pub const Writer = struct {
         page.reset();
     }
 
-    /// Stores the bound of a finished page or column in the writer's order.
+    /// Stores the bound of a finished page or column in the writer's order. A
+    /// column with no order has no bounds.
     fn storeBoundOf(writer: *Writer, bounds: *const Bounds, is_max: bool) WriteError!?Bound {
         const order = writer.orders[writer.column];
         switch (order) {
-            .bytes, .decimal_bytes => return writer.storeBound(if (is_max) bounds.hi_bytes.items else bounds.lo_bytes.items, is_max, true),
+            .none => return null,
+            .bytes => return writer.storeBound(if (is_max) bounds.hi_bytes.items else bounds.lo_bytes.items, is_max, true),
+            .decimal_bytes => return writer.storeBound(if (is_max) bounds.hi_bytes.items else bounds.lo_bytes.items, is_max, false),
             else => {
                 var buffer: [8]u8 = undefined;
                 const key = if (is_max) bounds.hi else bounds.lo;

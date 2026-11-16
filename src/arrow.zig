@@ -73,6 +73,12 @@ pub fn streamStatus(err: anyerror) c_int {
     return if (err == error.OutOfMemory) 12 else 5;
 }
 
+/// The error of a failed C Stream call: 12 (ENOMEM) is an allocation failure,
+/// and any other status is the producer's failure.
+pub fn streamFailure(status: c_int) error{ OutOfMemory, StreamFailed } {
+    return if (status == 12) error.OutOfMemory else error.StreamFailed;
+}
+
 fn recordSchema(stream: *Stream, schema: *Schema) callconv(.c) c_int {
     schema.* = .{};
     const owner = recordOwner(stream);
@@ -264,8 +270,7 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
         batch.offsets.items[0] = 0;
         for (0..count) |i| {
             const value: []const u8 = if (validAt(array, offset + i)) try viewBytes(array, offset + i) else &.{};
-            try batch.bytes.appendSlice(allocator, value);
-            if (batch.bytes.items.len > std.math.maxInt(u32)) return error.OffsetOverflow;
+            try appendViewValue(allocator, &batch.bytes, value);
             batch.offsets.items[i + 1] = @intCast(batch.bytes.items.len);
         }
     } else if (variable) {
@@ -316,6 +321,24 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
 fn offsetEntry(raw: [*]const u8, index: usize, wide: bool) i64 {
     if (wide) return std.mem.readInt(i64, raw[index * 8 ..][0..8], .little);
     return std.mem.readInt(i32, raw[index * 4 ..][0..4], .little);
+}
+
+/// Appends one view value to a byte-array batch, whose offsets are 32-bit. The
+/// total is checked before any byte is copied.
+fn appendViewValue(allocator: std.mem.Allocator, bytes: *std.ArrayList(u8), value: []const u8) Error!void {
+    if (value.len > std.math.maxInt(u32) - bytes.items.len) return error.OffsetOverflow;
+    try bytes.appendSlice(allocator, value);
+}
+
+test "[failure] - [arrow views]: a value past the 32-bit offset range is refused before it is copied" {
+    // Only address space is reserved. The bytes past the stored length are never
+    // written when the value is refused.
+    const reserved = try std.heap.page_allocator.alloc(u8, (@as(usize, 1) << 32) + 16);
+    defer std.heap.page_allocator.free(reserved);
+    const stored = std.math.maxInt(u32) - 3;
+    var bytes: std.ArrayList(u8) = .{ .items = reserved[0..stored], .capacity = reserved.len };
+    try std.testing.expectError(error.OffsetOverflow, appendViewValue(std.testing.allocator, &bytes, "abcdef"));
+    try std.testing.expectEqual(@as(usize, stored), bytes.items.len);
 }
 
 /// Bytes of one view of a binary or utf-8 view array, and the longest value a

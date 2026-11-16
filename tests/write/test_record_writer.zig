@@ -778,6 +778,30 @@ test "[failure] - [record writer]: a child offset whose byte position overflows 
     try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
 }
 
+fn allocationFailureStream(stream: *Arrow.Stream, schema: *Arrow.Schema) callconv(.c) c_int {
+    _ = stream;
+    _ = schema;
+    return 12;
+}
+
+fn allocationFailureBatch(stream: *Arrow.Stream, array: *Arrow.Array) callconv(.c) c_int {
+    _ = stream;
+    _ = array;
+    return 12;
+}
+
+test "[failure] - [record writer]: a stream that reports an allocation failure is out of memory" {
+    var number: Arrow.Schema = .{ .format = "i", .name = "n", .flags = 0 };
+    var children = [_]*Arrow.Schema{&number};
+    var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    var stream: Arrow.Stream = .{ .get_schema = allocationFailureStream, .get_next = allocationFailureBatch };
+    var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer sink_bytes.deinit();
+    var writer = try zparq.writer.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.OutOfMemory, writer.writeStream(&stream));
+}
+
 /// A struct array of one column with no nulls: `format` names its Arrow type and
 /// `data` holds `length` values of it.
 const SingleColumn = struct {

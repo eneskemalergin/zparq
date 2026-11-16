@@ -570,7 +570,6 @@ const Context = struct {
         const entries = length + 1;
         const need = std.math.mul(usize, entries, width) catch return error.Overflow;
         if (bytes.len < need) return error.InvalidArray;
-        if (bytes.len == 0) return .{ .pointer = &zero_offsets, .end = 0 };
         const first = readOffset(bytes, 0, wide);
         if (first < 0) return error.InvalidArray;
         var previous = first;

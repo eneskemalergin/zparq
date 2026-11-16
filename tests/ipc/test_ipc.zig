@@ -479,6 +479,84 @@ test "[failure] - [Arrow IPC]: an offsets buffer whose interior leaves the value
     try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
 }
 
+test "[failure] - [Arrow IPC]: an offsets buffer that decreases from base zero is refused" {
+    // The base is zero, so the offsets are copied as they are. The last one is
+    // below the one before it.
+    const offsets = [_]i32{ 0, 5, 3 };
+    const data = [_]u8{ 'a', 'b', 'c' };
+    const buffers = [_]?*const anyopaque{ null, &offsets, &data };
+    var text: zparq.arrow.Schema = .{ .format = "u", .name = "text", .flags = 0 };
+    var children = [_]*zparq.arrow.Schema{&text};
+    var root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    var text_array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 3, .buffers = &buffers };
+    var child_arrays = [_]*zparq.arrow.Array{&text_array};
+    var root_array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 1, .n_children = 1, .children = &child_arrays };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
+}
+
+test "[failure] - [Arrow IPC]: a children pointer that is null while children are counted is refused" {
+    var text: zparq.arrow.Schema = .{ .format = "u", .name = "text", .flags = 0 };
+    var children = [_]*zparq.arrow.Schema{&text};
+    var root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
+    defer writer.deinit();
+    var root_array: zparq.arrow.Array = .{ .length = 2, .n_children = 1 };
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
+
+    var counted: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1 };
+    var no_children: std.Io.Writer.Allocating = .init(gpa);
+    defer no_children.deinit();
+    try std.testing.expectError(error.InvalidSchema, zparq.ipc.StreamWriter.init(gpa, &no_children.writer, &counted, .{}));
+}
+
+test "[failure] - [Arrow IPC]: a view array without its sizes buffer is refused" {
+    const validity = [_]u8{0x0f};
+    var views: [16]u8 = @splat(0);
+    std.mem.writeInt(i32, views[0..4], 3, .little);
+    @memcpy(views[4..7], "abc");
+    const data = [_]u8{ 'a', 'b', 'c', 'd', 'e', 'f' };
+    const buffers = [_]?*const anyopaque{ &validity, &views, &data, null };
+    var text: zparq.arrow.Schema = .{ .format = "vu", .name = "text", .flags = 2 };
+    var children = [_]*zparq.arrow.Schema{&text};
+    var root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    var text_array: zparq.arrow.Array = .{ .length = 1, .n_buffers = 4, .buffers = &buffers };
+    var child_arrays = [_]*zparq.arrow.Array{&text_array};
+    var root_array: zparq.arrow.Array = .{ .length = 1, .n_buffers = 1, .n_children = 1, .children = &child_arrays };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
+}
+
+test "[failure] - [Arrow IPC]: a view that names bytes past its data buffer is refused" {
+    const validity = [_]u8{0x0f};
+    var views: [16]u8 = @splat(0);
+    std.mem.writeInt(i32, views[0..4], 18, .little);
+    @memcpy(views[4..8], "0123");
+    std.mem.writeInt(i32, views[12..16], 4, .little);
+    const data = "0123456789abcdefgh";
+    const sizes = [_]i64{data.len};
+    const buffers = [_]?*const anyopaque{ &validity, &views, data, &sizes };
+    var text: zparq.arrow.Schema = .{ .format = "vu", .name = "text", .flags = 2 };
+    var children = [_]*zparq.arrow.Schema{&text};
+    var root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    var text_array: zparq.arrow.Array = .{ .length = 1, .n_buffers = 4, .buffers = &buffers };
+    var child_arrays = [_]*zparq.arrow.Array{&text_array};
+    var root_array: zparq.arrow.Array = .{ .length = 1, .n_buffers = 1, .n_children = 1, .children = &child_arrays };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
+}
+
 /// The valid inputs a damage campaign picks from and mutates: a nested file, a flat
 /// one, and the flat one with its string field as dictionary and as view arrays.
 const IpcSeeds = struct { inputs: []const []const u8 };

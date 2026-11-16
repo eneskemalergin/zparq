@@ -126,7 +126,7 @@ pub const StreamWriter = struct {
         var layout: Layout = .{ .allocator = self.allocator };
         defer layout.deinit();
         for (self.fields, 0..) |*field, i| {
-            const child = array.children.?[i];
+            const child = try childArray(array, i);
             const start = try addOffset(root_offset, child.offset);
             try layout.add(field, child, start, length);
         }
@@ -144,7 +144,7 @@ pub const StreamWriter = struct {
         const get_next = stream.get_next orelse return error.StreamFailed;
         var schema: arrow.Schema = .{};
         const schema_status = get_schema(stream, &schema);
-        if (schema_status != 0) return streamStatus(schema_status);
+        if (schema_status != 0) return arrow.streamFailure(schema_status);
         defer if (schema.release) |release| release(&schema);
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
@@ -154,7 +154,7 @@ pub const StreamWriter = struct {
         while (true) {
             var array: arrow.Array = .{};
             const next_status = get_next(stream, &array);
-            if (next_status != 0) return streamStatus(next_status);
+            if (next_status != 0) return arrow.streamFailure(next_status);
             if (array.release == null) break;
             defer if (array.release) |release| release(&array);
             try self.writeArray(&array);
@@ -375,7 +375,7 @@ const Layout = struct {
                 try self.validity(array, start, length, nulls);
                 if (field.children.len != try childCount(array)) return error.InvalidArray;
                 for (field.children, 0..) |*child_field, i| {
-                    const child = array.children.?[i];
+                    const child = try childArray(array, i);
                     try self.add(child_field, child, try addOffset(start, child.offset), length);
                 }
             },
@@ -439,13 +439,15 @@ const Layout = struct {
             return self.variadicCount(count);
         };
         const from = try checkedMul(start, 16);
-        try self.push(raw[from..][0..try checkedMul(length, 16)]);
+        const view_array = raw[from..][0..try checkedMul(length, 16)];
         const sizes = try bufferAt(array, 2 + count);
+        if (count > 0 and sizes == null) return error.InvalidArray;
+        try checkViews(view_array, count, sizes);
+        try self.push(view_array);
         for (0..count) |i| {
-            const size: usize = if (sizes) |raw_sizes| blk: {
-                const value = std.mem.readInt(i64, raw_sizes[i * 8 ..][0..8], .little);
-                break :blk std.math.cast(usize, value) orelse return error.InvalidArray;
-            } else 0;
+            const raw_sizes = sizes orelse return error.InvalidArray;
+            const value = std.mem.readInt(i64, raw_sizes[i * 8 ..][0..8], .little);
+            const size = std.math.cast(usize, value) orelse return error.InvalidArray;
             if (size == 0) {
                 try self.push(&.{});
             } else {
@@ -464,7 +466,7 @@ const Layout = struct {
         try self.validity(array, start, length, nulls);
         const span = try self.offsets(array, start, length, wide);
         if (array.n_children != 1 or field.children.len != 1) return error.InvalidArray;
-        const child = array.children.?[0];
+        const child = try childArray(array, 0);
         const child_start = try addOffset(try nonNegative(child.offset), span.base);
         const child_length = span.end - span.base;
         try self.add(&field.children[0], child, child_start, @intCast(child_length));
@@ -486,6 +488,13 @@ const Layout = struct {
         const end = try offsetAt(raw, try checkedAdd(start, length), wide);
         if (base < 0 or end < base) return error.InvalidArray;
         if (base == 0) {
+            // The offsets are copied as they are, so they get the same checks as the rebased path.
+            var previous: i64 = 0;
+            for (0..entries) |i| {
+                const value = try offsetAt(raw, start + i, wide);
+                if (value < previous or value > end) return error.InvalidArray;
+                previous = value;
+            }
             const from = try checkedMul(start, width);
             try self.push(raw[from..][0..try checkedMul(entries, width)]);
             return .{ .base = 0, .end = end };
@@ -526,10 +535,18 @@ fn bodySpans(allocator: std.mem.Allocator, pieces: []const []const u8) WriteErro
     return .{ .buffers = buffers, .body_length = position };
 }
 
-/// The error of a failed C Stream call: 12 (ENOMEM) is an allocation failure,
-/// and any other status is the producer's failure.
-fn streamStatus(status: c_int) WriteError {
-    return if (status == 12) error.OutOfMemory else error.StreamFailed;
+/// The child at `index` of an array. A producer that counts children must give
+/// their pointer, so a missing pointer is refused.
+fn childArray(array: *const arrow.Array, index: usize) WriteError!*const arrow.Array {
+    const children = array.children orelse return error.InvalidArray;
+    return children[index];
+}
+
+/// The child at `index` of a schema. A schema that counts children must give
+/// their pointer, so a missing pointer is refused.
+fn childSchema(schema: *const arrow.Schema, index: usize) WriteError!*const arrow.Schema {
+    const children = schema.children orelse return error.InvalidSchema;
+    return children[index];
 }
 
 fn nonNegative(value: i64) WriteError!usize {
@@ -557,6 +574,25 @@ fn bufferAt(array: *const arrow.Array, index: usize) WriteError!?[*]const u8 {
 fn dataBufferCount(array: *const arrow.Array) WriteError!usize {
     if (array.n_buffers < 3) return error.InvalidArray;
     return @intCast(array.n_buffers - 3);
+}
+
+/// Checks each view of a view array with `count` data buffers, whose sizes are
+/// the 64-bit entries of `sizes`. A view longer than the inline limit must name
+/// a data buffer and a range inside its size.
+fn checkViews(views: []const u8, count: usize, sizes: ?[*]const u8) WriteError!void {
+    var i: usize = 0;
+    while (i < views.len) : (i += arrow.view_bytes) {
+        const view = views[i..][0..arrow.view_bytes];
+        const length = std.mem.readInt(i32, view[0..4], .little);
+        if (length < 0) return error.InvalidArray;
+        if (length <= arrow.view_inline_max) continue;
+        const buffer = std.mem.readInt(i32, view[8..12], .little);
+        const offset = std.mem.readInt(i32, view[12..16], .little);
+        if (buffer < 0 or @as(usize, @intCast(buffer)) >= count or offset < 0) return error.InvalidArray;
+        const raw_sizes = sizes orelse return error.InvalidArray;
+        const size = std.mem.readInt(i64, raw_sizes[@as(usize, @intCast(buffer)) * 8 ..][0..8], .little);
+        if (size < 0 or @as(i64, offset) + length > size) return error.InvalidArray;
+    }
 }
 
 fn offsetAt(raw: [*]const u8, index: usize, wide: bool) WriteError!i64 {
@@ -594,7 +630,7 @@ fn childFields(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *
     const count: usize = @intCast(schema.n_children);
     const fields = try arena.alloc(format.Field, count);
     for (fields, 0..) |*field, i| {
-        const child = schema.children.?[i];
+        const child = try childSchema(schema, i);
         field.* = try fieldOf(arena, child, next_id, depth + 1);
     }
     return fields;

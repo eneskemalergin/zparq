@@ -736,6 +736,44 @@ test "[unit] - [writer statistics]: decimal bounds compare as signed big-endian"
     try std.testing.expectEqualStrings("\x01\x00", stats.max_value.?);
 }
 
+test "[edge] - [writer statistics]: a boolean column without a defined order writes no bounds" {
+    const schema = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 1 },
+        .{ .name = "b", .physical_type = .boolean, .repetition = .required, .logical_type = .unknown },
+    };
+    var batch: zparq.ColumnChunk = .{ .physical_type = .boolean, .len = 2, .value_count = 2, .row_count = 2 };
+    defer batch.deinit(gpa);
+    try batch.value_bytes.append(gpa, 0b01);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(2);
+    try writer.appendLeaf(&batch);
+    try writer.endColumn();
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
+    try std.testing.expect(stats.min_value == null and stats.max_value == null);
+}
+
+test "[failure] - [writer]: a float16 or uuid annotation on the wrong physical type is refused" {
+    const float16 = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 1 },
+        .{ .name = "h", .physical_type = .fixed_len_byte_array, .type_length = 4, .repetition = .required, .logical_type = .float16 },
+    };
+    const uuid = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 1 },
+        .{ .name = "u", .physical_type = .byte_array, .repetition = .required, .logical_type = .uuid },
+    };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try std.testing.expectError(error.InvalidSchema, zparq.writer.Writer.initSchema(gpa, &output.writer, &float16, .{}));
+    try std.testing.expectError(error.InvalidSchema, zparq.writer.Writer.initSchema(gpa, &output.writer, &uuid, .{}));
+}
+
 test "[unit] - [writer]: initSchema writes the converted type of each logical annotation" {
     const schema = [_]zparq.metadata.SchemaNode{
         .{ .name = "schema", .num_children = 3 },
@@ -995,6 +1033,32 @@ test "[edge] - [writer statistics]: truncated bounds stay valid and are marked i
     try std.testing.expectEqualStrings("appl", stats.min_value.?);
     try std.testing.expectEqualStrings("ches", stats.max_value.?);
     try std.testing.expect(!stats.is_min_value_exact.? and !stats.is_max_value_exact.?);
+}
+
+test "[edge] - [writer statistics]: decimal bounds are never truncated" {
+    // The maximum 65536 is 00 01 00 00. A two-byte prefix reads as 2, which is not
+    // a bound on the column, so the bounds must stay whole.
+    const schema = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 1 },
+        .{ .name = "d", .physical_type = .byte_array, .repetition = .required, .converted_type = .decimal, .scale = 0, .precision = 9, .logical_type = .{ .decimal = .{ .scale = 0, .precision = 9 } } },
+    };
+    var batch = try stringBatch(gpa, &.{ "\x00\x00\x00\x01", "\x00\x01\x00\x00" });
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{ .truncate_bounds = 2 });
+    defer writer.deinit();
+    try writer.beginRowGroup(2);
+    try writer.appendLeaf(&batch);
+    try writer.endColumn();
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
+    try std.testing.expectEqualSlices(u8, "\x00\x00\x00\x01", stats.min_value.?);
+    try std.testing.expectEqualSlices(u8, "\x00\x01\x00\x00", stats.max_value.?);
+    try std.testing.expect(stats.is_min_value_exact.? and stats.is_max_value_exact.?);
 }
 
 test "[edge] - [writer statistics]: bounds over max_bound_bytes are omitted with the column index" {
