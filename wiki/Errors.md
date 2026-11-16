@@ -1,32 +1,44 @@
 # Errors
 
-What should a reader do with bytes it does not understand? zparq's answer is to stop: an encoding, codec, page type, or physical type it does not handle returns a named error and no values from that column. An annotation it does not convert fails when the column becomes Arrow arrays; a plain column read still returns the physical values, which are what the file stores. Plausible values from unknown bytes are worse than a refusal.
+When zparq meets bytes it does not understand, it stops with a named error and returns no values from that column. An annotation zparq does not convert fails when the column becomes Arrow arrays, unless [Coverage](Coverage#logical-types) says it is read as its physical type. A plain column read still returns the physical values, which are what the file stores.
 
-Every failure is a Zig error from an explicit error set, so a `switch` over one is checked by the compiler. The names fall into three groups, by whose fault the failure is.
+Every failure is a Zig error from an explicit error set, so a `switch` over one is checked by the compiler. To find the group a name belongs to, ask whose fault the failure is:
+
+```mermaid
+flowchart TD
+    A{"Does the file parse<br/>as Parquet or Arrow?"} -->|no| D["The file is damaged<br/>InvalidMagic, CorruptPage, ..."]
+    A -->|yes| B{"Does zparq read<br/>what the file uses?"}
+    B -->|no| S["zparq does not support it<br/>Encrypted, UnsupportedEncoding, ..."]
+    B -->|yes| C{"Are the options and<br/>inputs valid?"}
+    C -->|no| W["The call is wrong<br/>InvalidOptions, TypeMismatch, ..."]
+    C -->|yes| L["A limit was reached<br/>PageTooLarge, DecodeTooLarge, ..."]
+```
+
+<p align="center"><sub><b>Figure 1.</b> The questions in order. The first no names the group.</sub></p>
 
 ## The file is damaged
 
 The bytes break the Parquet or Arrow format, or contradict themselves.
 
 - `InvalidMagic`: the file does not start or end with `PAR1`. A file of 12 bytes or more that was cut short loses its closing magic, so it fails here, at open, before any column is read.
-- `Truncated`: the file is shorter than its footer says, or than the 12 bytes of magic and length any Parquet file has, or a read ran past the end of the source, as when a file is shortened after it was opened.
-- `InvalidMetadata`, `InvalidThrift`, `InvalidSchema`: the footer or a page header does not parse, or describes a schema that cannot be. From a writer, `InvalidSchema` means the schema or options you gave (below).
+- `Truncated`: the file is shorter than its footer says, or than the 12 bytes of magic and length that every Parquet file has. It also covers a read that runs past the end of the source, as when a file is shortened after it was opened.
+- `InvalidMetadata`, `InvalidThrift`, `InvalidSchema`: the footer or a page header does not parse, or describes a schema that cannot be. From a writer, `InvalidSchema` means the schema or the options you gave.
 - `CorruptPage`: a page's contents disagree with its header or with the pages around it, such as a dictionary page after data pages.
 - `PageChecksumMismatch`: the page's CRC-32 does not match its stored bytes.
-- `CorruptCompressedData`, `DecompressedSizeMismatch`: a compressed page does not decompress, or decompresses to a size other than the one its header declares.
-- `TimestampOutOfRange`, `DecimalOutOfRange`: an INT96 timestamp does not fit nanoseconds in an `i64`, or a decimal does not fit Decimal128, when converting to Arrow.
+- `CorruptCompressedData`, `DecompressedSizeMismatch`: a compressed page does not decompress, or decompresses to a size other than its header declares.
+- `TimestampOutOfRange`, `DecimalOutOfRange`: an INT96 timestamp does not fit nanoseconds in an `i64`, or a decimal does not fit Decimal128, when it is converted to Arrow.
 - In Arrow IPC: `InvalidStream`, `TruncatedStream`, `InvalidFlatbuffer`, and `InvalidBody`.
 
 ## zparq does not support it
 
-The file is valid, but uses something zparq does not read or write. [Coverage](Coverage) lists what is supported.
+The file is valid, but it uses something zparq does not read or write. [Coverage](Coverage) lists what is supported.
 
 - `Encrypted`: Parquet modular encryption, whether the whole file is encrypted (it ends in `PARE`) or only some column chunks.
 - `ExternalColumnChunk`: a column chunk stored in another file.
-- `UnsupportedEncoding`, `UnsupportedCompression`, `UnsupportedPage`, `UnsupportedPhysicalType`: an encoding, codec, page type, or physical type zparq does not decode. LZO pages, and BIT_PACKED as a value encoding, end here.
-- `UnsupportedLogicalType`, `UnsupportedNesting`: an annotation zparq does not convert, a legacy list shape, or a repeated leaf given to a call that takes only flat ones.
-- `DictionaryUnsupported`, `ViewUnsupported`, `UnsupportedPredicate`: a `RecordBatchReader` option asked for something its field cannot give ([Record batches](Record-Batches#byte-arrays-as-dictionaries-or-views), [Filters and pruning](Filters-and-Pruning#terms)).
-- `UnsupportedFormat`, `UnsupportedType`: an Arrow format the record writer, or a type the IPC reader and writer, does not handle.
+- `UnsupportedEncoding`, `UnsupportedCompression`, `UnsupportedPage`, `UnsupportedPhysicalType`: an encoding, codec, page type, or physical type that zparq does not decode.
+- `UnsupportedLogicalType`, `UnsupportedNesting`: an annotation that zparq does not convert, a legacy list shape, or a repeated leaf given to a call that takes only flat ones.
+- `DictionaryUnsupported`, `ViewUnsupported`, `UnsupportedPredicate`: a `RecordBatchReader` option or filter term asks for something its field cannot give ([Record batches](Record-Batches#byte-arrays-as-dictionaries-or-views), [Filters and pruning](Filters-and-Pruning#terms)).
+- `UnsupportedFormat`, `UnsupportedType`: an Arrow format that the record writer, or a type that the IPC reader and writer, does not handle.
 - `DictionaryReplacement`: an IPC file asked to hold a second, different dictionary for a field.
 
 ## The call is wrong
@@ -35,18 +47,17 @@ The arguments, the options, or the order of calls break the contract.
 
 - `InvalidOptions`, `ColumnOutOfRange`, `RowGroupOutOfRange`, `InvalidPredicate`: options or indices that cannot apply to this file.
 - `TypeMismatch`: `values(T)` with a `T` that is not the column's physical type. `NotRepeated`: `listView` on a flat column.
-- `InvalidArray`, `InvalidBatch`, `InvalidSchema`: input to a writer that does not match its schema, such as a null in a required column or a string that is not UTF-8. `readRowGroupFields` also returns `InvalidSchema` when a field index is listed twice.
-- `InvalidState`, `RowCountMismatch`: writer calls out of order, or a column ended after the wrong number of rows.
-- The limit errors: `OutputTooLarge`, `DecodeTooLarge`, `PageTooLarge`, `ChunkTooLarge`, `HeaderTooLarge`, `FooterTooLarge`, `MetadataTooLarge`, `BodyTooLarge`, and `GroupTooLarge`. Each one names the kind of limit that was reached; [Memory and limits](Memory-and-Limits) gives the defaults. `readRowGroup` and `readRowGroupFields` return `OutputTooLarge`, `PageTooLarge`, or `DecodeTooLarge` for a row group over their 1 GiB budget, and return none of its rows.
-
-`OutOfMemory` and the `std.Io` errors of the file or sink you passed in pass through unchanged.
+- `InvalidArray`, `InvalidBatch`, `InvalidSchema`: input to a writer that does not match its schema, such as a null in a required column or a string that is not UTF-8. `readRowGroupFields` also returns `InvalidSchema` for a field index listed twice.
+- `InvalidState`, `RowCountMismatch`: writer calls out of order, or a column that ended after the wrong number of rows.
+- The limit errors: `OutputTooLarge`, `DecodeTooLarge`, `PageTooLarge`, `ChunkTooLarge`, `HeaderTooLarge`, `IndexTooLarge`, `FooterTooLarge`, `MetadataTooLarge`, `BodyTooLarge`, `GroupTooLarge`, and `SchemaTooDeep` for `limits.max_nesting`. Each one names the limit that was reached. [Memory and limits](Memory-and-Limits) lists every limit with its error and its default.
 
 ## What a failure leaves
 
-- **Cursors and record streams.** After an error, `next()`, `nextArray()`, `nextArrow()`, and `arrowSchema()` fail with `CursorFailed` until you `rewind()` or destroy the cursor or stream; a `ColumnCursor` can also `select()` another chunk. Rows returned before the error do not make the column complete; a column is complete only once `next()` has returned `null`.
-- **Writers.** An error found before a column's bytes are emitted leaves a `Writer` usable when it came through `appendColumn`; `writeBatch` fails the writer on any error after its row group begins. Once encoding or emission has started, a failed writer stays failed, and the file has no footer, so no reader will take it for complete. A `RecordWriter` fails on any error. [Writing files](Writing-Files#finishing-and-when-it-fails) has the details, including what `BufferedWriter` keeps.
-- **Arrow arrays** already handed out stay valid after any later failure, and are released as usual.
+- **Cursors and record streams.** After an error, `next()`, `nextArray()`, `nextArrow()`, and `arrowSchema()` fail with `CursorFailed` until you `rewind()` or destroy the cursor or stream. A `ColumnCursor` can also `select()` another chunk. Rows returned before the error do not complete the column; a column is complete only once `next()` has returned `null`.
+- **Writers.** Whether a writer stays usable depends on when the error came. [Writing files](Writing-Files#writer-states-and-failures) has the states.
+- **Arrow arrays** handed out before a failure stay valid, and release as usual.
+- `OutOfMemory` and the `std.Io` errors of the file or sink you passed in pass through unchanged.
 
 ## When several checks fail
 
-A call that fails several checks returns the first one it makes, in the order of the code, so the name tells the failure and the order is only a tie-breaker. For `openBuffer` and `openFile`, `Encrypted` comes before `InvalidMagic`, and `FooterTooLarge` before the check that the footer fits the file. For `appendColumn`, the checks run in this order: nesting, layout, row count, nulls, and UTF-8.
+A call that fails several checks returns the first one it makes, in the order of the code. The name tells the failure; the order only breaks a tie. For `openBuffer` and `openFile`, `Encrypted` comes before `InvalidMagic`, and `FooterTooLarge` comes before the check that the footer fits the file. For `appendColumn`, the checks run in this order: nesting, layout, row count, nulls, and UTF-8.
