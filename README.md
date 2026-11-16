@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://ziglang.org/download/"><img src="https://img.shields.io/badge/zig-0.16.0%20and%200.17.1-F7A41D?style=flat-square&logo=zig&logoColor=white" alt="Zig 0.16.0 and 0.17.1"></a>
-  <a href="#status"><img src="https://img.shields.io/badge/version-0.0.0-8A8372?style=flat-square" alt="Version 0.0.0"></a>
+  <a href="#status"><img src="https://img.shields.io/badge/version-0.1.0-8A8372?style=flat-square" alt="Version 0.1.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-4B9D6E?style=flat-square" alt="Apache 2.0"></a>
 </p>
 
@@ -117,7 +117,7 @@ const exe = b.addExecutable(.{
 
 ## Status
 
-zparq is in early development: version 0.0.0, single-threaded, and checked on Linux x86_64 only. Before 1.0, the API may change in any minor release, and each release's notes list what changed; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A minor version may change the bytes zparq writes, but never so that other readers stop reading back the same values. Not supported: Parquet modular encryption (refused with a named error), remote object stores, and query or compute features. Bloom filters are ignored when reading and not written.
+zparq is in early development: version 0.1.0, single-threaded, and checked on Linux x86_64 only. Before 1.0, the API may change in any minor release, and each release's notes in [`CHANGELOG.md`](CHANGELOG.md) list what changed; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A minor version may change the bytes zparq writes, but never so that other readers stop reading back the same values. Not supported: Parquet modular encryption (refused with a named error), remote object stores, and query or compute features. Bloom filters are ignored when reading and not written.
 
 ## License
 

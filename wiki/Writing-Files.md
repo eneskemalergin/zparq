@@ -44,7 +44,7 @@ PyArrow 25.0.1 reads the file back. `read_copy.py` prints the footer's `created_
 ```console
 $ ./zig-out/bin/examples copy flat_plain.parquet copy.parquet
 $ python3 read_copy.py copy.parquet flat_plain.parquet
-created_by: zparq version 0.0.0
+created_by: zparq version 0.1.0
 i32 ZSTD PLAIN/RLE min -8 max 7 nulls 0
 i64 ZSTD PLAIN/RLE min -9223372036854775808 max 4611686018427387904 nulls 2
 s ZSTD PLAIN/RLE/RLE_DICTIONARY min  max été nulls 2

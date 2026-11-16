@@ -1,9 +1,10 @@
 .{
     .name = .zparq,
-    .version = "0.0.0",
+    .version = "0.1.0",
     .fingerprint = 0x6d615426e1ff7a26,
     .minimum_zig_version = "0.16.0",
     .paths = .{
+        "CHANGELOG.md",
         "LICENSE",
         "NOTICE",
         "README.md",
