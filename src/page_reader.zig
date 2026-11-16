@@ -325,18 +325,27 @@ pub const PageReader = struct {
                 try decode.decodeDictionary(pages.context(limits), &pages.batch, header, payload);
             },
             .data_page, .data_page_v2 => {
-                // A flat leaf's entries are its rows, so the page must hold the rows its index gives.
-                // Otherwise the leaves of a row group would disagree about where rows start.
-                if (pages.locations.len > 0 and pages.column.max_repetition_level == 0) {
+                // An indexed page must hold the rows its index gives, or the leaves of a row
+                // group would disagree about where rows start. A flat leaf's entries are its
+                // rows. A repeated leaf's page holds the records its index gives, which are
+                // counted from the page's repetition levels once the page is started.
+                var records: ?u64 = null;
+                if (pages.locations.len > 0) {
                     const page_index = pages.next_page - 1;
                     const first_row: u64 = @intCast(pages.locations[page_index].first_row);
                     const next_row: u64 = if (page_index + 1 < pages.locations.len) @intCast(pages.locations[page_index + 1].first_row) else pages.rows;
-                    if (next_row < first_row or count != next_row - first_row) return error.CorruptPage;
+                    if (next_row < first_row) return error.CorruptPage;
+                    if (pages.column.max_repetition_level == 0) {
+                        if (count != next_row - first_row) return error.CorruptPage;
+                    } else {
+                        records = next_row - first_row;
+                    }
                 }
                 pages.seen_data = true;
                 const current: page.Page = .{ .header = header, .payload = payload, .offset = 0 };
                 try decode.checkPage(options, header, payload);
                 _ = try decode.startDataPage(pages.context(limits), &pages.batch, &pages.cursor, current);
+                if (records) |expected| try decode.checkRecords(pages.context(limits), &pages.batch, &pages.cursor, count, expected);
                 pages.remaining -= count;
                 if (count == 0) try decode.finishDataPage(&pages.cursor);
             },

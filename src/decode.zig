@@ -554,7 +554,7 @@ fn beginValues(ctx: Context, cursor: *Cursor, body: []const u8, encoding: metada
                 cursor.present_total = n;
             } else {
                 var def_copy = cursor.def;
-                cursor.present_total = try countPresent(ctx, &def_copy, n, column.max_definition_level);
+                cursor.present_total = try countLevels(ctx, &def_copy, n, column.max_definition_level, column.max_definition_level);
             }
             const width = columnWidth(column);
             const total_bytes = std.math.mul(usize, cursor.present_total, width) catch return error.CorruptPage;
@@ -564,9 +564,21 @@ fn beginValues(ctx: Context, cursor: *Cursor, body: []const u8, encoding: metada
     }
 }
 
-/// Counts the entries of `levels` at `max_level`, reading them in steps. The
+/// Checks that a data page of `n` entries, started in `cursor` and not decoded
+/// yet, begins `records` records: its entries at repetition level zero. The
+/// levels are read through a copy, so the cursor still starts at its first entry.
+pub fn checkRecords(ctx: Context, batch: *const ColumnChunk, cursor: *const Cursor, n: u64, records: u64) Error!void {
+    const entries = std.math.cast(usize, n) orelse return error.CorruptPage;
+    var guard: Guard = .{};
+    const inner = try guard.enter(ctx, batch);
+    var rep_copy = cursor.rep;
+    const starts = countLevels(inner, &rep_copy, entries, ctx.column.max_repetition_level, 0) catch |err| return guard.map(err);
+    if (starts != records) return error.CorruptPage;
+}
+
+/// Counts the entries of `levels` equal to `value`, reading them in steps. The
 /// caller passes a copy, since the decoder advances.
-fn countPresent(ctx: Context, levels: *Levels, n: usize, max_level: u16) Error!usize {
+fn countLevels(ctx: Context, levels: *Levels, n: usize, max_level: u16, value: u16) Error!usize {
     var total: usize = 0;
     var left = n;
     while (left > 0) {
@@ -574,7 +586,7 @@ fn countPresent(ctx: Context, levels: *Levels, n: usize, max_level: u16) Error!u
         try ctx.scratch.levels.resize(ctx.scratch_allocator, m);
         const out = ctx.scratch.levels.items;
         try levels.decode(out, max_level);
-        for (out) |level| total += @intFromBool(level == max_level);
+        for (out) |level| total += @intFromBool(level == value);
         left -= m;
     }
     return total;

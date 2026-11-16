@@ -393,6 +393,54 @@ test "[failure] - [record batch]: a filtered range refuses an OffsetIndex page o
     try std.testing.expectError(error.InvalidMetadata, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .filter = &filter, .max_rows = 500 }));
 }
 
+test "[failure] - [record batch]: a filtered range refuses a repeated page whose index row is wrong" {
+    const file = try gpa.dupe(u8, support.fixtures.pruning);
+    defer gpa.free(file);
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(gpa);
+
+    // Move the first row of page 1 of `tags` (leaf 3, a list) back by one row
+    // in its OffsetIndex. The index stays sorted and inside the chunk, but the
+    // page holds the records its own index does not count, so a range that
+    // starts at the page's first row must be refused rather than shifted.
+    var original = try zparq.openBuffer(gpa, file, .{});
+    const index_span = original.metadata.row_groups[0].columns[3].offset_index.?;
+    const tags = try locationsOf(&original, &buffer, 3);
+    defer gpa.free(tags);
+    original.deinit();
+    const location = tags[1];
+    const index_at: usize = @intCast(index_span.offset);
+    const index_bytes = file[index_at..][0..@intCast(index_span.length)];
+
+    // A PageLocation is a struct of offset, compressed size and first row, so its
+    // encoded form is the three fields between the struct's field headers and stop byte.
+    var offset_buf: [10]u8 = undefined;
+    var size_buf: [10]u8 = undefined;
+    var old_buf: [10]u8 = undefined;
+    var new_buf: [10]u8 = undefined;
+    const offset_bytes = zigzagBytes(location.offset, &offset_buf);
+    const size_bytes = zigzagBytes(location.compressed_size, &size_buf);
+    const old_bytes = zigzagBytes(location.first_row, &old_buf);
+    const pattern = try std.mem.concat(gpa, u8, &.{ &[_]u8{0x16}, offset_bytes, &[_]u8{0x15}, size_bytes, &[_]u8{0x16}, old_bytes, &[_]u8{0x00} });
+    defer gpa.free(pattern);
+    const at = std.mem.indexOf(u8, index_bytes, pattern) orelse return error.TestUnexpectedResult;
+    const row_at = at + pattern.len - 1 - old_bytes.len;
+    const new_bytes = zigzagBytes(location.first_row - 1, &new_buf);
+    if (new_bytes.len != old_bytes.len) return error.TestUnexpectedResult;
+    @memcpy(index_bytes[row_at..][0..new_bytes.len], new_bytes);
+
+    var reader = try zparq.openBuffer(gpa, file, .{});
+    defer reader.deinit();
+    const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .ge = .{ .signed = location.first_row } } }};
+    const result = blk: {
+        var stream = zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 3 }, .filter = &filter, .max_rows = 500 }) catch |err| break :blk err;
+        defer stream.deinit();
+        while (stream.next() catch |err| break :blk err) |_| {}
+        break :blk error.TestUnexpectedResult;
+    };
+    try std.testing.expectEqual(error.CorruptPage, result);
+}
+
 test "[failure] - [record batch]: a filter refuses an index larger than its byte limit" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{ .max_index_bytes = 1 });
     defer reader.deinit();
