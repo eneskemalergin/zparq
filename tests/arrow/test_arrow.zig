@@ -69,35 +69,13 @@ fn streamFailure(stream: *zparq.arrow.Stream) anyerror {
     return error.TestUnexpectedResult;
 }
 
-fn validAt(array: *const zparq.arrow.Array, i: usize) bool {
-    const validity: ?[*]const u8 = if (array.buffers.?[0]) |ptr| @ptrCast(ptr) else null;
-    const bitmap = validity orelse return true;
-    return (bitmap[i / 8] >> @intCast(i % 8)) & 1 == 1;
-}
-
-/// Bytes of one fixed-width value for an Arrow format string.
-fn fixedWidth(format: []const u8) usize {
-    if (std.mem.startsWith(u8, format, "w:")) return std.fmt.parseInt(usize, format[2..], 10) catch unreachable;
-    if (std.mem.startsWith(u8, format, "d:")) return 16;
-    if (std.mem.startsWith(u8, format, "ts")) return 8;
-    if (std.mem.startsWith(u8, format, "tt")) return if (format[2] == 'm') 4 else 8;
-    if (std.mem.startsWith(u8, format, "td")) return 4;
-    return switch (format[0]) {
-        'c', 'C' => 1,
-        's', 'S', 'e' => 2,
-        'i', 'I', 'f' => 4,
-        'l', 'L', 'g' => 8,
-        else => unreachable,
-    };
-}
-
 /// Checks that `streamed` holds the rows `[start, start + streamed.length)` of
 /// `expected`, recursively: validity, offsets rebased to the batch, and value
 /// bytes. Null slots compare equal only when both hold zero.
 fn expectSameRows(schema: *const zparq.arrow.Schema, expected: *const zparq.arrow.Array, start: usize, streamed: *const zparq.arrow.Array) !void {
     const format = std.mem.span(schema.format.?);
     const len: usize = @intCast(streamed.length);
-    for (0..len) |i| try std.testing.expectEqual(validAt(expected, start + i), validAt(streamed, i));
+    for (0..len) |i| try std.testing.expectEqual(support.validAt(expected, start + i), support.validAt(streamed, i));
     if (std.mem.eql(u8, format, "+s")) {
         try std.testing.expectEqual(expected.n_children, streamed.n_children);
         for (0..@intCast(streamed.n_children)) |i| try expectSameRows(schema.children.?[i], expected.children.?[i], start, streamed.children.?[i]);
@@ -128,7 +106,7 @@ fn expectSameRows(schema: *const zparq.arrow.Schema, expected: *const zparq.arro
         for (0..len) |i| try std.testing.expectEqual((bits_e[(start + i) / 8] >> @intCast((start + i) % 8)) & 1, (bits_s[i / 8] >> @intCast(i % 8)) & 1);
         return;
     }
-    const width = fixedWidth(format);
+    const width = support.fixedWidth(format);
     const values_e: [*]const u8 = @ptrCast(expected.buffers.?[1].?);
     const values_s: [*]const u8 = @ptrCast(streamed.buffers.?[1].?);
     try std.testing.expectEqualSlices(u8, values_e[start * width ..][0 .. len * width], values_s[0 .. len * width]);
@@ -314,6 +292,20 @@ test "[integration] - [Arrow stream]: every fixture streams the same arrays as r
             try expectStreamMatchesRecords(gpa, &reader, group, fields);
         }
     }
+}
+
+test "[failure] - [Arrow stream]: the row comparison refuses rows that start one row late" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
+    defer reader.deinit();
+    const fields = try gpa.alloc(usize, reader.metadata.schema[0].num_children);
+    defer gpa.free(fields);
+    for (fields, 0..) |*field, i| field.* = i;
+    var expected = try zparq.readRowGroupFields(gpa, &reader, 0, fields);
+    defer expected.deinit();
+    // Seven rows from the first row compared with seven rows from the second: the values differ.
+    var shorter = expected.array;
+    shorter.length -= 1;
+    try std.testing.expectError(error.TestExpectedEqual, expectSameRows(&expected.schema, &expected.array, 1, &shorter));
 }
 
 test "[integration] - [Arrow stream]: streams several row groups and an empty file" {

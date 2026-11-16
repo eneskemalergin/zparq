@@ -759,6 +759,39 @@ test "[edge] - [writer statistics]: a boolean column without a defined order wri
     try std.testing.expect(stats.min_value == null and stats.max_value == null);
 }
 
+test "[unit] - [writer statistics]: float16 bounds skip NaN, keep the zero rules, and read back the same bits" {
+    const schema = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 1 },
+        .{ .name = "h", .physical_type = .fixed_len_byte_array, .type_length = 2, .repetition = .required, .logical_type = .float16 },
+    };
+    // -0.0, NaN, the largest finite value, the smallest subnormal, and 1.0.
+    const halves = [_]u16{ 0x8000, 0x7e00, 0x7bff, 0x0001, 0x3c00 };
+    var batch: zparq.ColumnChunk = .{ .physical_type = .fixed_len_byte_array, .type_length = 2, .len = halves.len, .value_count = halves.len, .row_count = halves.len };
+    defer batch.deinit(gpa);
+    try batch.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&halves));
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(halves.len);
+    try writer.appendLeaf(&batch);
+    try writer.endColumn();
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
+    try std.testing.expectEqual(@as(i64, 1), stats.nan_count.?);
+    // The minimum is -0.0, the maximum the largest finite value; the NaN is not a bound.
+    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x80 }, stats.min_value.?);
+    try std.testing.expectEqualSlices(u8, &.{ 0xff, 0x7b }, stats.max_value.?);
+    var record = try zparq.readRowGroup(gpa, &reader, 0);
+    defer record.deinit();
+    const bytes = std.mem.sliceAsBytes(&halves);
+    const values: [*]const u8 = @ptrCast(record.array.children.?[0].buffers.?[1].?);
+    try std.testing.expectEqualSlices(u8, bytes, values[0..bytes.len]);
+}
+
 test "[failure] - [writer]: a float16 or uuid annotation on the wrong physical type is refused" {
     const float16 = [_]zparq.metadata.SchemaNode{
         .{ .name = "schema", .num_children = 1 },

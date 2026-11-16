@@ -233,6 +233,23 @@ pub fn compareSignedBigEndian(a: []const u8, b: []const u8) std.math.Order {
     return .eq;
 }
 
+test "[edge] - [float16 order]: half-precision keys follow the float order and a zero bound keeps its sign" {
+    const values = [_]f16{ -std.math.inf(f16), -65504.0, -1.0, -0x1p-24, 0.0, 0x1p-24, 1.0, 65504.0, std.math.inf(f16) };
+    for (values[0 .. values.len - 1], values[1..]) |low, high| try std.testing.expect(floatKey(low) < floatKey(high));
+    try std.testing.expectEqual(floatKey(-0.0), floatKey(0.0));
+    var out: [8]u8 = undefined;
+    for (values) |value| {
+        if (value == 0) continue;
+        const bytes = encodeKey(.fixed_len_byte_array, .float16, floatKey(value), false, &out);
+        try std.testing.expectEqual(@as(u16, @bitCast(value)), std.mem.readInt(u16, bytes[0..2], .little));
+    }
+    // A minimum of zero is -0.0 and a maximum of zero is +0.0.
+    const low_zero = encodeKey(.fixed_len_byte_array, .float16, floatKey(0.0), false, &out);
+    try std.testing.expectEqual(@as(u16, 0x8000), std.mem.readInt(u16, low_zero[0..2], .little));
+    const high_zero = encodeKey(.fixed_len_byte_array, .float16, floatKey(-0.0), true, &out);
+    try std.testing.expectEqual(@as(u16, 0x0000), std.mem.readInt(u16, high_zero[0..2], .little));
+}
+
 test "[unit] - [decimal order]: compares two's complement values of different lengths" {
     try std.testing.expectEqual(std.math.Order.lt, compareSignedBigEndian(&.{0xff}, &.{0x00}));
     try std.testing.expectEqual(std.math.Order.lt, compareSignedBigEndian(&.{0xff}, &.{ 0x00, 0x00 }));

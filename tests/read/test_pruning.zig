@@ -57,6 +57,13 @@ fn idsWhere(allocator: std.mem.Allocator, comptime keep: fn (i64) bool) ![]i64 {
     return list.toOwnedSlice(allocator);
 }
 
+test "[failure] - [record batch]: the coverage check refuses a dropped, reordered, or repeated id" {
+    try std.testing.expectError(error.TestUnexpectedResult, expectReturnedCovers(&.{ 1, 3 }, &.{ 1, 2, 3 }));
+    try std.testing.expectError(error.TestUnexpectedResult, expectReturnedCovers(&.{ 1, 3, 2 }, &.{ 1, 2, 3 }));
+    try std.testing.expectError(error.TestUnexpectedResult, expectReturnedCovers(&.{ 1, 2, 2, 3 }, &.{ 1, 2, 3 }));
+    try expectReturnedCovers(&.{ 1, 2, 3 }, &.{ 1, 3 });
+}
+
 test "[integration] - [record batch]: a range on a sorted column returns every match and skips most pages" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{});
     defer reader.deinit();
@@ -70,7 +77,8 @@ test "[integration] - [record batch]: a range on a sorted column returns every m
     }.keep);
     defer gpa.free(wanted);
     try expectReturnedCovers(returned, wanted);
-    try std.testing.expect(returned.len < 1000);
+    // The reader returns whole pages whose statistics overlap the range: 512 rows.
+    try std.testing.expectEqual(@as(usize, 512), returned.len);
 }
 
 test "[integration] - [record batch]: a filter that no row group can satisfy reads nothing" {
@@ -94,7 +102,7 @@ test "[integration] - [record batch]: a row group the statistics rule out is not
     defer gpa.free(returned);
     // Groups 0 and 1 hold ids below 2000, so only group 2 may return rows.
     try std.testing.expect(returned.len > 0 and returned[0] >= 2000);
-    try std.testing.expect(returned.len <= 1000);
+    try std.testing.expectEqual(@as(usize, 512), returned.len);
     const wanted = try idsWhere(gpa, struct {
         fn keep(id: i64) bool {
             return id >= 2500 and id <= 2600;
@@ -118,7 +126,8 @@ test "[integration] - [record batch]: an equality on a column with nulls returns
     }.keep);
     defer gpa.free(wanted);
     try expectReturnedCovers(returned, wanted);
-    try std.testing.expect(returned.len < rows);
+    // Only group 0's statistics reach key 5, so the whole group is read: 1000 rows.
+    try std.testing.expectEqual(@as(usize, 1000), returned.len);
 }
 
 test "[integration] - [record batch]: is_null keeps the all-null run of a column" {
@@ -153,7 +162,8 @@ test "[integration] - [record batch]: a conjunction returns every row that all o
     }.keep);
     defer gpa.free(wanted);
     try expectReturnedCovers(returned, wanted);
-    try std.testing.expect(returned.len < 1500);
+    // No row with an id of 1500 or more has a key from 3 to 7, so every page is skipped.
+    try std.testing.expectEqual(@as(usize, 0), returned.len);
 }
 
 test "[integration] - [record batch]: flat and nested columns stay aligned with the filtered rows" {
@@ -209,7 +219,8 @@ test "[integration] - [record batch]: a column the filter does not select is sti
         }
     }
     for (250..350) |id| try std.testing.expect(std.mem.indexOfScalar(i64, names.items, @intCast(id)) != null);
-    try std.testing.expect(names.items.len < 1000);
+    // The filter on field 0 skips the same pages as the range test, so the same 512 rows.
+    try std.testing.expectEqual(@as(usize, 512), names.items.len);
 }
 
 test "[integration] - [record batch]: a file without statistics keeps every row" {
@@ -462,7 +473,8 @@ test "[integration] - [record batch]: le and gt terms return every match of a nu
     }.keep);
     defer gpa.free(wanted_low);
     try expectReturnedCovers(returned_low, wanted_low);
-    try std.testing.expect(returned_low.len < rows);
+    // Only group 0 has key statistics that reach 2; its pages that do reach it hold 576 rows.
+    try std.testing.expectEqual(@as(usize, 576), returned_low.len);
 
     const high = [_]predicate.Term{.{ .field = 1, .op = .{ .gt = .{ .signed = 37 } } }};
     const returned_high = try readIds(gpa, &reader, &high);
@@ -475,7 +487,8 @@ test "[integration] - [record batch]: le and gt terms return every match of a nu
     }.keep);
     defer gpa.free(wanted_high);
     try expectReturnedCovers(returned_high, wanted_high);
-    try std.testing.expect(returned_high.len < rows);
+    // No key exceeds 37, so every page is skipped.
+    try std.testing.expectEqual(@as(usize, 0), returned_high.len);
 }
 
 test "[failure] - [record batch]: le and gt terms refuse NaN and literals of the wrong kind" {
@@ -541,5 +554,5 @@ test "[integration] - [record batch]: a leaf without an OffsetIndex drops the ro
     }.keep);
     defer gpa.free(wanted);
     try expectReturnedCovers(returned.items, wanted);
-    try std.testing.expect(returned.items.len < rows);
+    try std.testing.expectEqual(@as(usize, 424), returned.items.len);
 }

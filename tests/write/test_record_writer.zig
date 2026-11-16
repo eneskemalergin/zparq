@@ -174,8 +174,8 @@ fn dumpValue(schema: *const Arrow.Schema, array: *const Arrow.Array, row: usize,
     if (std.mem.eql(u8, format, "+l") or std.mem.eql(u8, format, "+L") or std.mem.eql(u8, format, "+m")) {
         const offsets: [*]const u8 = @ptrCast(array.buffers.?[1].?);
         const wide = std.mem.eql(u8, format, "+L");
-        const begin = offsetAt(offsets, physical, wide);
-        const end = offsetAt(offsets, physical + 1, wide);
+        const begin = support.offsetAt(offsets, physical, wide);
+        const end = support.offsetAt(offsets, physical + 1, wide);
         try out.writeByte('[');
         for (begin..end) |element| {
             if (element != begin) try out.writeAll(", ");
@@ -187,8 +187,8 @@ fn dumpValue(schema: *const Arrow.Schema, array: *const Arrow.Array, row: usize,
         const offsets: [*]const u8 = @ptrCast(array.buffers.?[1].?);
         const data: [*]const u8 = @ptrCast(array.buffers.?[2].?);
         const wide = format[0] == 'U' or format[0] == 'Z';
-        const begin = offsetAt(offsets, physical, wide);
-        const end = offsetAt(offsets, physical + 1, wide);
+        const begin = support.offsetAt(offsets, physical, wide);
+        const end = support.offsetAt(offsets, physical + 1, wide);
         return out.print("\"{s}\"", .{data[begin..end]});
     }
     if (std.mem.eql(u8, format, "vu") or std.mem.eql(u8, format, "vz")) {
@@ -205,25 +205,9 @@ fn dumpValue(schema: *const Arrow.Schema, array: *const Arrow.Array, row: usize,
         const data: [*]const u8 = @ptrCast(array.buffers.?[1].?);
         return out.writeAll(if ((data[physical >> 3] >> @intCast(physical & 7)) & 1 == 1) "true" else "false");
     }
-    const width = fixedWidth(format);
+    const width = support.fixedWidth(format);
     const data: [*]const u8 = @ptrCast(array.buffers.?[1].?);
     try out.print("0x{x}", .{data[physical * width ..][0..width]});
-}
-
-fn offsetAt(offsets: [*]const u8, index: usize, wide: bool) usize {
-    const value: i64 = if (wide) std.mem.readInt(i64, offsets[index * 8 ..][0..8], .little) else std.mem.readInt(i32, offsets[index * 4 ..][0..4], .little);
-    return @intCast(value);
-}
-
-fn fixedWidth(format: []const u8) usize {
-    if (std.mem.startsWith(u8, format, "w:")) return std.fmt.parseInt(usize, format[2..], 10) catch unreachable;
-    if (std.mem.startsWith(u8, format, "d:")) return 16;
-    if (std.mem.startsWith(u8, format, "ts")) return 8;
-    const widths = .{ .{ "c", 1 }, .{ "C", 1 }, .{ "s", 2 }, .{ "S", 2 }, .{ "e", 2 }, .{ "i", 4 }, .{ "I", 4 }, .{ "f", 4 }, .{ "tdD", 4 }, .{ "ttm", 4 }, .{ "l", 8 }, .{ "L", 8 }, .{ "g", 8 }, .{ "ttu", 8 }, .{ "ttn", 8 } };
-    inline for (widths) |entry| {
-        if (std.mem.eql(u8, format, entry[0])) return entry[1];
-    }
-    unreachable;
 }
 
 /// The text of every row of a struct array, read through `dumpRows`.

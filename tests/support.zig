@@ -98,3 +98,35 @@ pub fn expectSameBatch(expected: *const zparq.ColumnChunk, actual: *const zparq.
         }
     }
 }
+
+/// Whether row `i` of `array` is valid. An array without a validity buffer has
+/// every row valid.
+pub fn validAt(array: *const zparq.arrow.Array, i: usize) bool {
+    const validity: ?[*]const u8 = if (array.buffers.?[0]) |ptr| @ptrCast(ptr) else null;
+    const bitmap = validity orelse return true;
+    return (bitmap[i / 8] >> @intCast(i % 8)) & 1 == 1;
+}
+
+/// Bytes of one fixed-width value for an Arrow format string.
+pub fn fixedWidth(format: []const u8) usize {
+    if (std.mem.startsWith(u8, format, "w:")) return std.fmt.parseInt(usize, format[2..], 10) catch unreachable;
+    if (std.mem.startsWith(u8, format, "d:")) return 16;
+    if (std.mem.startsWith(u8, format, "ts")) return 8;
+    // Time32 counts seconds or milliseconds; Time64 counts microseconds or nanoseconds.
+    if (std.mem.startsWith(u8, format, "tt")) return if (format[2] == 's' or format[2] == 'm') 4 else 8;
+    // Date32 counts days; Date64 counts milliseconds.
+    if (std.mem.startsWith(u8, format, "td")) return if (format[2] == 'D') 4 else 8;
+    return switch (format[0]) {
+        'c', 'C' => 1,
+        's', 'S', 'e' => 2,
+        'i', 'I', 'f' => 4,
+        'l', 'L', 'g' => 8,
+        else => unreachable,
+    };
+}
+
+/// The entry `index` of an offsets buffer: 64-bit entries when `wide`, else 32-bit.
+pub fn offsetAt(offsets: [*]const u8, index: usize, wide: bool) usize {
+    const value: i64 = if (wide) std.mem.readInt(i64, offsets[index * 8 ..][0..8], .little) else std.mem.readInt(i32, offsets[index * 4 ..][0..4], .little);
+    return @intCast(value);
+}

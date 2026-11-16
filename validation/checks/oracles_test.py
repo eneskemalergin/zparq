@@ -177,7 +177,7 @@ class PyArrowVerdicts(unittest.TestCase):
             middle = chunk.data_page_offset + chunk.total_compressed_size // 2
             data[middle:middle + 64] = bytes(64)
             path.write_bytes(data)
-            with self.assertRaises(Exception):
+            with self.assertRaises(OSError):
                 pq.ParquetFile(path).read_row_group(0)
             self.assertEqual(sorted(pyarrow_verdicts(compare_pyarrow, request)),
                              [(0, 0, "agree"), (0, 1, "agree"), (0, 2, "agree"), (0, 3, "refused")])
@@ -210,7 +210,7 @@ class PyArrowVerdicts(unittest.TestCase):
             middle = chunk.data_page_offset + chunk.total_compressed_size // 2
             data[middle:middle + 64] = bytes(64)
             path.write_bytes(data)
-            with self.assertRaises(Exception):
+            with self.assertRaises(OSError):
                 pq.ParquetFile(path).read_row_group(0, columns=["s.x"])
             self.assertEqual(sorted(pyarrow_verdicts(compare_pyarrow, request)), [(0, 0, "refused"), (0, 1, "agree")])
 
@@ -329,17 +329,23 @@ class RecordLayoutRule(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
-class Limits(unittest.TestCase):
-    def test_reader_runs_under_the_address_space_limit(self):
+class RunLimits(unittest.TestCase):
+    def test_run_refuses_a_child_that_allocates_past_its_address_space_limit(self):
         self.assertEqual(Run([sys.executable, "-c", "bytearray(2 << 30)"], timeout=60).status, "reject")
 
 
 class Differ(unittest.TestCase):
     def test_recorded_difference_covers_every_zparq_value(self):
-        changed = {**FLAT_Z, "values": ["1", None, "1", "1"]}
-        original = FileResult("f", Fake(columns={(0, 0): FLAT_Z}), Fake())
-        self.assertEqual(zparq_output(original), zparq_output(original))
-        self.assertNotEqual(zparq_output(original), zparq_output(FileResult("f", Fake(columns={(0, 0): changed}), Fake())))
+        other = {**FLAT_Z, "path": ["c"]}
+
+        def result(first, second):
+            return FileResult("f", Fake(columns={(0, 0): first, (0, 1): second}), Fake())
+
+        original = zparq_output(result(FLAT_Z, other))
+        self.assertEqual(original, zparq_output(result(FLAT_Z, other)))
+        # Changing the values of either column changes the recorded output.
+        self.assertNotEqual(original, zparq_output(result({**FLAT_Z, "values": ["1", None, "1", "1"]}, other)))
+        self.assertNotEqual(original, zparq_output(result(FLAT_Z, {**other, "values": ["1", None, "1", "1"]})))
 
 
 class Mutate(unittest.TestCase):

@@ -85,6 +85,43 @@ fn expectFlatColumns(bytes: []const u8) !void {
     }
 }
 
+test "[failure] - [columns]: the comparisons refuse a moved null, a changed value, and a missing row" {
+    var reader = try zparq.openBuffer(gpa, flat_plain, .{});
+    defer reader.deinit();
+    // Column 2 is an i64 column whose nulls are rows 1 and 4.
+    {
+        var batch = try reader.readColumn(gpa, 0, 2, .{});
+        defer batch.deinit(gpa);
+        try std.testing.expectError(error.TestExpectedEqual, expectValidity(&batch, &.{ true, true, true, true, false, true, true, true }));
+    }
+    {
+        var expected = try reader.readColumn(gpa, 0, 2, .{});
+        defer expected.deinit(gpa);
+        var moved = try reader.readColumn(gpa, 0, 2, .{});
+        defer moved.deinit(gpa);
+        // Rows 1 and 2 swap their null flags, so the null count is unchanged.
+        moved.validity_bits.items[0] ^= 0b110;
+        try std.testing.expectError(error.TestExpectedEqual, support.expectSameBatch(&expected, &moved));
+    }
+    {
+        var expected = try reader.readColumn(gpa, 0, 2, .{});
+        defer expected.deinit(gpa);
+        var changed = try reader.readColumn(gpa, 0, 2, .{});
+        defer changed.deinit(gpa);
+        // The low byte of the first value, which is present.
+        changed.value_bytes.items[0] ^= 1;
+        try std.testing.expectError(error.TestExpectedEqual, support.expectSameBatch(&expected, &changed));
+    }
+    {
+        var expected = try reader.readColumn(gpa, 0, 2, .{});
+        defer expected.deinit(gpa);
+        var short = try reader.readColumn(gpa, 0, 2, .{});
+        defer short.deinit(gpa);
+        short.len -= 1;
+        try std.testing.expectError(error.TestExpectedEqual, support.expectSameBatch(&expected, &short));
+    }
+}
+
 test "[integration] - [plain columns]: preserves physical values and nulls in uncompressed and Snappy pages" {
     for ([_][]const u8{ flat_plain, snappy_v1, snappy_v2 }) |bytes| try expectFlatColumns(bytes);
 }

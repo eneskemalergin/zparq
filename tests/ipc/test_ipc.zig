@@ -209,13 +209,33 @@ test "[failure] - [Arrow IPC file]: every damaged byte of its footer is read or 
     try damageFile(nested.file, nested.footer, nested.file.len);
 }
 
-test "[failure] - [Arrow IPC file]: every truncation is read or refused without a crash" {
+/// The offset of the first record batch's body in an IPC stream or file whose
+/// schema message starts at `schema`. Each message is a 4-byte marker, a 4-byte
+/// metadata length, and the metadata; the batch's body follows it.
+fn firstBatchBody(bytes: []const u8, schema: usize) usize {
+    const batch = schema + 8 + std.mem.readInt(u32, bytes[schema + 4 ..][0..4], .little);
+    return batch + 8 + std.mem.readInt(u32, bytes[batch + 4 ..][0..4], .little);
+}
+
+test "[failure] - [Arrow IPC file]: every proper prefix is refused" {
     const file = try fixtureFile(gpa, support.fixtures.nested, .{}, .{});
     defer gpa.free(file);
+    // Every proper prefix lacks the trailing magic and the footer.
     for (0..file.len) |length| {
-        _ = readFileRows(gpa, file[0..length]) catch {};
+        _ = readFileRows(gpa, file[0..length]) catch continue;
+        std.debug.print("a file prefix of {d} of {d} bytes was read without an error\n", .{ length, file.len });
+        return error.TestUnexpectedResult;
     }
     try std.testing.expectError(error.InvalidStream, readFileRows(gpa, file[0..0]));
+}
+
+test "[failure] - [Arrow IPC file]: a file whose footer counts a batch its bytes do not hold is refused as truncated" {
+    const nested = try nestedFileFooter();
+    defer gpa.free(nested.file);
+    const cut = firstBatchBody(nested.file, 8) + 1;
+    const damaged = try std.mem.concat(gpa, u8, &.{ nested.file[0..cut], nested.file[nested.footer..] });
+    defer gpa.free(damaged);
+    try std.testing.expectError(error.TruncatedStream, readFileRows(gpa, damaged));
 }
 
 test "[failure] - [Arrow IPC]: a compressed body whose decoded size passes the limit is refused" {
@@ -318,12 +338,82 @@ test "[failure] - [Arrow IPC]: every damaged byte is read or refused without a c
     }
 }
 
-test "[failure] - [Arrow IPC]: every truncation is read or refused without a crash" {
+test "[failure] - [Arrow IPC]: every truncation reads a prefix of the stream or is refused" {
     const bytes = try fixtureIpc(gpa, support.fixtures.nested, .{});
     defer gpa.free(bytes);
+    // A stream may end at a message boundary, so a prefix can read cleanly. What
+    // it reads must be the first batches of the whole stream, written the same way.
+    const whole = try rewriteIpc(gpa, bytes);
+    defer gpa.free(whole);
+    const end_marker = 8; // a continuation marker and a zero metadata length
+    const whole_messages = whole[0 .. whole.len - end_marker];
     for (0..bytes.len) |length| {
-        _ = readRows(gpa, bytes[0..length]) catch {};
+        const prefix = rewriteIpc(gpa, bytes[0..length]) catch continue;
+        defer gpa.free(prefix);
+        try std.testing.expect(prefix.len >= end_marker);
+        try std.testing.expect(std.mem.startsWith(u8, whole_messages, prefix[0 .. prefix.len - end_marker]));
     }
+}
+
+/// A reader that delivers `bytes` up to offset `fail_at`, then fails with `ReadFailed`.
+const FailingReader = struct {
+    bytes: []const u8,
+    fail_at: usize,
+    offset: usize = 0,
+    interface: std.Io.Reader,
+
+    fn init(bytes: []const u8, fail_at: usize, buffer: []u8) FailingReader {
+        return .{
+            .bytes = bytes,
+            .fail_at = fail_at,
+            .interface = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 },
+        };
+    }
+
+    fn stream(io_r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *FailingReader = @alignCast(@fieldParentPtr("interface", io_r));
+        if (self.offset == self.fail_at) return error.ReadFailed;
+        const n = try w.write(limit.sliceConst(self.bytes[self.offset..self.fail_at]));
+        self.offset += n;
+        return n;
+    }
+};
+
+test "[failure] - [Arrow IPC]: a read that fails inside a message is reported as a read failure" {
+    const bytes = try fixtureIpc(gpa, support.fixtures.nested, .{});
+    defer gpa.free(bytes);
+    var buffer: [64]u8 = undefined;
+    var source = FailingReader.init(bytes, firstBatchBody(bytes, 0) + 1, &buffer);
+    var reader = try zparq.ipc.StreamReader.init(gpa, &source.interface, .{});
+    defer reader.deinit();
+    try std.testing.expectError(error.ReadFailed, reader.nextArray());
+}
+
+test "[failure] - [Arrow IPC]: a stream that ends inside a message is refused as truncated" {
+    const bytes = try fixtureIpc(gpa, support.fixtures.nested, .{});
+    defer gpa.free(bytes);
+    var source = std.Io.Reader.fixed(bytes[0 .. firstBatchBody(bytes, 0) + 1]);
+    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{});
+    defer reader.deinit();
+    try std.testing.expectError(error.TruncatedStream, reader.nextArray());
+}
+
+test "[failure] - [Arrow IPC]: a compressed buffer whose declared length is wrong is refused as an invalid body" {
+    const bytes = try fixtureIpcWith(gpa, support.fixtures.pruning, .{}, .{ .compression = .zstd });
+    defer gpa.free(bytes);
+    // A compressed buffer is its decoded length, as an i64, then a zstd frame. The
+    // length must match what the frame decodes to, so one byte more is refused.
+    const body = firstBatchBody(bytes, 0);
+    const zstd_frame = [_]u8{ 0x28, 0xB5, 0x2F, 0xFD };
+    const frame = body + (std.mem.indexOf(u8, bytes[body..], &zstd_frame) orelse return error.TestUnexpectedResult);
+    const damaged = try gpa.dupe(u8, bytes);
+    defer gpa.free(damaged);
+    const declared = std.mem.readInt(i64, bytes[frame - 8 ..][0..8], .little);
+    std.mem.writeInt(i64, damaged[frame - 8 ..][0..8], declared + 1, .little);
+    var source = std.Io.Reader.fixed(damaged);
+    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{});
+    defer reader.deinit();
+    try std.testing.expectError(error.InvalidBody, reader.nextArray());
 }
 
 test "[failure] - [Arrow IPC]: a body over the reader's limit is refused before it is read" {

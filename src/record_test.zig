@@ -5,7 +5,6 @@ const std = @import("std");
 
 const arrow = @import("arrow.zig");
 const batch_mod = @import("batch.zig");
-const bits = @import("bits.zig");
 const metadata = @import("metadata.zig");
 const record_mod = @import("record.zig");
 
@@ -38,6 +37,14 @@ const test_schema = [_]metadata.SchemaNode{
     .{ .name = "i64", .physical_type = .int64, .repetition = .required },
 };
 
+/// Sets bit `i` of `bitmap`. Arrow stores validity and booleans as bit `i % 8`
+/// of byte `i / 8`, least significant first. The checks read bits with the same
+/// rule, written out here rather than shared with the production bit helpers.
+fn setBit(bitmap: []u8, i: usize, value: bool) void {
+    const mask = @as(u8, 1) << @intCast(i % 8);
+    if (value) bitmap[i / 8] |= mask else bitmap[i / 8] &= ~mask;
+}
+
 /// A spaced leaf whose rows are valid where `valid` says, or where `levels`
 /// reaches `max_def` when `max_def` is above 1, as the decoder builds it.
 fn testLeaf(allocator: std.mem.Allocator, physical: metadata.PhysicalType, type_length: u32, max_def: u16, valid: []const bool, levels: []const u16) !batch_mod.ColumnChunk {
@@ -49,7 +56,7 @@ fn testLeaf(allocator: std.mem.Allocator, physical: metadata.PhysicalType, type_
         @memset(batch.validity_bits.items, 0);
         for (0..rows) |i| {
             const present = if (max_def > 1) levels[i] == max_def else valid[i];
-            bits.set(batch.validity_bits.items, i, present);
+            setBit(batch.validity_bits.items, i, present);
             batch.null_slots += @intFromBool(!present);
         }
         batch.null_entries = batch.null_slots;
@@ -64,7 +71,7 @@ fn appendTestValues(comptime T: type, allocator: std.mem.Allocator, batch: *batc
 fn appendTestBools(allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, values: []const bool) !void {
     try batch.value_bytes.resize(allocator, (values.len + 7) / 8);
     @memset(batch.value_bytes.items, 0);
-    for (values, 0..) |value, i| bits.set(batch.value_bytes.items, i, value);
+    for (values, 0..) |value, i| setBit(batch.value_bytes.items, i, value);
 }
 
 fn appendTestStrings(allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, values: []const []const u8) !void {
@@ -150,7 +157,7 @@ fn assembleRange(allocator: std.mem.Allocator, plan: *Plan, batches: *[test_leav
 
 fn validAt(array: *const arrow.Array, i: usize) bool {
     const bitmap: [*]const u8 = @ptrCast(array.buffers.?[0] orelse return true);
-    return bits.get(bitmap[0 .. i / 8 + 1], i);
+    return (bitmap[i / 8] >> @intCast(i % 8)) & 1 == 1;
 }
 
 fn bytesOf(pointer: ?*const anyopaque, len: usize) []const u8 {
@@ -232,6 +239,25 @@ test "[unit] - [record]: column copies match the per-record path on every flat l
         defer if (reference.release) |release| release(&reference);
         try expectSameArray(&exported, &reference, &copied);
     }
+}
+
+test "[failure] - [record]: the array comparison refuses a changed value" {
+    const allocator = std.testing.allocator;
+    var batches: [test_leaves]batch_mod.ColumnChunk = @splat(.{});
+    defer deinitTestLeaves(allocator, &batches);
+    try buildTestLeaves(allocator, &batches);
+    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{}, &.{});
+    defer plan.deinit();
+    var exported = try plan.exportSchema(allocator);
+    defer exported.release.?(&exported);
+    var reference = try assembleRange(allocator, &plan, &batches, 0, test_rows);
+    defer if (reference.release) |release| release(&reference);
+    var changed = try assembleRange(allocator, &plan, &batches, 0, test_rows);
+    defer if (changed.release) |release| release(&changed);
+    // The first leaf is the required int32 column; this flips the low bit of its first value.
+    const values: [*]u8 = @ptrCast(@constCast(changed.children.?[0].buffers.?[1].?));
+    values[0] ^= 1;
+    try std.testing.expectError(error.TestExpectedEqual, expectSameArray(&exported, &reference, &changed));
 }
 
 test "[edge] - [record]: narrowInt32 accepts the bounds of each narrow type and refuses one past them" {
@@ -364,7 +390,7 @@ fn repeatedLeaf(allocator: std.mem.Allocator, max_def: u16, max_rep: u16, elemen
     for (defs) |d| {
         if (d < element_def) continue;
         const valid = d == max_def;
-        bits.set(batch.validity_bits.items, slot, valid);
+        setBit(batch.validity_bits.items, slot, valid);
         batch.null_slots += @intFromBool(!valid);
         slot += 1;
     }

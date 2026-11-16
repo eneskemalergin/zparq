@@ -248,6 +248,24 @@ test "[failure] - [footer]: refuses parsed metadata past its budget" {
     reader.deinit();
 }
 
+/// Checks that the error set `Set` has a member for each of `names`.
+fn expectErrorMembers(comptime Set: type, names: []const []const u8) !void {
+    const members = @typeInfo(Set).error_set orelse return error.TestUnexpectedResult;
+    for (names) |name| {
+        for (members) |member| {
+            if (std.mem.eql(u8, member.name, name)) break;
+        } else {
+            std.debug.print("{s} has no member {s}\n", .{ @typeName(Set), name });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "[unit] - [public API]: the open and read error sets name the errors the API reference lists" {
+    try expectErrorMembers(zparq.OpenError, &.{ "InvalidMagic", "Truncated", "Encrypted", "FooterTooLarge" });
+    try expectErrorMembers(zparq.ReadError, &.{ "RowGroupOutOfRange", "ColumnOutOfRange", "InvalidMetadata", "ChunkTooLarge", "IndexTooLarge" });
+}
+
 /// The footer bytes of a Parquet file, found from its trailing length.
 fn footerOf(comptime file: []const u8) []const u8 {
     const len = std.mem.readInt(u32, file[file.len - 8 ..][0..4], .little);
