@@ -96,7 +96,15 @@ zig build test -Doptimize=ReleaseFast --summary all  # Zig 0.16
 zig build test -Doptimize=fast --summary all         # Zig 0.17
 ```
 
-To use zparq from another Zig project, add it as a dependency in `build.zig.zon` and import its module in `build.zig`:
+To use zparq from another Zig project, check out the repository and add it to the project's `build.zig.zon` by path:
+
+```zig
+.dependencies = .{
+    .zparq = .{ .path = "../zparq" },
+},
+```
+
+Then import its module in `build.zig`:
 
 ```zig
 const zparq = b.dependency("zparq", .{ .target = target, .optimize = optimize });

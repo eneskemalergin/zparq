@@ -82,7 +82,7 @@ view rows=256 ids 512 to 767
 view rows=232 ids 768 to 999
 ```
 
-Each view here is one page. The cursor allowed 300 rows, but every view stopped at its page's end. The cursor keeps the largest page, dictionary, and scratch it has seen and reuses them, so its memory follows the page size, not the row group size ([Memory and limits](Memory-and-Limits#cursors)).
+Each view here is one page. The cursor allowed 300 rows, but every view stopped at its page's end. The cursor keeps the largest page, dictionary, and scratch it has seen and reuses them, so its memory follows the page size, not the row group size ([Memory and limits](Memory-and-Limits#cursors-and-record-streams)).
 
 - A view is valid until the cursor's next call. `view.copy(allocator)` returns an independent `ColumnChunk` to keep.
 - `rewind()` restarts the same chunk. `select(group, column)` moves the cursor to another chunk of the same reader and keeps its buffers.

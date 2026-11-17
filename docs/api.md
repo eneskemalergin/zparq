@@ -17,7 +17,7 @@ See [Inside a Parquet file](../wiki/Inside-a-Parquet-File.md).
 
 ## Reader
 
-Return types that `root.zig` does not re-export, such as `ChunkSpan` and `ListView`, are declared in their own modules.
+Return types that `root.zig` does not export, such as `ChunkSpan` and `ListView`, can be used through the calls that return them, but not named.
 
 ```zig
 Reader.readColumn(reader: *Reader, allocator, row_group: usize, column: usize, options: ReadColumnOptions) ReadError!ColumnChunk
@@ -32,6 +32,7 @@ Reader.findColumn(reader: *const Reader, dotted_path: []const u8) ?usize
 - **Reuses** the batch given to `readColumnInto`. `allocator` must own it. After a failure the batch may hold partial data.
 - **Returns** `indexBytes` in `buffer`, which the next call reuses.
 - `metadata.num_rows` sums the row groups' rows; the footer's own count is not used.
+- `Reader.metadata` is the parsed footer, a `metadata.FileMetaData`. Its `columns` lists the leaf columns and `schema` the schema tree.
 - **Fails with** `RowGroupOutOfRange`, `ColumnOutOfRange`, `InvalidMetadata`, `ChunkTooLarge`, `IndexTooLarge`, and the page errors of [Errors](../wiki/Errors.md).
 
 See [Reading columns](../wiki/Reading-Columns.md).
@@ -42,11 +43,13 @@ See [Reading columns](../wiki/Reading-Columns.md).
 batch.values(comptime T: type) error{TypeMismatch}![]const T
 batch.isNull(i: usize) bool
 batch.byteArray(i: usize) []const u8
+batch.rowCount() usize
 batch.listView(allocator) error{NotRepeated, UnsupportedNesting, OutOfMemory}!ListView
 batch.deinit(allocator) void
 ```
 
 - **Owns** its buffers. `deinit(allocator)` frees them.
+- `batch.null_entries` is a `usize` field: the level entries without a value.
 - **Borrows** returned slices until the batch changes or is freed.
 - `listView` allocates a `ListView`, freed with `deinit(allocator)`.
 
@@ -84,6 +87,17 @@ stream.deinit() void
 - **Owns** the arrays from `nextArray` and `nextArrow`, which outlive the stream.
 - **Fails with** `InvalidOptions` for a zero `max_rows`, `max_output_bytes`, or `max_header_bytes`, and at `init` with `ColumnOutOfRange`, `RowGroupOutOfRange`, `InvalidPredicate`, `UnsupportedPredicate`, `DictionaryUnsupported`, or `ViewUnsupported`.
 
+Filter terms, passed in `RecordBatchReaderOptions.filter`:
+
+```zig
+predicate.Term{ .field = top_level_index, .op = .{ .eq = literal } }
+predicate.Term{ .field = top_level_index, .op = .{ .between = .{ .lo = lo, .hi = hi } } }
+predicate.Term{ .field = top_level_index, .op = .is_null }
+```
+
+- `Op` also has `lt`, `le`, `gt`, and `ge`, each with a `Literal`. A `Literal` is `signed` (`i64`), `unsigned` (`u64`), `float` (`f64`), or `bytes` (`[]const u8`).
+- A term's errors are `predicate.Error`: `InvalidPredicate` and `UnsupportedPredicate`.
+
 See [Record batches](../wiki/Record-Batches.md) and [Filters and pruning](../wiki/Filters-and-Pruning.md).
 
 ## Whole row groups
@@ -99,7 +113,7 @@ readRowGroupFields(allocator, reader: *Reader, group: usize, fields: []const usi
 
 ## Writers
 
-The writer types are declared in the `writer` module of `root.zig`.
+The writer types are declared in the `writer` module of `root.zig`. Each writer keeps its allocator, which must outlive it.
 
 ```zig
 writer.Writer.init(allocator, sink: *std.Io.Writer, fields: []const Field, options: WriterOptions) WriteError!Writer
@@ -115,6 +129,7 @@ writer.deinit() void
 
 - **Borrows** the sink and the field list until `deinit`. An append borrows its input only during the call.
 - `beginRowGroup` takes a positive row count. `endColumn` follows exactly that many rows, for each column in schema order.
+- `writeBatch` with no rows writes no row group.
 - `appendColumn` and `appendLeaf` check shape, nulls, row counts, and UTF-8 before writing, so a failed check leaves the writer usable.
 - `finish` rejects an incomplete group and cannot be repeated. `deinit` never fails. Flushing is not an fsync.
 
@@ -161,17 +176,19 @@ See [Arrow exchange](../wiki/Arrow-Exchange.md).
 ```zig
 ipc.StreamWriter.init(allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: ipc.WriterOptions) WriteError!StreamWriter
 ipc.FileWriter.init(allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: ipc.WriterOptions) WriteError!FileWriter
-writer.writeArray(array: *const arrow.Array) WriteError!void
-writer.writeStream(stream: *arrow.Stream) WriteError!void
-writer.finish() WriteError!void
-writer.deinit() void
+ipc_writer.writeArray(array: *const arrow.Array) WriteError!void
+ipc_writer.writeStream(stream: *arrow.Stream) WriteError!void
+ipc_writer.finish() WriteError!void
+ipc_writer.deinit() void
 ipc.StreamReader.init(allocator, source: *std.Io.Reader, options: ipc.ReaderOptions) Error!StreamReader
 ipc.FileReader.openBuffer(gpa, bytes: []const u8, options: ipc.ReaderOptions) Error!FileReader
-reader.arrowSchema() Error!arrow.Schema
-reader.nextArray() Error!?arrow.Array
+ipc_reader.arrowSchema() Error!arrow.Schema
+ipc_reader.nextArray() Error!?arrow.Array
 ipc.exportStream(reader: StreamReader) error{OutOfMemory}!arrow.Stream
 ipc.exportFileStream(file: FileReader) error{OutOfMemory}!arrow.Stream
 ```
+
+`ipc_writer` is an `ipc.StreamWriter` or an `ipc.FileWriter`; `ipc_reader` is an `ipc.StreamReader` or an `ipc.FileReader`.
 
 - Writers **borrow** the sink until `deinit`, and write the schema at `init`. `writeArray` borrows its array. A root struct with nulls fails with `InvalidArray`.
 - `finish` writes the end marker (a file also its footer) and flushes. `deinit` only frees. A `FileWriter` fails with `DictionaryReplacement` for a second, different dictionary of one field.
@@ -200,13 +217,13 @@ Reader (`ReaderOptions`), with `verify_checksums` (default `true`):
 
 Cursor (`ColumnCursorOptions`) and record batches (`RecordBatchReaderOptions`):
 
-| Option                  | Cursor | Batches | Error            |
-| ----------------------- | ------ | ------- | ---------------- |
-| `max_rows`              | 65,536 | 65,536  | `none`           |
-| `max_output_bytes`      | 8 MiB  | 8 MiB   | `OutputTooLarge` |
-| `max_stored_page_bytes` | 64 MiB | 64 MiB  | `PageTooLarge`   |
-| `max_header_bytes`      | 64 KiB | 64 KiB  | `HeaderTooLarge` |
-| `max_decode_bytes`      | 64 MiB | 64 MiB  | `DecodeTooLarge` |
+| Option                  | Cursor | Batches   | Error            |
+| ----------------------- | ------ | --------- | ---------------- |
+| `max_rows`              | 65,536 | 65,536    | `none`           |
+| `max_output_bytes`      | 8 MiB  | 8 MiB     | `OutputTooLarge` |
+| `max_stored_page_bytes` | 64 MiB | 64 MiB    | `PageTooLarge`   |
+| `max_header_bytes`      | 64 KiB | 64 KiB    | `HeaderTooLarge` |
+| `max_decode_bytes`      | 64 MiB | see below | `DecodeTooLarge` |
 
 Writers (`WriterOptions`, `BufferedWriterOptions`, `RecordWriterOptions`):
 
@@ -226,6 +243,7 @@ Writers (`WriterOptions`, `BufferedWriterOptions`, `RecordWriterOptions`):
 IPC (`ipc.ReaderOptions`): `max_message_metadata_bytes` is 64 MiB and fails with `MetadataTooLarge`. `max_message_body_bytes` is 256 MiB and fails with `BodyTooLarge`.
 
 - Record-batch limits apply to each selected leaf, and the default `max_decode_bytes` is 64 MiB plus 4 MiB per leaf.
+- With `dictionary_fields` set, `max_rows` must be at most 2^31 - 1.
 - `max_page_rows` and `max_dictionary_page_bytes` must be between 1 and 2^31 - 1, and `max_page_bytes` between 8 and 2^31 - 1. `init` fails with `InvalidSchema` otherwise.
 - `BufferedWriterOptions` and `RecordWriterOptions` hold the writer options under `.writer`.
 - A whole-column read checks `max_decode_bytes` against the footer's count before it reads any page.
@@ -236,7 +254,7 @@ See [Memory and limits](../wiki/Memory-and-Limits.md).
 
 - A cursor or stream that fails returns `CursorFailed` from every state-changing call, `arrowSchema()` included, until it is rewound or destroyed. A cursor can still be reselected.
 - Rows returned before an error do not complete a column. A column is complete when `next()` returns `null`.
-- A `Writer` that fails before a column's bytes are emitted stays usable. After emission starts, every later call returns `InvalidState`, and the file has no footer. `RecordWriter` fails on any error. `BufferedWriter` keeps its buffered rows after a rejected shape, a null in a required column, or invalid UTF-8.
+- A `Writer` that fails before a column's bytes are emitted stays usable, except that `writeBatch` fails it on any error after its row group begins. After emission starts, every later call returns `InvalidState`, and the file has no footer. `RecordWriter` fails on any error. `BufferedWriter` keeps its buffered rows after a rejected shape, a null in a required column, or invalid UTF-8.
 - Arrays handed out before a failure stay valid. `OutOfMemory` and `std.Io` errors pass through unchanged.
 
 See [Errors](../wiki/Errors.md) and [Writing files](../wiki/Writing-Files.md#writer-states-and-failures).
@@ -256,6 +274,6 @@ Before 1.0, a minor release may change the API; [`CHANGELOG.md`](../CHANGELOG.md
 - Bloom filters: ignored on read, not written.
 - Encodings and codecs outside [Coverage](../wiki/Coverage.md), such as ALP (`UnsupportedEncoding`) and LZO (`UnsupportedCompression`).
 - Zstd frames that need a dictionary (`UnsupportedCompression`), and dictionaries of numeric, decimal, or fixed-length values (`DictionaryUnsupported`).
-- Arrow types that fail with `UnsupportedType`: null, duration, interval, union, fixed-size list, run-end encoding, list view, and delta dictionaries.
+- Arrow types that fail with `UnsupportedType`: duration, interval, union, fixed-size list, run-end encoding, list view, and delta dictionaries. Null arrays fail with `UnsupportedFormat` in `RecordWriter` and with `UnsupportedType` in IPC.
 - Content changed at the same length after open is not detected.
 - Reading an IPC file from a path (planned for 0.2.0).

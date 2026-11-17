@@ -19,7 +19,7 @@ bash validation/run.sh -- extra.parquet      # add files to the value, leak, and
 - **When a change is complete:** `zig build test` in Debug and ReleaseFast, then `bash validation/run.sh integration conformance real --tier quick`.
 - **Reading or decoding:** add `conformance` and `mutate`.
 - **The scripts in `tools/`:** `bash validation/run.sh tools`.
-- **Reading, or changing what the default reader accepts:** `real`, which also records what each real-world file does today.
+- **Reading, or changing what the default reader accepts:** `real`, which also records the outcome of each real-world file.
 - **The peers' comparison on the real-world files:** `peers`, separate from `real` because it takes most of the run's time.
 - **Before a release:** `bash validation/release.sh`, which runs the format check, the unit tests on every compiler in `ZPARQ_RELEASE_ZIGS` (for example `"zig016 zig017"`), the `consumer` mode on every compiler but the first, and `run.sh release --tier full`, each once, one log per step; `--dry-run` lists the steps. The bench is not part of it.
 

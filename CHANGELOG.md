@@ -12,10 +12,12 @@ The first release.
 - Decodes PLAIN, dictionary, Boolean RLE, level RLE and bit packing, BYTE_STREAM_SPLIT, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, and DELTA_BYTE_ARRAY pages, data pages v1 and v2, uncompressed or compressed with Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), or Brotli.
 - A `filter` skips row groups by their statistics and pages by the page index; it returns the candidate rows, not a filtered result.
 - Reads JSON and ENUM columns as UTF-8 strings, BSON as binary, UUID as 16-byte fixed-size binary, and UNKNOWN as Arrow nulls; other annotations it does not convert read as their physical type.
+- `Reader.findColumn` finds a leaf column by its dotted path, such as `point.x`.
 
 ### Writing
 
 - Writes Parquet from column views, nested Parquet schemas, or Arrow struct arrays (`RecordWriter`).
+- `Writer.initSchema` writes JSON, ENUM, and BSON annotations on byte-array leaves.
 - Encodes dictionary, delta, BYTE_STREAM_SPLIT, and Boolean RLE pages with PLAIN fallback, data pages v1 or v2, uncompressed or compressed with Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), or Brotli.
 - Writes column statistics, the ColumnIndex and OffsetIndex, and page checksums by default; `created_by` is `zparq version 0.1.0`.
 
