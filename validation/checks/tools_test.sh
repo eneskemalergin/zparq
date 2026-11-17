@@ -32,7 +32,7 @@ seed() { mkdir -p "$scratch/$1/local/sources" && cp -- "$archive" "$scratch/$1/l
 
 seed a
 export -f install; export scratch root
-check 'status lists every peer as missing' bash -c '[[ $(install a status | grep -c " missing ") -ge 7 ]]'
+check 'status lists every peer as missing' bash -c '[[ $(install a status | grep -c " missing ") -eq 9 ]]'
 check 'check reports a missing peer and fails' bash -c '! install a check parquet-testing >"$scratch/out" 2>&1 && grep -q missing "$scratch/out"'
 check 'build installs and publishes the peer' bash -c 'install a build parquet-testing 2>"$scratch/out" && grep -q installed "$scratch/out"'
 check 'check passes after a build' bash -c 'install a check parquet-testing | grep -q "^parquet-testing *pass"'
@@ -167,6 +167,25 @@ helper_edit_changes_its_users_only() {
 }
 check 'an edit to a helper only one recipe calls changes only that peer identity' helper_edit_changes_its_users_only
 
+# stream_smoke_run is called by four smoke checks and zig_parquet_zig by the zig-parquet build; each edit
+# changes the identities of exactly its callers.
+shared_helper_edits_change_their_callers_only() {
+  local base="$scratch/shared/tools" peer changed
+  local -a peers=(python parquet-rs arrow-cpp parquet-glib zig-parquet parquet-testing kcov)
+  local -A before=()
+  copy_tools "$scratch/shared"
+  for peer in "${peers[@]}"; do before[$peer]=$(identity_of "$base" "$peer"); done
+  sed -i -e 's/^stream_smoke_run() {$/stream_smoke_run() {\n  : ;/' -e 's/^zig_parquet_zig() {$/zig_parquet_zig() {\n  : ;/' "$base/recipes.sh"
+  for peer in "${peers[@]}"; do
+    if [[ $(identity_of "$base" "$peer") != "${before[$peer]}" ]]; then changed+=" $peer"; fi
+  done
+  if [[ $changed != " python parquet-rs arrow-cpp zig-parquet" ]]; then
+    echo "identities changed:${changed:- none}; expected python parquet-rs arrow-cpp zig-parquet" >&2
+    return 1
+  fi
+}
+check 'edits to the shared smoke and zig helpers change their callers only' shared_helper_edits_change_their_callers_only
+
 pyarrow_pin_keeps_parquet_glib() {
   local base="$scratch/pin/tools" parquet_glib
   copy_tools "$scratch/pin"
@@ -210,13 +229,13 @@ lock_held() {
   mkfifo "$scratch/held" "$scratch/release" || return 1
   flock "$lock" sh -c 'echo held >"$1"; read -r _ <"$2"' sh "$scratch/held" "$scratch/release" &
   holder=$!
-  read -r _ <"$scratch/held"
-  if "${run[@]}" status >/dev/null 2>&1 \
+  if timeout 30 cat "$scratch/held" >/dev/null && "${run[@]}" status >/dev/null 2>&1 \
     && ! "${run[@]}" check parquet-testing >/dev/null 2>"$scratch/out" && grep -q 'install.lock' "$scratch/out" \
     && ! "${run[@]}" build parquet-testing >/dev/null 2>"$scratch/out" && grep -q 'install.lock' "$scratch/out"; then
     result=0
   fi
-  echo release >"$scratch/release"
+  # A holder that never reported is stopped here, so the wait below cannot block.
+  timeout 30 sh -c 'echo release >"$1"' sh "$scratch/release" || kill "$holder" 2>/dev/null
   wait "$holder"
   rm -- "$scratch/held" "$scratch/release"
   return "$result"

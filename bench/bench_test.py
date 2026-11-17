@@ -467,6 +467,46 @@ class HarnessTests(unittest.TestCase):
             lines = [json.loads(line) for line in history.read_text().splitlines() if line.strip()]
             self.assertEqual([line["run_id"] for line in lines], ["20260103T000000Z"])
 
+    def test_gc_refuses_a_symlink_in_a_run_and_removes_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            reports = root / "reports"
+            run = reports / "20260101T000000Z"
+            run.mkdir(parents=True)
+            (run / "report.json").write_text("{}", encoding="utf-8")
+            newer = reports / "20260102T000000Z"
+            newer.mkdir()
+            (newer / "report.json").write_text("{}", encoding="utf-8")
+            outside = root / "outside.txt"
+            outside.write_text("keep\n", encoding="utf-8")
+            (run / "link").symlink_to(outside)
+            args = argparse.Namespace(report_dir=reports, cache_dir=root / "cache", python=DEFAULT_PYTHON, no_lock=True, keep_runs=1, yes=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(HarnessError):
+                    cmd_gc(args)
+            self.assertTrue((run / "report.json").exists())
+            self.assertTrue((run / "link").is_symlink())
+            self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
+
+    def test_clean_removes_only_the_files_the_cache_wrote(self):
+        from harness.commands import cmd_clean
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "cache"
+            (cache / "results").mkdir(parents=True)
+            (cache / "results" / "entry.json").write_text("{}", encoding="utf-8")
+            (cache / "build").mkdir()
+            (cache / "build" / "tool.json").write_text("{}", encoding="utf-8")
+            (cache / "notes.txt").write_text("not the cache's\n", encoding="utf-8")
+            args = argparse.Namespace(cache_dir=cache, yes=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cmd_clean(args), 0)
+            self.assertFalse((cache / "results").exists())
+            self.assertFalse((cache / "build").exists())
+            self.assertFalse((cache / "results" / "entry.json").exists())
+            self.assertTrue((cache / "notes.txt").exists())
+
     def test_cached_timing_is_checked_against_current_reference(self):
         from harness.runner import cached_result_error
 
@@ -1114,6 +1154,25 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual(cmd_run(args), 0)
             self.assertIn("stub-scan: built", out.getvalue())
             self.assertFalse((root / "reports").exists())
+
+    def test_interrupted_run_is_recorded_as_interrupted(self):
+        from harness.run import cmd_run
+
+        if not DEFAULT_PYTHON.exists():
+            self.skipTest(f"benchmark Python environment is missing: {DEFAULT_PYTHON}")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / "data"
+            data.mkdir()
+            write_parquet(DEFAULT_PYTHON, data / "benches_tiny.parquet", {"int64": ["int64", [1, 2, None, 4]]})
+            tool = stub_scan_tool(root, "stub-ok", "rows=4 nulls=1 acc=7")
+            args = run_namespace(root, data, make_zebrac_stub(root))
+            with patch("harness.run.make_tools", return_value=[tool]), patch("harness.run.time_batches", side_effect=KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(KeyboardInterrupt):
+                    cmd_run(args)
+            reports = list((root / "reports").glob("*/report.json"))
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(json.loads(reports[0].read_text())["run"]["status"], "interrupted")
 
     def test_run_orchestration_with_stub_tools(self):
         from harness.run import cmd_run

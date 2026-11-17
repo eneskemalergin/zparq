@@ -353,8 +353,8 @@ def rule_matches(part, details, rule):
 
 
 def matches_original(result, original):
-    """zparq read every column it could exactly as it reads the undamaged file;
-    reading none, it refused the file as parquet-rs did."""
+    """Whether every column zparq read equals the undamaged file's column. With no
+    column read this holds vacuously: zparq's refusal is not compared with any peer's."""
     readable = {key: column for key, column in result.zparq.columns.items() if "error" not in column}
     return all(original.columns.get(key) == column for key, column in readable.items())
 

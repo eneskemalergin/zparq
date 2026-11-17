@@ -47,7 +47,7 @@
 //!
 //! One line per file goes to stdout: "pass", "skip", or "FAIL", then the file and
 //! the counts. The exit status is 1 when any file fails, 3 when a file was
-//! skipped and none failed, and 2 on a usage error.
+//! skipped and none failed or when no file was given, and 2 on a usage error.
 //! Errors a column returns (an unsupported encoding, a corrupt page) are part of
 //! the read, not failures: the check is about memory, not coverage.
 
@@ -59,7 +59,7 @@ const Allocator = std.mem.Allocator;
 
 /// `args[0]` is the command name; the flags, then the files, follow it.
 pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
-    if (args.len < 2) return usage();
+    if (args.len == 0) return usage();
     const io = init.io;
     var max_failures: usize = 2000;
     var forced_leak = false;
@@ -79,6 +79,11 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
         } else {
             return usage();
         }
+    }
+    // No file means nothing is checked: that is incomplete, never a pass.
+    if (first >= args.len) {
+        std.debug.print("validate {s}: no input file\n", .{args[0]});
+        return 3;
     }
     var out_buffer: [4096]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &out_buffer);
@@ -894,6 +899,19 @@ fn eqlAt(comptime T: type, a: *const zparq.ColumnChunk, i: usize, b: *const zpar
     const va = a.values(T) catch return false;
     const vb = b.values(T) catch return false;
     return std.mem.eql(u8, std.mem.asBytes(&va[i]), std.mem.asBytes(&vb[j]));
+}
+
+test "[unit] - run: a command with no file is incomplete, not a pass" {
+    const init: std.process.Init = .{
+        .minimal = undefined,
+        .arena = undefined,
+        .gpa = std.testing.allocator,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .preopens = undefined,
+    };
+    try std.testing.expectEqual(@as(u8, 3), try run(init, &.{"leaks"}));
+    try std.testing.expectEqual(@as(u8, 3), try run(init, &.{ "leaks", "--max-failures", "5" }));
 }
 
 test "[unit] - failurePoint: points are increasing and end on the final allocation" {

@@ -361,6 +361,15 @@ def compare_rows(path, args, reference):
     return checks, 0
 
 
+def exit_status(checks, skipped, failures):
+    """0 when checked columns all match; 1 on a failure; 3 (incomplete) when no column was checked."""
+    if failures:
+        return 1
+    if checks == 0:
+        return 3
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dump", required=True, type=Path)
@@ -393,7 +402,9 @@ def main():
             failures += 1
             print(f"FAIL {path}: {error}")
     print(f"checks={checks} skipped={skipped} failures={failures}")
-    raise SystemExit(1 if failures else 0)
+    if not failures and not checks:
+        print(f"INCOMPLETE no column was checked ({skipped} skipped)")
+    raise SystemExit(exit_status(checks, skipped, failures))
 
 
 if __name__ == "__main__":

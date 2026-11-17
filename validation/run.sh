@@ -91,6 +91,7 @@ done
 [[ $jobs =~ ^[1-9][0-9]*$ && $memory =~ ^[1-9][0-9]*$ ]] || { echo "--jobs and --memory take a positive number" >&2; exit 2; }
 (( ${#modes[@]} )) || modes=(integration)
 for i in "${!inputs[@]}"; do inputs[i]=$(realpath -e -- "${inputs[i]}") || { echo "missing input: ${inputs[i]}" >&2; exit 2; }; done
+command -v systemd-run >/dev/null || { echo "systemd-run is required: stages run in scopes with memory and CPU limits" >&2; exit 2; }
 consumer_modes=Debug
 if [[ " ${modes[*]} " == *" release "* ]]; then
   modes=(tools integration conformance mutate coverage real peers)
@@ -169,7 +170,7 @@ drain() {
 # job_memory MiB. A shell function runs in a bash of its own, from a job file: systemd-run
 # expands $NAME in its arguments, so the function's text is not passed as an argument.
 execute() {
-  local name=$1 kind=$2 started status state seconds summary job
+  local name=$1 kind=$2 started status state seconds summary job cap quota
   shift 2
   local -a argv=("$@")
   if [[ $kind == parallel ]]; then
@@ -178,9 +179,15 @@ execute() {
       { declare -f "$1"; printf '%s\n' "$1"; } >"$job"
       argv=(bash "$job")
     fi
-    if command -v systemd-run >/dev/null; then
-      argv=(systemd-run --user --scope -q -p "MemoryMax=${job_memory}M" -p CPUQuota=100% -- "${argv[@]}")
-    fi
+    cap=$job_memory quota=100
+  else
+    # A serial stage may use the whole memory budget and one core per build job.
+    cap=$(( memory * 1024 )) quota=$(( jobs * 100 ))
+  fi
+  # A shell function of a serial stage runs in this shell, since later stages read the
+  # variables it sets, so it is not moved into a scope; every other stage is capped.
+  if ! declare -F "${argv[0]}" >/dev/null; then
+    argv=(systemd-run --user --scope -q -p "MemoryMax=${cap}M" -p "CPUQuota=${quota}%" -- "${argv[@]}")
   fi
   started=$(date +%s.%N)
   "${argv[@]}" >"$output/$name.log" 2>&1
@@ -206,6 +213,9 @@ declare_stage() {
   while [[ $1 != -- ]]; do requirements+=("$1"); shift; done
   shift
   argv=("$@")
+  # A name that two modes both declare runs once, as the first declaration says: two
+  # runs of one name would share its log and its output directory.
+  [[ " ${order[*]} " != *" $name "* ]] || return 0
   order+=("$name")
   if (( build_failed )) && [[ " $build_free " != *" $name "* ]]; then
     # After a failed build, every stage that runs zparq's binaries is skipped: the
@@ -277,6 +287,8 @@ unit_budget() {
   local suite status=0
   for suite in internal public; do
     "$validation/zig-out/timing/timing/$suite" >"$output/timing-$suite.tsv" || status=1
+    # A suite that writes no test line ran no test, which is not a pass.
+    [[ -s $output/timing-$suite.tsv ]] || { printf 'FAIL\tsuite %s ran no test\t-\n' "$suite"; status=1; }
   done
   awk -F'\t' '
     $1 != "pass" && $1 != "skip" { print "FAIL\t" $1 "\t" $3; bad++ }
@@ -284,6 +296,7 @@ unit_budget() {
     { total[FILENAME] += $2; tests++ }
     END {
       for (f in total) if (total[f] > 10000000) { print "FAIL\tsuite over 10 s\t" f; bad++ }
+      if (tests == 0) { print "FAIL\tno test ran\t-"; bad++ }
       printf "tests=%d failures=%d\n", tests, bad
       exit bad > 0
     }' "$output"/timing-*.tsv && (( status == 0 ))
@@ -403,7 +416,8 @@ conformance_outcomes() {
   local bless_flag=()
   (( bless )) && bless_flag=(--bless)
   "$1" conformance "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" conformance --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" --corpus "$corpus" --expected "$validation/conformance/expected.tsv" "${bless_flag[@]}"
-  "$1" conformance-record "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" conformance --zparq "$safe/bin/zparq-dump" --zparq-layout record --parquet-rs "$bin/parquet-rs-dump" --corpus "$corpus" --expected "$validation/conformance/expected.tsv" --overrides "$validation/conformance/expected-record.tsv"
+  # A serial stage waits for the stages declared before it, so the record reads the outcomes the blessing wrote.
+  stage conformance-record "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" conformance --zparq "$safe/bin/zparq-dump" --zparq-layout record --parquet-rs "$bin/parquet-rs-dump" --corpus "$corpus" --expected "$validation/conformance/expected.tsv" --overrides "$validation/conformance/expected-record.tsv"
 }
 
 # The record-writer and ipc stages, declared by dev and by integration. record-writer
@@ -600,10 +614,11 @@ output, root, state, modes = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 seed, duration, jobs, memory, strict, bless, tier = sys.argv[5:12]
 inputs = sys.argv[12:]
 def run(*argv):
+    # None when the command cannot run, so the identity records it as unavailable.
     try:
         return subprocess.run(argv, cwd=root, capture_output=True, text=True, timeout=30).stdout.strip()
     except Exception:
-        return ""
+        return None
 peers = {}
 for receipt in pathlib.Path(root, "tools/.local/installs").glob("*/current/receipt.tsv"):
     fields = dict(line.split("\t", 1) for line in receipt.read_text().splitlines() if "\t" in line)
@@ -624,6 +639,7 @@ for name in ("mutate", "mutate-record"):
     if path.exists():
         found = json.loads(path.read_text())
         mutation[name] = {"seed": found["seed"], "cases": found["cases"], "unexplained": found["unexplained"], "inputs": len(found["inputs"])}
+changed = run("git", "status", "--porcelain")
 report = {
     "schema": 2,
     "state": state,
@@ -639,9 +655,9 @@ report = {
         "inputs": inputs,
     },
     "identity": {
-        "revision": run("git", "rev-parse", "--verify", "-q", "HEAD") or None,
-        "changed": [line[3:] for line in run("git", "status", "--porcelain").splitlines()],
-        "zig": run(os.environ.get("ZPARQ_ZIG", "zig"), "version"),
+        "revision": run("git", "rev-parse", "--verify", "-q", "HEAD") or "unavailable",
+        "changed": "unavailable" if changed is None else [line[3:] for line in changed.splitlines()],
+        "zig": run(os.environ.get("ZPARQ_ZIG", "zig"), "version") or "unavailable",
         "peers": peers,
     },
     "mutation": mutation,
@@ -649,5 +665,7 @@ report = {
 }
 (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
 EOF
+# A report that was not written fails the run, whatever the stages said.
+(( $? )) && { echo "the report step failed: no report.json" >&2; state=fail; }
 echo "state: $state ($output/report.json)"
 [[ $state == pass ]]

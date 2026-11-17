@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import re
-import shutil
+from pathlib import Path
 
 from .cache import Cache
 from .cases import discover_cases, runtime_versions
@@ -57,12 +57,34 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_clean(args: argparse.Namespace) -> int:
     cache = Cache(args.cache_dir)
     if not args.yes:
-        raise HarnessError("refusing to remove the cache without --yes")
+        # Only the files the cache wrote are listed; anything else in the directory stays.
+        for path in cache.cache_files():
+            print(f"  {path}")
+        raise HarnessError(f"refusing to remove the cache at {cache.root} without --yes")
     with cache.lock():
-        if cache.root.exists():
-            shutil.rmtree(cache.root)
-    print(f"removed {cache.root}")
+        removed = cache.remove_files()
+    print(f"removed {removed} cache file(s) from {cache.root}")
     return 0
+
+
+def plan_removal(root: Path) -> list[Path]:
+    """The entries under ROOT, ROOT last, for removing one by one. A symlink or any other
+    kind of entry is refused before anything is deleted, so a refused run leaves no gap."""
+    entries = [root, *sorted(root.rglob("*"))]
+    for entry in entries:
+        if entry.is_symlink() or not (entry.is_dir() or entry.is_file()):
+            raise HarnessError(f"refusing to remove {root}: {entry} is not a plain file or directory")
+    return entries
+
+
+def remove_planned(entries: list[Path]) -> None:
+    """Deletes the entries of plan_removal: files first, then each directory once it is empty."""
+    for entry in reversed(entries):
+        if entry.is_dir():
+            entry.rmdir()
+        else:
+            entry.unlink()
+
 
 RUN_DIR_RE = re.compile(r"^\d{8}T\d{6}Z")
 
@@ -93,8 +115,9 @@ def cmd_gc(args: argparse.Namespace) -> int:
                     print(f"  {path.name}")
             print("pass --yes to remove them and to prune stale history and cache entries")
             return 0
-        for path in remove:
-            shutil.rmtree(path)
+        plans = [plan_removal(path) for path in remove]
+        for entries in plans:
+            remove_planned(entries)
         history = report_dir / "history.jsonl"
         entries = read_history(report_dir)
         kept = [entry for entry in entries if entry.get("report") and (report_dir / entry["report"]).exists()]

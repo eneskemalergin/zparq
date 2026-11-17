@@ -13,6 +13,14 @@ from .model import Case, HarnessError
 from .storage import crc32_of, id_dir, read_json, safe_name, utc_now, write_json
 
 
+def _rmdir_if_empty(path: Path) -> None:
+    """Removes PATH only when it is empty; a directory with other contents stays."""
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+
+
 class Cache:
     def __init__(self, root: Path):
         self.root = root
@@ -115,6 +123,30 @@ class Cache:
                     path.unlink()
                     removed += 1
         return removed
+
+    def cache_files(self) -> list[Path]:
+        """The files the cache wrote: its lock and the plain files under its own directories."""
+        files = [self.lock_path] if self.lock_path.is_file() and not self.lock_path.is_symlink() else []
+        for directory in (self.results, self.expected, self.checks, self.builds):
+            if directory.is_dir():
+                files.extend(path for path in sorted(directory.rglob("*")) if path.is_file() and not path.is_symlink())
+        return files
+
+    def remove_files(self) -> int:
+        """Deletes the cache's files one by one, then the directories they leave empty. Call it under the lock.
+
+        Returns the number of files removed. A directory that still holds something else stays.
+        """
+        files = self.cache_files()
+        for path in files:
+            path.unlink()
+        for directory in (self.results, self.expected, self.checks, self.builds):
+            if directory.is_dir():
+                for sub in sorted((p for p in directory.rglob("*") if p.is_dir() and not p.is_symlink()), key=lambda p: len(p.parts), reverse=True):
+                    _rmdir_if_empty(sub)
+                _rmdir_if_empty(directory)
+        _rmdir_if_empty(self.root)
+        return len(files)
 
     @contextlib.contextmanager
     def lock(self, enabled: bool = True):

@@ -445,7 +445,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     session = Session(args, host, env, measurement, tools, cache)
 
     error: str | None = None
-    status = "ok"
+    # Set to "ok" only once the results are summarized; an interrupt before that leaves this.
+    status = "interrupted"
     previous: dict[str, Any] | None = None
     with cache.lock():
         report_dir = new_report_dir(args.report_dir)

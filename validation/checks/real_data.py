@@ -324,8 +324,9 @@ def _bound(text):
 
 
 def selected_rows(args):
-    """The recorded rows of the corpus files in the tier, in corpus order, and
-    the tier's files that have no recorded row."""
+    """The recorded rows of the corpus files in the tier, in corpus order, and the
+    problems found on the way: a file with no recorded row, a corpus row whose tier
+    is not one of TIERS, and a tier with no file. Each problem is a message."""
     tiers = {}
     for line in Path(args.corpus).read_text().splitlines():
         if line.startswith("#") or line.startswith("file\t") or not line.strip():
@@ -340,8 +341,12 @@ def selected_rows(args):
         table[name] = (values, _bound(peak), _bound(seconds))
     chosen = set(TIERS[: TIERS.index(args.tier) + 1])
     wanted = [name for name, tier in tiers.items() if tier in chosen]
+    problems = [f"{name}: tier {tier!r} is not one of {', '.join(TIERS)}" for name, tier in tiers.items() if tier not in TIERS]
+    problems += [f"{name}: no recorded outcome in {args.expected}" for name in wanted if name not in table]
+    if not wanted:
+        problems.append(f"no file in tier {args.tier} or below in {args.corpus}")
     rows = {name: table[name] for name in wanted if name in table}
-    return rows, [name for name in wanted if name not in table]
+    return rows, problems
 
 
 def stage_values(args):
@@ -349,7 +354,7 @@ def stage_values(args):
     rows, missing = selected_rows(args)
     for name in missing:
         problems += 1
-        print(f"FAIL {name}: no recorded outcome in {args.expected}")
+        print(f"FAIL {name}")
     for name, (expected, _, _) in rows.items():
         path = Path(args.real, name)
         try:
@@ -389,7 +394,7 @@ def stage_memory(args):
     rows, missing = selected_rows(args)
     for name in missing:
         problems += 1
-        print(f"FAIL {name}: no recorded outcome in {args.expected}")
+        print(f"FAIL {name}")
     for name, (expected, peak_ratio, _) in rows.items():
         path = Path(args.real, name)
         try:
@@ -458,7 +463,7 @@ def stage_time(args):
     rows, missing = selected_rows(args)
     for name in missing:
         problems += 1
-        print(f"FAIL {name}: no recorded outcome in {args.expected}")
+        print(f"FAIL {name}")
     for name, (expected, _, seconds_ratio) in rows.items():
         path = Path(args.real, name)
         try:
@@ -717,7 +722,7 @@ def stage_dictionary_values(args):
     rows, missing = selected_rows(args)
     for name in missing:
         problems += 1
-        print(f"FAIL {name}: no recorded outcome in {args.expected}")
+        print(f"FAIL {name}")
     for name, (expected, _, _) in rows.items():
         path = Path(args.real, name)
         try:
@@ -751,7 +756,7 @@ def stage_dictionary_cost(args):
     rows, missing = selected_rows(args)
     for name in missing:
         problems += 1
-        print(f"FAIL {name}: no recorded outcome in {args.expected}")
+        print(f"FAIL {name}")
     for name, (expected, peak_ratio, seconds_ratio) in rows.items():
         path = Path(args.real, name)
         try:
@@ -843,7 +848,7 @@ def stage_view_values(args):
     rows, missing = selected_rows(args)
     for name in missing:
         problems += 1
-        print(f"FAIL {name}: no recorded outcome in {args.expected}")
+        print(f"FAIL {name}")
     for name, (expected, _, _) in rows.items():
         path = Path(args.real, name)
         try:

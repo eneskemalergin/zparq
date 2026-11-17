@@ -186,7 +186,8 @@ def run_prune(prune: str, path: str, fields: list, terms: list):
     return rows, None
 
 
-def check_variant(prune: str, path: str, label: str, cases: int, rng: random.Random) -> int:
+def check_variant(prune: str, path: str, label: str, cases: int, rng: random.Random) -> tuple[int, int]:
+    """The failures found, and 1 when the cases ran or 0 when the variant was skipped."""
     table = pq.read_table(path)
     candidates = [i for i, field in enumerate(table.schema) if supported(field.type)]
     # A field that zparq refuses on an unfiltered read is a decoder gap, reported
@@ -205,10 +206,10 @@ def check_variant(prune: str, path: str, label: str, cases: int, rng: random.Ran
                 fields.append(index)
     if not fields:
         print(f"SKIP {label}: no field that zparq reads")
-        return 0
+        return 0, 0
     if whole is None and run_prune(prune, path, fields, [])[0] is None:
         print(f"SKIP {label}: zparq refuses the unfiltered read of these fields {fields}")
-        return 0
+        return 0, 0
     # The file's rows as fingerprints, built a slice at a time.
     types = [table.schema.field(i).type for i in fields]
     all_rows = []
@@ -234,7 +235,7 @@ def check_variant(prune: str, path: str, label: str, cases: int, rng: random.Ran
             failures += 1
     if failures == 0:
         print(f"PASS {label} cases={cases} rows={len(all_rows)}")
-    return failures
+    return failures, 1
 
 
 def with_index_pyarrow(source: str, destination: str, page_version: str = "1.0") -> None:
@@ -298,6 +299,13 @@ def selftest() -> int:
     if is_subsequence(foreign, all_rows):
         print("FAIL prune selftest: a foreign row was accepted")
         return 1
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "lists.parquet")
+        pq.write_table(pa.table({"values": pa.array([[1, 2]])}), path)
+        # No column of this file is one zparq reads, so no case runs and none is counted.
+        if check_variant("/nonexistent", path, "lists", 1, random.Random(1)) != (0, 0):
+            print("FAIL prune selftest: a file with no checked column counted a case")
+            return 1
     print("PASS prune selftest")
     return 0
 
@@ -344,7 +352,7 @@ def main() -> int:
     failures = 0
     made = []
     try:
-        checked = 0
+        checked = skipped = 0
         for source in files:
             if args.claims is not None and not claim(args.claims, source):
                 continue
@@ -353,7 +361,10 @@ def main() -> int:
             # Each file draws its cases from its own seed, so a file's cases are the
             # same whichever shard checks it.
             rng = random.Random(f"{args.seed}:{name}")
-            failures += check_variant(args.prune, source, f"{name} as written", args.cases, rng)
+            file_failures, ran = check_variant(args.prune, source, f"{name} as written", args.cases, rng)
+            failures += file_failures
+            skipped += 1 - ran
+            cases_run = ran
             variants = []
             if not args.as_written:
                 variants = [
@@ -367,16 +378,24 @@ def main() -> int:
                 destination = os.path.join(args.directory, f"{name}-{label}.parquet")
                 try:
                     make(source, destination)
-                except Exception as error:  # a writer that refuses the input is reported, not counted
+                except Exception as error:  # a writer that refuses the input is reported as skipped
                     print(f"SKIP {name} {label}: {error}")
+                    skipped += 1
                     continue
                 made.append(destination)
-                failures += check_variant(args.prune, destination, f"{name} {label}", args.cases, rng)
+                file_failures, ran = check_variant(args.prune, destination, f"{name} {label}", args.cases, rng)
+                failures += file_failures
+                skipped += 1 - ran
+                cases_run += ran
+            # A file whose variants all skipped has no checked case, which is not a pass.
+            if not cases_run:
+                print(f"FAIL {name}: no variant was checked")
+                failures += 1
     finally:
         for destination in made:
             if os.path.exists(destination):
                 os.remove(destination)
-    print(f"{'PASS' if failures == 0 else 'FAIL'} prune checks files={checked} shard={shard}/{shards} failures={failures}")
+    print(f"{'PASS' if failures == 0 else 'FAIL'} prune checks files={checked} shard={shard}/{shards} failures={failures} skipped={skipped}")
     return 0 if failures == 0 else 1
 
 

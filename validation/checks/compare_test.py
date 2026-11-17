@@ -14,8 +14,9 @@ from unittest.mock import Mock, patch
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
-from compare_pyarrow import compare_rows, expected_leaves, physical_values, unscaled_decimal, validate_block, validate_column
+from compare_pyarrow import compare_rows, exit_status, expected_leaves, physical_values, unscaled_decimal, validate_block, validate_column
 from equality import equal_array, equal_values, row_difference
+from real_data import selected_rows
 from record_identity import first_difference
 
 
@@ -171,6 +172,36 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(first_difference(dump, [dump[0], dump[1].replace("02", "03")]), "line 2 differs")
         self.assertEqual(first_difference(dump, dump[:1]), "2 lines, not 1")
         self.assertEqual(first_difference(dump[:1], dump), "1 lines, not 2")
+
+
+class ExitStatusTests(unittest.TestCase):
+    def test_a_run_that_checks_no_column_is_incomplete_not_a_pass(self):
+        self.assertEqual(exit_status(0, 5, 0), 3)
+        self.assertEqual(exit_status(0, 0, 0), 3)
+        self.assertEqual(exit_status(4, 1, 0), 0)
+        self.assertEqual(exit_status(0, 5, 1), 1)
+
+
+class RealSelectionTests(unittest.TestCase):
+    def test_a_tier_label_outside_the_tiers_and_an_empty_tier_are_problems(self):
+        header = "file\tsource\tsha256\ttier\tuse_case\twriter\tcodec\trows\tfields\n"
+        with tempfile.TemporaryDirectory() as directory:
+            corpus = Path(directory, "corpus.tsv")
+            expected = Path(directory, "expected.tsv")
+            expected.write_text("a.parquet\tpass\t-\t-\nb.parquet\tpass\t-\t-\n")
+            args = SimpleNamespace(corpus=corpus, expected=expected, tier="quick")
+
+            corpus.write_text(header + "a.parquet\tu\th\tquick\tx\tw\tc\t1\t1\nb.parquet\tu\th\tquikc\tx\tw\tc\t1\t1\n")
+            rows, problems = selected_rows(args)
+            self.assertEqual(list(rows), ["a.parquet"])
+            self.assertEqual(len(problems), 1)
+            self.assertIn("b.parquet", problems[0])
+
+            corpus.write_text(header + "c.parquet\tu\th\tfull\tx\tw\tc\t1\t1\n")
+            rows, problems = selected_rows(args)
+            self.assertEqual(rows, {})
+            self.assertEqual(len(problems), 1)
+            self.assertIn("no file in tier quick", problems[0])
 
 
 if __name__ == "__main__":
