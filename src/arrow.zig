@@ -336,7 +336,8 @@ test "[failure] - [arrow views]: a value past the 32-bit offset range is refused
     const reserved = try std.heap.page_allocator.alloc(u8, (@as(usize, 1) << 32) + 16);
     defer std.heap.page_allocator.free(reserved);
     const stored = std.math.maxInt(u32) - 3;
-    var bytes: std.ArrayList(u8) = .{ .items = reserved[0..stored], .capacity = reserved.len };
+    var bytes: std.ArrayList(u8) = .initBuffer(reserved);
+    bytes.items.len = stored;
     try std.testing.expectError(error.OffsetOverflow, appendViewValue(std.testing.allocator, &bytes, "abcdef"));
     try std.testing.expectEqual(@as(usize, stored), bytes.items.len);
 }

@@ -250,10 +250,10 @@ test "[failure] - [footer]: refuses parsed metadata past its budget" {
 
 /// Checks that the error set `Set` has a member for each of `names`.
 fn expectErrorMembers(comptime Set: type, names: []const []const u8) !void {
-    const members = @typeInfo(Set).error_set orelse return error.TestUnexpectedResult;
+    const members = support.errorNames(Set) orelse return error.TestUnexpectedResult;
     for (names) |name| {
         for (members) |member| {
-            if (std.mem.eql(u8, member.name, name)) break;
+            if (std.mem.eql(u8, member, name)) break;
         } else {
             std.debug.print("{s} has no member {s}\n", .{ @typeName(Set), name });
             return error.TestUnexpectedResult;

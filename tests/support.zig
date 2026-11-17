@@ -65,6 +65,18 @@ pub fn fixtureNames() []const [:0]const u8 {
     return &out;
 }
 
+/// The member names of the error set `Set`, or null for `anyerror`. Zig 0.17
+/// lists them as `error_names`; Zig 0.16 lists the errors with a name each.
+pub fn errorNames(comptime Set: type) ?[]const [:0]const u8 {
+    const info = @typeInfo(Set).error_set;
+    if (comptime @typeInfo(@TypeOf(info)) != .optional) return info.error_names;
+    const errors = info orelse return null;
+    comptime var names: [errors.len][:0]const u8 = undefined;
+    inline for (errors, 0..) |e, i| names[i] = e.name;
+    const out = names;
+    return &out;
+}
+
 /// The bytes of `s` repeated `n` times, as a comptime-known slice. Zig 0.17
 /// removed the `**` operator on arrays and slices.
 pub fn repeat(comptime s: []const u8, comptime n: usize) []const u8 {

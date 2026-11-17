@@ -270,7 +270,9 @@ test "[failure] - [column cursor]: a page window cut short fails in the header o
 
 test "[failure] - [column view]: a copy of a physical type with no fixed width is refused" {
     const gpa = std.testing.allocator;
-    var batch: batch_mod.ColumnChunk = .{ .physical_type = @enumFromInt(42), .len = 1, .value_count = 1, .row_count = 1 };
+    const compat = @import("compat.zig");
+    const metadata = @import("metadata.zig");
+    var batch: batch_mod.ColumnChunk = .{ .physical_type = compat.enumFromInt(metadata.PhysicalType, 42), .len = 1, .value_count = 1, .row_count = 1 };
     defer batch.deinit(gpa);
     try batch.value_bytes.appendSlice(gpa, &.{ 1, 2, 3, 4 });
     const view: ColumnView = .{ .batch = &batch, .offset = 0, .len = 1 };

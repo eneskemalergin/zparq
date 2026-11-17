@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The release checks of one tree, in order: format, the unit tests in Debug and
-# the fast mode on every listed compiler, the consumer build on every compiler but
-# the first, and `run.sh release` at the full real-world tier. Each check runs
+# The release checks of one tree, in order: the format and the unit tests in Debug
+# and the fast mode on every listed compiler, the consumer build on every compiler
+# but the first, and `run.sh release` at the full real-world tier. Each check runs
 # once; the bench measures speed, not correctness, and runs on request.
 #
 #   bash validation/release.sh [--dry-run] [--output DIR]
@@ -45,8 +45,10 @@ step() {
 }
 
 echo "tree $(git log -1 --format='%h %s')"
-step fmt "${zigs[0]}" build fmt
 for zig in "${zigs[@]}"; do
+  # Each compiler checks the format: Zig 0.17's formatter rewrites builtins that
+  # Zig 0.16 lacks, so a tree that one accepts can fail the other.
+  step "fmt-$zig" "$zig" build fmt --cache-dir "$output/cache-$zig"
   # Zig 0.17 names the fast mode `fast`; earlier releases name it `ReleaseFast`.
   fast=ReleaseFast
   case $("$zig" version) in 0.1[0-6].*) ;; *) fast=fast ;; esac
