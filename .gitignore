@@ -20,7 +20,7 @@ perf.data.old
 .vscode/
 .idea/
 
-# Private development material and local agent worktrees
+# Local-only paths
 /.claude/
 /plan/
 /AGENTS.md

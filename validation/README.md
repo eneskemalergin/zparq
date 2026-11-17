@@ -94,7 +94,7 @@ Each run creates a directory under `tmp/validation/` (or `--output DIR`) with on
 ```text
 validation/
   run.sh, build.zig, build.zig.zon
-  zparq-validate.zig one program, compiled once, that runs as each command by its name:
+  program.zig        one program, compiled once, that runs as each command by its name:
                       zparq-dump, zparq-rewrite, zparq-record-write, zparq-ingest, zparq-stream, and validate
   validate.zig        in-process checks: leaks, corrupt, sources, single-stream (and its own tests)
   adapters/           dump, rewrite, record-write, ingest, stream (the default reader's Arrow stream, for real), ipc-write and ipc-rewrite (Arrow IPC streams and files), annotation (the UTF-8 rule both writers share), and the C Data library the checks drive

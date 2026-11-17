@@ -371,7 +371,7 @@ pub fn fillViews(views: []u8, offsets: []const i32, data: []const u8) void {
     }
 }
 
-// --- Nested import ---
+// --- Arrow struct shredding ---
 
 /// The Parquet shape of an Arrow struct schema, and the shredder that turns
 /// struct rows into the leaf batches that `writer.Writer.appendLeaf` takes.

@@ -13,11 +13,11 @@ pub fn build(b: *std.Build) void {
 
     // One program, compiled once (zparq is compiled once per program otherwise), and
     // installed under each name it runs as: the adapters and the validator. See
-    // zparq-validate.zig.
+    // program.zig.
     const program = b.addExecutable(.{
         .name = "zparq-validate",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("zparq-validate.zig"),
+            .root_source_file = b.path("program.zig"),
             .target = target,
             .optimize = optimize,
             .strip = optimize == @TypeOf(optimize).ReleaseFast,
