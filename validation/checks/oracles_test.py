@@ -348,6 +348,24 @@ class Differ(unittest.TestCase):
         self.assertNotEqual(original, zparq_output(result(FLAT_Z, {**other, "values": ["1", None, "1", "1"]})))
 
 
+class DumpColumns(unittest.TestCase):
+    def test_each_column_reads_back_its_own_line(self):
+        # The first path's characters take three bytes each, so offsets that counted
+        # characters would start the second line's read inside the first line.
+        lines = [{"group": 0, "column": 1, "path": ["日本"], "values": ["01"]},
+                 {"group": 1, "column": 0, "path": ["é", "ü"], "values": [None, "02"]}]
+        script = ("import json, sys\n"
+                  f"for line in {lines!r}:\n"
+                  "    sys.stdout.buffer.write(json.dumps(line, ensure_ascii=False).encode() + b'\\n')\n")
+        run = Run([sys.executable, "-c", script], timeout=60)
+        self.assertEqual(run.status, "ok")
+        self.assertEqual(sorted(run.columns), [(0, 1), (1, 0)])
+        # Read in the other order, each key still returns its own line.
+        self.assertEqual(run.columns[(1, 0)], lines[1])
+        self.assertEqual(run.columns[(0, 1)], lines[0])
+        self.assertIsNone(run.columns.get((2, 0)))
+
+
 class Mutate(unittest.TestCase):
     def test_cases_are_reproducible(self):
         data = bytes(range(256)) * 4

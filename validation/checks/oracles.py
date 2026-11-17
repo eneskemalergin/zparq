@@ -22,6 +22,7 @@ both-column-error, and pass.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -34,6 +35,7 @@ import sys
 import threading
 import time
 import types
+import weakref
 
 from dumps import capture
 
@@ -52,6 +54,33 @@ def limited(argv):
     return ["prlimit", f"--as={MEMORY_LIMIT}", "--core=0", "--", *argv]
 
 
+class Columns(Mapping):
+    """A dump's columns, keyed by (group, column), read from the dump's file on
+    each access: only the line offsets are held, so a large file's values are
+    never all in memory at once. The columns own the file and close it when
+    they are released."""
+
+    def __init__(self, output, index):
+        self.output = output
+        self.index = index
+        # A campaign's worker threads share the undamaged file's dump.
+        self.lock = threading.Lock()
+        weakref.finalize(self, output.close)
+
+    def __getitem__(self, key):
+        offset, length = self.index[key]
+        with self.lock:
+            self.output.seek(offset)
+            raw = self.output.read(length)
+        return json.loads(raw.decode("utf-8", "replace"))
+
+    def __iter__(self):
+        return iter(self.index)
+
+    def __len__(self):
+        return len(self.index)
+
+
 class Run:
     """One dump of one file: ok, reject, crash, or timeout, with its columns."""
 
@@ -59,40 +88,48 @@ class Run:
         self.status = "ok"
         self.columns = {}
         self.error = ""
-        # The dump goes to a temporary file and is parsed a line at a time, so only
-        # the parsed columns are held, not the dump's text as well.
-        output = tempfile.TemporaryFile()
+        # The dump goes to a temporary file, which the columns read a line at a time,
+        # so the process holds neither the dump's text nor its parsed columns. The
+        # file is on disk: /tmp is often a tmpfs, whose pages count against the
+        # stage's memory cap, and cannot be dropped, for as long as the file is open.
+        output = tempfile.TemporaryFile(dir="/var/tmp")
         try:
             result = subprocess.run([str(part) for part in limited(argv)], stdout=output, stderr=subprocess.PIPE, timeout=timeout)
         except subprocess.TimeoutExpired:
             output.close()
             self.status = "timeout"
             return
-        with output:
-            self._read(result, output)
+        if not self._read(result, output):
+            output.close()
 
     def _read(self, result, output):
+        """Indexes the dump's lines; returns whether the columns keep `output` open."""
         stderr = result.stderr.decode("utf-8", "replace").strip()
         if result.returncode < 0 or result.returncode >= 100:
             self.status = "crash"
             self.error = f"exit {result.returncode}: {stderr[-500:]}"
-            return
+            return False
         if result.returncode != 0:
             self.status = "reject"
             line = stderr.splitlines()[-1] if stderr else f"exit {result.returncode}"
             self.error = line.removeprefix("error: ").strip()
-            return
+            return False
         # A dump that exits cleanly but prints something other than its JSON lines
         # is a crash of that reader, so one damaged case cannot end a campaign.
+        index = {}
         try:
             output.seek(0)
+            offset = 0
             for raw in output:
                 entry = json.loads(raw.decode("utf-8", "replace"))
-                self.columns[(entry["group"], entry["column"])] = entry
+                index[(entry["group"], entry["column"])] = (offset, len(raw))
+                offset += len(raw)
         except (ValueError, KeyError, TypeError) as error:
             self.status = "crash"
             self.error = f"malformed dump output: {error}"
-            self.columns = {}
+            return False
+        self.columns = Columns(output, index)
+        return True
 
 
 def dump_zparq(binary, path, timeout, layout="spaced"):

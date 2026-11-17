@@ -56,6 +56,6 @@ done
 for zig in "${zigs[@]:1}"; do
   step "consumer-$zig" env ZPARQ_ZIG="$zig" bash validation/run.sh consumer --output "$output/run-consumer-$zig"
 done
-step release bash validation/run.sh release --tier full --jobs 3 --memory 6 --output "$output/run-release"
+step release bash validation/run.sh release --tier full --jobs 4 --memory 6 --output "$output/run-release"
 echo "logs: $output"
 exit $failed
