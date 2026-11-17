@@ -4,6 +4,10 @@
 # Changing a pin changes the recipe identity, so tools/install.sh rebuilds that
 # peer (and the peers that depend on it) into a new directory.
 
+# The CPython series that runs the python peer, found on PATH as python3.14.
+# The wheel digests in python-requirements.txt are for this series; another
+# one fails their check.
+PYTHON_VERSION=3.14
 PYARROW_VERSION=25.0.1
 DUCKDB_VERSION=1.5.5
 

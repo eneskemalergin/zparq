@@ -56,11 +56,11 @@ recipe_python_depends() { :; }
 recipe_python_programs() { printf 'peer-python\n'; }
 # The scanners in peers/py run from the source tree when the smoke check runs them, not as build input.
 recipe_python_adapter() { :; }
-recipe_python_pins() { printf '%s\n' "$PYARROW_VERSION" "$DUCKDB_VERSION"; python3 --version; cat -- "$TOOLS_DIR/python-requirements.txt"; }
+recipe_python_pins() { printf '%s\n' "$PYARROW_VERSION" "$DUCKDB_VERSION"; "python$PYTHON_VERSION" --version; cat -- "$TOOLS_DIR/python-requirements.txt"; }
 recipe_python_build() {
-  local prefix=$1
-  require python3
-  python3 -m venv "$prefix/venv"
+  local prefix=$1 python=python$PYTHON_VERSION
+  require "$python"
+  "$python" -m venv "$prefix/venv"
   PIP_CACHE_DIR="$SOURCES_DIR/pip" "$prefix/venv/bin/python" -m pip install -q --disable-pip-version-check --no-input \
     --require-hashes -r "$TOOLS_DIR/python-requirements.txt"
   mkdir -p -- "$prefix/bin"

@@ -1,8 +1,9 @@
 # The PyPI wheels of the python peer. tools/install.sh installs them with
 # --require-hashes, so a wheel that does not match its digest is refused.
-# Each digest is the sha256 that PyPI lists for the Linux x86_64 CPython 3.14
-# wheel (the abi3 wheels serve 3.14 too). The versions must match the pins in
-# versions.sh (PYARROW_VERSION, DUCKDB_VERSION); the others are pinned here.
+# Each digest is the sha256 that PyPI lists for the Linux x86_64 wheel for
+# CPython 3.14, the series PYTHON_VERSION pins in versions.sh (the abi3 wheels
+# serve it too). The versions must match the pins in versions.sh
+# (PYARROW_VERSION, DUCKDB_VERSION); the others are pinned here.
 pyarrow==25.0.1 \
     --hash=sha256:9171748cdf796972d85a4b60157c279913e242992e350c90c7450182a9838b2a
 duckdb==1.5.5 \

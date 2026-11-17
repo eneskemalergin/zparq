@@ -10,7 +10,7 @@ bash tools/install.sh check all              # receipts, links, and smoke checks
 
 ## Peers
 
-- `python`: PyArrow, DuckDB, Polars, and DataFusion in a virtual environment; `tools/bin/peer-python` runs it. The reference readers, the writers of the test and benchmark inputs, and the Python stream adapters of the real-data peers (`peers/py/*_stream.py`). Every wheel is pinned by its SHA-256 in `python-requirements.txt`.
+- `python`: PyArrow, DuckDB, Polars, and DataFusion in a virtual environment on CPython 3.14; `tools/bin/peer-python` runs it. The reference readers, the writers of the test and benchmark inputs, and the Python stream adapters of the real-data peers (`peers/py/*_stream.py`). Every wheel is pinned by its SHA-256 in `python-requirements.txt`.
 - `parquet-rs`: `parquet-rs-scan`, `parquet-rs-dump`, and `parquet-rs-stream`, built from `peers/parquet-rs` with its `Cargo.lock`. The dump is validation's second, independent value oracle; the stream adapter reads every column as record batches.
 - `arrow-cpp`: `arrow-cpp-scan`, `arrow-cpp-batches`, `arrow-cpp-rewrite`, and `arrow-cpp-stream`, built against the libparquet of the PyArrow wheel.
 - `clickhouse`: `clickhouse-local`, the release binary of a pinned ClickHouse LTS line, checked against its SHA-256 pin.
@@ -42,7 +42,7 @@ The adapter sources are identified by their SHA-256 digests. The alternatives mi
 
 ## Requirements
 
-Bash, GNU coreutils, util-linux (`flock`), curl, and tar for every peer. Per peer: Python 3 (`python`, `real-data`), Cargo and Rust (`parquet-rs`), g++ (`arrow-cpp`), gcc, pkg-config, dnf, rpmkeys, rpm2cpio, and cpio (`parquet-glib`), Zig 0.16.0 (`zig-parquet`), and CMake, make, g++, gcc, dnf, rpmkeys, rpm2cpio, and cpio, with the system libdw and libelf from `elfutils-libs` (`kcov`).
+Bash, GNU coreutils, util-linux (`flock`), curl, and tar for every peer. Per peer: CPython 3.14 as `python3.14` (`python`, `real-data`), Cargo and Rust (`parquet-rs`), g++ (`arrow-cpp`), gcc, pkg-config, dnf, rpmkeys, rpm2cpio, and cpio (`parquet-glib`), Zig 0.17.1 as `zig` or `zig017` (`zig-parquet`), and CMake, make, g++, gcc, dnf, rpmkeys, rpm2cpio, and cpio, with the system libdw and libelf from `elfutils-libs` (`kcov`).
 
 ## Layout
 
