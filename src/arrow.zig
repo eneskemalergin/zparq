@@ -331,10 +331,13 @@ fn appendViewValue(allocator: std.mem.Allocator, bytes: *std.ArrayList(u8), valu
 }
 
 test "[failure] - [arrow views]: a value past the 32-bit offset range is refused before it is copied" {
-    // Only address space is reserved. The bytes past the stored length are never
-    // written when the value is refused.
-    const reserved = try std.heap.page_allocator.alloc(u8, (@as(usize, 1) << 32) + 16);
-    defer std.heap.page_allocator.free(reserved);
+    // Only address space is reserved: `rawAlloc` and `rawFree` skip the fill that
+    // `alloc` and `free` write over the whole slice in the safe modes, and no
+    // byte is written when the value is refused.
+    const len = (@as(usize, 1) << 32) + 16;
+    const page = std.heap.page_allocator;
+    const reserved = (page.rawAlloc(len, .fromByteUnits(1), @returnAddress()) orelse return error.OutOfMemory)[0..len];
+    defer page.rawFree(reserved, .fromByteUnits(1), @returnAddress());
     const stored = std.math.maxInt(u32) - 3;
     var bytes: std.ArrayList(u8) = .initBuffer(reserved);
     bytes.items.len = stored;
