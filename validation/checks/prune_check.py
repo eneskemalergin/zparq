@@ -186,17 +186,25 @@ def run_prune(prune: str, path: str, fields: list, terms: list):
     return rows, None
 
 
+def candidate_fields(schema: pa.Schema) -> list[int]:
+    """The top-level fields whose type the check filters on."""
+    return [i for i, field in enumerate(schema) if supported(field.type)]
+
+
 def check_variant(prune: str, path: str, label: str, cases: int, rng: random.Random) -> tuple[int, int]:
     """The failures found, and 1 when the cases ran or 0 when the variant was skipped."""
     table = pq.read_table(path)
-    candidates = [i for i, field in enumerate(table.schema) if supported(field.type)]
+    candidates = candidate_fields(table.schema)
+    if not candidates:
+        print(f"SKIP {label}: no field of a type the prune check filters")
+        return 0, 0
     # A field that zparq refuses on an unfiltered read is a decoder gap, reported
     # here and left out: the check is about what a filter skips. One read of every
     # candidate settles the common case; the fields are probed one by one only
     # when that read fails.
     fields = list(candidates)
-    whole = run_prune(prune, path, fields, [])[0] if fields else None
-    if fields and whole is None:
+    whole = run_prune(prune, path, fields, [])[0]
+    if whole is None:
         fields = []
         for index in candidates:
             rows, error = run_prune(prune, path, [index], [])
@@ -205,7 +213,7 @@ def check_variant(prune: str, path: str, label: str, cases: int, rng: random.Ran
             else:
                 fields.append(index)
     if not fields:
-        print(f"SKIP {label}: no field that zparq reads")
+        print(f"SKIP {label}: zparq refuses the unfiltered read of every candidate field")
         return 0, 0
     if whole is None and run_prune(prune, path, fields, [])[0] is None:
         print(f"SKIP {label}: zparq refuses the unfiltered read of these fields {fields}")
@@ -302,7 +310,11 @@ def selftest() -> int:
     with tempfile.TemporaryDirectory() as directory:
         path = os.path.join(directory, "lists.parquet")
         pq.write_table(pa.table({"values": pa.array([[1, 2]])}), path)
-        # No column of this file is one zparq reads, so no case runs and none is counted.
+        # No field of this file has a type the check filters, so the file is left
+        # out before its variants, and a variant of it runs no case and counts none.
+        if candidate_fields(pq.read_schema(path)):
+            print("FAIL prune selftest: a list field was taken as a candidate")
+            return 1
         if check_variant("/nonexistent", path, "lists", 1, random.Random(1)) != (0, 0):
             print("FAIL prune selftest: a file with no checked column counted a case")
             return 1
@@ -352,12 +364,18 @@ def main() -> int:
     failures = 0
     made = []
     try:
-        checked = skipped = 0
+        checked = skipped = unfilterable = 0
         for source in files:
             if args.claims is not None and not claim(args.claims, source):
                 continue
-            checked += 1
             name = os.path.splitext(os.path.basename(source))[0]
+            # A file with no field of a type the check filters has nothing to prune,
+            # in any variant: it is reported and counted apart, never as checked.
+            if not candidate_fields(pq.read_schema(source)):
+                print(f"SKIP {name}: no field of a type the prune check filters")
+                unfilterable += 1
+                continue
+            checked += 1
             # Each file draws its cases from its own seed, so a file's cases are the
             # same whichever shard checks it.
             rng = random.Random(f"{args.seed}:{name}")
@@ -395,7 +413,7 @@ def main() -> int:
         for destination in made:
             if os.path.exists(destination):
                 os.remove(destination)
-    print(f"{'PASS' if failures == 0 else 'FAIL'} prune checks files={checked} shard={shard}/{shards} failures={failures} skipped={skipped}")
+    print(f"{'PASS' if failures == 0 else 'FAIL'} prune checks files={checked} shard={shard}/{shards} failures={failures} skipped={skipped} unfilterable={unfilterable}")
     return 0 if failures == 0 else 1
 
 
