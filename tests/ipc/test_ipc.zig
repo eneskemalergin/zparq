@@ -309,6 +309,32 @@ test "[property] - [Arrow IPC]: sliced and unaligned inputs write the bytes of t
     try std.testing.expectEqual(@as(usize, 3), try readRows(gpa, sliced));
 }
 
+test "[unit] - [Arrow IPC]: a map's keys-sorted flag reads back as it was written" {
+    inline for (.{ @as(i64, 0), @as(i64, 4) }) |sorted| {
+        var key: zparq.arrow.Schema = .{ .format = "i", .name = "key" };
+        var value: zparq.arrow.Schema = .{ .format = "i", .name = "value", .flags = 2 };
+        var entry_children = [2]*zparq.arrow.Schema{ &key, &value };
+        var entries: zparq.arrow.Schema = .{ .format = "+s", .name = "entries", .n_children = 2, .children = &entry_children };
+        var map_children = [1]*zparq.arrow.Schema{&entries};
+        var map: zparq.arrow.Schema = .{ .format = "+m", .name = "m", .flags = 2 | sorted, .n_children = 1, .children = &map_children };
+        var root_children = [1]*zparq.arrow.Schema{&map};
+        const root: zparq.arrow.Schema = .{ .format = "+s", .n_children = 1, .children = &root_children };
+
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
+        defer writer.deinit();
+        try writer.finish();
+
+        var source = std.Io.Reader.fixed(output.written());
+        var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{});
+        defer reader.deinit();
+        var schema = try reader.arrowSchema();
+        defer schema.release.?(&schema);
+        try std.testing.expectEqual(sorted, schema.children.?[0].flags & 4);
+    }
+}
+
 test "[edge] - [Arrow IPC]: a stream with no batches reads as an empty stream" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();

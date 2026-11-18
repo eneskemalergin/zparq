@@ -869,7 +869,7 @@ fn schemaOf(block: *Block, field: *const format.Field, depth: usize) Error!*arro
         };
         return node;
     }
-    if (field.type == .map) flags |= 4;
+    if (field.type == .map and field.type.map.keys_sorted) flags |= 4;
     const children = try schemasOf(block, field.children, depth);
     node.* = .{
         .format = (try format.formatOf(arena, field.type)).ptr,
