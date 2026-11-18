@@ -615,8 +615,9 @@ seed, duration, jobs, memory, strict, bless, tier = sys.argv[5:12]
 inputs = sys.argv[12:]
 def run(*argv):
     # None when the command cannot run, so the identity records it as unavailable.
+    # Only the end is stripped: a `git status --porcelain` line starts with a space.
     try:
-        return subprocess.run(argv, cwd=root, capture_output=True, text=True, timeout=30).stdout.strip()
+        return subprocess.run(argv, cwd=root, capture_output=True, text=True, timeout=30).stdout.rstrip()
     except Exception:
         return None
 peers = {}
