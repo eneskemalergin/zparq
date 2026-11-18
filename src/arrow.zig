@@ -652,7 +652,7 @@ const Node = struct {
     /// The leaves of this subtree are `first_leaf..leaf_end`.
     first_leaf: usize = 0,
     leaf_end: usize = 0,
-    /// Repetition level of a list's or map's elements, which the parent's
+    /// Repetition level of a list's or map's elements, which is the parent's
     /// level plus one.
     element_rep: u16 = 0,
     /// Offsets of a list are 64-bit (`+L`).

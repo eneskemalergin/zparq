@@ -371,7 +371,8 @@ test "[failure] - [Arrow IPC]: every truncation reads a prefix of the stream or 
     // it reads must be the first batches of the whole stream, written the same way.
     const whole = try rewriteIpc(gpa, bytes);
     defer gpa.free(whole);
-    const end_marker = 8; // a continuation marker and a zero metadata length
+    // A continuation marker and a zero metadata length end the stream.
+    const end_marker = 8;
     const whole_messages = whole[0 .. whole.len - end_marker];
     for (0..bytes.len) |length| {
         const prefix = rewriteIpc(gpa, bytes[0..length]) catch continue;

@@ -43,8 +43,8 @@ pub fn isSupported(codec: metadata.Codec) bool {
     };
 }
 
-/// Decompresses `src` into exactly `dst.len` bytes. `allocator` grows
-/// `scratch`.
+/// Decompresses `src` into exactly `dst.len` bytes. The zstd and gzip contexts
+/// of `scratch` are created on their codec's first page and kept for the next.
 pub fn decompress(scratch: *Scratch, codec: metadata.Codec, src: []const u8, dst: []u8) Error!void {
     switch (codec) {
         .uncompressed => {

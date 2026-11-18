@@ -176,11 +176,11 @@ pub fn floatFromKey(key: u64, is_max: bool) f64 {
 /// Writes a bound of a numeric order in PLAIN encoding into `out`.
 pub fn encodeKey(physical: metadata.PhysicalType, order: Order, key: u64, is_max: bool, out: *[8]u8) []const u8 {
     switch (physical) {
-        // The low 32 bits of a signed key are the bits of the value.
         .boolean => {
             out[0] = @truncate(key);
             return out[0..1];
         },
+        // The low 32 bits of a signed key are the bits of the value.
         .int32 => {
             std.mem.writeInt(u32, out[0..4], @truncate(key), .little);
             return out[0..4];

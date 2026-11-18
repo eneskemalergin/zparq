@@ -71,8 +71,9 @@ pub fn splitStreamsAny(width: usize, region: []u8, body: []const u8, total: usiz
     std.debug.assert(dense == present);
 }
 
-/// Returns the bytes after a 4-byte little-endian length prefix and
-/// advances `pos` past them.
+/// Copies `dense`, the present values of a `width`-byte type in order, into
+/// their slots of `region`, and zeroes the slots that `validity` marks null.
+/// Without `validity` every slot is present and `region` takes `dense` as is.
 pub fn scatterFixed(width: usize, region: []u8, dense: []const u8, validity: ?BitRange) void {
     const range = validity orelse return @memcpy(region, dense);
     switch (width) {
