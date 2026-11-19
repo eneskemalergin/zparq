@@ -4,8 +4,10 @@
 //! a backing allocator and charges every allocation, resize, and remap to its
 //! budget. A request past the limit is refused before the backing allocator
 //! runs, and `denied` records that the refusal came from the budget rather
-//! than from the backing allocator. Frees return their bytes to the budget.
-//! The wrapper is for one call: it must not outlive the budget it names.
+//! than from the backing allocator. Frees return their bytes to the budget; a
+//! free of bytes the budget never charged fills it, so that error refuses every
+//! later charge instead of raising the limit. The wrapper is for one call: it
+//! must not outlive the budget it names.
 
 const std = @import("std");
 
@@ -15,8 +17,14 @@ pub const Budget = struct {
     denied: bool = false,
 
     fn allows(budget: *Budget, extra: usize) bool {
-        budget.denied = extra > budget.limit - budget.used;
+        budget.denied = extra > budget.limit -| budget.used;
         return !budget.denied;
+    }
+
+    /// Returns `n` charged bytes. More than the budget holds means a block it
+    /// never charged was freed through it, and the budget counts as full.
+    fn release(budget: *Budget, n: usize) void {
+        budget.used = std.math.sub(usize, budget.used, n) catch budget.limit;
     }
 };
 
@@ -40,7 +48,8 @@ pub const Allocator = struct {
         const owner: *Allocator = @ptrCast(@alignCast(ptr));
         if (!owner.budget.allows(len -| bytes.len)) return false;
         if (!owner.backing.rawResize(bytes, alignment, len, ra)) return false;
-        owner.budget.used = owner.budget.used - bytes.len + len;
+        owner.budget.release(bytes.len);
+        owner.budget.used +|= len;
         return true;
     }
 
@@ -48,16 +57,31 @@ pub const Allocator = struct {
         const owner: *Allocator = @ptrCast(@alignCast(ptr));
         if (!owner.budget.allows(len -| bytes.len)) return null;
         const result = owner.backing.rawRemap(bytes, alignment, len, ra) orelse return null;
-        owner.budget.used = owner.budget.used - bytes.len + len;
+        owner.budget.release(bytes.len);
+        owner.budget.used +|= len;
         return result;
     }
 
     fn free(ptr: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
         const owner: *Allocator = @ptrCast(@alignCast(ptr));
         owner.backing.rawFree(bytes, alignment, ra);
-        owner.budget.used -= bytes.len;
+        owner.budget.release(bytes.len);
     }
 };
+
+test "[failure] - [budget]: a release of bytes never charged fills the budget instead of raising it" {
+    var storage: [64]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var budget: Budget = .{ .used = 0, .limit = 32 };
+    var charged: Allocator = .{ .backing = fixed.allocator(), .budget = &budget };
+    const gpa = charged.allocator();
+    // A block taken from the backing allocator and freed through the budget was
+    // never charged, so the budget cannot know what it holds any more.
+    const stray = try fixed.allocator().alloc(u8, 8);
+    gpa.free(stray);
+    try std.testing.expectError(error.OutOfMemory, gpa.alloc(u8, 1));
+    try std.testing.expect(budget.denied);
+}
 
 test "[failure] - [budget]: an in-place resize counts its growth against the limit" {
     var storage: [64]u8 = undefined;
