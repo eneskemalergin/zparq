@@ -37,7 +37,9 @@ pub const ReaderOptions = struct {
     max_chunk_bytes: usize = std.math.maxInt(usize),
     /// Maximum live requested bytes in ColumnChunk and decode scratch buffers,
     /// including retained capacity and overlapping allocations during growth.
-    /// Excludes metadata, chunk bytes, allocator overhead, and the input.
+    /// Excludes metadata, chunk bytes, allocator overhead, and the input. A
+    /// read from a file also holds one stored page outside it, bounded by
+    /// `max_uncompressed_page_bytes`.
     /// An existing chunk above this limit must be freed before reuse. Null
     /// selects `default_column_decode_bytes`, which bounds the reservation a chunk's
     /// footer count asks for before any page is read.
