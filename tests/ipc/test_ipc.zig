@@ -109,6 +109,17 @@ fn readRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
     return rows;
 }
 
+/// Reads and releases every array of an IPC stream through the reader alone.
+fn readArrays(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var source = std.Io.Reader.fixed(bytes);
+    var reader = try zparq.ipc.StreamReader.init(allocator, &source, .{});
+    defer reader.deinit();
+    while (try reader.nextArray()) |array| {
+        var owned = array;
+        owned.release.?(&owned);
+    }
+}
+
 /// Reads an IPC stream and writes it again, uncompressed, with the reader's
 /// arrays. The result is the stream's logical content in the writer's layout.
 fn rewriteIpc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
@@ -375,7 +386,10 @@ test "[failure] - [Arrow IPC]: every truncation reads a prefix of the stream or 
     const end_marker = 8;
     const whole_messages = whole[0 .. whole.len - end_marker];
     for (0..bytes.len) |length| {
-        const prefix = rewriteIpc(gpa, bytes[0..length]) catch continue;
+        // Most cuts fall inside a message, and the reader alone refuses them; only
+        // a prefix it reads to the end is rewritten and compared.
+        readArrays(gpa, bytes[0..length]) catch continue;
+        const prefix = try rewriteIpc(gpa, bytes[0..length]);
         defer gpa.free(prefix);
         try std.testing.expect(prefix.len >= end_marker);
         try std.testing.expect(std.mem.startsWith(u8, whole_messages, prefix[0 .. prefix.len - end_marker]));
