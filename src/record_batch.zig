@@ -544,8 +544,8 @@ pub const RecordBatchReader = struct {
         const chunk = meta.row_groups[group].columns[column];
         const leaf = meta.columns[column];
         const kind = predicate.columnOf(leaf, meta.schema[leaf.node]);
-        const ordered = columnOrdered(meta.column_orders, column);
-        if (!predicate.mayMatch(term.op, kind, boundsOf(chunk.statistics, rows, ordered))) return allocator.alloc(predicate.Interval, 0);
+        const order = statsOrder(meta.column_orders, column, leaf.physical_type);
+        if (!predicate.mayMatch(term.op, kind, boundsOf(chunk.statistics, rows, order))) return allocator.alloc(predicate.Interval, 0);
         const index_location = chunk.column_index orelse return wholeGroup(allocator, rows);
         const offset_location = chunk.offset_index orelse return wholeGroup(allocator, rows);
         // The parsed index borrows its bounds from the index bytes, so it lives
@@ -561,7 +561,7 @@ pub const RecordBatchReader = struct {
         var offset_charge: budget_mod.Allocator = .{ .backing = arena.allocator(), .budget = &offset_budget };
         const locations = metadata.parseOffsetIndex(offset_charge.allocator(), offset_bytes) catch |err| return indexError(err, &offset_budget);
         if (locations.len == 0 or locations.len != index.null_pages.len) return wholeGroup(allocator, rows);
-        return predicate.pageRanges(allocator, term.op, kind, rows, locations, index, ordered);
+        return predicate.pageRanges(allocator, term.op, kind, rows, locations, index, order);
     }
 
     /// The OffsetIndex locations of leaf `index` in `group`, read on first use
@@ -1005,21 +1005,28 @@ fn checkFilter(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, t
     return columns;
 }
 
-/// Whether the column order of leaf `column` defines its min and max. A file
-/// without column orders does not, so its bounds are never used.
-fn columnOrdered(orders: []const metadata.ColumnOrder, column: usize) bool {
-    return column < orders.len and orders[column] == .type_defined;
+/// The order that the column order of leaf `column` gives its min and max. A
+/// file without column orders, an order this reader does not know, and
+/// IEEE 754 total order on a leaf that is not a float give `unordered`, so
+/// their bounds are never used.
+fn statsOrder(orders: []const metadata.ColumnOrder, column: usize, physical: metadata.PhysicalType) predicate.Order {
+    if (column >= orders.len) return .unordered;
+    return switch (orders[column]) {
+        .type_defined => .type_defined,
+        .ieee_754_total => if (physical == .float or physical == .double) .ieee_754_total else .unordered,
+        .int96_timestamp, .unrecognized => .unordered,
+    };
 }
 
 /// The bounds a chunk's statistics give for `rows` rows.
-fn boundsOf(statistics: ?metadata.Statistics, rows: u64, ordered: bool) predicate.Bounds {
-    const stats = statistics orelse return .{ .rows = rows, .ordered = ordered };
+fn boundsOf(statistics: ?metadata.Statistics, rows: u64, order: predicate.Order) predicate.Bounds {
+    const stats = statistics orelse return .{ .rows = rows, .order = order };
     return .{
         .rows = rows,
         .nulls = if (stats.null_count) |count| predicate.countOf(count, rows) else null,
         .min = stats.min_value,
         .max = stats.max_value,
-        .ordered = ordered,
+        .order = order,
     };
 }
 
@@ -1397,6 +1404,18 @@ fn commitRecords(allocator: std.mem.Allocator, leaf: *Leaf, records: usize, rema
     leaf.cursor = .{};
     leaf.scanned = 0;
     leaf.starts = 0;
+}
+
+test "[unit] - [record batch]: only TYPE_ORDER and IEEE total order on a float give usable bounds" {
+    const orders = [_]metadata.ColumnOrder{ .type_defined, .ieee_754_total, .ieee_754_total, .int96_timestamp, .unrecognized };
+    try std.testing.expectEqual(predicate.Order.type_defined, statsOrder(&orders, 0, .int64));
+    try std.testing.expectEqual(predicate.Order.ieee_754_total, statsOrder(&orders, 1, .double));
+    try std.testing.expectEqual(predicate.Order.ieee_754_total, statsOrder(&orders, 2, .float));
+    // IEEE total order on an integer, an INT96 order, an unknown order, and a leaf without an order are never used.
+    try std.testing.expectEqual(predicate.Order.unordered, statsOrder(&orders, 1, .int64));
+    try std.testing.expectEqual(predicate.Order.unordered, statsOrder(&orders, 3, .int96));
+    try std.testing.expectEqual(predicate.Order.unordered, statsOrder(&orders, 4, .int64));
+    try std.testing.expectEqual(predicate.Order.unordered, statsOrder(&orders, 5, .double));
 }
 
 test "[unit] - [record batch]: compacts a window to the entries no batch has taken" {

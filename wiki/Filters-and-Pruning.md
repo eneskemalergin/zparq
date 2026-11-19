@@ -73,9 +73,9 @@ The ColumnIndex of each filtered field is read first, and each selected leaf's O
 
 Pruning only leaves out data that cannot match. Where the file says too little, zparq reads:
 
-- A minimum and maximum decide only when the footer gives the column's order as TYPE_DEFINED. Null counts decide `is_null`, `is_not_null`, and a span that holds only nulls, whatever the order.
+- A minimum and maximum decide only when the footer gives the column's order as TYPE_DEFINED, or as IEEE 754 total order on a FLOAT or DOUBLE column. Null counts decide `is_null`, `is_not_null`, and a span that holds only nulls, whatever the order.
 - Each missing piece only stops its own kind of pruning. Without statistics, a row group is read. Without a ColumnIndex or an OffsetIndex for the filtered field, every page of the remaining row groups is read. A file with neither is read in full.
-- Minimum and maximum act as bounds, so a truncated bound stays valid. A NaN bound prunes nothing on its side.
+- Minimum and maximum act as bounds, so a truncated bound stays valid. A NaN bound prunes nothing on its side, except under IEEE 754 total order, where a NaN minimum and maximum mean every non-null value is NaN, so no comparison matches the span.
 - A selected field without an OffsetIndex, beside a filtered field that has one, reads its chunk from the start and drops the rows before each range. It reads more, and returns the same rows as the other fields.
 
 ## Where next

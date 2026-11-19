@@ -69,6 +69,22 @@ def pruning_table() -> pa.Table:
     })
 
 
+def float_order_table() -> pa.Table:
+    """Doubles with infinities, both zeros, and NaN of either sign, in row
+    groups of four rows. The middle group holds only NaN, so its statistics
+    carry no number."""
+    nan = float("nan")
+    values = [
+        float("-inf"), -0.0, nan, 1.0,
+        nan, -nan, nan, nan,
+        0.0, float("inf"), nan, 2.0,
+    ]
+    return pa.table({
+        "id": pa.array(range(12), pa.int64()),
+        "d": pa.array(values, pa.float64()),
+    })
+
+
 def write(name: str, table: pa.Table, **options) -> None:
     path = os.path.join(output_dir, name)
     pq.write_table(table, path, **options)
@@ -242,6 +258,17 @@ def main() -> None:
         row_group_size=1000,
         data_page_size=2048,
         write_batch_size=64,
+        write_statistics=True,
+        write_page_index=True,
+        store_schema=False,
+    )
+    write(
+        "float_order.parquet",
+        float_order_table(),
+        use_dictionary=False,
+        compression="none",
+        data_page_version="1.0",
+        row_group_size=4,
         write_statistics=True,
         write_page_index=True,
         store_schema=False,

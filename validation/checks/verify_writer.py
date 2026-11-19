@@ -13,6 +13,7 @@ command is separate from Zig tests.
 
 import argparse
 import json
+import math
 from pathlib import Path
 import struct
 import subprocess
@@ -93,6 +94,22 @@ def footer(data):
     return Compact(data[-8 - length:-8]).struct()
 
 
+def total_key(bits):
+    """The IEEE 754 total-order key of a double's bits: -NaN < -Inf < ... < -0.0 < +0.0 < ... < +Inf < +NaN."""
+    return (~bits & (1 << 64) - 1) if bits >> 63 else bits | 1 << 63
+
+
+def total_bounds(values):
+    """The bounds IEEE_754_TOTAL_ORDER stores for doubles, as their eight bytes, and
+    the NaN count: the smallest and largest non-NaN value, or, when every value is
+    NaN, the smallest and largest NaN."""
+    bits = [struct.unpack("<Q", struct.pack("<d", v))[0] for v in values]
+    nans = [b for b, v in zip(bits, values) if math.isnan(v)]
+    pool = [b for b, v in zip(bits, values) if not math.isnan(v)] or nans
+    low, high = min(pool, key=total_key), max(pool, key=total_key)
+    return struct.pack("<Q", low), struct.pack("<Q", high), len(nans)
+
+
 def expected_order(decode, mins, maxs, null_pages):
     kept = [(decode(mins[p]), decode(maxs[p])) for p in range(len(null_pages)) if not null_pages[p]]
     if not kept:
@@ -108,9 +125,11 @@ def check_statistics_and_index(path, source):
     """Checks each chunk's statistics, ColumnIndex, and OffsetIndex against PyArrow's values.
 
     The statistics must match PyArrow's min, max, and null count of the chunk.
-    The index locations come from the footer, and every page's offset, size,
-    first row, null count, and bounds must agree with the values. Returns a list
-    of failures.
+    A double column must use IEEE_754_TOTAL_ORDER, which PyArrow does not read, so
+    its statistics are read from the footer: the bounds of `total_bounds` and the
+    NaN count. The index locations come from the footer, and every page's offset,
+    size, first row, null count, and bounds must agree with the values. Returns a
+    list of failures.
     """
     data = Path(path).read_bytes()
     meta = footer(data)
@@ -125,9 +144,19 @@ def check_statistics_and_index(path, source):
             label = f"{path} group {group_index} {name}"
             stats = metadata.row_group(group_index).column(j).statistics
             present = pc.drop_null(values)
-            if stats.null_count != values.null_count:
+            if pa.types.is_float64(values.type):
+                if 2 not in meta.get(7, [{}] * (j + 1))[j]:
+                    failures.append(f"{label}: column order is not IEEE_754_TOTAL_ORDER")
+                raw = chunk[3].get(12, {})
+                if raw.get(3) != values.null_count:
+                    failures.append(f"{label}: null_count {raw.get(3)} expected {values.null_count}")
+                if present.length():
+                    low, high, nans = total_bounds(present.to_pylist())
+                    if raw.get(6) != low or raw.get(5) != high or raw.get(9) != nans:
+                        failures.append(f"{label}: statistics {raw.get(6)!r}..{raw.get(5)!r} nan_count {raw.get(9)} expected {low!r}..{high!r} {nans}")
+            elif stats.null_count != values.null_count:
                 failures.append(f"{label}: null_count {stats.null_count} expected {values.null_count}")
-            if present.length():
+            if present.length() and not pa.types.is_float64(values.type):
                 mm = pc.min_max(present)
                 low, high = mm["min"].as_py(), mm["max"].as_py()
                 # PyArrow reports the statistics of JSON and ENUM columns as bytes.
@@ -182,10 +211,9 @@ def check_statistics_and_index(path, source):
                         low = int(low).to_bytes(width, "little", signed=True)
                         high = int(high).to_bytes(width, "little", signed=True)
                     if isinstance(low, float):
-                        # -0.0 and +0.0 compare equal; the format writes a zero minimum as -0.0 and a zero maximum as +0.0.
-                        got_low, got_high = struct.unpack("<d", mins[p])[0], struct.unpack("<d", maxs[p])[0]
-                        zero_rule = (got_low != 0 or mins[p] == struct.pack("<d", -0.0)) and (got_high != 0 or maxs[p] == struct.pack("<d", 0.0))
-                        matches = got_low == low and got_high == high and zero_rule
+                        # Total order: the exact bits of the smallest and largest value, -0.0 below +0.0.
+                        low, high, _ = total_bounds(part_present.to_pylist())
+                        matches = mins[p] == low and maxs[p] == high
                     else:
                         matches = mins[p] == low and maxs[p] == high
                     if null_pages[p] or not matches:
@@ -196,7 +224,7 @@ def check_statistics_and_index(path, source):
             if pa.types.is_integer(values.type):
                 decode = lambda b: int.from_bytes(b, "little", signed=True)
             elif pa.types.is_floating(values.type):
-                decode = lambda b: struct.unpack("<d", b)[0]
+                decode = lambda b: total_key(struct.unpack("<Q", b)[0])
             else:
                 decode = lambda b: b
             if order != expected_order(decode, mins, maxs, null_pages):

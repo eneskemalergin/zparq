@@ -148,7 +148,7 @@ These options change the bytes of the file. The size limits on pages, groups, an
 
 ## Statistics and the page index
 
-With the defaults, every column chunk carries its null count, for floats its NaN count, and its minimum and maximum when the column has an order and both bounds fit `max_bound_bytes`. Bounds follow the logical type. Integers compare as signed or unsigned. Floats leave NaN out, and a zero minimum is written as -0.0 and a zero maximum as +0.0. Bytes compare unsigned, and decimals are signed big-endian numbers. INT96 columns carry null counts only, and their footer has no column orders.
+With the defaults, every column chunk carries its null count, for floats its NaN count, and its minimum and maximum when the column has an order and both bounds fit `max_bound_bytes`. Bounds follow the logical type. Integers compare as signed or unsigned. FLOAT, DOUBLE, and FLOAT16 columns use the IEEE 754 total order, so -0.0 sorts below +0.0: their bounds leave NaN out, and only when every value is NaN are they the smallest and largest NaN. Bytes compare unsigned, and decimals are signed big-endian numbers. INT96 columns carry null counts only, and their footer has no column orders.
 
 Each flat column chunk of an ordered type also gets a ColumnIndex and an OffsetIndex, written after the last row group. INT96 chunks get neither. Repeated leaves get statistics but no page index, because their pages may begin inside a record. These are what let a reader skip row groups and pages, zparq's own [filters](Filters-and-Pruning) included.
 

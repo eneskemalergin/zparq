@@ -13,6 +13,7 @@ pub const fixtures = struct {
     pub const delta_length_byte_array = @embedFile("data/delta_length_byte_array.parquet");
     pub const dictionary_fallback = @embedFile("data/dictionary_fallback.parquet");
     pub const pruning = @embedFile("data/pruning.parquet");
+    pub const float_order = @embedFile("data/float_order.parquet");
     pub const dictionary_v2 = @embedFile("data/dictionary_v2.parquet");
     pub const empty_row_group = @embedFile("data/empty_row_group.parquet");
     pub const duckdb_flat_plain = @embedFile("data/duckdb_flat_plain.parquet");

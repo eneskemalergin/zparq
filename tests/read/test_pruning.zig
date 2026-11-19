@@ -223,6 +223,83 @@ test "[integration] - [record batch]: a column the filter does not select is sti
     try std.testing.expectEqual(@as(usize, 512), names.items.len);
 }
 
+/// A quiet NaN with the sign bit set, as Python writes `-float("nan")`.
+const negative_nan: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_0000));
+
+/// The twelve doubles of `support.fixtures.float_order`, in row groups of four.
+/// Group 1 holds only NaN, and each NaN is one of the bit patterns named here.
+const float_order_values = [_]f64{
+    -std.math.inf(f64), -0.0,              std.math.nan(f64), 1.0,
+    std.math.nan(f64),  negative_nan,      std.math.nan(f64), std.math.nan(f64),
+    0.0,                std.math.inf(f64), std.math.nan(f64), 2.0,
+};
+
+/// Writes `float_order_values` through the zparq writer as IEEE 754 total order,
+/// with pages of two rows so that the page index takes part.
+fn writeFloatOrder(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating) !void {
+    var writer = try zparq.writer.Writer.init(allocator, &output.writer, &.{
+        .{ .name = "id", .physical_type = .int64, .nullable = false },
+        .{ .name = "d", .physical_type = .double, .nullable = false },
+    }, .{ .max_page_rows = 2 });
+    defer writer.deinit();
+    for (0..3) |group| {
+        var ids_values: [4]i64 = undefined;
+        for (&ids_values, 0..) |*id, i| id.* = @intCast(group * 4 + i);
+        var ids: zparq.ColumnChunk = .{ .physical_type = .int64, .len = 4, .value_count = 4, .row_count = 4 };
+        defer ids.deinit(allocator);
+        try ids.value_bytes.appendSlice(allocator, std.mem.sliceAsBytes(&ids_values));
+        var doubles: zparq.ColumnChunk = .{ .physical_type = .double, .len = 4, .value_count = 4, .row_count = 4 };
+        defer doubles.deinit(allocator);
+        try doubles.value_bytes.appendSlice(allocator, std.mem.sliceAsBytes(float_order_values[group * 4 ..][0..4]));
+        try writer.writeBatch(&.{ .{ .batch = &ids, .offset = 0, .len = 4 }, .{ .batch = &doubles, .offset = 0, .len = 4 } });
+    }
+    try writer.finish();
+}
+
+test "[integration] - [record batch]: IEEE total order bounds skip NaN-only spans and out-of-range pages" {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try writeFloatOrder(gpa, &output);
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const field = reader.fieldIndex("d").?;
+    // Group 1 is all NaN and is skipped by its statistics. Group 0 ends at 1.0,
+    // and only the last page of group 2 holds a value above 2.0.
+    const above = [_]predicate.Term{.{ .field = field, .op = .{ .gt = .{ .float = 2.0 } } }};
+    const above_ids = try readIds(gpa, &reader, &above);
+    defer gpa.free(above_ids);
+    try std.testing.expectEqualSlices(i64, &.{ 8, 9 }, above_ids);
+    // -0.0 and +0.0 are equal, so both zeros match and their pages stay.
+    const equal = [_]predicate.Term{.{ .field = field, .op = .{ .eq = .{ .float = 0.0 } } }};
+    const equal_ids = try readIds(gpa, &reader, &equal);
+    defer gpa.free(equal_ids);
+    try std.testing.expectEqualSlices(i64, &.{ 0, 1, 8, 9 }, equal_ids);
+    const below = [_]predicate.Term{.{ .field = field, .op = .{ .lt = .{ .float = 0.0 } } }};
+    const below_ids = try readIds(gpa, &reader, &below);
+    defer gpa.free(below_ids);
+    try std.testing.expectEqualSlices(i64, &.{ 0, 1 }, below_ids);
+}
+
+test "[integration] - [record batch]: a TYPE_ORDER float file written by PyArrow keeps every match" {
+    // tools/fixtures.py writes float_order.parquet with TYPE_ORDER: the NaN-only
+    // group has no bounds, and the zero bound of group 2 is -0.0.
+    var reader = try zparq.openBuffer(gpa, support.fixtures.float_order, .{});
+    defer reader.deinit();
+    const field = reader.fieldIndex("d").?;
+    const cases = [_]struct { op: predicate.Op, wanted: []const i64 }{
+        .{ .op = .{ .gt = .{ .float = 2.0 } }, .wanted = &.{9} },
+        .{ .op = .{ .eq = .{ .float = 0.0 } }, .wanted = &.{ 1, 8 } },
+        .{ .op = .{ .lt = .{ .float = 0.0 } }, .wanted = &.{0} },
+        .{ .op = .{ .between = .{ .lo = .{ .float = -1.0 }, .hi = .{ .float = 1.0 } } }, .wanted = &.{ 1, 3, 8 } },
+    };
+    for (cases) |case| {
+        const filter = [_]predicate.Term{.{ .field = field, .op = case.op }};
+        const returned = try readIds(gpa, &reader, &filter);
+        defer gpa.free(returned);
+        try expectReturnedCovers(returned, case.wanted);
+    }
+}
+
 test "[integration] - [record batch]: a file without statistics keeps every row" {
     // plain_crc.parquet has no statistics, so no predicate may skip its rows.
     var reader = try zparq.openBuffer(gpa, support.fixtures.plain_crc, .{});

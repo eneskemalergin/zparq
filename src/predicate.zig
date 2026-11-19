@@ -16,8 +16,9 @@
 //!
 //! Bounds are used as bounds. A truncated bound is inexact but still a bound:
 //! the writer keeps a prefix of the minimum and increments the last byte of a
-//! truncated maximum. A NaN bound never prunes, and NaN rows never match a
-//! non-NaN literal, so the bounds of a float column need no NaN handling.
+//! truncated maximum. NaN rows never match a non-NaN literal, and a NaN bound
+//! never prunes by itself. Under IEEE 754 total order, a NaN minimum and maximum
+//! mean every non-null value is NaN, so the span can be skipped.
 
 const std = @import("std");
 
@@ -140,6 +141,16 @@ fn checkValue(column: Column, value: Literal) Error!void {
     }
 }
 
+/// What the column order of a leaf says about its min and max.
+pub const Order = enum {
+    /// The order is unknown, absent, or not one of the orders below: bounds are never used.
+    unordered,
+    /// TYPE_ORDER: the leaf's type defines the order of its bounds.
+    type_defined,
+    /// IEEE_754_TOTAL_ORDER on a FLOAT or DOUBLE leaf.
+    ieee_754_total,
+};
+
 /// What one row group or page knows about a column: its row count, its null
 /// count when known, and its bounds when known.
 pub const Bounds = struct {
@@ -147,8 +158,7 @@ pub const Bounds = struct {
     nulls: ?u64 = null,
     min: ?[]const u8 = null,
     max: ?[]const u8 = null,
-    /// False when the column order does not define min and max.
-    ordered: bool = true,
+    order: Order = .type_defined,
 };
 
 /// Compares a stored bound with a literal. Null when the bound cannot be
@@ -198,6 +208,20 @@ fn compareBound(column: Column, bytes: []const u8, value: Literal) ?std.math.Ord
     }
 }
 
+/// Whether both bounds are NaN. Under IEEE 754 total order the bounds of a
+/// column are NaN only when every non-null value is NaN.
+fn allNaN(column: Column, min: ?[]const u8, max: ?[]const u8) bool {
+    return isNanBound(column, min orelse return false) and isNanBound(column, max orelse return false);
+}
+
+fn isNanBound(column: Column, bytes: []const u8) bool {
+    return switch (column.physical) {
+        .float => bytes.len == 4 and std.math.isNan(@as(f32, @bitCast(std.mem.readInt(u32, bytes[0..4], .little)))),
+        .double => bytes.len == 8 and std.math.isNan(@as(f64, @bitCast(std.mem.readInt(u64, bytes[0..8], .little)))),
+        else => false,
+    };
+}
+
 // Each helper answers "may this bound allow the comparison"; an unknown bound allows it.
 
 fn minAtMost(column: Column, min: ?[]const u8, value: Literal) bool {
@@ -233,7 +257,10 @@ pub fn mayMatch(op: Op, column: Column, bounds: Bounds) bool {
     }
     // A comparison never matches a null, so an all-null span has no match.
     if (bounds.nulls) |nulls| if (nulls >= bounds.rows) return false;
-    if (!bounds.ordered) return true;
+    if (bounds.order == .unordered) return true;
+    // A NaN matches no comparison with a non-NaN literal, so a span whose
+    // non-null values are all NaN has no match.
+    if (bounds.order == .ieee_754_total and allNaN(column, bounds.min, bounds.max)) return false;
     return switch (op) {
         .eq => |value| minAtMost(column, bounds.min, value) and maxAtLeast(column, bounds.max, value),
         .lt => |value| minBelow(column, bounds.min, value),
@@ -271,7 +298,7 @@ pub fn pageRanges(
     rows: u64,
     locations: []const metadata.PageLocation,
     index: metadata.ColumnIndex,
-    ordered: bool,
+    order: Order,
 ) (std.mem.Allocator.Error || error{InvalidMetadata})![]Interval {
     var list: std.ArrayList(Interval) = .empty;
     errdefer list.deinit(allocator);
@@ -287,7 +314,7 @@ pub fn pageRanges(
             .nulls = nulls,
             .min = if (all_null) null else index.min_values[page],
             .max = if (all_null) null else index.max_values[page],
-            .ordered = ordered,
+            .order = order,
         };
         if (mayMatch(op, column, bounds)) try appendInterval(allocator, &list, start, end);
     }
@@ -415,7 +442,7 @@ test "[unit] - [predicate]: null counts decide the null tests and empty spans" {
     const unknown: Bounds = .{ .rows = 4 };
     try std.testing.expect(mayMatch(.is_null, column, unknown));
     try std.testing.expect(mayMatch(.{ .eq = .{ .signed = 1 } }, column, unknown));
-    const unordered: Bounds = .{ .rows = 4, .nulls = 0, .min = "\x09\x00\x00\x00", .max = "\x09\x00\x00\x00", .ordered = false };
+    const unordered: Bounds = .{ .rows = 4, .nulls = 0, .min = "\x09\x00\x00\x00", .max = "\x09\x00\x00\x00", .order = .unordered };
     try std.testing.expect(mayMatch(.{ .eq = .{ .signed = 1 } }, column, unordered));
 }
 
@@ -439,13 +466,45 @@ test "[unit] - [predicate]: page ranges merge adjacent matching pages" {
         .min_values = &.{ page_min[0][0..], page_min[1][0..], "", page_min[3][0..] },
         .max_values = &.{ page_max[0][0..], page_max[1][0..], "", page_max[3][0..] },
     };
-    const ranges = try pageRanges(allocator, .{ .ge = .{ .signed = 5 } }, .{ .physical = .int64 }, 40, &locations, index, true);
+    const ranges = try pageRanges(allocator, .{ .ge = .{ .signed = 5 } }, .{ .physical = .int64 }, 40, &locations, index, .type_defined);
     defer allocator.free(ranges);
     try std.testing.expectEqualSlices(Interval, &.{ .{ .start = 0, .end = 20 }, .{ .start = 30, .end = 40 } }, ranges);
-    const not_null = try pageRanges(allocator, .is_not_null, .{ .physical = .int64 }, 40, &locations, index, true);
+    const not_null = try pageRanges(allocator, .is_not_null, .{ .physical = .int64 }, 40, &locations, index, .type_defined);
     defer allocator.free(not_null);
     try std.testing.expectEqualSlices(Interval, &.{ .{ .start = 0, .end = 20 }, .{ .start = 30, .end = 40 } }, not_null);
     const common = try intersect(allocator, ranges, &.{.{ .start = 5, .end = 35 }});
     defer allocator.free(common);
     try std.testing.expectEqualSlices(Interval, &.{ .{ .start = 5, .end = 20 }, .{ .start = 30, .end = 35 } }, common);
+}
+
+test "[unit] - [predicate]: under IEEE total order a span of NaN bounds matches no comparison" {
+    const column: Column = .{ .physical = .double };
+    var nan_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &nan_bytes, @bitCast(std.math.nan(f64)), .little);
+    const span: Bounds = .{ .rows = 4, .nulls = 0, .min = &nan_bytes, .max = &nan_bytes, .order = .ieee_754_total };
+    try std.testing.expect(!mayMatch(.{ .eq = .{ .float = 0.0 } }, column, span));
+    try std.testing.expect(!mayMatch(.{ .le = .{ .float = 1.0 } }, column, span));
+    try std.testing.expect(!mayMatch(.{ .gt = .{ .float = -1.0e300 } }, column, span));
+    try std.testing.expect(!mayMatch(.{ .between = .{ .lo = .{ .float = -1.0 }, .hi = .{ .float = 1.0 } } }, column, span));
+    // Nulls do not match a comparison either, and the null tests still see them.
+    const with_nulls: Bounds = .{ .rows = 4, .nulls = 1, .min = &nan_bytes, .max = &nan_bytes, .order = .ieee_754_total };
+    try std.testing.expect(!mayMatch(.{ .ge = .{ .float = 0.0 } }, column, with_nulls));
+    try std.testing.expect(mayMatch(.is_null, column, with_nulls));
+    try std.testing.expect(mayMatch(.is_not_null, column, with_nulls));
+    // Under TYPE_ORDER a NaN bound says nothing, so the span may match.
+    var type_defined = span;
+    type_defined.order = .type_defined;
+    try std.testing.expect(mayMatch(.{ .eq = .{ .float = 0.0 } }, column, type_defined));
+}
+
+test "[unit] - [predicate]: under IEEE total order a minimum of -0.0 and a maximum of +0.0 keep both zeros" {
+    const column: Column = .{ .physical = .double };
+    var min: [8]u8 = undefined;
+    var max: [8]u8 = undefined;
+    std.mem.writeInt(u64, &min, @bitCast(@as(f64, -0.0)), .little);
+    std.mem.writeInt(u64, &max, @bitCast(@as(f64, 0.0)), .little);
+    const zeros: Bounds = .{ .rows = 2, .nulls = 0, .min = &min, .max = &max, .order = .ieee_754_total };
+    try std.testing.expect(mayMatch(.{ .eq = .{ .float = 0.0 } }, column, zeros));
+    try std.testing.expect(!mayMatch(.{ .gt = .{ .float = 0.0 } }, column, zeros));
+    try std.testing.expect(!mayMatch(.{ .lt = .{ .float = 0.0 } }, column, zeros));
 }

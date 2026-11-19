@@ -759,7 +759,7 @@ test "[edge] - [writer statistics]: a boolean column without a defined order wri
     try std.testing.expect(stats.min_value == null and stats.max_value == null);
 }
 
-test "[unit] - [writer statistics]: float16 bounds skip NaN, keep the zero rules, and read back the same bits" {
+test "[unit] - [writer statistics]: float16 bounds follow the IEEE total order and read back the same bits" {
     const schema = [_]zparq.metadata.SchemaNode{
         .{ .name = "schema", .num_children = 1 },
         .{ .name = "h", .physical_type = .fixed_len_byte_array, .type_length = 2, .repetition = .required, .logical_type = .float16 },
@@ -780,6 +780,7 @@ test "[unit] - [writer statistics]: float16 bounds skip NaN, keep the zero rules
 
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
+    try std.testing.expectEqual(zparq.metadata.ColumnOrder.ieee_754_total, reader.metadata.column_orders[0]);
     const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
     try std.testing.expectEqual(@as(i64, 1), stats.nan_count.?);
     // The minimum is -0.0, the maximum the largest finite value; the NaN is not a bound.
@@ -996,7 +997,8 @@ test "[failure] - [writer]: an UNKNOWN column that holds a value is refused on r
 }
 
 /// Writes one required DOUBLE column and checks its bounds bit for bit.
-/// Null bounds are checked as absent. A NaN count is always written.
+/// Null bounds are checked as absent. A NaN count is always written, and the
+/// column order is IEEE 754 total order.
 fn expectDoubleBounds(values: []const f64, min: ?f64, max: ?f64, nans: i64) !void {
     var batch = try requiredBatch(gpa, .double, values);
     defer batch.deinit(gpa);
@@ -1009,6 +1011,7 @@ fn expectDoubleBounds(values: []const f64, min: ?f64, max: ?f64, nans: i64) !voi
 
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
+    try std.testing.expectEqual(zparq.metadata.ColumnOrder.ieee_754_total, reader.metadata.column_orders[0]);
     const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
     try std.testing.expectEqual(nans, stats.nan_count.?);
     if (min) |expected| {
@@ -1023,12 +1026,98 @@ fn expectDoubleBounds(values: []const f64, min: ?f64, max: ?f64, nans: i64) !voi
     }
 }
 
-test "[unit] - [writer statistics]: float bounds skip NaN and keep the zero rules" {
+test "[unit] - [writer statistics]: float bounds follow the IEEE total order and count NaN apart" {
     const nan = std.math.nan(f64);
-    // NaN is not a bound. A zero minimum is written as -0.0 and a zero maximum as +0.0.
+    // NaN is left out of the bounds, and -0.0 sorts below +0.0.
     try expectDoubleBounds(&.{ nan, -0.0, 2.5 }, -0.0, 2.5, 1);
     try expectDoubleBounds(&.{ 0.0, -0.0 }, -0.0, 0.0, 0);
-    try expectDoubleBounds(&.{nan}, null, null, 1);
+    try expectDoubleBounds(&.{ std.math.inf(f64), -0.0, 0.0, -std.math.inf(f64), nan }, -std.math.inf(f64), std.math.inf(f64), 1);
+}
+
+test "[edge] - [writer statistics]: a double chunk of only NaN has its smallest and largest NaN as bounds" {
+    const nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0000));
+    const negative_nan: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_0000));
+    // -NaN sorts below every number and +NaN above every number.
+    try expectDoubleBounds(&.{ nan, negative_nan, nan }, negative_nan, nan, 3);
+    try expectDoubleBounds(&.{nan}, nan, nan, 1);
+}
+
+test "[unit] - [writer statistics]: FLOAT chunks carry IEEE total order bounds and a NaN count" {
+    const values = [_]f32{ std.math.nan(f32), -0.0, 0.0, 2.5 };
+    var batch = try requiredBatch(gpa, .float, &values);
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "f", .physical_type = .float, .nullable = false }}, .{});
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = values.len }});
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(zparq.metadata.ColumnOrder.ieee_754_total, reader.metadata.column_orders[0]);
+    const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
+    try std.testing.expectEqual(@as(i64, 1), stats.nan_count.?);
+    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x00, 0x80 }, stats.min_value.?);
+    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x20, 0x40 }, stats.max_value.?);
+}
+
+test "[unit] - [writer statistics]: an all-NaN chunk keeps a column index whose bounds are NaN" {
+    const nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0000));
+    var batch = try requiredBatch(gpa, .double, &[_]f64{ nan, nan });
+    defer batch.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "d", .physical_type = .double, .nullable = false }}, .{});
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 2 }});
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const chunk = reader.metadata.row_groups[0].columns[0];
+    try std.testing.expect(chunk.column_index != null);
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(gpa);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const index = try zparq.metadata.parseColumnIndex(arena.allocator(), try reader.indexBytes(&buffer, chunk.column_index.?));
+    try std.testing.expectEqual(false, index.null_pages[0]);
+    try std.testing.expectEqual(@as(u64, @bitCast(nan)), std.mem.readInt(u64, index.min_values[0][0..8], .little));
+    try std.testing.expectEqual(@as(u64, @bitCast(nan)), std.mem.readInt(u64, index.max_values[0][0..8], .little));
+}
+
+test "[unit] - [writer statistics]: each leaf's column order follows its type" {
+    const schema = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 3 },
+        .{ .name = "i", .physical_type = .int32, .repetition = .required },
+        .{ .name = "d", .physical_type = .double, .repetition = .required },
+        .{ .name = "h", .physical_type = .fixed_len_byte_array, .type_length = 2, .repetition = .required, .logical_type = .float16 },
+    };
+    var ints = try requiredBatch(gpa, .int32, &[_]i32{1});
+    defer ints.deinit(gpa);
+    var doubles = try requiredBatch(gpa, .double, &[_]f64{2.0});
+    defer doubles.deinit(gpa);
+    const halves = [_]u16{0x3c00};
+    var half = try requiredBatch(gpa, .fixed_len_byte_array, &halves);
+    half.type_length = 2;
+    defer half.deinit(gpa);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(1);
+    try writer.appendLeaf(&ints);
+    try writer.endColumn();
+    try writer.appendLeaf(&doubles);
+    try writer.endColumn();
+    try writer.appendLeaf(&half);
+    try writer.endColumn();
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    try std.testing.expectEqualSlices(zparq.metadata.ColumnOrder, &.{ .type_defined, .ieee_754_total, .ieee_754_total }, reader.metadata.column_orders);
 }
 
 test "[unit] - [writer statistics]: byte-array bounds compare unsigned and byte-wise" {

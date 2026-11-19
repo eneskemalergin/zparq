@@ -9,10 +9,10 @@
 //! footer, and flushes; deinit only frees memory.
 //!
 //! Statistics are computed while each page is encoded. Bounds follow the
-//! column order of the logical type: signed or unsigned integers, IEEE floats
-//! without NaN (with the zero rules of the format), byte-wise for strings and
-//! binary, and signed big-endian for decimals. Columns without a defined order
-//! (INT96) carry null counts only.
+//! column order of the logical type: signed or unsigned integers, floats in the
+//! IEEE 754 total order (NaN counted apart, and bounded by NaN only when every
+//! value is NaN), byte-wise for strings and binary, and signed big-endian for
+//! decimals. Columns without a defined order (INT96) carry null counts only.
 
 const std = @import("std");
 const thrift = @import("thrift.zig");
@@ -27,8 +27,11 @@ const leafOrder = stats_mod.leafOrder;
 const integerOrder = stats_mod.integerOrder;
 const decimalOrder = stats_mod.decimalOrder;
 const signedKey = stats_mod.signedKey;
-const floatKey = stats_mod.floatKey;
-const floatFromKey = stats_mod.floatFromKey;
+const boundKey = stats_mod.boundKey;
+const floatBits = stats_mod.floatBits;
+const floatWidth = stats_mod.floatWidth;
+const isNanBits = stats_mod.isNanBits;
+const totalKey = stats_mod.totalKey;
 const encodeKey = stats_mod.encodeKey;
 const compareBytes = stats_mod.compareBytes;
 const compareSignedBigEndian = stats_mod.compareSignedBigEndian;
@@ -802,11 +805,12 @@ pub const Writer = struct {
         // `created_by`: readers parse "<name> version X.Y.Z" to recognise the writer's release.
         try compact.binary(6, "zparq version " ++ @import("build_options").version);
         if (writer.options.statistics and writer.ordersDefined()) {
-            // TYPE_ORDER for every leaf: a union whose member 1 is an empty struct.
+            // A union with one member: IEEE_754_TOTAL_ORDER (2) for floats, and
+            // TYPE_ORDER (1) for every other leaf. Each member is an empty struct.
             try compact.field(7, 9);
             try compact.list(writer.orders.len, 12);
-            for (writer.orders) |_| {
-                try compact.field(1, 12);
+            for (writer.orders) |order| {
+                try compact.field(if (order == .ieee) 2 else 1, 12);
                 try compact.stop();
                 try compact.stop();
             }
@@ -1159,13 +1163,13 @@ pub const Writer = struct {
                 .valid = true,
             };
             if (!entry.null_page) {
-                entry.valid = page.count > 0 and blk: {
+                entry.valid = (page.count > 0 or page.nans > 0) and blk: {
                     entry.lo = (try writer.storeBoundOf(page, false)) orelse break :blk false;
                     entry.hi = (try writer.storeBoundOf(page, true)) orelse break :blk false;
                     break :blk true;
                 };
-                entry.lo_key = page.lo;
-                entry.hi_key = page.hi;
+                entry.lo_key = boundKey(page, false);
+                entry.hi_key = boundKey(page, true);
             }
             if (writer.pages.items.len * @sizeOf(PageEntry) + writer.bound_bytes.items.len >= writer.options.max_footer_bytes) return error.MetadataTooLarge;
             try writer.pages.append(writer.allocator, entry);
@@ -1183,10 +1187,9 @@ pub const Writer = struct {
             .none => return null,
             .bytes => return writer.storeBound(if (is_max) bounds.hi_bytes.items else bounds.lo_bytes.items, is_max, true),
             .decimal_bytes => return writer.storeBound(if (is_max) bounds.hi_bytes.items else bounds.lo_bytes.items, is_max, false),
-            else => {
+            .signed, .unsigned, .ieee => {
                 var buffer: [8]u8 = undefined;
-                const key = if (is_max) bounds.hi else bounds.lo;
-                const bytes = encodeKey(writer.fields[writer.column].physical_type, order, key, is_max, &buffer);
+                const bytes = encodeKey(writer.fields[writer.column].physical_type, order, boundKey(bounds, is_max), &buffer);
                 return writer.storeBound(bytes, is_max, false);
             },
         }
@@ -1226,7 +1229,7 @@ pub const Writer = struct {
     fn chunkStats(writer: *Writer) WriteError!ChunkStats {
         const column = &writer.column_bounds;
         var stats: ChunkStats = .{ .nulls = column.nulls, .nans = column.nans, .min = null, .max = null };
-        if (column.count > 0) {
+        if (column.count > 0 or column.nans > 0) {
             stats.min = try writer.storeBoundOf(column, false);
             stats.max = try writer.storeBoundOf(column, true);
         }
@@ -1248,11 +1251,13 @@ pub const Writer = struct {
         switch (order) {
             .none => {},
             .bytes, .decimal_bytes => try page.addBytes(writer.allocator, order, bytes),
-            .float16 => {
-                const value: f16 = @bitCast(std.mem.readInt(u16, bytes[0..2], .little));
-                if (std.math.isNan(value)) page.nans += 1 else page.addKey(floatKey(value));
+            .ieee => {
+                const width = floatWidth(physical) orelse unreachable;
+                const raw = floatBits(physical, bytes);
+                const key = totalKey(raw, width);
+                if (isNanBits(raw, width)) page.addNan(key) else page.addKey(key);
             },
-            .signed, .unsigned, .float => switch (physical) {
+            .signed, .unsigned => switch (physical) {
                 .int32 => {
                     const raw = std.mem.readInt(u32, bytes[0..4], .little);
                     page.addKey(if (order == .signed) signedKey(@as(i32, @bitCast(raw))) else raw);
@@ -1260,14 +1265,6 @@ pub const Writer = struct {
                 .int64 => {
                     const raw = std.mem.readInt(u64, bytes[0..8], .little);
                     page.addKey(if (order == .signed) raw ^ sign_bit else raw);
-                },
-                .float => {
-                    const value: f32 = @bitCast(std.mem.readInt(u32, bytes[0..4], .little));
-                    if (std.math.isNan(value)) page.nans += 1 else page.addKey(floatKey(value));
-                },
-                .double => {
-                    const value: f64 = @bitCast(std.mem.readInt(u64, bytes[0..8], .little));
-                    if (std.math.isNan(value)) page.nans += 1 else page.addKey(floatKey(value));
                 },
                 else => unreachable,
             },
@@ -1283,7 +1280,7 @@ pub const Writer = struct {
         if (stats.min) |min| try compact.binary(6, writer.bound_bytes.items[min.start..][0..min.len]);
         if (stats.max) |max| try compact.field(7, if (max.exact) 1 else 2);
         if (stats.min) |min| try compact.field(8, if (min.exact) 1 else 2);
-        if (order == .float or order == .float16) try compact.long(9, @intCast(stats.nans));
+        if (order == .ieee) try compact.long(9, @intCast(stats.nans));
     }
 
     /// Whether every leaf has a defined order. Otherwise the footer has no
