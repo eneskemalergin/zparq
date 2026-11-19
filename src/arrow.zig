@@ -1006,18 +1006,22 @@ fn appendEntry(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) Er
 fn copyFixed(node: *const Node, value: Source, dst: []u8) Error!void {
     const raw = try bufferOf(value.array, 1);
     switch (node.store) {
-        // Comptime-sized copies for the common 4- and 8-byte widths.
-        .fixed => switch (node.width) {
-            4 => dst[0..4].* = raw[value.index * 4 ..][0..4].*,
-            8 => dst[0..8].* = raw[value.index * 8 ..][0..8].*,
-            else => @memcpy(dst, raw[value.index * node.width ..][0..node.width]),
+        // Comptime-sized copies for the common 4- and 8-byte widths. The index is
+        // the producer's, so each byte position is a checked product.
+        .fixed => {
+            const at = try checkedMul(value.index, node.width);
+            switch (node.width) {
+                4 => dst[0..4].* = raw[at..][0..4].*,
+                8 => dst[0..8].* = raw[at..][0..8].*,
+                else => @memcpy(dst, raw[at..][0..node.width]),
+            }
         },
         .widen_i8 => std.mem.writeInt(i32, dst[0..4], @as(i8, @bitCast(raw[value.index])), .little),
         .widen_u8 => std.mem.writeInt(i32, dst[0..4], raw[value.index], .little),
-        .widen_i16 => std.mem.writeInt(i32, dst[0..4], std.mem.readInt(i16, raw[value.index * 2 ..][0..2], .little), .little),
-        .widen_u16 => std.mem.writeInt(i32, dst[0..4], std.mem.readInt(u16, raw[value.index * 2 ..][0..2], .little), .little),
+        .widen_i16 => std.mem.writeInt(i32, dst[0..4], std.mem.readInt(i16, raw[try checkedMul(value.index, 2)..][0..2], .little), .little),
+        .widen_u16 => std.mem.writeInt(i32, dst[0..4], std.mem.readInt(u16, raw[try checkedMul(value.index, 2)..][0..2], .little), .little),
         .decimal => {
-            const source = raw[value.index * 16 ..][0..16];
+            const source = raw[try checkedMul(value.index, 16)..][0..16];
             const n = node.width;
             const sign: u8 = if (source[n - 1] & 0x80 != 0) 0xFF else 0;
             for (source[n..]) |byte| if (byte != sign) return error.DecimalOutOfRange;

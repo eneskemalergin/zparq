@@ -762,6 +762,28 @@ test "[failure] - [record writer]: a child offset whose byte position overflows 
     try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
 }
 
+test "[failure] - [record writer]: a nested child offset whose byte position overflows is refused" {
+    const values = [_]i64{ 1, 2, 3, 4 };
+    const buffers = [_]?*const anyopaque{ null, &values };
+    var number: Arrow.Schema = .{ .format = "l", .name = "n", .flags = 0 };
+    var inner_children = [_]*Arrow.Schema{&number};
+    var inner: Arrow.Schema = .{ .format = "+s", .name = "s", .flags = 0, .n_children = 1, .children = &inner_children };
+    var children = [_]*Arrow.Schema{&inner};
+    var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
+    // The leaf sits under a struct, so the record is shredded row by row; its
+    // offset times the 8-byte width is past the address range.
+    var number_array: Arrow.Array = .{ .offset = 1 << 61, .length = 1, .n_buffers = 2, .buffers = &buffers };
+    var inner_arrays = [_]*Arrow.Array{&number_array};
+    var inner_array: Arrow.Array = .{ .length = 1, .n_buffers = 1, .buffers = &[_]?*const anyopaque{null}, .n_children = 1, .children = &inner_arrays };
+    var child_arrays = [_]*Arrow.Array{&inner_array};
+    var root_array: Arrow.Array = .{ .length = 1, .n_buffers = 1, .buffers = &[_]?*const anyopaque{null}, .n_children = 1, .children = &child_arrays };
+    var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer sink_bytes.deinit();
+    var writer = try zparq.writer.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
+}
+
 fn allocationFailureStream(stream: *Arrow.Stream, schema: *Arrow.Schema) callconv(.c) c_int {
     _ = stream;
     _ = schema;
