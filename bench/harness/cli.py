@@ -17,6 +17,7 @@ from .constants import (
     DEFAULT_PYTHON,
     DEFAULT_REPORT_DIR,
     DEFAULT_ZEBRAC,
+    TIMING_LOCK,
 )
 from .model import HarnessError
 from .run import cmd_run
@@ -71,6 +72,12 @@ def build_parser() -> argparse.ArgumentParser:
     add_measurement(run, from_environment=True)
     add_build_options(run)
     run.add_argument("--zebrac", default=DEFAULT_ZEBRAC)
+    run.add_argument(
+        "--timing-lock",
+        type=Path,
+        default=TIMING_LOCK,
+        help="the lock file each timed batch holds, shared with validation's timing stages",
+    )
     run.add_argument("--timeout", type=float, default=float(os.environ.get("TIMEOUT", "900")))
     run.add_argument("--check-timeout", type=float, default=float(os.environ.get("CHECK_TIMEOUT", "180")))
     run.add_argument("--helper-timeout", type=float, default=float(os.environ.get("HELPER_TIMEOUT", "120")))

@@ -103,7 +103,8 @@ Each row shows the mean, the median, the minimum, and the coefficient of variati
 - Input modes differ. DuckDB, `arrow-cpp-batches`, and the zparq file variants open the path and read it positionally. The other tools read the whole file into memory first, and their RSS includes it.
 - Every report records the host, kernel, governor, CPU, memory, compiler, and reader versions. The load is read before and after each timed batch, and both values are printed. The harness installs nothing, pins no CPU, and drops no cache.
 - A tool that fails during timing fails only its own row. Its samples are marked failed, and the other tools in the batch still complete.
-- A lock prevents overlapping runs; commands have timeouts and are killed with their process group.
+- A lock on the cache prevents overlapping bench runs; commands have timeouts and are killed with their process group.
+- Each timed batch holds the machine-wide timing lock `/var/tmp/zparq-real-time.lock` (`--timing-lock`), the lock validation's timing stages hold, so timed runs from any checkout on the machine queue instead of overlapping. A batch waits at most 20 minutes for it; a lock that stays busy fails the run and names the lock. The wait is not part of the batch's timeout or its load readings.
 
 ## Caches and reports
 

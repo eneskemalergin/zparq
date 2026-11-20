@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import fcntl
 import io
 import json
 import os
@@ -1174,6 +1175,49 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(len(reports), 1)
             self.assertEqual(json.loads(reports[0].read_text())["run"]["status"], "interrupted")
 
+    def test_timing_lock_fails_naming_a_lock_that_stays_busy(self):
+        from harness.process import timing_lock
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "timing.lock"
+            with path.open("a+") as holder:
+                fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+                with self.assertRaisesRegex(HarnessError, "timing lock .*timing.lock stayed busy"):
+                    with timing_lock(path, wait_s=0.2):
+                        self.fail("the block ran without the lock")
+            with timing_lock(path, wait_s=0.2):
+                pass
+
+    def test_timed_batches_hold_the_timing_lock(self):
+        from harness import run as run_module
+        from harness.run import cmd_run
+
+        if not DEFAULT_PYTHON.exists():
+            self.skipTest(f"benchmark Python environment is missing: {DEFAULT_PYTHON}")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / "data"
+            data.mkdir()
+            write_parquet(DEFAULT_PYTHON, data / "benches_tiny.parquet", {"int64": ["int64", [1, 2, None, 4]]})
+            tool = stub_scan_tool(root, "stub-ok", "rows=4 nulls=1 acc=7")
+            args = run_namespace(root, data, make_zebrac_stub(root))
+            held = []
+            real_zebrac = run_module.run_zebrac
+
+            def zebrac_under_lock(*call, **options):
+                with args.timing_lock.open("a+") as probe:
+                    try:
+                        fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        held.append(True)
+                    else:
+                        held.append(False)
+                return real_zebrac(*call, **options)
+
+            with patch("harness.run.make_tools", return_value=[tool]), patch("harness.run.run_zebrac", side_effect=zebrac_under_lock), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cmd_run(args), 0)
+            self.assertEqual(held, [True])
+
     def test_run_orchestration_with_stub_tools(self):
         from harness.run import cmd_run
 
@@ -1274,6 +1318,7 @@ def run_namespace(root, data, zebrac, **changes):
         timeout=60,
         check_timeout=60,
         build_timeout=120,
+        timing_lock=root / "timing.lock",
     )
     values.update(changes)
     return argparse.Namespace(**values)

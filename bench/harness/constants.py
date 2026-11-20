@@ -33,6 +33,14 @@ DEFAULT_REPORT_DIR = ROOT / "tmp" / "bench" / "reports"
 
 DEFAULT_PYTHON = TOOLS_BIN / "peer-python"
 
+# The machine-wide timing lock. Validation's timing stages hold the same file
+# (`timing_lock` in validation/run.sh), so timed runs from any checkout on one
+# machine queue on it instead of overlapping. A timed batch waits at most
+# TIMING_LOCK_WAIT_S for it, as those stages do.
+TIMING_LOCK = Path("/var/tmp/zparq-real-time.lock")
+
+TIMING_LOCK_WAIT_S = 1200
+
 # The only PATH a measured process sees; see environment.bench_env.
 MEASURED_PATH = "/usr/local/bin:/usr/bin:/bin"
 

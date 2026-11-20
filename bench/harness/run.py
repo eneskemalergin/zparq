@@ -21,6 +21,7 @@ from .cases import check_identity, discover_cases, load_expected_batch, runtime_
 from .catalog import assign_eligibility, make_tools, select_tools
 from .environment import bench_env, build_env, host_info
 from .model import Case, HarnessError, HostInfo, Measurement, Tool
+from .process import timing_lock
 from .report import fmt_seconds, write_report
 from .runner import (
     acceptance_error,
@@ -341,8 +342,10 @@ def check_only_results(session: Session, cases: list[Case], to_time: dict[str, l
 def time_batches(session: Session, cases: list[Case], to_time: dict[str, list[Pending]], report_dir: Path) -> None:
     """Time one zebrac batch per case, holding every row of that case that needs timing.
 
-    The batch's load is read before and after it, so a report can show whether
-    the machine changed during the batch.
+    Each batch holds the machine-wide timing lock, so it never overlaps another
+    timed run on the machine; a lock that stays busy fails the run. The batch's
+    load is read before and after it, so a report can show whether the machine
+    changed during the batch.
     """
     args = session.args
     measurement = session.measurement
@@ -352,16 +355,18 @@ def time_batches(session: Session, cases: list[Case], to_time: dict[str, list[Pe
             continue
         log(args, f"[time] {case.id} / {', '.join(item.tool.id for item in items)}")
         raw_path = report_dir / "raw" / f"{safe_name(case.id)}.json"
-        load_before = load1()
-        raw, zebrac_error = run_zebrac(
-            case,
-            [item.tool for item in items],
-            measurement,
-            raw_path,
-            session.env,
-            args,
-        )
-        load_after = load1()
+        # The wait for the lock is outside the batch's timeout and its load readings.
+        with timing_lock(args.timing_lock):
+            load_before = load1()
+            raw, zebrac_error = run_zebrac(
+                case,
+                [item.tool for item in items],
+                measurement,
+                raw_path,
+                session.env,
+                args,
+            )
+            load_after = load1()
         if raw is None:
             for item in items:
                 session.fail(

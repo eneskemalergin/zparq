@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import shlex
 import signal
 import subprocess
-from collections.abc import Sequence
+import time
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
-from .constants import ROOT
+from .constants import ROOT, TIMING_LOCK_WAIT_S
 from .model import HarnessError
 
 
@@ -55,6 +58,30 @@ def run_command(
         detail = (result.stderr or result.stdout or "").strip()
         raise HarnessError(f"command failed ({result.returncode}): {shlex.join(argv)}\n{detail[-2000:]}")
     return result
+
+@contextlib.contextmanager
+def timing_lock(path: Path, wait_s: float = TIMING_LOCK_WAIT_S) -> Iterator[None]:
+    """Holds the flock on PATH while the block runs, the lock that flock(1) takes in
+    validation/run.sh. Waits at most WAIT_S seconds for it, then raises HarnessError
+    naming the lock. The descriptor is not inherited, so a child never keeps it."""
+    with path.open("a+") as handle:
+        deadline = time.monotonic() + wait_s
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise HarnessError(
+                        f"the timing lock {path} stayed busy for {wait_s:.0f} s; another timing run holds it"
+                    ) from None
+                time.sleep(min(1.0, left))
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
 
 _VERSION_MEMO: dict[tuple[str, ...], str] = {}
 
