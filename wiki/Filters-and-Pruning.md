@@ -28,7 +28,7 @@ flowchart TD
 `pruning.parquet` holds the ids 0 to 2999 in order, in three row groups whose `id` pages hold 256 rows each, and 232 for the last page of a group ([Inside a Parquet file](Inside-a-Parquet-File#the-layout) draws them). The example program prints each batch the filtered stream returns, then how many rows came back and how many of those are in the range:
 
 ```console
-$ ./zig-out/bin/examples filter pruning.parquet 2500 2600
+$ ./zig-out/bin/examples filter tests/data/pruning.parquet 2500 2600
 rows=512 ids 2256 to 2767
 returned=512 matching=101
 ```
@@ -45,7 +45,7 @@ returned=512 matching=101
 The same filter on the range 250 to 349 reads row group 0 only, and in it the two pages that cover the range:
 
 ```console
-$ ./zig-out/bin/examples filter pruning.parquet 250 349
+$ ./zig-out/bin/examples filter tests/data/pruning.parquet 250 349
 rows=512 ids 0 to 511
 returned=512 matching=100
 ```

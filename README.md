@@ -94,6 +94,7 @@ Snappy 1.2.2 is fetched by the build and compiled in; `-Dsnappy=system` links th
 zig build test --summary all
 zig build test -Doptimize=ReleaseFast --summary all  # Zig 0.16
 zig build test -Doptimize=fast --summary all         # Zig 0.17
+zig build examples                                   # the wiki's example programs, in zig-out/bin
 ```
 
 To use zparq from another Zig project, check out the repository and add it to the project's `build.zig.zon` by path:

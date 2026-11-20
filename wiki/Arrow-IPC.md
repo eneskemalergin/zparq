@@ -44,8 +44,8 @@ try writer.finish();
 ```
 
 ```console
-$ ./zig-out/bin/examples ipc pruning.parquet pruning.arrow
-$ python3 read_ipc.py pruning.arrow pruning.parquet
+$ ./zig-out/bin/examples ipc tests/data/pruning.parquet zig-out/pruning.arrow
+$ python3 examples/read_ipc.py zig-out/pruning.arrow tests/data/pruning.parquet
 batches: 3 rows: 3000
 id: int64
 key: int32
@@ -55,7 +55,7 @@ tags: list<element: int32>
 same as the Parquet file: True
 ```
 
-`read_ipc.py` opens the file with PyArrow 25.0.1, prints its batch count, row count, and schema, and compares the table with PyArrow's reading of `pruning.parquet`. There is one batch per row group, because `max_rows` is 1000 and a batch never spans two row groups.
+`examples/read_ipc.py` opens the file with PyArrow 25.0.1, prints its batch count, row count, and schema, and compares the table with PyArrow's reading of `pruning.parquet`. There is one batch per row group, because `max_rows` is 1000 and a batch never spans two row groups.
 
 - `writeArray(array)` writes one record batch and borrows the array for the call. A root struct with nulls fails with `error.InvalidArray`, because an IPC record batch has no validity for its rows. `writeStream(stream)` writes every batch of a C stream and releases each array after writing it.
 - `finish()` writes the end marker (and, for a file, the footer) and flushes. `deinit()` only frees. A writer that fails stays failed, and its output has no end marker or footer.

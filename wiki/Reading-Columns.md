@@ -45,7 +45,7 @@ for (0..list.len()) |row| {
 The example program prints the counts, the levels, and each row rebuilt from its slots:
 
 ```console
-$ ./zig-out/bin/examples levels nested_strings.parquet
+$ ./zig-out/bin/examples levels tests/data/nested_strings.parquet
 rows=4 entries=6 slots=4 nulls=4
 definition: 0 1 2 3 2 3
 repetition: 0 0 0 0 1 1
@@ -75,7 +75,7 @@ while (try column.next()) |view| {
 On the `id` column of `pruning.parquet`, whose chunk in row group 0 holds four pages of 256, 256, 256, and 232 rows:
 
 ```console
-$ ./zig-out/bin/examples cursor pruning.parquet 300
+$ ./zig-out/bin/examples cursor tests/data/pruning.parquet 300
 view rows=256 ids 0 to 255
 view rows=256 ids 256 to 511
 view rows=256 ids 512 to 767
@@ -105,7 +105,7 @@ while (try stream.next()) |batch| {
 The example program prints each record's entries and definition levels:
 
 ```console
-$ ./zig-out/bin/examples records nested_strings.parquet
+$ ./zig-out/bin/examples records tests/data/nested_strings.parquet
 record 0: entries=1 definition: 0
 record 1: entries=1 definition: 1
 record 2: entries=1 definition: 2

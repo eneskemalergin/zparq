@@ -16,7 +16,7 @@ while (try stream.next()) |batch| {
 `pruning.parquet` has three row groups of 1000 rows. Reading its `id` field with `max_rows = 400`, and printing each batch's size and first and last id:
 
 ```console
-$ ./zig-out/bin/examples batches pruning.parquet 400
+$ ./zig-out/bin/examples batches tests/data/pruning.parquet 400
 rows=400 ids 0 to 399
 rows=400 ids 400 to 799
 rows=200 ids 800 to 999

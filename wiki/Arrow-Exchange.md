@@ -48,7 +48,7 @@ for (schema.children.?[0..@intCast(schema.n_children)]) |child| {
 ```
 
 ```console
-$ ./zig-out/bin/examples arrow logical_types.parquet
+$ ./zig-out/bin/examples arrow tests/data/logical_types.parquet
 struct format=+s rows=4
   i8         c
   u8         C

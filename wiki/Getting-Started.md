@@ -83,10 +83,12 @@ pub fn main(init: std.process.Init) !void {
 
 ## 4. Run it
 
+From the repository root, `zig build examples` builds this program as `zig-out/bin/consumer`, with the other example programs. The runs name the files of `tests/data` by path.
+
 `flat_plain.parquet` holds eight rows of seven flat columns, written by PyArrow:
 
 ```console
-$ ./zig-out/bin/consumer flat_plain.parquet
+$ ./zig-out/bin/consumer tests/data/flat_plain.parquet
 b rows=8 nulls=2
 i32 rows=8 nulls=0
 i64 rows=8 nulls=2
@@ -101,7 +103,7 @@ Each column has one value slot per row, and the null count is the number of rows
 `nested_strings.parquet` holds one column of four lists of strings: `null`, `[]`, `[null]`, and `["a", null, "bb"]`.
 
 ```console
-$ ./zig-out/bin/consumer nested_strings.parquet
+$ ./zig-out/bin/consumer tests/data/nested_strings.parquet
 items.list.element rows=4 nulls=4
 ```
 

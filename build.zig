@@ -69,11 +69,30 @@ pub fn build(b: *std.Build) void {
 
     // Zig 0.17 takes the paths of a format step as LazyPath values; Zig 0.16 takes strings.
     const fmt_paths = if (comptime builtin.zig_version.minor >= 17)
-        &[_]std.Build.LazyPath{ b.path("src"), b.path("tests"), b.path("build.zig"), b.path("build.zig.zon") }
+        &[_]std.Build.LazyPath{ b.path("src"), b.path("tests"), b.path("examples"), b.path("build.zig"), b.path("build.zig.zon") }
     else
-        &[_][]const u8{ "src", "tests", "build.zig", "build.zig.zon" };
+        &[_][]const u8{ "src", "tests", "examples", "build.zig", "build.zig.zon" };
     const fmt = b.addFmt(.{ .paths = fmt_paths, .check = true });
-    b.step("fmt", "Fail when src/, tests/, or the build files are not zig fmt clean").dependOn(&fmt.step);
+    b.step("fmt", "Fail when src/, tests/, examples/, or the build files are not zig fmt clean").dependOn(&fmt.step);
+
+    // The example programs of the wiki pages, built against this module and installed
+    // in zig-out/bin. They are not part of the package: a consumer does not need them.
+    const examples = b.step("examples", "Build the example programs of the wiki pages against this module");
+    for ([_]struct { name: []const u8, root: []const u8 }{
+        .{ .name = "examples", .root = "examples/main.zig" },
+        .{ .name = "consumer", .root = "validation/consumer/main.zig" },
+    }) |program| {
+        const exe = b.addExecutable(.{
+            .name = program.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(program.root),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "zparq", .module = module }},
+            }),
+        });
+        examples.dependOn(&b.addInstallArtifact(exe, .{}).step);
+    }
 
     const test_step = b.step("test", "Run the unit tests in src/ and tests/");
     if (suite != .public) {

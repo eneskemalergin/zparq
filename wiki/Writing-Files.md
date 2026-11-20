@@ -39,11 +39,11 @@ try writer.writeBatch(&views);
 try writer.finish();
 ```
 
-PyArrow 25.0.1 reads the file back. `read_copy.py` prints the footer's `created_by`, each column's codec, encodings, and statistics, and whether the values equal the source's:
+PyArrow 25.0.1 reads the file back. `examples/read_copy.py` prints the footer's `created_by`, each column's codec, encodings, and statistics, and whether the values equal the source's:
 
 ```console
-$ ./zig-out/bin/examples copy flat_plain.parquet copy.parquet
-$ python3 read_copy.py copy.parquet flat_plain.parquet
+$ ./zig-out/bin/examples copy tests/data/flat_plain.parquet zig-out/copy.parquet
+$ python3 examples/read_copy.py zig-out/copy.parquet tests/data/flat_plain.parquet
 created_by: zparq version 0.1.0
 i32 ZSTD PLAIN/RLE min -8 max 7 nulls 0
 i64 ZSTD PLAIN/RLE min -9223372036854775808 max 4611686018427387904 nulls 2
