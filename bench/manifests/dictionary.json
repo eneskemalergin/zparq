@@ -18,11 +18,7 @@
       "column": "int64",
       "reduction": "sum_i64_mod64",
       "tier": "dictionary",
-      "notes": "Sum of the dictionary-encoded int64 values, one dictionary page of 2**20 entries.",
-      "exclude": {
-        "zig-parquet": "zig-parquet 0.2.0 sums this dictionary wrongly; the failing check is recorded in the report",
-        "zig-parquet-c": "zig-parquet 0.2.0 sums this dictionary wrongly; the failing check is recorded in the report"
-      }
+      "notes": "Sum of the dictionary-encoded int64 values, one dictionary page of 2**20 entries."
     }
   ]
 }
