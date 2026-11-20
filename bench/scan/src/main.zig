@@ -4,7 +4,8 @@
 //!   --layout dense|spaced
 //!   --source buffer|file
 //!   --reader reopen|reuse|stream|arrow|records|fields
-//!     (stream, arrow, records, and fields require --source file)
+//!     (arrow, records, and fields require --source file; stream reads either
+//!     source, a buffer holding the whole file read once before the scans)
 //!   --bool-reduce per-value|packed (default packed)
 //!   --reduction bytes_sum_mod64 (a byte-array column sums its bytes, not its lengths)
 //!
@@ -75,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
     var batch: zparq.ColumnChunk = .{};
     defer batch.deinit(allocator);
     var result: Reduced = .{};
-    if (reader_mode == .records or reader_mode == .fields or reader_mode == .arrow or reader_mode == .stream) {
+    if (reader_mode == .records or reader_mode == .fields or reader_mode == .arrow or (reader_mode == .stream and source == .file)) {
         if (source != .file) return error.InvalidArgument;
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
@@ -84,21 +85,22 @@ pub fn main(init: std.process.Init) !void {
         switch (reader_mode) {
             .records => result = try scanRecords(allocator, &reader, column_name, repeats),
             .fields => result = try scanFields(allocator, &reader, column_name, repeats),
-            .arrow, .stream => {
+            .arrow => {
                 const selected = reader.findColumn(column_name) orelse return error.MissingColumn;
-                const column = try scalarKind(&reader, selected);
-                result = if (reader_mode == .arrow)
-                    try scanArrow(allocator, &reader, selected, column, bytes_sum, repeats)
-                else
-                    try scanStream(&reader, selected, column, bytes_sum, repeats);
+                result = try scanArrow(allocator, &reader, selected, try scalarKind(&reader, selected), bytes_sum, repeats);
             },
+            .stream => result = try streamColumn(&reader, column_name, bytes_sum, repeats),
             .reopen, .reuse => unreachable,
         }
     } else switch (source) {
         .buffer => {
             const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
             defer allocator.free(bytes);
-            if (reader_mode == .reuse) {
+            if (reader_mode == .stream) {
+                var reader = try zparq.openBuffer(allocator, bytes, .{});
+                defer reader.deinit();
+                result = try streamColumn(&reader, column_name, bytes_sum, repeats);
+            } else if (reader_mode == .reuse) {
                 var reader = try zparq.openBuffer(allocator, bytes, .{});
                 defer reader.deinit();
                 result = try runRepeated(allocator, &reader, column_name, layout, bool_reduce, bytes_sum, repeats, &batch);
@@ -323,6 +325,12 @@ fn reduceArray(out: *Reduced, array: *const zparq.arrow.Array, column: Column, b
             }
         },
     }
+}
+
+/// Scans the scalar column `name` with one column cursor, page by page.
+fn streamColumn(reader: *zparq.Reader, name: []const u8, bytes_sum: bool, repeats: usize) !Reduced {
+    const selected = reader.findColumn(name) orelse return error.MissingColumn;
+    return scanStream(reader, selected, try scalarKind(reader, selected), bytes_sum, repeats);
 }
 
 fn scanStream(reader: *zparq.Reader, index: usize, column: Column, bytes_sum: bool, repeats: usize) !Reduced {
