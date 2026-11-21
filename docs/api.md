@@ -63,7 +63,7 @@ cursor.next() Error!?ColumnView
 cursor.rewind() void
 cursor.select(group, column) Error!void
 cursor.deinit() void
-ColumnView.copy(view, allocator) error{OutOfMemory}!ColumnChunk
+ColumnView.copy(view, allocator) error{OutOfMemory, UnsupportedPhysicalType}!ColumnChunk
 ```
 
 - **Borrows** the reader, which must not move while the cursor lives, and each `ColumnView` until the next call.
