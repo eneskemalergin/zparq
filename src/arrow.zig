@@ -164,6 +164,11 @@ pub fn exportBatch(allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, 
     };
     if (batch.value_count > std.math.maxInt(i64)) return error.OffsetOverflow;
     if (batch.physical_type == .byte_array and batch.bytes.items.len > std.math.maxInt(i32)) return error.OffsetOverflow;
+    // Values a batch borrows from a page are copied in, so the array owns every buffer it names.
+    if (batch.borrowed_values) |borrowed| {
+        try batch.value_bytes.appendSlice(allocator, borrowed);
+        batch.borrowed_values = null;
+    }
     const schema_owner = try allocator.create(SchemaOwner);
     errdefer allocator.destroy(schema_owner);
     const owned_name = try allocator.dupeSentinel(u8, name, 0);

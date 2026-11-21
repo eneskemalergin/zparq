@@ -77,6 +77,10 @@ pub const PageReader = struct {
     /// Set until the first entries of the chunk are decoded. They must start a
     /// record: a repeated leaf whose first repetition level is not zero is corrupt.
     at_start: bool = true,
+    /// Lets a window of PLAIN fixed-width values borrow them from the page body
+    /// (`decode.Options.borrow_values`). Only a reader whose batch is emptied by
+    /// `readWindow` before each page may set it, since `fill` appends.
+    borrow_values: bool = false,
 
     /// A reader with no chunk: `fill` is never called on it, and `deinit`
     /// frees only buffers it owns. Holds no file state.
@@ -256,6 +260,7 @@ pub const PageReader = struct {
                 .verify_checksums = options.verify_checksums,
                 .max_page_bytes = options.max_uncompressed_page_bytes,
                 .max_decode_bytes = @min(options.max_decode_bytes orelse reader_mod.default_column_decode_bytes, limits.max_decode_bytes),
+                .borrow_values = pages.borrow_values,
             },
         };
     }

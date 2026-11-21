@@ -524,7 +524,7 @@ pub const Writer = struct {
                 // Every entry holds a value, so the PLAIN values are one run of value slots.
                 const width = fixedValueBytes(field).?;
                 const count = entry - first;
-                const values = batch.value_bytes.items[first_slot * width ..][0 .. count * width];
+                const values = batch.valueBytes()[first_slot * width ..][0 .. count * width];
                 const order = writer.orders[writer.column];
                 if (order != .none) for (0..count) |k| try writer.observe(batch.physical_type, order, values[k * width ..][0..width]);
                 try out.writeAll(values);
@@ -556,7 +556,7 @@ pub const Writer = struct {
                     },
                     else => {
                         const width = batch.physical_type.fixedWidth(batch.type_length).?;
-                        const bytes = batch.value_bytes.items[current_slot * width ..][0..width];
+                        const bytes = batch.valueBytes()[current_slot * width ..][0..width];
                         try writer.observe(batch.physical_type, writer.orders[writer.column], bytes);
                         try writer.putValue(out, use_dictionary, bytes);
                     },
@@ -668,7 +668,7 @@ pub const Writer = struct {
                 if (index % 8 == 0) try pending.value_bytes.append(allocator, 0);
                 bits.set(pending.value_bytes.items, index, !absent and view.boolean(i));
             } else {
-                const bytes = view.batch.value_bytes.items[(view.offset + i) * width ..][0..width];
+                const bytes = view.batch.valueBytes()[(view.offset + i) * width ..][0..width];
                 try pending.value_bytes.appendSlice(allocator, bytes);
             }
             pending.len += 1;
@@ -862,9 +862,9 @@ pub const Writer = struct {
             const order = writer.orders[writer.column];
             if (order != .none) for (0..view.len) |i| {
                 const start = (view.offset + i) * width;
-                try writer.observe(field.physical_type, order, view.batch.value_bytes.items[start..][0..width]);
+                try writer.observe(field.physical_type, order, view.batch.valueBytes()[start..][0..width]);
             };
-            try out.writeAll(view.batch.value_bytes.items[view.offset * width ..][0 .. view.len * width]);
+            try out.writeAll(view.batch.valueBytes()[view.offset * width ..][0 .. view.len * width]);
         } else if (field.physical_type == .byte_array and !use_dictionary and view.nullCount() == 0) {
             try writer.writePlainByteArrays(out, view);
         } else for (0..view.len) |i| {

@@ -61,6 +61,11 @@ pub const ColumnChunk = struct {
     dict_offsets: std.ArrayList(u32) = .empty,
     def_levels: std.ArrayList(u16) = .empty,
     rep_levels: std.ArrayList(u16) = .empty,
+    /// The fixed-width values when they are read in place from a decoded page
+    /// instead of copied into `value_bytes`, which is then empty. Only a column
+    /// cursor's batch borrows, and only until it reads its next page; `clear`
+    /// drops the slice. `valueBytes` returns the values from either storage.
+    borrowed_values: ?[]const u8 = null,
 
     pub fn deinit(batch: *ColumnChunk, allocator: std.mem.Allocator) void {
         batch.validity_bits.deinit(allocator);
@@ -80,6 +85,7 @@ pub const ColumnChunk = struct {
         batch.value_count = 0;
         batch.null_slots = 0;
         batch.row_count = 0;
+        batch.borrowed_values = null;
         batch.validity_bits.clearRetainingCapacity();
         batch.value_bytes.clearRetainingCapacity();
         batch.offsets.clearRetainingCapacity();
@@ -123,6 +129,12 @@ pub const ColumnChunk = struct {
         return batch.row_count;
     }
 
+    /// The bytes of the fixed-width value slots, back to back: the batch's own
+    /// buffer, or the page bytes a column cursor's batch borrows.
+    pub fn valueBytes(batch: *const ColumnChunk) []const u8 {
+        return batch.borrowed_values orelse batch.value_bytes.items;
+    }
+
     /// Returns the fixed-width values as `T`. `T` may be the column's own
     /// type or an integer of the same width and opposite signedness:
     /// `i32` or `u32` for INT32, `i64` or `u64` for INT64, `f32` for FLOAT,
@@ -138,7 +150,7 @@ pub const ColumnChunk = struct {
         };
         if (batch.physical_type != expected) return error.TypeMismatch;
         const count = batch.value_count;
-        const bytes = batch.value_bytes.items[0 .. count * @sizeOf(T)];
+        const bytes = batch.valueBytes()[0 .. count * @sizeOf(T)];
         return @as([*]align(1) const T, @ptrCast(bytes.ptr))[0..count];
     }
 
@@ -195,7 +207,7 @@ pub const ColumnChunk = struct {
             .byte_array => return batch.bytes.items[batch.offsets.items[i]..batch.offsets.items[i + 1]],
             .fixed_len_byte_array => {
                 const width = batch.type_length;
-                return batch.value_bytes.items[i * width ..][0..width];
+                return batch.valueBytes()[i * width ..][0..width];
             },
             else => unreachable,
         }

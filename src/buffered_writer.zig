@@ -174,7 +174,7 @@ pub const BufferedWriter = struct {
             },
             else => {
                 const width = column.physical_type.fixedWidth(column.type_length).?;
-                if (absent) column.value_bytes.appendNTimesAssumeCapacity(0, width) else column.value_bytes.appendSliceAssumeCapacity(view.batch.value_bytes.items[(view.offset + row) * width ..][0..width]);
+                if (absent) column.value_bytes.appendNTimesAssumeCapacity(0, width) else column.value_bytes.appendSliceAssumeCapacity(view.batch.valueBytes()[(view.offset + row) * width ..][0..width]);
             },
         }
         column.len += 1;

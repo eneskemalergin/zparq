@@ -134,7 +134,7 @@ pub const ColumnView = struct {
             bits.copy(result.value_bytes.items, 0, source.value_bytes.items, view.offset, view.len);
         } else {
             const width = source.physical_type.fixedWidth(source.type_length) orelse return error.UnsupportedPhysicalType;
-            try result.value_bytes.appendSlice(allocator, source.value_bytes.items[view.offset * width ..][0 .. view.len * width]);
+            try result.value_bytes.appendSlice(allocator, source.valueBytes()[view.offset * width ..][0 .. view.len * width]);
         }
         if (source.max_definition_level > 1) try result.def_levels.appendSlice(allocator, source.def_levels.items[view.offset..][0..view.len]);
         return result;
@@ -158,7 +158,11 @@ pub const ColumnCursor = struct {
 
     fn initLeaf(reader: *const reader_mod.Reader, row_group: usize, column_index: usize, options: ColumnCursorOptions) Error!ColumnCursor {
         if (options.max_rows == 0 or options.max_output_bytes == 0 or options.max_header_bytes == 0) return error.InvalidOptions;
-        return .{ .pages = try PageReader.init(reader, row_group, column_index), .options = options };
+        var pages = try PageReader.init(reader, row_group, column_index);
+        // Each window is one read from one page, and the page stays until the next
+        // window clears the batch, so a window may borrow its values from the page.
+        pages.borrow_values = true;
+        return .{ .pages = pages, .options = options };
     }
 
     /// Restarts the same immutable column chunk, retaining all page buffers.

@@ -41,6 +41,7 @@ See [Reading columns](../wiki/Reading-Columns.md).
 
 ```zig
 batch.values(comptime T: type) error{TypeMismatch}![]align(1) const T
+batch.valueBytes() []const u8
 batch.isNull(i: usize) bool
 batch.byteArray(i: usize) []const u8
 batch.rowCount() usize
@@ -51,6 +52,7 @@ batch.deinit(allocator) void
 - **Owns** its buffers. `deinit(allocator)` frees them.
 - `batch.null_entries` is a `usize` field: the level entries without a value.
 - **Borrows** returned slices until the batch changes or is freed.
+- A column cursor's batch may hold its fixed-width values in the page it read instead of its own buffer (`borrowed_values`). `values`, `byteArray`, and `valueBytes`, the slot bytes back to back, read either storage, and the writers and `copy` read through them.
 - `listView` allocates a `ListView`, freed with `deinit(allocator)`.
 
 ## Cursors and views
@@ -65,6 +67,7 @@ ColumnView.copy(view, allocator) error{OutOfMemory}!ColumnChunk
 ```
 
 - **Borrows** the reader, which must not move while the cursor lives, and each `ColumnView` until the next call.
+- A window of a PLAIN fixed-width page whose rows all hold a value reads them in place from the page, without a copy: from the source buffer when the page is stored uncompressed, otherwise from the cursor's own page buffer. They are valid for as long as the view.
 - **Owns** the chunk from `copy`, independent of the cursor.
 - **Fails with** `CursorFailed` after an error, until `rewind`, `select`, or `deinit`.
 

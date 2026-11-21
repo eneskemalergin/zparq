@@ -60,6 +60,12 @@ pub const Options = struct {
     verify_checksums: bool = true,
     max_page_bytes: u32 = 64 * 1024 * 1024,
     max_decode_bytes: usize = std.math.maxInt(usize),
+    /// Lets a PLAIN fixed-width step whose entries all hold values, decoded
+    /// into an empty batch, borrow its values from the page body instead of
+    /// copying them (`ColumnChunk.borrowed_values`). The caller keeps the body
+    /// unchanged while the batch holds them: a column cursor reads its next
+    /// page only after it clears its batch.
+    borrow_values: bool = false,
 };
 
 /// Byte buffer aligned for the fixed-width values it holds.
@@ -638,7 +644,7 @@ fn decodeEntriesInner(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usi
     }
     const step: Step = .{ .ctx = ctx, .batch = batch, .cursor = cursor };
     const counts = try levelStep(step, n);
-    try valueStep(step, counts);
+    if (!try lendValues(step, counts)) try valueStep(step, counts);
     cursor.left -= n;
     cursor.present_done += counts.present;
     batch.len += n;
@@ -782,6 +788,28 @@ fn levelStep(step: Step, n: usize) Error!Counts {
         slot += 1;
     }
     return record(batch, n, .{ .present = present, .slots = slots });
+}
+
+/// Points the batch at the step's values in the page body instead of copying
+/// them, when `Options.borrow_values` allows it, the page is PLAIN and fixed
+/// width, every entry holds a value, and the batch is empty. Returns whether it
+/// did. Values a batch borrowed are copied into `value_bytes` before a step
+/// appends more, so one buffer holds them all. Kept apart from `valueStep`, whose
+/// copy and expansion loops are unchanged by it.
+noinline fn lendValues(step: Step, counts: Counts) Error!bool {
+    const batch = step.batch;
+    const cursor = step.cursor;
+    if (batch.borrowed_values) |borrowed| {
+        try batch.value_bytes.appendSlice(step.ctx.allocator, borrowed);
+        batch.borrowed_values = null;
+    }
+    if (!step.ctx.options.borrow_values or cursor.encoding != .plain or counts.slots != counts.present or batch.value_count != 0) return false;
+    const width = batch.physical_type.fixedWidth(batch.type_length) orelse return false;
+    const len = std.math.mul(usize, counts.present, width) catch return error.CorruptPage;
+    if (len > cursor.body.len - cursor.pos) return error.CorruptPage;
+    batch.borrowed_values = cursor.body[cursor.pos..][0..len];
+    cursor.pos += len;
+    return true;
 }
 
 fn valueStep(step: Step, counts: Counts) Error!void {
@@ -1500,6 +1528,40 @@ fn expectDictionaryTestWindow(batch: *const ColumnChunk) !void {
     try std.testing.expectEqual(@as(usize, 2), batch.dictionaryLen(3));
     try std.testing.expectEqual(@as(usize, 2), batch.dictionaryLen(2));
     try std.testing.expectEqual(@as(usize, 1), batch.dictionaryLen(1));
+}
+
+test "[unit] - [borrowed values]: a PLAIN step lends the page's values and a later step copies them" {
+    const gpa = std.testing.allocator;
+    var scratch: Scratch = .{};
+    defer scratch.deinit(gpa);
+    var batch: ColumnChunk = .{};
+    defer batch.deinit(gpa);
+    const column: Column = .{ .node = 0, .path = &.{"v"}, .physical_type = .int32, .type_length = 0, .max_definition_level = 0, .max_repetition_level = 0, .element_definition_level = 0 };
+    setColumn(&batch, column, .spaced);
+    // Four required INT32 values, PLAIN: 7, -1, 300, 9.
+    const body = [_]u8{ 7, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0x2c, 0x01, 0, 0, 9, 0, 0, 0 };
+    const header: page.Header = .{ .page_type = .data_page, .uncompressed_size = body.len, .compressed_size = body.len, .data = .{ .num_values = 4, .encoding = .plain, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
+    for ([_]bool{ true, false }) |borrow| {
+        batch.clear();
+        const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = column, .compression = .uncompressed, .options = .{ .borrow_values = borrow } };
+        var cursor: Cursor = .{};
+        _ = try startDataPage(ctx, &batch, &cursor, .{ .header = header, .payload = &body, .offset = 0 });
+        try decodeEntries(ctx, &batch, &cursor, 3, false);
+        if (borrow) {
+            try std.testing.expectEqual(@as([*]const u8, &body), batch.borrowed_values.?.ptr);
+            try std.testing.expectEqual(@as(usize, 12), batch.borrowed_values.?.len);
+            try std.testing.expectEqual(@as(usize, 0), batch.value_bytes.items.len);
+        } else {
+            try std.testing.expectEqual(@as(?[]const u8, null), batch.borrowed_values);
+        }
+        // A second step into the same batch needs one buffer for all four values.
+        try decodeEntries(ctx, &batch, &cursor, 1, false);
+        try finishDataPage(&cursor);
+        try std.testing.expectEqual(@as(?[]const u8, null), batch.borrowed_values);
+        const values = try batch.values(i32);
+        try std.testing.expectEqual(@as(usize, 4), values.len);
+        for ([_]i32{ 7, -1, 300, 9 }, values) |expected, actual| try std.testing.expectEqual(expected, actual);
+    }
 }
 
 test "[unit] - [dictionary output]: one window dictionary holds dictionary and PLAIN pages" {

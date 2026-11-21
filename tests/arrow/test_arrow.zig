@@ -191,6 +191,23 @@ test "[integration] - [Arrow release]: array and schema survive reader destructi
     try std.testing.expect(array.release == null);
 }
 
+test "[unit] - [Arrow release]: an exported batch owns the values it borrowed" {
+    // A batch whose values lie in a page it borrows from, as a column cursor's does.
+    var page = [_]i64{ 4, -5, 6 };
+    var batch: zparq.ColumnChunk = .{ .physical_type = .int64, .len = 3, .value_count = 3, .row_count = 3, .borrowed_values = std.mem.sliceAsBytes(&page) };
+    defer batch.deinit(gpa);
+    var exported = try zparq.arrow.exportBatch(gpa, &batch, "lent");
+    defer exported.schema.release.?(&exported.schema);
+    var array = exported.array;
+    defer array.release.?(&array);
+    const buffer = array.buffers.?[1].?;
+    try std.testing.expect(@intFromPtr(buffer) != @intFromPtr(&page));
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(buffer) % 16);
+    page = .{ 0, 0, 0 };
+    const values: [*]const i64 = @ptrCast(@alignCast(buffer));
+    try std.testing.expectEqualSlices(i64, &.{ 4, -5, 6 }, values[0..3]);
+}
+
 test "[integration] - [Arrow stream]: returned arrays survive stream release and early termination" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     var reader_open = true;
