@@ -1438,7 +1438,10 @@ test "[unit] - [record batch]: compacts a window to the entries no batch has tak
     try compact(allocator, &leaf, &remap);
     try std.testing.expectEqual(@as(usize, 0), leaf.entry);
     try std.testing.expectEqual(@as(usize, 2), leaf.pages.batch.len);
-    try std.testing.expectEqualSlices(i32, &.{ 12, 13 }, leaf.pages.batch.values(i32) catch unreachable);
+    const kept = leaf.pages.batch.values(i32) catch unreachable;
+    try std.testing.expectEqual(@as(usize, 2), kept.len);
+    try std.testing.expectEqual(@as(i32, 12), kept[0]);
+    try std.testing.expectEqual(@as(i32, 13), kept[1]);
     // The released window is freed, not kept as the spare.
     try std.testing.expectEqual(@as(u128, 0), decode.batchBytes(&leaf.spare));
 }

@@ -126,8 +126,8 @@ pub const ColumnChunk = struct {
     /// Returns the fixed-width values as `T`. `T` may be the column's own
     /// type or an integer of the same width and opposite signedness:
     /// `i32` or `u32` for INT32, `i64` or `u64` for INT64, `f32` for FLOAT,
-    /// `f64` for DOUBLE, and `[12]u8` for INT96.
-    pub fn values(batch: *const ColumnChunk, comptime T: type) error{TypeMismatch}![]const T {
+    /// `f64` for DOUBLE, and `[12]u8` for INT96. The slice may be unaligned.
+    pub fn values(batch: *const ColumnChunk, comptime T: type) error{TypeMismatch}![]align(1) const T {
         const expected: PhysicalType = switch (T) {
             i32, u32 => .int32,
             i64, u64 => .int64,
@@ -139,7 +139,7 @@ pub const ColumnChunk = struct {
         if (batch.physical_type != expected) return error.TypeMismatch;
         const count = batch.value_count;
         const bytes = batch.value_bytes.items[0 .. count * @sizeOf(T)];
-        return @as([*]const T, @ptrCast(@alignCast(bytes.ptr)))[0..count];
+        return @as([*]align(1) const T, @ptrCast(bytes.ptr))[0..count];
     }
 
     /// Returns whether value slot `i` is null. Always false for `.dense`.

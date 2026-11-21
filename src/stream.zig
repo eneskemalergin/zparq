@@ -67,7 +67,7 @@ pub const ColumnView = struct {
         return view.batch.isNull(view.offset + index);
     }
 
-    pub fn values(view: ColumnView, comptime T: type) error{TypeMismatch}![]const T {
+    pub fn values(view: ColumnView, comptime T: type) error{TypeMismatch}![]align(1) const T {
         return (try view.batch.values(T))[view.offset..][0..view.len];
     }
 

@@ -809,7 +809,7 @@ test "[integration] - [record batch reader]: one-record batches keep complete re
             try std.testing.expectEqual(@as(usize, 1), batch.rows);
             const record = batch.columns[0].batch;
             try std.testing.expectEqual(@as(usize, 1), record.rowCount());
-            try std.testing.expectEqualSlices(i32, values, try record.values(i32));
+            try support.expectValues(i32, values, try record.values(i32));
             var lists = try record.listView(gpa);
             defer lists.deinit(gpa);
             try std.testing.expectEqual(row == 1, lists.isNull(0));

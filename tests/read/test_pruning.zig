@@ -32,7 +32,7 @@ fn readIds(allocator: std.mem.Allocator, reader: *const zparq.Reader, filter: []
     var ids: std.ArrayList(i64) = .empty;
     errdefer ids.deinit(allocator);
     while (try stream.next()) |batch| {
-        try ids.appendSlice(allocator, try batch.columns[0].values(i64));
+        for (try batch.columns[0].values(i64)) |id| try ids.append(allocator, id);
     }
     return ids.toOwnedSlice(allocator);
 }

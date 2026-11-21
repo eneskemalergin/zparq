@@ -130,12 +130,12 @@ test "[integration] - [column cursor]: reuses page storage across selections and
         try std.testing.expectEqual(@as(usize, 4), count);
         try cursor.select(0, 0);
         const first = (try cursor.next()).?;
-        try std.testing.expectEqualSlices(i64, &.{ 1, 0 }, try first.values(i64));
+        try support.expectValues(i64, &.{ 1, 0 }, try first.values(i64));
         var owned = try first.copy(gpa);
         defer owned.deinit(gpa);
         cursor.rewind();
         _ = try cursor.next();
-        try std.testing.expectEqualSlices(i64, &.{ 1, 0 }, try owned.values(i64));
+        try support.expectValues(i64, &.{ 1, 0 }, try owned.values(i64));
         try std.testing.expect(owned.isNull(1));
     }
 }
@@ -148,15 +148,15 @@ test "[failure] - [column cursor]: failed selection preserves views and rewind c
     const first = (try cursor.next()).?;
     try std.testing.expectError(error.RowGroupOutOfRange, cursor.select(99, 0));
     try std.testing.expectError(error.ColumnOutOfRange, cursor.select(0, 99));
-    try std.testing.expectEqualSlices(i64, &.{ 1, 0 }, try first.values(i64));
-    try std.testing.expectEqualSlices(i64, &.{ 2, 1 }, try (try cursor.next()).?.values(i64));
+    try support.expectValues(i64, &.{ 1, 0 }, try first.values(i64));
+    try support.expectValues(i64, &.{ 2, 1 }, try (try cursor.next()).?.values(i64));
     cursor.options.max_output_bytes = 1;
     cursor.rewind();
     try std.testing.expectError(error.OutputTooLarge, cursor.next());
     try std.testing.expectError(error.CursorFailed, cursor.next());
     cursor.options.max_output_bytes = 4096;
     cursor.rewind();
-    try std.testing.expectEqualSlices(i64, &.{ 1, 0 }, try (try cursor.next()).?.values(i64));
+    try support.expectValues(i64, &.{ 1, 0 }, try (try cursor.next()).?.values(i64));
     cursor.options.max_header_bytes = 1;
     cursor.rewind();
     try std.testing.expectError(error.HeaderTooLarge, cursor.next());

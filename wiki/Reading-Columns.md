@@ -15,7 +15,7 @@ The runs on this page come from the example program that [Getting started](Getti
 
 A `ColumnChunk` holds the decoded values of one leaf column. They are physical values, never converted to a logical type, with nulls and levels beside them.
 
-- `values(T)` returns `[]const T` for a fixed-width type: `i32` or `u32` for INT32, `i64` or `u64` for INT64, `f32`, `f64`, or `[12]u8` for INT96. Any other `T` is a compile error, and a supported `T` that does not match the physical type fails with `error.TypeMismatch`. `isNull(i)` is true when slot `i` holds no value.
+- `values(T)` returns `[]align(1) const T` for a fixed-width type, a slice that may be unaligned: `i32` or `u32` for INT32, `i64` or `u64` for INT64, `f32`, `f64`, or `[12]u8` for INT96. Any other `T` is a compile error, and a supported `T` that does not match the physical type fails with `error.TypeMismatch`. `isNull(i)` is true when slot `i` holds no value.
 - Byte arrays are one byte buffer with `valueCount() + 1` offsets. `byteArray(i)` returns slot `i`, an empty slice when the slot is null.
 - Booleans are a bitmap with row 0 in the lowest bit of the first byte. `boolean(i)` reads one, and `countTrue()` counts them, with null slots counting as false.
 - `rowCount()` is the number of rows, and `null_entries` the number of level entries without a value.

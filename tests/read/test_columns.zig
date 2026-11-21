@@ -42,21 +42,21 @@ fn expectFlatColumns(bytes: []const u8) !void {
         var batch = try reader.readColumn(gpa, 0, 1, .{});
         defer batch.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 0), batch.null_entries);
-        try std.testing.expectEqualSlices(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try batch.values(i32));
+        try support.expectValues(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try batch.values(i32));
         try std.testing.expectError(error.TypeMismatch, batch.values(i64));
     }
     {
         var batch = try reader.readColumn(gpa, 0, 2, .{});
         defer batch.deinit(gpa);
         try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
-        try std.testing.expectEqualSlices(i64, &.{ 10, 0, -30, 40, 0, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
+        try support.expectValues(i64, &.{ 10, 0, -30, 40, 0, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
     }
     {
         var batch = try reader.readColumn(gpa, 0, 3, .{});
         defer batch.deinit(gpa);
         try expectValidity(&batch, &.{ true, true, true, false, true, true, true, true });
         const values = try batch.values(f32);
-        try std.testing.expectEqualSlices(f32, &.{ 0.5, 1.5, -2.25, 0, 4.0, 5.5 }, values[0..6]);
+        try support.expectValues(f32, &.{ 0.5, 1.5, -2.25, 0, 4.0, 5.5 }, values[0..6]);
         try std.testing.expect(std.math.isPositiveInf(values[6]));
         try std.testing.expect(std.math.signbit(values[7]) and values[7] == 0);
     }
@@ -65,7 +65,7 @@ fn expectFlatColumns(bytes: []const u8) !void {
         defer batch.deinit(gpa);
         try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
         const values = try batch.values(f64);
-        try std.testing.expectEqualSlices(f64, &.{ 1.0, 0, 3.25, -4.5, 0, 6.0, 7.75 }, values[0..7]);
+        try support.expectValues(f64, &.{ 1.0, 0, 3.25, -4.5, 0, 6.0, 7.75 }, values[0..7]);
         try std.testing.expect(std.math.isNan(values[7]));
     }
     {
@@ -158,7 +158,7 @@ test "[regression] - [columns]: DuckDB-written copies read every value" {
             var batch = try reader.readColumn(gpa, 0, 2, .{});
             defer batch.deinit(gpa);
             try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
-            try std.testing.expectEqualSlices(i64, &.{ 10, 0, -30, 40, 0, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
+            try support.expectValues(i64, &.{ 10, 0, -30, 40, 0, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
         }
         {
             var batch = try reader.readColumn(gpa, 0, 5, .{});
@@ -180,7 +180,7 @@ test "[regression] - [columns]: DuckDB-written copies read every value" {
         try expectValidity(&batch, &present);
         var want: [64]i64 = undefined;
         for (&want, 0..) |*value, i| value.* = if (i % 5 == 2) 0 else @as(i64, @intCast(i)) * 7919 - 1000;
-        try std.testing.expectEqualSlices(i64, &want, try batch.values(i64));
+        try support.expectValues(i64, &want, try batch.values(i64));
     }
     {
         var batch = try reader.readColumn(gpa, 0, 1, .{});
@@ -227,7 +227,7 @@ test "[integration] - [plain columns]: dense layout keeps only present values" {
     defer batch.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 8), batch.len);
     try std.testing.expectEqual(@as(usize, 2), batch.null_entries);
-    try std.testing.expectEqualSlices(i64, &.{ 10, -30, 40, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
+    try support.expectValues(i64, &.{ 10, -30, 40, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
 
     try reader.readColumnInto(gpa, 0, 5, .{ .layout = .dense }, &batch);
     try std.testing.expectEqual(@as(usize, 6), batch.valueCount());
@@ -247,7 +247,7 @@ test "[integration] - [nested columns]: lists get one slot per element and row o
     try std.testing.expectEqual(@as(usize, 3), batch.null_entries);
     try std.testing.expectEqualSlices(u16, &.{ 3, 3, 0, 1, 3, 2, 3 }, batch.definitionLevels().?);
     try std.testing.expectEqualSlices(u16, &.{ 0, 1, 0, 0, 0, 1, 1 }, batch.repetitionLevels().?);
-    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 0, 4 }, try batch.values(i32));
+    try support.expectValues(i32, &.{ 1, 2, 3, 0, 4 }, try batch.values(i32));
     for ([_]bool{ false, false, false, true, false }, 0..) |is_null, slot| {
         try std.testing.expectEqual(is_null, batch.isNull(slot));
     }
@@ -267,7 +267,7 @@ test "[integration] - [nested columns]: dense lists keep only present elements" 
 
     var batch = try reader.readColumn(gpa, 0, 0, .{ .layout = .dense });
     defer batch.deinit(gpa);
-    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4 }, try batch.values(i32));
+    try support.expectValues(i32, &.{ 1, 2, 3, 4 }, try batch.values(i32));
     var lists = try batch.listView(gpa);
     defer lists.deinit(gpa);
     try std.testing.expectEqualSlices(u32, &.{ 0, 2, 2, 2, 4 }, lists.offsets);
@@ -286,13 +286,13 @@ test "[integration] - [nested columns]: struct fields keep definition levels wit
     defer x.deinit(gpa);
     try expectValidity(&x, &.{ true, false, true, false });
     try std.testing.expectEqualSlices(u16, &.{ 2, 0, 2, 1 }, x.definitionLevels().?);
-    try std.testing.expectEqualSlices(f64, &.{ 1.0, 0, 3.0, 0 }, try x.values(f64));
+    try support.expectValues(f64, &.{ 1.0, 0, 3.0, 0 }, try x.values(f64));
     try std.testing.expectEqual(@as(?[]const u16, null), x.repetitionLevels());
 
     var y = try reader.readColumn(gpa, 0, 2, .{});
     defer y.deinit(gpa);
     try std.testing.expectEqualSlices(u16, &.{ 1, 0, 2, 2 }, y.definitionLevels().?);
-    try std.testing.expectEqualSlices(f64, &.{ 0, 0, 4.0, 6.0 }, try y.values(f64));
+    try support.expectValues(f64, &.{ 0, 0, 4.0, 6.0 }, try y.values(f64));
 }
 
 test "[failure] - [columns]: rejects out-of-range row groups and columns" {
@@ -360,7 +360,7 @@ test "[integration] - [columns]: file reads obey chunk limits without padding al
     defer reader.deinit();
     var batch = try reader.readColumn(gpa, 0, 1, .{});
     defer batch.deinit(gpa);
-    try std.testing.expectEqualSlices(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try batch.values(i32));
+    try support.expectValues(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try batch.values(i32));
     reader.options.max_chunk_bytes = 84;
     try std.testing.expectError(error.ChunkTooLarge, reader.readColumnInto(gpa, 0, 1, .{}, &batch));
 }
@@ -488,7 +488,7 @@ test "[failure] - [Snappy columns]: honors page and decode limits" {
     reader.options.max_decode_bytes = 4096;
     var batch = try reader.readColumn(gpa, 0, 2, .{});
     defer batch.deinit(gpa);
-    try std.testing.expectEqualSlices(i64, &.{ 10, 0, -30, 40, 0, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
+    try support.expectValues(i64, &.{ 10, 0, -30, 40, 0, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
 }
 
 test "[integration] - [columns]: dictionary v2 pages preserve nulls across row groups" {
@@ -506,11 +506,11 @@ test "[integration] - [columns]: dictionary v2 pages preserve nulls across row g
     try std.testing.expectEqual(expected.len, reader.metadata.row_groups.len);
     for (expected, dense, 0..) |spaced_values, dense_values, group| {
         try reader.readColumnInto(gpa, group, 0, .{}, &batch);
-        try std.testing.expectEqualSlices(i64, spaced_values, try batch.values(i64));
+        try support.expectValues(i64, spaced_values, try batch.values(i64));
         try std.testing.expectEqual(spaced_values.len - dense_values.len, batch.null_entries);
         if (group < 2) try std.testing.expect(batch.isNull(1));
         try reader.readColumnInto(gpa, group, 0, .{ .layout = .dense }, &batch);
-        try std.testing.expectEqualSlices(i64, dense_values, try batch.values(i64));
+        try support.expectValues(i64, dense_values, try batch.values(i64));
         try reader.readColumnInto(gpa, group, 1, .{}, &batch);
         for (strings[group], 0..) |value, index| {
             if (value) |present| {
@@ -529,7 +529,7 @@ test "[integration] - [columns]: preserves PLAIN bits and verifies page checksum
         defer reader.deinit();
         const chunk = reader.metadata.row_groups[0].columns[0];
         try reader.readColumnInto(gpa, 0, 0, .{}, &batch);
-        try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, try batch.values(i32));
+        try support.expectValues(i32, &.{ 1, 2, 3 }, try batch.values(i32));
         try reader.readColumnInto(gpa, 0, 1, .{}, &batch);
         const values = try batch.values(f32);
         try std.testing.expectEqual(@as(usize, 3), values.len);
@@ -750,7 +750,7 @@ test "[failure] - [columns]: refuses a page header past the header limit on ever
     reader.options.max_header_bytes = 80 * 1024;
     var batch = try reader.readColumn(gpa, 0, 0, .{});
     defer batch.deinit(gpa);
-    try std.testing.expectEqualSlices(i32, &.{1}, try batch.values(i32));
+    try support.expectValues(i32, &.{1}, try batch.values(i32));
 }
 
 test "[failure] - [columns]: a page that starts at its chunk's declared end is not read" {
@@ -780,7 +780,7 @@ test "[failure] - [columns]: a repeated chunk that starts inside a record is cor
     defer good.deinit();
     var batch = try good.readColumn(gpa, 0, 0, .{});
     defer batch.deinit(gpa);
-    try std.testing.expectEqualSlices(i32, &.{ 1, 2 }, try batch.values(i32));
+    try support.expectValues(i32, &.{ 1, 2 }, try batch.values(i32));
     try std.testing.expectEqualSlices(u16, &.{ 0, 0 }, batch.rep_levels.items);
     try std.testing.expectEqual(@as(usize, 2), batch.rowCount());
 }

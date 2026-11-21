@@ -70,8 +70,8 @@ fn nestedRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.WriterOpt
         try std.testing.expectEqualDeep(expected.definitionLevels(), actual.definitionLevels());
         try std.testing.expectEqualDeep(expected.repetitionLevels(), actual.repetitionLevels());
         switch (expected.physical_type) {
-            .int32 => try std.testing.expectEqualSlices(i32, try expected.values(i32), try actual.values(i32)),
-            .double => try std.testing.expectEqualSlices(f64, try expected.values(f64), try actual.values(f64)),
+            .int32 => try support.expectValues(i32, try expected.values(i32), try actual.values(i32)),
+            .double => try support.expectValues(f64, try expected.values(f64), try actual.values(f64)),
             else => return error.TestUnexpectedResult,
         }
     }
@@ -79,7 +79,7 @@ fn nestedRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.WriterOpt
     defer stream.deinit();
     var count: usize = 0;
     while (try stream.next()) |batch| {
-        if (count == 3) try std.testing.expectEqualSlices(i32, &.{ 3, 0, 4 }, try batch.columns[0].batch.values(i32));
+        if (count == 3) try support.expectValues(i32, &.{ 3, 0, 4 }, try batch.columns[0].batch.values(i32));
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 4), count);
@@ -403,7 +403,7 @@ test "[integration] - [writer]: rejects nulls in required columns without emitti
     try std.testing.expectEqual(@as(u16, 0), reader.metadata.columns[0].max_definition_level);
     var decoded = try reader.readColumn(gpa, 0, 0, .{});
     defer decoded.deinit(gpa);
-    try std.testing.expectEqualSlices(i32, try batch.values(i32), try decoded.values(i32));
+    try support.expectValues(i32, try batch.values(i32), try decoded.values(i32));
 }
 
 test "[failure] - [writer]: footer and flush failures prevent further writes" {
@@ -533,7 +533,7 @@ test "[failure] - [writer]: writeBatch rejects column-count and length mismatche
     try std.testing.expectEqual(@as(usize, 1), reader.metadata.row_groups.len);
     var decoded = try reader.readColumn(gpa, 0, 1, .{});
     defer decoded.deinit(gpa);
-    try std.testing.expectEqualSlices(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try decoded.values(i32));
+    try support.expectValues(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try decoded.values(i32));
 }
 
 test "[failure] - [writer]: rejects a zero-row group and nested leaves before emission" {
@@ -631,7 +631,7 @@ test "[unit] - [writer]: writes the PLAIN V1 bytes of three int32 values without
     defer reader.deinit();
     var decoded = try reader.readColumn(gpa, 0, 0, .{});
     defer decoded.deinit(gpa);
-    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, try decoded.values(i32));
+    try support.expectValues(i32, &.{ 1, 2, 3 }, try decoded.values(i32));
 }
 
 /// A spaced INT32 batch; `valid[i]` false makes row i null, and its value must be 0.
@@ -1419,7 +1419,7 @@ test "[unit] - [writer dictionary]: the policy picks the fixed-width types and P
         try std.testing.expectEqual(case.dictionary, chunk.dictionary_page_offset != null);
         var actual = try reader.readColumn(gpa, 0, 0, .{});
         defer actual.deinit(gpa);
-        try std.testing.expectEqualSlices(i64, &values, try actual.values(i64));
+        try support.expectValues(i64, &values, try actual.values(i64));
     }
 }
 
@@ -1666,7 +1666,7 @@ test "[edge] - [writer encodings]: a delta page larger than its PLAIN size is st
     try std.testing.expect(reader.metadata.row_groups[0].columns[0].encodings.has(.delta_binary_packed));
     var actual = try reader.readColumn(gpa, 0, 0, .{});
     defer actual.deinit(gpa);
-    try std.testing.expectEqualSlices(i64, &values, try actual.values(i64));
+    try support.expectValues(i64, &values, try actual.values(i64));
 }
 
 /// Writes a nullable INT32, a nullable INT64, and a nullable FIXED_LEN_BYTE_ARRAY(3)

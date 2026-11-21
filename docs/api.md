@@ -40,7 +40,7 @@ See [Reading columns](../wiki/Reading-Columns.md).
 ## Column chunks
 
 ```zig
-batch.values(comptime T: type) error{TypeMismatch}![]const T
+batch.values(comptime T: type) error{TypeMismatch}![]align(1) const T
 batch.isNull(i: usize) bool
 batch.byteArray(i: usize) []const u8
 batch.rowCount() usize

@@ -513,7 +513,7 @@ test "[integration] - [Arrow import]: copies unaligned unsigned values and binar
     var schema: zparq.arrow.Schema = .{ .format = "I", .release = foreignSchemaRelease };
     var batch = try zparq.arrow.importArray(gpa, &array, &schema);
     defer batch.deinit(gpa);
-    try std.testing.expectEqualSlices(u32, &.{ 0xffffffff, 7 }, try batch.values(u32));
+    try support.expectValues(u32, &.{ 0xffffffff, 7 }, try batch.values(u32));
     try std.testing.expect(array.release != null and schema.release != null);
 
     std.mem.writeInt(i32, raw[1..5], 1, .little);
@@ -641,7 +641,7 @@ test "[failure] - [Arrow import]: rejects inconsistent descriptors without consu
     const schema: zparq.arrow.Schema = .{ .format = "i", .release = foreignSchemaRelease };
     var all_null = try zparq.arrow.importArray(gpa, &original, &schema);
     defer all_null.deinit(gpa);
-    try std.testing.expectEqualSlices(i32, &.{ 0, 0 }, try all_null.values(i32));
+    try support.expectValues(i32, &.{ 0, 0 }, try all_null.values(i32));
     for (0..6) |case| {
         var array = original;
         switch (case) {
@@ -739,7 +739,7 @@ test "[failure] - [Arrow exchange]: refuses dense batches and unmapped descripto
     var dense = try reader.readColumn(gpa, 0, 1, .{ .layout = .dense });
     defer dense.deinit(gpa);
     try std.testing.expectError(error.DenseLayout, zparq.arrow.exportBatch(gpa, &dense, "value"));
-    try std.testing.expectEqualSlices(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try dense.values(i32));
+    try support.expectValues(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try dense.values(i32));
 
     const values = [_]i32{ 1, 2 };
     const buffers = [_]?*const anyopaque{ null, &values };

@@ -78,6 +78,21 @@ pub fn errorNames(comptime Set: type) ?[]const [:0]const u8 {
     return &out;
 }
 
+/// `std.testing.expectEqualSlices` for fixed-width values, which
+/// `ColumnChunk.values` returns as they lie in their page, so unaligned.
+pub fn expectValues(comptime T: type, expected: []align(1) const T, actual: []align(1) const T) !void {
+    if (expected.len != actual.len) {
+        std.debug.print("expected {d} values, found {d}\n", .{ expected.len, actual.len });
+        return error.TestExpectedEqual;
+    }
+    for (expected, actual, 0..) |want, got, index| {
+        if (!std.meta.eql(want, got)) {
+            std.debug.print("value {d}: expected {any}, found {any}\n", .{ index, want, got });
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
 /// The bytes of `s` repeated `n` times, as a comptime-known slice. Zig 0.17
 /// removed the `**` operator on arrays and slices.
 pub fn repeat(comptime s: []const u8, comptime n: usize) []const u8 {
