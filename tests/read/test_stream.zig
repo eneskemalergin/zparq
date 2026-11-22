@@ -463,3 +463,53 @@ test "[integration] - [writer]: every writer route copies lent values into its p
         for (std.enums.values(CopyRoute)) |route| try copyLent(route, options);
     }
 }
+
+test "[unit] - [view copy]: a BOOLEAN view past the first rows copies its bits and nulls" {
+    // 100 nullable BOOLEAN rows: row i is null when i % 7 == 3, else i % 3 == 0.
+    const rows = 100;
+    var column: zparq.ColumnChunk = .{ .physical_type = .boolean, .max_definition_level = 1, .len = rows, .value_count = rows, .row_count = rows };
+    defer column.deinit(gpa);
+    try column.value_bytes.appendNTimes(gpa, 0, (rows + 7) / 8);
+    try column.validity_bits.appendNTimes(gpa, 0, (rows + 7) / 8);
+    for (0..rows) |i| {
+        if (i % 7 == 3) {
+            column.null_slots += 1;
+            continue;
+        }
+        column.validity_bits.items[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+        if (i % 3 == 0) column.value_bytes.items[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+    }
+    column.null_entries = column.null_slots;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    {
+        var writer = try zparq.writer.Writer.init(gpa, &out.writer, &.{.{ .name = "flag", .physical_type = .boolean }}, .{});
+        defer writer.deinit();
+        try writer.beginRowGroup(rows);
+        try writer.appendColumn(.{ .batch = &column, .offset = 0, .len = rows });
+        try writer.endColumn();
+        try writer.finish();
+    }
+    var reader = try zparq.openBuffer(gpa, out.written(), .{});
+    defer reader.deinit();
+    // Four bytes of output hold 16 rows: two bytes of bits and two of validity.
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_output_bytes = 4 });
+    defer cursor.deinit();
+    var copied: usize = 0;
+    var past_first = false;
+    while (try cursor.next()) |view| {
+        past_first = past_first or view.offset > 0;
+        var owned = try view.copy(gpa);
+        defer owned.deinit(gpa);
+        try std.testing.expectEqual(view.len, owned.rowCount());
+        for (0..view.len) |k| {
+            const row = copied + k;
+            try std.testing.expectEqual(row % 7 == 3, owned.isNull(k));
+            if (row % 7 != 3) try std.testing.expectEqual(row % 3 == 0, owned.boolean(k));
+        }
+        try std.testing.expectEqual(view.countTrue(), owned.countTrue());
+        copied += view.len;
+    }
+    try std.testing.expectEqual(@as(usize, rows), copied);
+    try std.testing.expect(past_first);
+}
