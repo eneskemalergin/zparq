@@ -62,14 +62,17 @@ fn dictionaryCharge(view: zparq.ColumnView) usize {
     return cost;
 }
 
-test "[unit] - [dictionary output]: dictionary views carry the plain values in row order" {
-    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+/// Reads `fields` of `bytes` as plain values and again with `dictionary_fields`
+/// in dictionary form, at several row and byte limits, and expects the same rows
+/// from both, each dictionary view keeping its contract and each batch its
+/// output limit. `dictionary_fields` are the first fields of `fields`.
+fn expectDictionaryMatchesPlain(bytes: []const u8, comptime fields: []const usize, comptime dictionary_fields: []const usize) !void {
+    var reader = try zparq.openBuffer(gpa, bytes, .{});
     defer reader.deinit();
-    const fields = [_]usize{ 0, 1, 2 };
-    const dictionary_fields = [_]usize{ 0, 1, 2 };
     const limits = [_]struct { rows: usize, bytes: usize }{
         .{ .rows = 65_536, .bytes = 8 * 1024 * 1024 },
         .{ .rows = 37, .bytes = 8 * 1024 * 1024 },
+        .{ .rows = 3, .bytes = 8 * 1024 * 1024 },
         .{ .rows = 65_536, .bytes = 2048 },
     };
     for (limits) |limit| {
@@ -79,12 +82,12 @@ test "[unit] - [dictionary output]: dictionary views carry the plain values in r
             p.deinit(gpa);
             d.deinit(gpa);
         };
-        var plain_stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &fields, .max_rows = limit.rows, .max_output_bytes = limit.bytes });
+        var plain_stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = fields, .max_rows = limit.rows, .max_output_bytes = limit.bytes });
         defer plain_stream.deinit();
         while (try plain_stream.next()) |batch| {
             for (batch.columns, &plain) |view, *list| try appendRows(list, gpa, view);
         }
-        var dict_stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &fields, .max_rows = limit.rows, .max_output_bytes = limit.bytes, .dictionary_fields = &dictionary_fields });
+        var dict_stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = fields, .max_rows = limit.rows, .max_output_bytes = limit.bytes, .dictionary_fields = dictionary_fields });
         defer dict_stream.deinit();
         while (try dict_stream.next()) |batch| {
             var charge: usize = 4 * dictionary_fields.len;
@@ -98,6 +101,17 @@ test "[unit] - [dictionary output]: dictionary views carry the plain values in r
         }
         for (&plain, &dict) |*p, *d| try std.testing.expectEqualSlices(u8, p.items, d.items);
     }
+}
+
+test "[unit] - [dictionary output]: dictionary views carry the plain values in row order" {
+    try expectDictionaryMatchesPlain(support.fixtures.dictionary_fallback, &.{ 0, 1, 2 }, &.{ 0, 1, 2 });
+}
+
+test "[unit] - [dictionary output]: strings stored in the delta encodings become the same dictionary rows" {
+    // The flat fixtures' field 5 is a nullable string column; these two store it
+    // as DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY.
+    try expectDictionaryMatchesPlain(support.fixtures.delta_length_byte_array, &.{5}, &.{5});
+    try expectDictionaryMatchesPlain(support.fixtures.delta_byte_array, &.{5}, &.{5});
 }
 
 test "[unit] - [dictionary output]: a field refused by the options is a named error" {
