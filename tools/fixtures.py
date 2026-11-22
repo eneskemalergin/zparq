@@ -85,6 +85,28 @@ def float_order_table() -> pa.Table:
     })
 
 
+def case_types_table() -> pa.Table:
+    """Leaf types that the other fixtures hold only at the top level, here
+    inside nesting: BOOLEAN, int8, uint16, and fixed-size binary in a nullable
+    struct, a list of BOOLEAN, and a map whose values are lists. Also decimals
+    stored as INT32 and INT64."""
+    record = pa.struct([("flag", pa.bool_()), ("small", pa.int8()), ("word", pa.uint16()), ("code", pa.binary(3))])
+    return pa.table({
+        "rec": pa.array([
+            {"flag": True, "small": -128, "word": 65535, "code": b"abc"},
+            None,
+            {"flag": None, "small": 127, "word": None, "code": None},
+            {"flag": False, "small": None, "word": 0, "code": b"xyz"},
+        ], record),
+        "flags": pa.array([[True, None, False], None, [], [False]], pa.list_(pa.bool_())),
+        "groups": pa.array([[("a", [1, 2]), ("b", None)], None, [], [("c", [None, 3]), ("d", [])]],
+                           pa.map_(pa.string(), pa.list_(pa.int32()))),
+        "d9": pa.array([Decimal("-1234567.89"), None, Decimal("0.01"), Decimal("9999999.99")], pa.decimal128(9, 2)),
+        "d18": pa.array([Decimal("-123456789012345.678"), None, Decimal("0.001"), Decimal("999999999999999.999")],
+                        pa.decimal128(18, 3)),
+    })
+
+
 def write(name: str, table: pa.Table, **options) -> None:
     path = os.path.join(output_dir, name)
     pq.write_table(table, path, **options)
@@ -273,6 +295,8 @@ def main() -> None:
         write_page_index=True,
         store_schema=False,
     )
+    write("case_types.parquet", case_types_table(), use_dictionary=False, compression="none",
+          store_decimal_as_integer=True, store_schema=False)
     write(
         "empty_row_group.parquet",
         pa.table({

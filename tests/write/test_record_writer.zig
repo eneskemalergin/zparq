@@ -560,6 +560,42 @@ test "[unit] - [record writer]: a reader's Arrow stream round trips through writ
     try std.testing.expectEqualStrings(expected, actual);
 }
 
+/// The rows of `case_types.parquet` as `dumpRows` prints them, from the values
+/// of its recipe in `tools/fixtures.py`: a struct of BOOLEAN, int8, uint16, and
+/// 3-byte binary; a list of BOOLEAN; a map from strings to lists of int32; and
+/// decimal(9, 2) and decimal(18, 3) stored as INT32 and INT64, as decimal128.
+const case_types_rows =
+    \\{{true, 0x80, 0xffff, 0x616263}, [true, ~, false], [{"a", [0x01000000, 0x02000000]}, {"b", ~}], 0xeb32a4f8ffffffffffffffffffffffff, 0xb20ccf59b46449feffffffffffffffff}
+    \\{~, ~, ~, ~, ~}
+    \\{{~, 0x7f, ~, ~}, [], [], 0x01000000000000000000000000000000, 0x01000000000000000000000000000000}
+    \\{{false, ~, 0x0000, 0x78797a}, [false], [{"c", [~, 0x03000000]}, {"d", []}], 0xffc99a3b000000000000000000000000, 0xffff63a7b3b6e00d0000000000000000}
+    \\
+;
+
+test "[unit] - [record writer]: nested BOOLEAN, small integers, binary, maps of lists, and integer decimals read and round trip" {
+    var source = try zparq.openBuffer(gpa, support.fixtures.case_types, .{});
+    defer source.deinit();
+    const read = try streamText(gpa, &source);
+    defer gpa.free(read);
+    try std.testing.expectEqualStrings(case_types_rows, read);
+    var stream = try streamOf(&source);
+    defer if (stream.release) |release| release(&stream);
+    var schema: Arrow.Schema = .{};
+    try std.testing.expectEqual(@as(c_int, 0), stream.get_schema.?(&stream, &schema));
+    defer if (schema.release) |release| release(&schema);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.RecordWriter.init(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.writeStream(&stream);
+    try writer.finish();
+    var groups: std.ArrayList(usize) = .empty;
+    defer groups.deinit(gpa);
+    const written = try readBack(gpa, output.written(), &groups);
+    defer gpa.free(written);
+    try std.testing.expectEqualStrings(case_types_rows, written);
+}
+
 /// A stream of the reader's batches over every field, as the reader exports them.
 fn streamOf(source: *zparq.Reader) !Arrow.Stream {
     const records = try zparq.RecordBatchReader.init(gpa, source, .{});
