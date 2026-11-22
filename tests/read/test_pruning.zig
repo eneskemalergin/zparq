@@ -633,3 +633,86 @@ test "[integration] - [record batch]: a leaf without an OffsetIndex drops the ro
     try expectReturnedCovers(returned.items, wanted);
     try std.testing.expectEqual(@as(usize, 424), returned.items.len);
 }
+
+// The rows of support.fixtures.case_dictionary (tools/fixtures.py,
+// case_dictionary_table): 64 sorted ids, a 7-byte code with a dictionary, and a
+// decimal(7, 3) price stored in 4 bytes.
+const case_rows = 64;
+
+fn codeOf(id: usize) ?[7]u8 {
+    if (id % 9 == 4) return null;
+    return @splat(@intCast('A' + id % 5));
+}
+
+fn priceOf(id: usize) ?i32 {
+    if (id % 6 == 5) return null;
+    return @as(i32, @intCast(37 * id)) - 900;
+}
+
+/// Reads `reader` as Arrow arrays with `filter`, checks every returned row's
+/// code and price against its recipe, and returns the ids in order.
+fn readCaseRows(reader: *const zparq.Reader, filter: []const predicate.Term) ![]i64 {
+    var stream = try zparq.RecordBatchReader.init(gpa, reader, .{ .filter = filter, .max_rows = 7 });
+    defer stream.deinit();
+    var ids: std.ArrayList(i64) = .empty;
+    errdefer ids.deinit(gpa);
+    while (try stream.nextArray()) |batch| {
+        var array = batch;
+        defer array.release.?(&array);
+        const children = array.children.?;
+        const id_values: [*]const i32 = @ptrCast(@alignCast(children[0].buffers.?[1].?));
+        const codes: [*]const u8 = @ptrCast(children[1].buffers.?[1].?);
+        const prices: [*]const u8 = @ptrCast(children[2].buffers.?[1].?);
+        for (0..@intCast(array.length)) |row| {
+            const id: usize = @intCast(id_values[row]);
+            try ids.append(gpa, @intCast(id));
+            const code = codeOf(id);
+            try std.testing.expectEqual(code != null, support.validAt(children[1], row));
+            if (code) |bytes| try std.testing.expectEqualSlices(u8, &bytes, codes[row * 7 ..][0..7]);
+            const price = priceOf(id);
+            try std.testing.expectEqual(price != null, support.validAt(children[2], row));
+            // A decimal128 is the unscaled value, 16 bytes little-endian.
+            if (price) |unscaled| try std.testing.expectEqual(@as(i128, unscaled), std.mem.readInt(i128, prices[row * 16 ..][0..16], .little));
+        }
+    }
+    return ids.toOwnedSlice(gpa);
+}
+
+/// Checks the dictionary FLBA(7) codes read whole against their recipe.
+fn expectCodes(reader: *zparq.Reader) !void {
+    var codes = try reader.readColumn(gpa, 0, 1, .{});
+    defer codes.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, case_rows), codes.rowCount());
+    for (0..case_rows) |id| {
+        const code = codeOf(id);
+        try std.testing.expectEqual(code == null, codes.isNull(id));
+        if (code) |bytes| try std.testing.expectEqualSlices(u8, &bytes, codes.byteArray(id));
+    }
+}
+
+test "[integration] - [record batch]: a filtered read of a dictionary chunk seeks past its dictionary from a buffer and a file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "case.parquet", .data = support.fixtures.case_dictionary });
+    const file = try tmp.dir.openFile(std.testing.io, "case.parquet", .{});
+    defer file.close(std.testing.io);
+    var buffered = try zparq.openBuffer(gpa, support.fixtures.case_dictionary, .{});
+    defer buffered.deinit();
+    var positioned = try zparq.openFile(gpa, std.testing.io, file, .{});
+    defer positioned.deinit();
+    for ([_]*zparq.Reader{ &buffered, &positioned }) |reader| {
+        try expectCodes(reader);
+        const all = try readCaseRows(reader, &.{});
+        defer gpa.free(all);
+        try std.testing.expectEqual(@as(usize, case_rows), all.len);
+        // The page index of `id` leaves the pages around rows 40 to 50, and the
+        // dictionary chunk of `code` is read from its first kept page on.
+        const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .between = .{ .lo = .{ .signed = 40 }, .hi = .{ .signed = 50 } } } }};
+        const kept = try readCaseRows(reader, &filter);
+        defer gpa.free(kept);
+        var wanted: [11]i64 = undefined;
+        for (&wanted, 40..) |*id, value| id.* = @intCast(value);
+        try expectReturnedCovers(kept, &wanted);
+        try std.testing.expect(kept.len < case_rows and kept[0] > 0);
+    }
+}

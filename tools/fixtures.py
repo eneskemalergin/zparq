@@ -107,6 +107,21 @@ def case_types_table() -> pa.Table:
     })
 
 
+def case_dictionary_table() -> pa.Table:
+    """Sorted ids, a 7-byte fixed-size binary with a dictionary and nulls, and
+    a decimal stored in 4 bytes, over 64 rows. Row i's code is the letter
+    A + i % 5 seven times, or null when i % 9 == 4; its price is
+    (37 * i - 900) / 1000, or null when i % 6 == 5."""
+    rows = 64
+    code = [None if i % 9 == 4 else bytes([65 + i % 5]) * 7 for i in range(rows)]
+    price = [None if i % 6 == 5 else Decimal(37 * i - 900) / 1000 for i in range(rows)]
+    return pa.table({
+        "id": pa.array(range(rows), pa.int32()),
+        "code": pa.array(code, pa.binary(7)),
+        "price": pa.array(price, pa.decimal128(7, 3)),
+    })
+
+
 def write(name: str, table: pa.Table, **options) -> None:
     path = os.path.join(output_dir, name)
     pq.write_table(table, path, **options)
@@ -297,6 +312,9 @@ def main() -> None:
     )
     write("case_types.parquet", case_types_table(), use_dictionary=False, compression="none",
           store_decimal_as_integer=True, store_schema=False)
+    write("case_dictionary.parquet", case_dictionary_table(), use_dictionary=["code"], compression="none",
+          data_page_version="1.0", data_page_size=64, write_batch_size=16, write_statistics=True,
+          write_page_index=True, store_schema=False)
     write(
         "empty_row_group.parquet",
         pa.table({
