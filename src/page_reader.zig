@@ -166,20 +166,26 @@ pub const PageReader = struct {
     /// Starts the chunk at row `row` of a row group of `rows` rows, and stops
     /// before the first page that begins at or after `end`. The pages between
     /// are read through `locations`, the chunk's data page locations; pages
-    /// outside them are never read. The dictionary page, if any, is read
-    /// first. Returns the rows of the page holding `row` that come before
-    /// `row`; the caller drops them. The reader must be fresh (see `rewind`),
-    /// and `locations` must outlive its reads.
+    /// outside them are never read. The pages before the first location, a
+    /// dictionary page and index pages, are read first; a data page among them,
+    /// or a page that runs past the first location, is corrupt. Returns the rows
+    /// of the page holding `row` that come before `row`; the caller drops them.
+    /// The reader must be fresh (see `rewind`), and `locations` must outlive its
+    /// reads.
     pub fn seek(pages: *PageReader, limits: Limits, locations: []const metadata.PageLocation, rows: u64, row: u64, end: u64) Error!u64 {
         if (locations.len == 0 or row >= end or end > rows) return error.InvalidMetadata;
         pages.rewind();
-        if (pages.start < @as(u64, @intCast(locations[0].offset))) {
-            // The locations are not installed yet, so this reads the page at the chunk start in order.
+        const first_offset: u64 = @intCast(locations[0].offset);
+        if (pages.start < first_offset) {
+            // The locations are not installed yet, so these read the pages at the chunk start in order.
             decode.setColumn(&pages.batch, pages.column, pages.layout);
             pages.batch.dictionary = pages.dictionary;
             pages.pos = pages.start;
-            try pages.readPage(limits);
-            if (!pages.seen_dictionary or pages.seen_data) return error.CorruptPage;
+            while (pages.pos < first_offset) {
+                try pages.readPage(limits);
+                if (pages.seen_data) return error.CorruptPage;
+            }
+            if (pages.pos != first_offset) return error.CorruptPage;
         }
         pages.locations = locations;
         pages.rows = rows;
@@ -422,4 +428,69 @@ fn wholeLimits(reader: *const reader_mod.Reader) Limits {
         .max_header_bytes = reader.options.max_header_bytes,
         .max_decode_bytes = reader.options.max_decode_bytes orelse reader_mod.default_column_decode_bytes,
     };
+}
+
+/// An INDEX_PAGE header with a 4-byte body.
+const test_index_page = [_]u8{
+    0x15, 0x02, // type: INDEX_PAGE
+    0x15, 0x08, // uncompressed_page_size: 4
+    0x15, 0x08, // compressed_page_size: 4
+    0x3c, 0x00, // index_page_header: an empty struct
+    0x00, // end of the PageHeader
+    0xde, 0xad, 0xbe, 0xef, // the index page's body
+};
+
+test "[unit] - [page reader]: a seek reads the index and dictionary pages before the first location" {
+    const gpa = std.testing.allocator;
+    const writer_mod = @import("writer.zig");
+    var values: batch_mod.ColumnChunk = .{ .physical_type = .int32, .len = 8, .value_count = 8, .row_count = 8 };
+    defer values.deinit(gpa);
+    try values.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&[_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 }));
+    const limits: Limits = .{ .max_stored_page_bytes = 1 << 20, .max_header_bytes = 1 << 10, .max_decode_bytes = 1 << 20 };
+    for ([_]writer_mod.DictionaryPolicy{ .off, .all }) |dictionary| {
+        // Eight required INT32 rows in one data page, after a dictionary page with `.all`.
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        {
+            var writer = try writer_mod.Writer.init(gpa, &out.writer, &.{.{ .name = "v", .physical_type = .int32, .nullable = false }}, .{ .dictionary = dictionary, .page_index = false });
+            defer writer.deinit();
+            try writer.beginRowGroup(8);
+            try writer.appendColumn(.{ .batch = &values, .offset = 0, .len = 8 });
+            try writer.endColumn();
+            try writer.finish();
+        }
+        const file = out.written();
+        var original = try reader_mod.openBuffer(gpa, file, .{});
+        defer original.deinit();
+        const chunk = original.metadata.row_groups[0].columns[0];
+        try std.testing.expectEqual(dictionary == .all, chunk.dictionary_page_offset != null);
+        // The index page goes where the chunk started, and the chunk is declared from
+        // it, as the stale offsets of the footer already say.
+        const start: usize = @intCast(chunk.dictionary_page_offset orelse chunk.data_page_offset);
+        var spliced: std.ArrayList(u8) = .empty;
+        defer spliced.deinit(gpa);
+        try spliced.appendSlice(gpa, file[0..start]);
+        try spliced.appendSlice(gpa, &test_index_page);
+        try spliced.appendSlice(gpa, file[start..]);
+        var reader = try reader_mod.openBuffer(gpa, spliced.items, .{});
+        defer reader.deinit();
+        const spliced_chunk = &reader.metadata.row_groups[0].columns[0];
+        spliced_chunk.total_compressed_size += test_index_page.len;
+        if (spliced_chunk.dictionary_page_offset != null) spliced_chunk.data_page_offset += test_index_page.len;
+        const first_data = chunk.data_page_offset + test_index_page.len;
+
+        var pages = try PageReader.init(&reader, 0, 0);
+        defer pages.deinit();
+        const locations = [_]metadata.PageLocation{.{ .offset = first_data, .compressed_size = 0, .first_row = 0 }};
+        try std.testing.expectEqual(@as(u64, 3), try pages.seek(limits, &locations, 8, 3, 8));
+        try pages.readWindow(limits, 8);
+        const read = try pages.batch.values(i32);
+        try std.testing.expectEqual(@as(usize, 8), read.len);
+        for (read, 1..) |value, expected| try std.testing.expectEqual(@as(i32, @intCast(expected)), value);
+
+        // A location past the first data page leaves a data page before it: corrupt.
+        pages.rewind();
+        const late = [_]metadata.PageLocation{.{ .offset = @intCast(spliced.items.len), .compressed_size = 0, .first_row = 0 }};
+        try std.testing.expectError(error.CorruptPage, pages.seek(limits, &late, 8, 3, 8));
+    }
 }
