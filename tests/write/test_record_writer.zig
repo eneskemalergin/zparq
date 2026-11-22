@@ -585,6 +585,73 @@ fn streamText(allocator: std.mem.Allocator, source: *zparq.Reader) ![]u8 {
     return out.toOwnedSlice();
 }
 
+/// Writes the records of `bytes` through the record writer with `options`,
+/// then writes that file's columns again, read whole, through `Writer.appendLeaf`
+/// and `appendColumn` with the same options and row groups, and expects the same
+/// bytes: the record writer's nested leaves take the `appendEntries` path, which
+/// cuts and writes pages as `appendLeaf` does.
+fn expectLeafPathBytes(bytes: []const u8, options: zparq.writer.RecordWriterOptions) !void {
+    var source = try zparq.openBuffer(gpa, bytes, .{});
+    defer source.deinit();
+    var stream = try streamOf(&source);
+    defer if (stream.release) |release| release(&stream);
+    var schema: Arrow.Schema = .{};
+    try std.testing.expectEqual(@as(c_int, 0), stream.get_schema.?(&stream, &schema));
+    defer if (schema.release) |release| release(&schema);
+    var direct: std.Io.Writer.Allocating = .init(gpa);
+    defer direct.deinit();
+    {
+        var writer = try zparq.writer.RecordWriter.init(gpa, &direct.writer, &schema, options);
+        defer writer.deinit();
+        try writer.writeStream(&stream);
+        try writer.finish();
+    }
+    var written = try zparq.openBuffer(gpa, direct.written(), .{});
+    defer written.deinit();
+    var reference: std.Io.Writer.Allocating = .init(gpa);
+    defer reference.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &reference.writer, written.metadata.schema, options.writer);
+    defer writer.deinit();
+    for (written.metadata.row_groups, 0..) |group, index| {
+        try writer.beginRowGroup(@intCast(group.num_rows));
+        for (written.metadata.columns, 0..) |column, leaf| {
+            var batch = try written.readColumn(gpa, index, leaf, .{});
+            defer batch.deinit(gpa);
+            if (column.max_definition_level <= 1 and column.max_repetition_level == 0) {
+                try writer.appendColumn(.{ .batch = &batch, .offset = 0, .len = batch.len });
+            } else {
+                try writer.appendLeaf(&batch);
+            }
+            try writer.endColumn();
+        }
+    }
+    try writer.finish();
+    try std.testing.expectEqualSlices(u8, reference.written(), direct.written());
+}
+
+test "[unit] - [record writer]: nested leaves write the bytes of the leaf path under every option" {
+    const option_cases = [_]zparq.writer.RecordWriterOptions{
+        .{},
+        .{ .max_group_rows = 2 },
+        .{ .writer = .{ .page_version = .v2 } },
+        .{ .writer = .{ .dictionary = .off } },
+        .{ .writer = .{ .dictionary = .all } },
+        // A dictionary bound this small ends dictionary encoding after the first page.
+        .{ .writer = .{ .dictionary = .all, .max_dictionary_page_bytes = 8, .max_page_rows = 2 } },
+        .{ .writer = .{ .dictionary = .off, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_length_byte_array, .float = .byte_stream_split } } },
+        .{ .writer = .{ .dictionary = .off, .encodings = .{ .integer = .byte_stream_split, .byte_array = .delta_byte_array } } },
+        .{ .writer = .{ .compression = .snappy } },
+        .{ .writer = .{ .compression = .zstd, .page_version = .v2 } },
+        .{ .writer = .{ .checksums = false, .statistics = false, .page_index = false } },
+        .{ .writer = .{ .max_page_rows = 1 } },
+        .{ .writer = .{ .dictionary = .off, .max_page_bytes = 48 } },
+    };
+    const sources = [_][]const u8{ support.fixtures.nested, support.fixtures.nested_strings, support.fixtures.struct_list };
+    for (sources) |bytes| {
+        for (option_cases) |options| try expectLeafPathBytes(bytes, options);
+    }
+}
+
 test "[failure] - [record writer]: a stream of another shape is refused" {
     var other = try zparq.openBuffer(gpa, support.fixtures.nested_strings, .{});
     defer other.deinit();

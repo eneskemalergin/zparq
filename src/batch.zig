@@ -282,6 +282,45 @@ pub const ColumnChunk = struct {
 /// with no referenced entries presents so that index 0 stays in range.
 pub const empty_dictionary_offsets = [2]u32{ 0, 0 };
 
+/// The buffered entries of one nested leaf, as the record writer shreds them:
+/// the levels of every entry, and the PLAIN bytes of the present values with
+/// no slot for a null or an empty list. A byte array is its 4-byte
+/// little-endian length and its bytes, as a PLAIN page stores it, so pages are
+/// written from these bytes without a slot-by-slot pass.
+pub const LeafEntries = struct {
+    def_levels: std.ArrayList(u16) = .empty,
+    /// Empty for a leaf without repetition.
+    rep_levels: std.ArrayList(u16) = .empty,
+    plain: std.ArrayList(u8) = .empty,
+    /// Level entries.
+    len: usize = 0,
+    /// Entries that start a root record.
+    row_count: usize = 0,
+    /// Present values, the values in `plain`.
+    values: usize = 0,
+    /// Bytes of the byte-array values without their length prefixes, bounded as
+    /// a byte-array batch bounds its byte buffer.
+    value_bytes: usize = 0,
+
+    pub fn deinit(entries: *LeafEntries, allocator: std.mem.Allocator) void {
+        entries.def_levels.deinit(allocator);
+        entries.rep_levels.deinit(allocator);
+        entries.plain.deinit(allocator);
+        entries.* = undefined;
+    }
+
+    /// Empties the entries and keeps the buffers' capacity.
+    pub fn clear(entries: *LeafEntries) void {
+        entries.def_levels.clearRetainingCapacity();
+        entries.rep_levels.clearRetainingCapacity();
+        entries.plain.clearRetainingCapacity();
+        entries.len = 0;
+        entries.row_count = 0;
+        entries.values = 0;
+        entries.value_bytes = 0;
+    }
+};
+
 fn largestIndex(indices: []const u32) u32 {
     var largest: u32 = 0;
     for (indices) |index| largest = @max(largest, index);

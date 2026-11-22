@@ -1,10 +1,13 @@
 //! Writes Arrow struct rows as Parquet row groups with bounded buffering.
 //!
-//! Each root record is shredded into the leaf batches of the file's Parquet
-//! schema. The batches hold rows until a row group is full, by rows or by
-//! logical bytes, and then one group is written through `writer.Writer`. A
-//! group ends on a root record boundary, and the writer's page limits apply to
-//! each group's pages. Input arrays are borrowed for the call only.
+//! Each root record is shredded into the leaves of the file's Parquet schema.
+//! A flat or BOOLEAN leaf buffers a `ColumnChunk`; any other nested leaf
+//! buffers its levels and the PLAIN bytes of its values (`batch.LeafEntries`),
+//! which become its pages with no second pass over the values. The leaves hold
+//! rows until a row group is full, by rows or by logical bytes, and then one
+//! group is written through `writer.Writer`. A group ends on a root record
+//! boundary, and the writer's page limits apply to each group's pages. Input
+//! arrays are borrowed for the call only.
 
 const std = @import("std");
 const arrow = @import("arrow.zig");
@@ -27,8 +30,11 @@ pub const RecordWriter = struct {
     allocator: std.mem.Allocator,
     records: arrow.Records,
     writer: writer_mod.Writer,
-    /// The buffered rows of each leaf, in leaf order.
+    /// The buffered rows of each leaf, in leaf order. A direct leaf
+    /// (`arrow.Records.direct`) buffers in `entries`, the others in `leaves`;
+    /// both slices have one element per leaf.
     leaves: []batch_mod.ColumnChunk,
+    entries: []batch_mod.LeafEntries,
     marks: []arrow.Mark,
     options: RecordWriterOptions,
     rows: usize = 0,
@@ -54,15 +60,20 @@ pub const RecordWriter = struct {
             leaf.max_repetition_level = column.max_repetition_level;
             leaf.element_definition_level = column.element_definition_level;
         }
+        const entries = try allocator.alloc(batch_mod.LeafEntries, leaves.len);
+        errdefer allocator.free(entries);
+        @memset(entries, .{});
         const marks = try allocator.alloc(arrow.Mark, leaves.len);
-        return .{ .allocator = allocator, .records = records, .writer = writer, .leaves = leaves, .marks = marks, .options = options };
+        return .{ .allocator = allocator, .records = records, .writer = writer, .leaves = leaves, .entries = entries, .marks = marks, .options = options };
     }
 
     /// Frees the buffers and the writer. Rows not yet flushed are dropped; an
     /// unfinished file has no footer.
     pub fn deinit(self: *RecordWriter) void {
         for (self.leaves) |*leaf| leaf.deinit(self.allocator);
+        for (self.entries) |*entries| entries.deinit(self.allocator);
         self.allocator.free(self.leaves);
+        self.allocator.free(self.entries);
         self.allocator.free(self.marks);
         self.writer.deinit();
         self.records.deinit();
@@ -113,9 +124,11 @@ pub const RecordWriter = struct {
         if (self.rows == 0) return;
         errdefer self.state = .failed;
         try self.writer.beginRowGroup(self.rows);
-        for (self.leaves, self.records.columns) |*leaf, column| {
+        for (self.leaves, self.entries, self.records.columns, self.records.direct) |*leaf, *entries, column, direct| {
             // A flat leaf has one entry per row, and its values are copied as a column.
-            if (column.max_definition_level <= 1 and column.max_repetition_level == 0) {
+            if (direct) {
+                try self.writer.appendEntries(entries);
+            } else if (column.max_definition_level <= 1 and column.max_repetition_level == 0) {
                 try self.writer.appendColumn(.{ .batch = leaf, .offset = 0, .len = leaf.len });
             } else {
                 try self.writer.appendLeaf(leaf);
@@ -123,6 +136,7 @@ pub const RecordWriter = struct {
             try self.writer.endColumn();
         }
         for (self.leaves) |*leaf| leaf.clear();
+        for (self.entries) |*entries| entries.clear();
         self.rows = 0;
         self.bytes = 0;
     }
@@ -158,13 +172,13 @@ pub const RecordWriter = struct {
     }
 
     fn appendRow(self: *RecordWriter, array: *const arrow.Array, row: usize) WriteError!void {
-        arrow.mark(self.leaves, self.marks);
-        var cost = try self.records.shredRow(self.allocator, self.leaves, array, row);
+        arrow.mark(&self.records, self.leaves, self.entries, self.marks);
+        var cost = try self.records.shredRow(self.allocator, self.leaves, self.entries, array, row);
         if (self.rows != 0 and (self.rows == self.options.max_group_rows or cost > self.options.max_group_bytes - self.bytes)) {
-            arrow.rollback(self.leaves, self.marks);
+            arrow.rollback(&self.records, self.leaves, self.entries, self.marks);
             try self.flush();
-            arrow.mark(self.leaves, self.marks);
-            cost = try self.records.shredRow(self.allocator, self.leaves, array, row);
+            arrow.mark(&self.records, self.leaves, self.entries, self.marks);
+            cost = try self.records.shredRow(self.allocator, self.leaves, self.entries, array, row);
         }
         if (cost > self.options.max_group_bytes) return error.GroupTooLarge;
         self.rows += 1;
