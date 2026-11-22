@@ -909,6 +909,83 @@ test "[integration] - [columns]: an index page before the first data page is ski
     try std.testing.expectEqual(expected.rowCount(), offset);
 }
 
+/// Flips each byte of `file[first..last]`, a range of its pages, in turn and
+/// reads every column of the damaged copy whole and through a cursor, and every
+/// record as record batches. Each read must end in values or a named error; the
+/// testing allocator fails the test on a leaked byte. The footer is never
+/// damaged, so one reader, its cursors, and its record stream serve every
+/// flip, rewound before each read.
+fn damagePageBytes(file: []const u8, first: usize, last: usize) !void {
+    const damaged = try gpa.dupe(u8, file);
+    defer gpa.free(damaged);
+    var reader = try zparq.openBuffer(gpa, damaged, .{});
+    defer reader.deinit();
+    var batch: zparq.ColumnChunk = .{};
+    defer batch.deinit(gpa);
+    var cursors: std.ArrayList(zparq.ColumnCursor) = .empty;
+    defer {
+        for (cursors.items) |*cursor| cursor.deinit();
+        cursors.deinit(gpa);
+    }
+    for (0..reader.metadata.row_groups.len) |group| {
+        for (0..reader.metadata.columns.len) |column| {
+            const cursor = zparq.ColumnCursor.init(&reader, group, column, .{ .max_rows = 3 }) catch continue;
+            try cursors.append(gpa, cursor);
+        }
+    }
+    var records = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_rows = 3 });
+    defer records.deinit();
+    for (first..last) |offset| {
+        damaged[offset] ^= 0x5a;
+        defer damaged[offset] = file[offset];
+        for (0..reader.metadata.row_groups.len) |group| {
+            for (0..reader.metadata.columns.len) |column| reader.readColumnInto(gpa, group, column, .{}, &batch) catch {};
+        }
+        for (cursors.items) |*cursor| {
+            cursor.rewind();
+            while (cursor.next() catch null) |_| {}
+        }
+        records.rewind();
+        while (records.next() catch null) |_| {}
+    }
+}
+
+/// The byte range of `file`'s pages: from the leading magic to the footer.
+fn pageBytes(file: []const u8) struct { first: usize, last: usize } {
+    const footer_len = std.mem.readInt(u32, file[file.len - 8 ..][0..4], .little);
+    return .{ .first = 4, .last = file.len - 8 - footer_len };
+}
+
+/// Flips every page byte of `file` in part `part` of `parts` equal parts.
+fn damagePagePart(file: []const u8, part: usize, parts: usize) !void {
+    const range = pageBytes(file);
+    const size = range.last - range.first;
+    try damagePageBytes(file, range.first + size * part / parts, range.first + size * (part + 1) / parts);
+}
+
+test "[failure] - [damaged pages]: every flipped byte of the small nested files' pages reads values or a named error" {
+    try damagePagePart(nested, 0, 1);
+    try damagePagePart(support.fixtures.nested_strings, 0, 1);
+    try damagePagePart(support.fixtures.struct_list, 0, 1);
+    try damagePagePart(support.fixtures.plain_crc, 0, 1);
+}
+
+test "[failure] - [damaged pages]: every flipped byte of flat_plain's first pages reads values or a named error" {
+    try damagePagePart(flat_plain, 0, 2);
+}
+
+test "[failure] - [damaged pages]: every flipped byte of flat_plain's last pages reads values or a named error" {
+    try damagePagePart(flat_plain, 1, 2);
+}
+
+test "[failure] - [damaged pages]: every flipped byte of snappy_v1's first pages reads values or a named error" {
+    try damagePagePart(support.fixtures.snappy_v1, 0, 2);
+}
+
+test "[failure] - [damaged pages]: every flipped byte of snappy_v1's last pages reads values or a named error" {
+    try damagePagePart(support.fixtures.snappy_v1, 1, 2);
+}
+
 const PageSeed = struct { file: []const u8 };
 
 fn damagePages(seed: PageSeed, smith: *std.testing.Smith) anyerror!void {
