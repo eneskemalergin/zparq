@@ -455,7 +455,7 @@ test "[failure] - [record writer]: a dictionary-encoded field is refused" {
 }
 
 test "[failure] - [record writer]: unsupported Arrow formats are refused by name" {
-    const formats = [_][:0]const u8{ "n", "tss:", "tdm", "tts", "d:38,10,256", "+w:4", "+u", "c:" };
+    const formats = [_][:0]const u8{ "n", "tss:", "tdm", "tts", "d:38,10,256", "+w:4", "+u", "c:", "tDs", "tDn", "tiM", "tiD", "tin", "+r", "+vl", "+vL" };
     for (formats) |format| {
         var child: Arrow.Schema = .{ .format = format.ptr, .name = "value", .flags = 2 };
         var children = [_]*Arrow.Schema{&child};

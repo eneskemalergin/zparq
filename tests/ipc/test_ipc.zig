@@ -346,6 +346,60 @@ test "[unit] - [Arrow IPC]: a map's keys-sorted flag reads back as it was writte
     }
 }
 
+test "[failure] - [Arrow IPC]: null, duration, interval, union, fixed-size list, run-end, and list view fields are refused by name" {
+    const formats = [_][:0]const u8{ "n", "tDs", "tDn", "tiM", "tiD", "tin", "+ud:0,1", "+us:0,1", "+w:4", "+r", "+vl", "+vL" };
+    for (formats) |format| {
+        var child: zparq.arrow.Schema = .{ .format = format.ptr, .name = "value", .flags = 2 };
+        var children = [_]*zparq.arrow.Schema{&child};
+        const root: zparq.arrow.Schema = .{ .format = "+s", .n_children = 1, .children = &children };
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try std.testing.expectError(error.UnsupportedType, zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{}));
+        try std.testing.expectError(error.UnsupportedType, zparq.ipc.FileWriter.init(gpa, &output.writer, &root, .{}));
+    }
+}
+
+test "[unit] - [Arrow IPC]: decimal256 values read back as they were written" {
+    // Rows 7, null, -2, and 2^200 + 5, each 32 bytes little-endian.
+    var values: [4][32]u8 = undefined;
+    for (&values, [_]i256{ 7, 0, -2, (@as(i256, 1) << 200) + 5 }) |*bytes, value| std.mem.writeInt(i256, bytes, value, .little);
+    const validity = [_]u8{0x0d};
+    var buffers = [2]?*const anyopaque{ &validity, &values };
+    var column: zparq.arrow.Array = .{ .length = 4, .null_count = 1, .n_buffers = 2, .buffers = &buffers };
+    var root_buffers = [1]?*const anyopaque{null};
+    var root_children = [1]*zparq.arrow.Array{&column};
+    const root_array: zparq.arrow.Array = .{ .length = 4, .n_buffers = 1, .buffers = &root_buffers, .n_children = 1, .children = &root_children };
+    var child: zparq.arrow.Schema = .{ .format = "d:76,10,256", .name = "amount", .flags = 2 };
+    var schema_children = [1]*zparq.arrow.Schema{&child};
+    const root_schema: zparq.arrow.Schema = .{ .format = "+s", .n_children = 1, .children = &schema_children };
+
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    {
+        var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root_schema, .{});
+        defer writer.deinit();
+        try writer.writeArray(&root_array);
+        try writer.finish();
+    }
+    var source = std.Io.Reader.fixed(output.written());
+    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{});
+    defer reader.deinit();
+    var schema = try reader.arrowSchema();
+    defer schema.release.?(&schema);
+    try std.testing.expectEqualStrings("d:76,10,256", std.mem.span(schema.children.?[0].format.?));
+    var array = (try reader.nextArray()).?;
+    defer array.release.?(&array);
+    const read = array.children.?[0];
+    try std.testing.expectEqual(@as(i64, 4), read.length);
+    try std.testing.expectEqual(@as(i64, 1), read.null_count);
+    const data: [*]const u8 = @ptrCast(read.buffers.?[1].?);
+    for (0..4) |row| {
+        try std.testing.expectEqual(row != 1, support.validAt(read, row));
+        if (row != 1) try std.testing.expectEqualSlices(u8, &values[row], data[row * 32 ..][0..32]);
+    }
+    try std.testing.expectEqual(@as(?zparq.arrow.Array, null), try reader.nextArray());
+}
+
 test "[edge] - [Arrow IPC]: a stream with no batches reads as an empty stream" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
