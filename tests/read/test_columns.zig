@@ -1013,3 +1013,70 @@ test "[fuzz] - [page reader]: damaged pages read values or a named error without
         .corpus = &.{ "", "\x00\x00\x00\x00\x00\x00", "\x7f\xff\x01\x80" },
     });
 }
+
+/// A file of eight required INT32 rows that alternate 1 and 2, in one chunk of a
+/// dictionary page and a data page, with page checksums and no page index.
+fn dictionaryChunkFile() !std.Io.Writer.Allocating {
+    var values: zparq.ColumnChunk = .{ .physical_type = .int32, .len = 8, .value_count = 8, .row_count = 8 };
+    defer values.deinit(gpa);
+    try values.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&[_]i32{ 1, 2, 1, 2, 1, 2, 1, 2 }));
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    var writer = try zparq.writer.Writer.init(gpa, &out.writer, &.{.{ .name = "v", .physical_type = .int32, .nullable = false }}, .{ .dictionary = .all, .page_index = false });
+    defer writer.deinit();
+    try writer.beginRowGroup(8);
+    try writer.appendColumn(.{ .batch = &values, .offset = 0, .len = 8 });
+    try writer.endColumn();
+    try writer.finish();
+    return out;
+}
+
+test "[failure] - [dictionary page]: a second dictionary page in a chunk is corrupt" {
+    var out = try dictionaryChunkFile();
+    defer out.deinit();
+    const file = out.written();
+    var original = try zparq.openBuffer(gpa, file, .{});
+    defer original.deinit();
+    const chunk = original.metadata.row_groups[0].columns[0];
+    const dictionary: usize = @intCast(chunk.dictionary_page_offset.?);
+    const data: usize = @intCast(chunk.data_page_offset);
+    var expected = try original.readColumn(gpa, 0, 0, .{});
+    defer expected.deinit(gpa);
+    try support.expectValues(i32, &.{ 1, 2, 1, 2, 1, 2, 1, 2 }, try expected.values(i32));
+
+    // The dictionary page twice, then the data page; the chunk is declared to hold both.
+    var spliced: std.ArrayList(u8) = .empty;
+    defer spliced.deinit(gpa);
+    try spliced.appendSlice(gpa, file[0..data]);
+    try spliced.appendSlice(gpa, file[dictionary..data]);
+    try spliced.appendSlice(gpa, file[data..]);
+    var reader = try zparq.openBuffer(gpa, spliced.items, .{});
+    defer reader.deinit();
+    reader.metadata.row_groups[0].columns[0].total_compressed_size += @intCast(data - dictionary);
+    reader.metadata.row_groups[0].columns[0].data_page_offset += @intCast(data - dictionary);
+    try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{}));
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{});
+    defer cursor.deinit();
+    try std.testing.expectError(error.CorruptPage, cursor.next());
+}
+
+test "[failure] - [dictionary page]: a dictionary page whose checksum fails is refused, unless checks are off" {
+    var out = try dictionaryChunkFile();
+    defer out.deinit();
+    const file = try gpa.dupe(u8, out.written());
+    defer gpa.free(file);
+    var original = try zparq.openBuffer(gpa, file, .{});
+    const data: usize = @intCast(original.metadata.row_groups[0].columns[0].data_page_offset);
+    original.deinit();
+    // The last byte of the dictionary page is the last byte of its entries; 3
+    // becomes the high byte of entry 2, which then reads 0x03000002.
+    file[data - 1] ^= 0x03;
+    var reader = try zparq.openBuffer(gpa, file, .{});
+    defer reader.deinit();
+    try std.testing.expectError(error.PageChecksumMismatch, reader.readColumn(gpa, 0, 0, .{}));
+    var unchecked = try zparq.openBuffer(gpa, file, .{ .verify_checksums = false });
+    defer unchecked.deinit();
+    var batch = try unchecked.readColumn(gpa, 0, 0, .{});
+    defer batch.deinit(gpa);
+    try support.expectValues(i32, &.{ 1, 0x03000002, 1, 0x03000002, 1, 0x03000002, 1, 0x03000002 }, try batch.values(i32));
+}
