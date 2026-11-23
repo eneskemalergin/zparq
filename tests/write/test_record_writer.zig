@@ -285,6 +285,36 @@ test "[unit] - [record writer]: slices of one struct array keep their rows and c
     try std.testing.expectEqualSlices(usize, &.{ 3, 1 }, groups.items);
 }
 
+test "[unit] - [record writer]: flush ends a row group at the records written so far" {
+    var input: Input = .{};
+    var built: Built = .{};
+    built.build(&input);
+    const expected = try dumpAll(gpa, &built.root, &built.root_array);
+    defer gpa.free(expected);
+    // Records 0 and 1, a flush, a flush with nothing buffered, then records 2 and 3.
+    var first = built.root_array;
+    first.length = 2;
+    var second = built.root_array;
+    second.offset = 2;
+    second.length = 2;
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.RecordWriter.init(gpa, &output.writer, &built.root, .{});
+    defer writer.deinit();
+    try writer.writeArray(&first);
+    try writer.flush();
+    try writer.flush();
+    try writer.writeArray(&second);
+    try writer.finish();
+    try std.testing.expectError(error.InvalidState, writer.flush());
+    var groups: std.ArrayList(usize) = .empty;
+    defer groups.deinit(gpa);
+    const actual = try readBack(gpa, output.written(), &groups);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 2 }, groups.items);
+}
+
 test "[unit] - [record writer]: the byte limit cuts groups between records" {
     var input: Input = .{};
     var built: Built = .{};
