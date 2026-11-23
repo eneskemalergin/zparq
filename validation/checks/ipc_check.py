@@ -54,7 +54,11 @@ def pyarrow_files(stream_path):
 
 
 def large_type(kind):
-    """The type with 64-bit offsets in place of 32-bit ones; maps keep their type."""
+    """The type with 64-bit offsets in place of 32-bit ones. Arrow has no map with
+    64-bit offsets, so a map keeps its own offsets and its keys and values take
+    large types."""
+    if pa.types.is_map(kind):
+        return pa.map_(large_type(kind.key_type), large_type(kind.item_type), kind.keys_sorted)
     if pa.types.is_string(kind):
         return pa.large_string()
     if pa.types.is_binary(kind):
