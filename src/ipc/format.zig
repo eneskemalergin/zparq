@@ -665,3 +665,25 @@ pub fn fixedWidth(t: Type) error{UnsupportedType}!usize {
         else => error.UnsupportedType,
     };
 }
+
+test "[failure] - [format]: a schema field of a type zparq does not read is refused by name" {
+    const gpa = std.testing.allocator;
+    // Type ids of Schema.fbs: Null 1, Interval 11, Union 14, FixedSizeList 16,
+    // Duration 18, RunEndEncoded 22, ListView 25, LargeListView 26.
+    for ([_]u8{ 1, 11, 14, 16, 18, 22, 25, 26 }) |id| {
+        var builder = flatbuffer.Builder.init(gpa);
+        defer builder.deinit();
+        const name = try builder.string("value");
+        const type_table = try builder.table(&.{});
+        const field = try builder.table(&.{ .{ .ref = name }, .{ .u8 = 1 }, .{ .u8 = id }, .{ .ref = type_table } });
+        const fields = try builder.referenceVector(&.{field});
+        const schema = try builder.table(&.{ .none, .{ .ref = fields } });
+        const message = try builder.table(&.{ .{ .i16 = metadata_version }, .{ .u8 = compat.enumToInt(HeaderKind.schema) }, .{ .ref = schema }, .{ .i64 = 0 } });
+        const bytes = try builder.finish(message);
+        defer gpa.free(bytes);
+        const decoded = try readMessage(bytes);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        try std.testing.expectError(error.UnsupportedType, decodeFields(arena.allocator(), decoded.header));
+    }
+}

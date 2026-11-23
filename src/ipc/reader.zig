@@ -888,3 +888,40 @@ fn schemasOf(block: *Block, fields: []const format.Field, depth: usize) Error![]
     for (fields, children) |*field, *slot| slot.* = try schemaOf(block, field, depth + 1);
     return children;
 }
+
+/// A dictionary batch message for dictionary 0 with `isDelta` set: no rows,
+/// and empty node and buffer lists.
+const DeltaDictionaryHeader = struct {
+    pub fn write(_: DeltaDictionaryHeader, builder: *flatbuffer.Builder) flatbuffer.BuildError!usize {
+        try builder.startVector(0, 16, 8);
+        const nodes = try builder.endVector(0);
+        try builder.startVector(0, 16, 8);
+        const buffers = try builder.endVector(0);
+        const data = try builder.table(&.{ .{ .i64 = 0 }, .{ .ref = nodes }, .{ .ref = buffers } });
+        return builder.table(&.{ .{ .i64 = 0 }, .{ .ref = data }, .{ .u8 = 1 } });
+    }
+};
+
+/// Appends `metadata` as an encapsulated message with no body.
+fn appendMessage(bytes: *std.ArrayList(u8), allocator: std.mem.Allocator, metadata: []const u8) !void {
+    try bytes.appendSlice(allocator, &std.mem.toBytes(@as(u32, 0xFFFF_FFFF)));
+    try bytes.appendSlice(allocator, &std.mem.toBytes(@as(u32, @intCast(metadata.len))));
+    try bytes.appendSlice(allocator, metadata);
+}
+
+test "[failure] - [IPC reader]: a delta dictionary batch is refused by name" {
+    const gpa = std.testing.allocator;
+    const fields = [_]format.Field{.{ .name = "s", .nullable = true, .type = .utf8, .dictionary = .{ .id = 0, .index = .{ .int = .{ .bits = 32, .signed = true } }, .ordered = false } }};
+    const schema = try format.schemaMessage(gpa, &fields);
+    defer gpa.free(schema);
+    const delta = try format.writeMessage(gpa, .dictionary_batch, 0, DeltaDictionaryHeader{});
+    defer gpa.free(delta);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    try appendMessage(&bytes, gpa, schema);
+    try appendMessage(&bytes, gpa, delta);
+    var source = std.Io.Reader.fixed(bytes.items);
+    var reader = try StreamReader.init(gpa, &source, .{});
+    defer reader.deinit();
+    try std.testing.expectError(error.UnsupportedType, reader.nextArray());
+}
