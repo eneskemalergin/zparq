@@ -13,13 +13,17 @@
 </p>
 
 <p align="center">
-  <a href="https://ziglang.org/download/"><img src="https://img.shields.io/badge/zig-0.16.0%20and%200.17.1-F7A41D?style=flat-square&logo=zig&logoColor=white" alt="Zig 0.16.0 and 0.17.1"></a>
-  <a href="#status"><img src="https://img.shields.io/badge/version-0.1.0-8A8372?style=flat-square" alt="Version 0.1.0"></a>
+  <a href="https://ziglang.org/download/"><img src="https://img.shields.io/badge/zig-0.16.0%20and%200.17.1-F7A41D?style=flat-square&amp;logo=zig&amp;logoColor=white" alt="Zig 0.16.0 and 0.17.1"></a>
+  <a href="#status-and-limits"><img src="https://img.shields.io/badge/status-early%20development-C17D10?style=flat-square" alt="Early development"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.1.0-8B5CF6?style=flat-square" alt="Version 0.1.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-4B9D6E?style=flat-square" alt="Apache 2.0"></a>
 </p>
 
 <p align="center">
-  <a href="#what-it-does">What it does</a> | <a href="#documentation">Documentation</a> | <a href="#example">Example</a> | <a href="#build">Build</a> | <a href="#checks">Checks</a> | <a href="#status">Status</a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-CHANGELOG-E05D44?style=flat-square" alt="Changelog"></a>
+  <a href="wiki/Home.md"><img src="https://img.shields.io/badge/documentation-wiki-4B9D6E?style=flat-square" alt="Documentation"></a>
+  <a href="docs/api.md"><img src="https://img.shields.io/badge/API-reference-0066CC?style=flat-square" alt="API reference"></a>
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/benchmarks-7%20readers-0066CC?style=flat-square" alt="Benchmarks"></a>
 </p>
 
 <!-- markdownlint-enable MD041 -->
@@ -34,20 +38,45 @@
 
 zparq is a Zig library that reads and writes Apache Parquet and exchanges Arrow data. You give it the allocator, the file or buffer, and the sink; it opens nothing on its own, starts no threads, and gives every buffer it keeps its own limit. A file it cannot read correctly gets a named error, never plausible values.
 
+Every value it reads is checked against PyArrow and parquet-rs, two readers that share no decoder, on the Apache parquet-testing corpus and on real-world files from several writers.
+
 ## What it does
 
-- **Reads Parquet** from a buffer or an open file: whole column chunks, page-by-page column and row cursors, or batches of whole records over the fields you select. Statistics and page indexes skip the row groups and pages a filter excludes.
-- **Writes Parquet** from column views, nested Parquet schemas, or Arrow struct arrays: dictionary and delta encodings, data pages v1 and v2, Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), and Brotli pages, page checksums, statistics, and page indexes.
+- **Reads Parquet** from a buffer or an open file: whole column chunks, page-by-page column cursors, or batches of whole records over the fields you select, nested fields included. Statistics and page indexes skip the row groups and pages a filter excludes.
+- **Writes Parquet** from column views, nested Parquet schemas, or Arrow struct arrays: dictionary, delta, and BYTE_STREAM_SPLIT encodings, data pages v1 and v2, Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), and Brotli pages, page checksums, statistics, and page indexes.
 - **Exchanges Arrow:** record batches leave as Arrow C Data arrays or an Arrow C stream, struct arrays come in to the record writer, and Arrow IPC streams and files are read and written.
 - **Keeps memory to its limits:** stored pages, headers, decoding, returned output, footer metadata, and buffered row groups each have their own limit, and a record that does not fit fails whole rather than in fragments.
 
-## Documentation
+## Quick start
 
-The [wiki](wiki/Home.md) follows a file from its bytes to Arrow arrays and back, with runs on the repository's test files:
+zparq needs Zig 0.16.0 or 0.17.1 and these system libraries (Fedora package names):
 
-[Getting started](wiki/Getting-Started.md) | [Inside a Parquet file](wiki/Inside-a-Parquet-File.md) | [Reading columns](wiki/Reading-Columns.md) | [Record batches](wiki/Record-Batches.md) | [Filters and pruning](wiki/Filters-and-Pruning.md) | [Arrow exchange](wiki/Arrow-Exchange.md) | [Arrow IPC](wiki/Arrow-IPC.md) | [Writing files](wiki/Writing-Files.md) | [Memory and limits](wiki/Memory-and-Limits.md) | [Errors](wiki/Errors.md) | [Coverage](wiki/Coverage.md)
+- `libzstd-devel`: Zstd pages, and Zstd buffers in Arrow IPC.
+- `brotli-devel`: Brotli pages.
+- `lz4-devel`: LZ4 and LZ4_RAW pages, and LZ4 frames in Arrow IPC.
+- `libdeflate-devel`: Gzip pages.
 
-The API reference, with every lifetime and limit, is [`docs/api.md`](docs/api.md).
+Snappy 1.2.2 is fetched by the build and compiled in; `-Dsnappy=system` links the system libsnappy (`snappy-devel`) instead. From a checkout:
+
+```sh
+zig build test --summary all
+zig build examples                                   # the wiki's example programs, in zig-out/bin
+```
+
+To use zparq from another Zig project, add the checkout to its `build.zig.zon` by path:
+
+```zig
+.dependencies = .{
+    .zparq = .{ .path = "../zparq" },
+},
+```
+
+Then import its module in `build.zig`:
+
+```zig
+const zparq = b.dependency("zparq", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("zparq", zparq.module("zparq"));
+```
 
 ## Example
 
@@ -77,56 +106,63 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-This is `validation/consumer/main.zig` in the source repository, which the validation suite builds against the packaged library and runs.
+This is `validation/consumer/main.zig`, which the validation suite builds against the packaged library and runs; `zig build examples` builds it as `consumer`.
 
-## Build
+## Documentation
 
-Requires Zig 0.16.0 or 0.17.1 and these system libraries (Fedora package names):
+The [wiki](wiki/Home.md) follows a file from its bytes to Arrow arrays and back, with runs on the repository's test files:
 
-- `libzstd-devel`: Zstd pages, and Zstd buffers in Arrow IPC.
-- `brotli-devel`: Brotli pages.
-- `lz4-devel`: LZ4 and LZ4_RAW pages, and LZ4 frames in Arrow IPC.
-- `libdeflate-devel`: Gzip pages.
+- **Start:** [Getting started](wiki/Getting-Started.md), [Inside a Parquet file](wiki/Inside-a-Parquet-File.md)
+- **Read:** [Reading columns](wiki/Reading-Columns.md), [Record batches](wiki/Record-Batches.md), [Filters and pruning](wiki/Filters-and-Pruning.md)
+- **Exchange:** [Arrow exchange](wiki/Arrow-Exchange.md), [Arrow IPC](wiki/Arrow-IPC.md)
+- **Write:** [Writing files](wiki/Writing-Files.md)
+- **Look things up:** [Memory and limits](wiki/Memory-and-Limits.md), [Errors](wiki/Errors.md), [Coverage](wiki/Coverage.md)
 
-Snappy 1.2.2 is fetched by the build and compiled in; `-Dsnappy=system` links the system libsnappy (`snappy-devel`) instead.
+The API reference, with every lifetime, limit, and error, is [`docs/api.md`](docs/api.md).
 
-```sh
-zig build test --summary all
-zig build test -Doptimize=ReleaseFast --summary all  # Zig 0.16
-zig build test -Doptimize=fast --summary all         # Zig 0.17
-zig build examples                                   # the wiki's example programs, in zig-out/bin
-```
+## Benchmarks
 
-To use zparq from another Zig project, check out the repository and add it to the project's `build.zig.zon` by path:
+Each reader streams every field of each real-world file under its default options, with one thread, and its values are checked against zparq's before it is timed. On the 12 files long enough to time, zparq takes this share of the fastest other reader's time and peak memory:
 
-```zig
-.dependencies = .{
-    .zparq = .{ .path = "../zparq" },
-},
-```
+| File                    | Fastest other reader | Time | Peak |
+| ----------------------- | -------------------- | ---: | ---: |
+| yellow_tripdata_2024-01 | parquet-rs           | 0.76 | 1.31 |
+| yellow_tripdata_2023-06 | parquet-rs           | 0.80 | 1.06 |
+| hits_1                  | ClickHouse           | 0.74 | 0.16 |
+| hits_2                  | ClickHouse           | 0.74 | 0.14 |
+| hits_3                  | ClickHouse           | 0.75 | 0.16 |
+| hits_1x6                | ClickHouse           | 0.91 | 0.06 |
+| matrix-brotli-v1        | Arrow C++            | 0.80 | 0.36 |
+| columns-1000            | Arrow C++            | 0.55 | 0.40 |
+| lineitem_sf0_1_duckdb   | parquet-rs           | 0.55 | 1.21 |
+| lineitem_sf1_duckdb     | ClickHouse           | 0.80 | 0.19 |
+| orders_sf1_duckdb       | parquet-rs           | 0.64 | 1.16 |
+| lineitem_sf1_pyarrow    | ClickHouse           | 0.79 | 0.06 |
 
-Then import its module in `build.zig`:
+- Under 1 favors zparq. The other readers are Arrow C++, parquet-rs, PyArrow, DuckDB, Polars, DataFusion, and ClickHouse; `bash validation/run.sh peers` runs the comparison ([validation/README.md](validation/README.md)).
+- zparq is the fastest reader on every file. Where parquet-rs is the fastest other reader, its peak memory is lower than zparq's, by up to a quarter.
+- [`bench/`](bench/README.md) times zparq's readers column by column against Arrow C++, parquet-rs, zig-parquet, parquet-glib, PyArrow, and DuckDB, each case's output checked first.
 
-```zig
-const zparq = b.dependency("zparq", .{ .target = target, .optimize = optimize });
-const exe = b.addExecutable(.{
-    .name = "app",
-    .root_module = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "zparq", .module = zparq.module("zparq") }},
-    }),
-});
-```
+## Status and limits
 
-## Checks
+zparq is in early development: version 0.1.0, single-threaded, and checked on Linux x86_64 only. Before 1.0, the API may change in any minor release, and [`CHANGELOG.md`](CHANGELOG.md) lists what each version changes; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A minor version may change the bytes zparq writes, but never so that other readers stop reading back the same values.
 
-`tests/` holds the unit tests that `zig build test` runs. In the source repository, `validation/` checks whole files against PyArrow and parquet-rs, the Apache parquet-testing corpus, a pinned corpus of real-world files (values, peak memory, and time against PyArrow, Arrow C++, parquet-rs, DuckDB, Polars, DataFusion, and ClickHouse), damaged input, leaks, and coverage; `bench/` times zparq against other Parquet readers; `tools/` installs the readers and the corpus they compare with. Each folder has its own README there.
+Not supported:
 
-## Status
+- Parquet modular encryption, refused with a named error.
+- Bloom filters, ignored when reading and not written.
+- Remote object stores, and query or compute features.
+- Targets other than Linux x86_64.
 
-zparq is in early development: version 0.1.0, single-threaded, and checked on Linux x86_64 only. Before 1.0, the API may change in any minor release, and each release's notes in [`CHANGELOG.md`](CHANGELOG.md) list what changed; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A minor version may change the bytes zparq writes, but never so that other readers stop reading back the same values. Not supported: Parquet modular encryption (refused with a named error), remote object stores, and query or compute features. Bloom filters are ignored when reading and not written.
+[Coverage](wiki/Coverage.md) lists every physical type, annotation, encoding, codec, and Arrow type zparq reads and writes, and what it refuses.
+
+## Development
+
+- `zig build test --summary all`: the unit tests in Debug; `-Doptimize=ReleaseFast` on Zig 0.16 or `-Doptimize=fast` on Zig 0.17 runs them in a release build.
+- `zig build examples`: the wiki's example programs.
+- `bash validation/run.sh dev`: whole files against PyArrow and parquet-rs, the Apache parquet-testing corpus, and the quick real-world tier; `integration`, `conformance`, `real`, and `peers` go further ([validation/README.md](validation/README.md)).
+- `python3 bench/bench.py run`: the benchmarks ([bench/README.md](bench/README.md)).
+- `tools/install.sh`: installs the comparison readers and the real-world corpus ([tools/README.md](tools/README.md)).
 
 ## License
 
