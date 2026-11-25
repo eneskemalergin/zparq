@@ -2,27 +2,29 @@
 
 # Changelog
 
-All notable changes to zparq are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Each version starts with a short summary, followed by its changes grouped by area. Until 1.0, a minor version may change the API, and every breaking change is listed under its version. Files written by any version stay standard Parquet that other readers read back with the same values.
+All notable changes to zparq are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Each version starts with a short summary, followed by its changes grouped by type, each led by the area it touches. Until 1.0, a minor version may change the API, and every breaking change is listed under its version. Files written by any version stay standard Parquet that other readers read back with the same values.
 
 ## [Unreleased]
 
-Faster column cursors and nested writes, float statistics in IEEE 754 total order, example programs, and fixes across reading, writing, and Arrow input. One change can stop code from compiling: typed value slices may be unaligned (under Changed).
+Faster column cursors and nested writes, float statistics in IEEE 754 total order, example programs, and fixes across reading, writing, and Arrow input. Two changes can stop code from compiling, both under Changed: typed value slices may be unaligned, and `ColumnView.copy` has a wider error set.
 
 ### Added
 
 - **Float statistics in IEEE 754 total order:**
   - FLOAT, DOUBLE, and FLOAT16 columns are written with the `IEEE_754_TOTAL_ORDER` column order: -0.0 sorts below +0.0, and NaN is left out of the bounds unless every value is NaN.
-  - Filters prune the row groups and pages of float columns whose statistics use that order, as they prune `TYPE_ORDER` ones.
-- **Example programs:** `zig build examples` builds the programs in `examples/` that the wiki's runs come from.
+  - Filters prune the row groups and pages of FLOAT and DOUBLE columns whose statistics use that order, as they prune `TYPE_ORDER` ones.
+- **Example programs:** `examples/` holds the programs behind the wiki's runs. `zig build examples` builds the Zig ones, and two Python scripts read their output back with PyArrow.
 - **`ColumnChunk.valueBytes()`:** the bytes of the fixed-width value slots, whether the batch holds them or reads them in place from a page.
 
 ### Changed
 
-- **Breaking:** `ColumnChunk.values(T)` and `ColumnView.values(T)` return `[]align(1) const T`, since a value read in place from a page may be unaligned. A caller that stores the result as `[]const T` changes its type.
+- **Breaking:**
+  - `ColumnChunk.values(T)` and `ColumnView.values(T)` return `[]align(1) const T`, since a value read in place from a page may be unaligned. A caller that stores the result as `[]const T` changes its type.
+  - `ColumnView.copy` also fails with `UnsupportedPhysicalType`, for a batch whose physical type has no value layout. A caller that names its error set adds it.
 - **Speed:**
-  - A column cursor reads the values of a PLAIN fixed-width page in place, without a copy, when every row of the view holds a value: a required INT64 column streams from a buffer in about two thirds of the time it took, and from a file in 0.85 of it.
+  - A column cursor reads the values of a PLAIN fixed-width page in place, without a copy, when every row of the view holds a value: a required INT64 column streams in 0.67 of the time it took from a buffer and 0.85 from a file.
   - `RecordWriter` writes each nested leaf's pages from its PLAIN values, without a second pass over them: nested files write in 0.85 to 0.92 of the time.
-- **Record writer errors:** an Arrow C stream that reports status 12 fails with `OutOfMemory`, as the IPC writer does.
+- **Record writer errors:** an Arrow C stream that reports status 12 fails with `OutOfMemory` instead of `StreamFailed`, as the IPC writer does.
 
 ### Fixed
 
@@ -31,14 +33,13 @@ Faster column cursors and nested writes, float statistics in IEEE 754 total orde
   - A page of a repeated leaf whose records differ from the rows its OffsetIndex gives is refused with `CorruptPage`; its values were paired with the wrong rows.
   - The IPC reader keeps each map's keys-sorted flag; it marked every map as sorted.
 - **Writing:**
-  - Decimal statistics keep their bounds whole, since a truncated decimal bound could make a filter skip valid rows; only byte-array bounds are truncated.
+  - Decimal statistics keep their bounds whole, since a truncated decimal bound could make a filter skip valid rows; `truncate_bounds` shortens only byte-array bounds.
   - `Writer.initSchema` requires FIXED_LEN_BYTE_ARRAY(2) for FLOAT16 and FIXED_LEN_BYTE_ARRAY(16) for UUID, and refuses other physical types for them.
-  - A column with no defined order writes no minimum or maximum, a BOOLEAN with an UNKNOWN annotation included.
+  - A column with no defined order, such as a BOOLEAN annotated UNKNOWN, writes no minimum or maximum.
 - **Arrow input:**
   - The IPC writer checks offsets, child pointers, and view arrays before it writes them, and refuses malformed input as `InvalidArray` or `InvalidSchema`.
   - Importing views checks the 32-bit offset range before it copies a value, and every byte position read from a foreign array is a checked product.
-  - `ColumnView.copy` fails with `UnsupportedPhysicalType` for a batch whose physical type has no value layout.
-- **Limits:** the decode budget refuses later charges after a release of bytes it never charged, instead of raising its limit.
+- **Limits:** the decode budget (`max_decode_bytes`) refuses later charges after a release of bytes it never charged, instead of raising its limit.
 - **Docs:** the API reference and the wiki match the code; the decode budget leaves out the stored page, which `max_uncompressed_page_bytes` bounds, and `ColumnView.copy` lists both of its errors.
 
 ## [0.1.0] - 2026-11-15
@@ -58,13 +59,13 @@ The first release: a Zig library that reads and writes Apache Parquet and exchan
   - Opens Parquet from a buffer or an open file, and reads whole column chunks, page-by-page column cursors, or `RecordBatchReader` batches of whole records over selected top-level fields, nested fields included.
   - Decodes PLAIN, dictionary, BOOLEAN RLE, level RLE and bit packing, BYTE_STREAM_SPLIT, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, and DELTA_BYTE_ARRAY pages, data pages v1 and v2, uncompressed or compressed with Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), or Brotli.
   - A `filter` skips row groups by their statistics and pages by the page index; it returns the candidate rows, not a filtered result.
-  - Reads JSON and ENUM columns as UTF-8 strings, BSON as binary, UUID as 16-byte fixed-size binary, and UNKNOWN as Arrow nulls; other annotations it does not convert read as their physical type.
+  - Reads JSON and ENUM columns as UTF-8 strings, BSON as binary, UUID as 16-byte fixed-size binary, and UNKNOWN as Arrow nulls. VARIANT, GEOMETRY, GEOGRAPHY, FILE, and unrecognized annotations read as their physical type; INTERVAL fails with `UnsupportedLogicalType`.
   - `Reader.findColumn` finds a leaf column by its dotted path, such as `point.x`.
 - **Writing:**
   - Writes Parquet from column views, nested Parquet schemas, or Arrow struct arrays (`RecordWriter`).
   - `Writer.initSchema` writes JSON, ENUM, and BSON annotations on byte-array leaves.
   - Encodes dictionary, delta, BYTE_STREAM_SPLIT, and BOOLEAN RLE pages with PLAIN fallback, data pages v1 or v2, uncompressed or compressed with Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), or Brotli.
-  - Writes column statistics, the ColumnIndex and OffsetIndex, and page checksums by default; `created_by` is `zparq version 0.1.0`.
+  - Writes column statistics, the ColumnIndex and OffsetIndex of flat columns, and page checksums by default; `created_by` is `zparq version 0.1.0`.
 - **Arrow:**
   - Exports record batches as Arrow C Data arrays or an Arrow C stream; flat columns adopt their decoded buffers without a copy.
   - Dictionary arrays (`dictionary_fields`), UTF-8 and binary view arrays (`view_fields`), and 64-bit offset arrays (`large_offsets`) on request.
