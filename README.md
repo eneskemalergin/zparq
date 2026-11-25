@@ -38,12 +38,12 @@
 
 zparq is a Zig library that reads and writes Apache Parquet and exchanges Arrow data. You give it the allocator, the file or buffer, and the sink; it opens nothing on its own, starts no threads, and gives every buffer it keeps its own limit. A file it cannot read correctly gets a named error, never plausible values.
 
-Every value it reads is checked against PyArrow and parquet-rs, two readers that share no decoder, on the Apache parquet-testing corpus and on real-world files from several writers.
+Its reads are checked value by value against PyArrow and parquet-rs, two readers that share no decoder, on its test files and on real-world files from several writers. Every file of the Apache parquet-testing corpus keeps the outcome recorded for it against parquet-rs.
 
 ## What it does
 
 - **Reads Parquet** from a buffer or an open file: whole column chunks, page-by-page column cursors, or batches of whole records over the fields you select, nested fields included. Statistics and page indexes skip the row groups and pages a filter excludes.
-- **Writes Parquet** from column views, nested Parquet schemas, or Arrow struct arrays: dictionary, delta, and BYTE_STREAM_SPLIT encodings, data pages v1 and v2, Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), and Brotli pages, page checksums, statistics, and page indexes.
+- **Writes Parquet** from column views, nested Parquet schemas, or Arrow struct arrays: dictionary, delta, and BYTE_STREAM_SPLIT encodings, data pages v1 and v2, Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), and Brotli pages, page checksums, statistics, and page indexes for flat columns.
 - **Exchanges Arrow:** record batches leave as Arrow C Data arrays or an Arrow C stream, struct arrays come in to the record writer, and Arrow IPC streams and files are read and written.
 - **Keeps memory to its limits:** stored pages, headers, decoding, returned output, footer metadata, and buffered row groups each have their own limit, and a record that does not fit fails whole rather than in fragments.
 
@@ -56,7 +56,7 @@ zparq needs Zig 0.16.0 or 0.17.1 and these system libraries (Fedora package name
 - `lz4-devel`: LZ4 and LZ4_RAW pages, and LZ4 frames in Arrow IPC.
 - `libdeflate-devel`: Gzip pages.
 
-Snappy 1.2.2 is fetched by the build and compiled in; `-Dsnappy=system` links the system libsnappy (`snappy-devel`) instead. From a checkout:
+The first build downloads Snappy 1.2.2 and compiles it in; `-Dsnappy=system` links the system libsnappy (`snappy-devel`) instead. From a checkout:
 
 ```sh
 zig build test --summary all
@@ -106,7 +106,7 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-This is `validation/consumer/main.zig`, which the validation suite builds against the packaged library and runs; `zig build examples` builds it as `consumer`.
+This is `validation/consumer/main.zig`, which the validation suite builds against the packaged library and runs. `zig build examples` builds it as `zig-out/bin/consumer`, which takes the path of a Parquet file.
 
 ## Documentation
 
@@ -122,25 +122,27 @@ The API reference, with every lifetime, limit, and error, is [`docs/api.md`](doc
 
 ## Benchmarks
 
-Each reader streams every field of each real-world file under its default options, with one thread, and its values are checked against zparq's before it is timed. On the 12 files long enough to time, zparq takes this share of the fastest other reader's time and peak memory:
+Each reader streams every field of each real-world file under its default options, with one thread, and its values are checked against zparq's before it is timed. On the 12 files long enough to time, zparq takes this share of the fastest other reader's time and peak memory, in one run where every reader's values matched:
 
 | File                    | Fastest other reader | Time | Peak |
 | ----------------------- | -------------------- | ---: | ---: |
-| yellow_tripdata_2024-01 | parquet-rs           | 0.76 | 1.31 |
-| yellow_tripdata_2023-06 | parquet-rs           | 0.80 | 1.06 |
-| hits_1                  | ClickHouse           | 0.74 | 0.16 |
-| hits_2                  | ClickHouse           | 0.74 | 0.14 |
-| hits_3                  | ClickHouse           | 0.75 | 0.16 |
-| hits_1x6                | ClickHouse           | 0.91 | 0.06 |
-| matrix-brotli-v1        | Arrow C++            | 0.80 | 0.36 |
-| columns-1000            | Arrow C++            | 0.55 | 0.40 |
-| lineitem_sf0_1_duckdb   | parquet-rs           | 0.55 | 1.21 |
-| lineitem_sf1_duckdb     | ClickHouse           | 0.80 | 0.19 |
-| orders_sf1_duckdb       | parquet-rs           | 0.64 | 1.16 |
-| lineitem_sf1_pyarrow    | ClickHouse           | 0.79 | 0.06 |
+| yellow_tripdata_2024-01 | parquet-rs           | 0.72 | 1.27 |
+| yellow_tripdata_2023-06 | parquet-rs           | 0.76 | 1.08 |
+| hits_1                  | ClickHouse           | 0.72 | 0.16 |
+| hits_2                  | parquet-rs           | 0.68 | 0.77 |
+| hits_3                  | ClickHouse           | 0.74 | 0.16 |
+| hits_1x6                | ClickHouse           | 0.88 | 0.06 |
+| matrix-brotli-v1        | Arrow C++            | 0.85 | 0.38 |
+| columns-1000            | Arrow C++            | 0.70 | 0.40 |
+| lineitem_sf0_1_duckdb   | parquet-rs           | 0.56 | 1.22 |
+| lineitem_sf1_duckdb     | ClickHouse           | 0.72 | 0.19 |
+| orders_sf1_duckdb       | parquet-rs           | 0.59 | 1.15 |
+| lineitem_sf1_pyarrow    | ClickHouse           | 0.82 | 0.07 |
 
 - Under 1 favors zparq. The other readers are Arrow C++, parquet-rs, PyArrow, DuckDB, Polars, DataFusion, and ClickHouse; `bash validation/run.sh peers` runs the comparison ([validation/README.md](validation/README.md)).
-- zparq is the fastest reader on every file. Where parquet-rs is the fastest other reader, its peak memory is lower than zparq's, by up to a quarter.
+- zparq is the fastest reader on every file. parquet-rs has the lowest peak memory of the other readers on every file; zparq's peak is below it on six files and above it on six, by up to 27%.
+- Timings on a loaded machine move between runs: in the run before this one, zparq took 0.55 to 0.91 of the fastest other reader's time.
+- zparq runs with glibc's huge pages and a 32 MiB mmap threshold (`GLIBC_TUNABLES`, [validation/README.md](validation/README.md)), which shorten its time and raise its peak; the other readers run with their own defaults.
 - [`bench/`](bench/README.md) times zparq's readers column by column against Arrow C++, parquet-rs, zig-parquet, parquet-glib, PyArrow, and DuckDB, each case's output checked first.
 
 ## Status and limits
@@ -151,6 +153,7 @@ Not supported:
 
 - Parquet modular encryption, refused with a named error.
 - Bloom filters, ignored when reading and not written.
+- INTERVAL columns, legacy two-level lists, and decimal256 arrays outside Arrow IPC.
 - Remote object stores, and query or compute features.
 - Targets other than Linux x86_64.
 
@@ -160,7 +163,7 @@ Not supported:
 
 - `zig build test --summary all`: the unit tests in Debug; `-Doptimize=ReleaseFast` on Zig 0.16 or `-Doptimize=fast` on Zig 0.17 runs them in a release build.
 - `zig build examples`: the wiki's example programs.
-- `bash validation/run.sh dev`: whole files against PyArrow and parquet-rs, the Apache parquet-testing corpus, and the quick real-world tier; `integration`, `conformance`, `real`, and `peers` go further ([validation/README.md](validation/README.md)).
+- `bash validation/run.sh dev`: the quick real-world tier against PyArrow, the Apache parquet-testing corpus against parquet-rs, and the record writer's round trip; `integration`, `conformance`, `real`, and `peers` go further ([validation/README.md](validation/README.md)).
 - `python3 bench/bench.py run`: the benchmarks ([bench/README.md](bench/README.md)).
 - `tools/install.sh`: installs the comparison readers and the real-world corpus ([tools/README.md](tools/README.md)).
 
