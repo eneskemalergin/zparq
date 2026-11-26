@@ -1,4 +1,5 @@
-//! Decodes delta-packed integers and the lengths used by delta byte arrays.
+//! Decodes and encodes delta-packed integers and the lengths used by delta byte
+//! arrays.
 //!
 //! A `Decoder` borrows its input and produces values in steps. Its state is
 //! the header, the current miniblock, and a byte position, so a caller that

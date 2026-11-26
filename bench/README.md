@@ -81,12 +81,12 @@ Each reduction is a sum modulo 2^64 of per-value terms: the integer values, the 
 
 A reader takes the reduction of a column from its physical and Arrow types, so any column name works. The exception is DuckDB, whose SQL names the four standard columns.
 
-Three startup baselines run in every case's batch: `startup-native` (a program that returns at once), `startup-pyarrow` (interpreter start and the PyArrow imports of its reader), and `startup-duckdb`. They are output group `startup`. The report lists them apart, does not rank them, and does not check them.
+Four startup baselines run in every case's batch: `startup-native` (a program that returns at once), `startup-zparq` (the same program behind the launcher that sets zparq's environment), `startup-pyarrow` (interpreter start and the PyArrow imports of its reader), and `startup-duckdb`. They are output group `startup`. The report lists them apart, does not rank them, and does not check them.
 
 Each row shows two figures derived from the baselines, after the mean, median, minimum, and coefficient of variation:
 
-- `per scan ms`: the row's mean minus the `startup-native` mean of the same batch, divided by the repeat count. It is the cost of one scan with the process start removed. For a Python row it still holds the interpreter start, because the native baseline is the one subtracted; the `startup %` column shows the share of its own runtime's baseline.
-- `startup %`: the row's own baseline over the row's mean. For a native reader that is `startup-native`; for PyArrow and DuckDB it is their interpreter baseline.
+- `per scan ms`: the row's mean minus the `startup-native` mean of the same batch (`startup-zparq` for a zparq row), divided by the repeat count. It is the cost of one scan with the process start removed. For a Python row it still holds the interpreter start, because the native baseline is the one subtracted; the `startup %` column shows the share of its own runtime's baseline.
+- `startup %`: the row's own baseline over the row's mean. For zparq that is `startup-zparq`, for another native reader `startup-native`, and for PyArrow and DuckDB their interpreter baseline.
 
 Both figures compare fresh rows of one batch only, so a cached row shows `-`.
 

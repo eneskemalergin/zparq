@@ -1,6 +1,6 @@
-//! Arrow IPC: the stream format that Arrow implementations exchange over a byte
-//! stream, written from and read into the Arrow C Data descriptors that
-//! `arrow.zig` defines.
+//! Arrow IPC: the stream and file formats that Arrow implementations exchange,
+//! written from and read into the Arrow C Data descriptors that `arrow.zig`
+//! defines.
 //!
 //! `StreamWriter` takes the same input as `RecordWriter`: a struct schema and
 //! struct arrays of rows. Each array becomes one record batch, and the stream

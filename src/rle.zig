@@ -1,6 +1,6 @@
-//! Decodes Parquet's RLE/bit-packed hybrid encoding, used for repetition and
-//! definition levels, dictionary indices, and RLE booleans, and the
-//! deprecated `BIT_PACKED` level encoding.
+//! Decodes and encodes Parquet's RLE/bit-packed hybrid encoding, used for repetition and
+//! definition levels, dictionary indices, and RLE booleans, and
+//! decodes the deprecated `BIT_PACKED` level encoding.
 //!
 //! A decoder borrows its input. Run headers are checked against the bytes
 //! that remain; asking for more values than the input holds returns

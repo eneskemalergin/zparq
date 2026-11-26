@@ -1,4 +1,5 @@
-//! Native Parquet leaf and record reading, writing, and Arrow C Data exchange.
+//! Native Parquet leaf and record reading, writing, Arrow C Data exchange, and
+//! Arrow IPC.
 
 const std = @import("std");
 

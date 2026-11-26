@@ -279,4 +279,4 @@ Before 1.0, a minor release may change the API; [`CHANGELOG.md`](../CHANGELOG.md
 - Zstd frames that need a dictionary (`UnsupportedCompression`), and dictionaries of numeric, decimal, or fixed-length values (`DictionaryUnsupported`).
 - Arrow types that fail with `UnsupportedType`: duration, interval, union, fixed-size list, run-end encoding, list view, and delta dictionaries. Null arrays fail with `UnsupportedFormat` in `RecordWriter` and with `UnsupportedType` in IPC.
 - Content changed at the same length after open is not detected.
-- Reading an IPC file from a path (planned for 0.2.0).
+- Reading an IPC file from a path: `ipc.FileReader` reads one from memory.

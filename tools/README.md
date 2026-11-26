@@ -18,7 +18,7 @@ bash tools/install.sh check all              # receipts, links, and smoke checks
 - `zig-parquet`: `zig-parquet-scan` and `zig-parquet-c-scan`, with its Zig and its C codecs.
 - `parquet-testing`: the Apache Parquet test files, validation's conformance corpus.
 - `kcov`: line coverage of the unit tests, built against the system's libdw.
-- `real-data`: the real-world corpus, not programs. `peers/real-data/corpus.tsv` lists every file with its source, SHA-256, tier, use case, writer, codec, and row and field counts. Downloads (NYC TLC trips, ClickBench `hits` partitions, a text dataset with a revision-pinned URL) are fetched and checked against their pins. Generated files are written deterministically by `peers/real-data/corpus.py` with the pinned PyArrow and DuckDB (nested events, time series, a codec and page matrix, column counts, TPC-H lineitem and orders at scale factors 0.1 and 1), and each is checked against its pin; `hits_1x6.parquet` is `hits_1` written six times by `make_long.py`. The files are linked from `.local/installs/real-data/current/`; `shape.py` checks each file's rows and fields. Validation's `real` mode and the benchmarks read them from there.
+- `real-data`: the real-world corpus, not programs. `peers/real-data/corpus.tsv` lists every file with its source, SHA-256, tier, use case, writer, codec, and row and field counts. Downloads (NYC TLC trips, ClickBench `hits` partitions, a text dataset with a revision-pinned URL) are fetched and checked against their pins. Generated files are written deterministically by `peers/real-data/corpus.py` with the pinned PyArrow and DuckDB (nested events, time series, a codec and page matrix, column counts, TPC-H lineitem and orders at scale factors 0.1 and 1, lineitem at 10, and a 100-million-row stream), and each is checked against its pin; `hits_1x6.parquet` is `hits_1` written six times by `make_long.py`. The files are linked from `.local/installs/real-data/current/`; `shape.py` checks each file's rows and fields. Validation's `real` mode and the benchmarks read them from there.
 
 Every scanner prints `rows=N nulls=N acc=N` for `FILE COLUMN REPEATS`. None of them uses more than one thread. The column-scan cases of the benchmarks follow the Kikkon/parquet-benchmark suite, a public comparison of Parquet readers: its row pattern, page-size split, and directory layout come from [write_parquet.py](https://github.com/Kikkon/parquet-benchmark/blob/main/write_parquet.py).
 
@@ -57,7 +57,7 @@ tools/
     arrow-cpp/        the Arrow C++ scanners, rewrite, and stream adapter, with its SHA-256
     parquet-glib/     the parquet-glib scanner
     zig-parquet/      the zig-parquet scanner
-    real-data/        the derived file's writer and the shape check
+    real-data/        the corpus table, the writer of the generated files, the derived file's writer, and the shape check
   bin/                published links (ignored)
   .local/             sources, installations, receipts (ignored)
 ```

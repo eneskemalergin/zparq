@@ -1,4 +1,5 @@
-//! Decompresses page bytes for the codec named by a column chunk.
+//! Decompresses page bytes for the codec named by a column chunk, and compresses
+//! the pages the writer makes.
 //!
 //! The caller passes an output buffer whose length is the page's declared
 //! uncompressed size. A codec that produces a different length returns
