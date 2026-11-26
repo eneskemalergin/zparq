@@ -38,5 +38,5 @@ orders_sf0_1_duckdb.parquet	pass	0.52	-	-	-
 lineitem_sf1_duckdb.parquet	pass	0.36	0.80	-	1.00
 orders_sf1_duckdb.parquet	pass	0.55	1.02	-	0.79
 lineitem_sf1_pyarrow.parquet	pass	0.12	0.61	-	1.03
-lineitem_sf10_duckdb.parquet	pass	0.08	0.72	-	1.19
-stream-100m.parquet	pass	0.03	0.74	0.75	1.26
+lineitem_sf10_duckdb.parquet	pass	0.08	0.72	-	1.06
+stream-100m.parquet	pass	0.03	0.74	0.75	1.06
