@@ -1,7 +1,8 @@
 //! Writes Parquet data pages, as data page v1 or v2, to a caller-owned
-//! synchronous sink. Values are PLAIN, or dictionary encoded within a bound (see
-//! `WriterOptions.dictionary`). Each page is compressed with the codec of its column
-//! chunk.
+//! synchronous sink. Values are PLAIN, in the encoding set for their physical type
+//! (`WriterOptions.encodings`), or dictionary encoded within a bound
+//! (`WriterOptions.dictionary`). Each page is compressed with the codec of its
+//! column chunk.
 //!
 //! Columns arrive in schema order. Each append borrows its input only for the
 //! call and emits bounded pages, optionally combining small appends. Footer
@@ -449,8 +450,9 @@ pub const Writer = struct {
         if (batch.physical_type == .fixed_len_byte_array and batch.type_length != leaf.type_length) return error.InvalidBatch;
         if (batch.rowCount() > writer.group_rows - writer.column_rows) return error.RowCountMismatch;
         if (batch.len == 0) return;
-        if (leaf.max_repetition_level > 0 and (batch.rep_levels.items.len != batch.len or batch.rep_levels.items[0] != 0)) return error.InvalidBatch;
+        if (leaf.max_repetition_level > 0 and batch.rep_levels.items.len != batch.len) return error.InvalidBatch;
         if ((leaf.max_definition_level > 1 or leaf.max_repetition_level > 0) and batch.def_levels.items.len != batch.len) return error.InvalidBatch;
+        if (leaf.max_repetition_level > 0 and !batch_mod.levelsFormLists(leaf.list_definition_levels, batch.rep_levels.items, batch.def_levels.items, null)) return error.InvalidBatch;
         const node = writer.schema.?[leaf.node];
         if (holdsUtf8(node)) {
             if (batch.physical_type != .byte_array) return error.InvalidSchema;

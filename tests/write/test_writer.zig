@@ -1261,6 +1261,22 @@ test "[unit] - [writer statistics]: repeated leaves keep bounds and no page inde
     }
 }
 
+test "[failure] - [writer]: levels that add to a list no element started are refused" {
+    var source = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
+    defer source.deinit();
+    // [[1, 2], null, [], [3, null, 4]]: the empty list's entry becomes a second
+    // element of the null list before it.
+    var batch = try source.readColumn(gpa, 0, 0, .{});
+    defer batch.deinit(gpa);
+    batch.rep_levels.items[3] = 1;
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, source.metadata.schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(4);
+    try std.testing.expectError(error.InvalidBatch, writer.appendLeaf(&batch));
+}
+
 test "[unit] - [writer statistics]: INT96 chunks carry null counts and no column orders" {
     var source = try zparq.openBuffer(gpa, support.fixtures.int96, .{});
     defer source.deinit();

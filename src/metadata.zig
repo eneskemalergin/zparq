@@ -207,6 +207,9 @@ pub const Column = struct {
     /// when the column is not repeated. An entry whose definition level is
     /// at least this holds a list element, possibly null.
     element_definition_level: u16,
+    /// Definition level of each repeated node on the path, outermost first; the
+    /// last is `element_definition_level`. Empty when the column is not repeated.
+    list_definition_levels: []const u16 = &.{},
 };
 
 /// Encodings named by a column chunk. Bit `n` is encoding id `n`; ids at or
@@ -724,6 +727,13 @@ pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, lim
         const physical_type = node.physical_type orelse return error.InvalidSchema;
         const type_length = node.type_length orelse 0;
         if (physical_type == .fixed_len_byte_array and type_length <= 0) return error.InvalidSchema;
+        // The repeated nodes of the path, from the leaf up to the root's child.
+        const lists = try allocator.alloc(u16, rep);
+        if (rep > parent.rep) lists[parent.rep] = def;
+        var above = depth;
+        while (above > 0) : (above -= 1) {
+            if (stack[above].rep > stack[above - 1].rep) lists[stack[above - 1].rep] = stack[above].def;
+        }
         columns[column_index] = .{
             .node = @intCast(index),
             .path = try allocator.dupe([]const u8, names[0 .. depth + 1]),
@@ -732,6 +742,7 @@ pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, lim
             .max_definition_level = def,
             .max_repetition_level = rep,
             .element_definition_level = element_def,
+            .list_definition_levels = lists,
         };
         column_index += 1;
     }

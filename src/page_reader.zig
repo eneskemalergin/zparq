@@ -74,9 +74,9 @@ pub const PageReader = struct {
     /// Layout of the batch: `spaced` gives a slot per row or list element, and
     /// `dense` gives one per present value.
     layout: batch_mod.Layout = .spaced,
-    /// Set until the first entries of the chunk are decoded. They must start a
-    /// record: a repeated leaf whose first repetition level is not zero is corrupt.
-    at_start: bool = true,
+    /// Definition level of the last entry decoded from a repeated leaf's chunk, or
+    /// null before the first. The next entry's levels are checked against it.
+    last_definition: ?u16 = null,
     /// Lets a window of PLAIN fixed-width values borrow them from the page body
     /// (`decode.Options.borrow_values`). Only a reader whose batch is emptied by
     /// `readWindow` before each page may set it, since `fill` appends.
@@ -157,7 +157,7 @@ pub const PageReader = struct {
         pages.seen_data = false;
         pages.tail_checked = false;
         pages.seen_dictionary = false;
-        pages.at_start = true;
+        pages.last_definition = null;
         pages.locations = &.{};
         pages.next_page = 0;
         pages.stop_page = 0;
@@ -248,8 +248,8 @@ pub const PageReader = struct {
             try pages.readPage(limits);
         }
         const n = @min(max_entries, pages.cursor.left);
-        try decode.decodeEntries(pages.context(limits), &pages.batch, &pages.cursor, n, pages.at_start);
-        if (n > 0) pages.at_start = false;
+        try decode.decodeEntries(pages.context(limits), &pages.batch, &pages.cursor, n, pages.last_definition);
+        if (pages.column.max_repetition_level != 0) pages.last_definition = pages.batch.def_levels.getLastOrNull() orelse pages.last_definition;
         if (pages.cursor.left == 0) try decode.finishDataPage(&pages.cursor);
         return n;
     }

@@ -80,8 +80,18 @@ test "[integration] - [footer]: derives nested paths and level maxima" {
     // optional struct, optional field.
     try std.testing.expectEqual(@as(u16, 2), columns[1].max_definition_level);
     try std.testing.expectEqual(@as(u16, 0), columns[1].max_repetition_level);
+    try std.testing.expectEqualSlices(u16, &.{2}, columns[0].list_definition_levels);
+    try std.testing.expectEqualSlices(u16, &.{}, columns[1].list_definition_levels);
     try std.testing.expectEqual(@as(i64, 7), reader.metadata.row_groups[0].columns[0].num_values);
     try std.testing.expectEqual(zparq.LogicalType.list, reader.metadata.schema[1].logical_type.?);
+}
+
+test "[integration] - [footer]: gives the definition level of each list a leaf is in" {
+    var reader = try zparq.openBuffer(std.testing.allocator, support.fixtures.case_types, .{});
+    defer reader.deinit();
+    // An optional map of required keys to optional lists of optional elements.
+    const leaf = reader.findColumn("groups.key_value.value.list.element").?;
+    try std.testing.expectEqualSlices(u16, &.{ 2, 4 }, reader.metadata.columns[leaf].list_definition_levels);
 }
 
 test "[unit] - [footer]: finds top-level fields by name and skips nested names" {

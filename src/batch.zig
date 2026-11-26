@@ -282,6 +282,35 @@ pub const ColumnChunk = struct {
 /// with no referenced entries presents so that index 0 stays in range.
 pub const empty_dictionary_offsets = [2]u32{ 0, 0 };
 
+/// Whether the levels of consecutive entries of a leaf describe lists. An entry at
+/// repetition level `r` adds an element to a list of the path's `r`th repeated node,
+/// so it and the entry before it both reach that node's definition level,
+/// `lists[r - 1]`. `previous` is the definition level of the entry before the first,
+/// or null when the first entry must start a record.
+pub fn levelsFormLists(lists: []const u16, repetition: []const u16, definition: []const u16, previous: ?u16) bool {
+    if (repetition.len == 0) return true;
+    if (previous == null and repetition[0] != 0) return false;
+    const width = 16;
+    const Levels = @Vector(width, u16);
+    for (lists, 1..) |element, depth| {
+        const level: u16 = @intCast(depth);
+        if (repetition[0] >= level and @min(previous orelse 0, definition[0]) < element) return false;
+        // How far any adding entry, or the one before it, falls short of `element`.
+        var short: Levels = @splat(0);
+        var i: usize = 1;
+        while (i + width <= repetition.len) : (i += width) {
+            const adds = @as(Levels, repetition[i..][0..width].*) >= @as(Levels, @splat(level));
+            const lower = @min(@as(Levels, definition[i - 1 ..][0..width].*), @as(Levels, definition[i..][0..width].*));
+            short |= @select(u16, adds, @as(Levels, @splat(element)) -| lower, @as(Levels, @splat(0)));
+        }
+        if (@reduce(.Or, short) != 0) return false;
+        while (i < repetition.len) : (i += 1) {
+            if (repetition[i] >= level and @min(definition[i - 1], definition[i]) < element) return false;
+        }
+    }
+    return true;
+}
+
 /// The buffered entries of one nested leaf, as the record writer shreds them:
 /// the levels of every entry, and the PLAIN bytes of the present values with
 /// no slot for a null or an empty list. A byte array is its 4-byte
@@ -367,4 +396,20 @@ test "[edge] - [batch]: counts packed Boolean values with a tail" {
     try std.testing.expectEqual(@as(usize, 2), batch.countTrue());
     batch.value_count = 0;
     try std.testing.expectEqual(@as(usize, 0), batch.countTrue());
+}
+
+test "[property] - [levels]: an entry short of its list is found at every position" {
+    var repetition: [40]u16 = @splat(1);
+    repetition[0] = 0;
+    for (1..repetition.len + 1) |len| {
+        var definition: [40]u16 = @splat(1);
+        try std.testing.expect(levelsFormLists(&.{1}, repetition[0..len], definition[0..len], null));
+        for (0..len) |at| {
+            definition[at] = 0;
+            defer definition[at] = 1;
+            // A record of one entry may have no list; every other entry here adds to one.
+            const alone = len == 1;
+            try std.testing.expectEqual(alone, levelsFormLists(&.{1}, repetition[0..len], definition[0..len], null));
+        }
+    }
 }

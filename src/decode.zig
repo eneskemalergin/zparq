@@ -314,14 +314,15 @@ pub fn startDataPage(ctx: Context, batch: *const ColumnChunk, cursor: *Cursor, c
 }
 
 /// Appends the next `n` entries of the page in `cursor` to `batch`. `n` must
-/// not exceed `cursor.left`. With `check_first`, the first entry of an empty
-/// batch must start a record.
-pub fn decodeEntries(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usize, check_first: bool) Error!void {
+/// not exceed `cursor.left`. `previous` is the definition level of the chunk's
+/// entry before them, or null for its first entries, which must start a record; a
+/// leaf without repetition ignores it.
+pub fn decodeEntries(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usize, previous: ?u16) Error!void {
     if (n > cursor.left) return error.CorruptPage;
     if (n == 0) return;
     var guard: Guard = .{};
     const inner = try guard.enter(ctx, batch);
-    decodeEntriesInner(inner, batch, cursor, n, check_first) catch |err| return guard.map(err);
+    decodeEntriesInner(inner, batch, cursor, n, previous) catch |err| return guard.map(err);
 }
 
 /// Checks that a page ended with all of its entries and values.
@@ -611,14 +612,6 @@ fn record(batch: *ColumnChunk, n: usize, counts: Counts) Counts {
     return counts;
 }
 
-fn countRows(batch: *ColumnChunk, rep: []const u16, check_first: bool) Error!void {
-    if (rep.len == 0) return;
-    if (check_first and rep[0] != 0) return error.CorruptPage;
-    var rows: usize = 0;
-    for (rep) |level| rows += @intFromBool(level == 0);
-    batch.row_count += rows;
-}
-
 /// Drops the bitmap bytes past the value slots, so the batch ends at its last slot,
 /// and clears the bits of the last byte past the last slot.
 fn trim(batch: *ColumnChunk) void {
@@ -631,19 +624,22 @@ fn trim(batch: *ColumnChunk) void {
     if (batch.physical_type == .boolean and batch.value_bytes.items.len > bitmap_len) batch.value_bytes.shrinkRetainingCapacity(bitmap_len);
 }
 
-fn decodeEntriesInner(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usize, check_first: bool) Error!void {
+fn decodeEntriesInner(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usize, previous: ?u16) Error!void {
     if (batch.physical_type == .byte_array and batch.offsets.items.len == 0) try batch.offsets.append(ctx.allocator, 0);
     if (batch.dictionary and batch.dict_offsets.items.len == 0) try batch.dict_offsets.append(ctx.allocator, 0);
     const max_rep = ctx.column.max_repetition_level;
     if (max_rep > 0) {
         const out = try addSlice(ctx.allocator, &batch.rep_levels, n);
         try cursor.rep.decode(out, max_rep);
-        try countRows(batch, out, check_first and batch.len == 0);
+        var rows: usize = 0;
+        for (out) |level| rows += @intFromBool(level == 0);
+        batch.row_count += rows;
     } else {
         batch.row_count += n;
     }
     const step: Step = .{ .ctx = ctx, .batch = batch, .cursor = cursor };
     const counts = try levelStep(step, n);
+    if (max_rep > 0 and !batch_mod.levelsFormLists(ctx.column.list_definition_levels, batch.rep_levels.items[batch.len..], batch.def_levels.items[batch.len..], previous)) return error.CorruptPage;
     if (!try lendValues(step, counts)) try valueStep(step, counts);
     cursor.left -= n;
     cursor.present_done += counts.present;
@@ -1511,7 +1507,7 @@ fn decodeDictionaryTestPage(ctx: Context, batch: *ColumnChunk, header: page.Head
     var left = count;
     while (left > 0) {
         const n = @min(step, left);
-        try decodeEntries(ctx, batch, &cursor, n, false);
+        try decodeEntries(ctx, batch, &cursor, n, null);
         left -= n;
     }
     try finishDataPage(&cursor);
@@ -1546,7 +1542,7 @@ test "[unit] - [borrowed values]: a PLAIN step lends the page's values and a lat
         const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = column, .compression = .uncompressed, .options = .{ .borrow_values = borrow } };
         var cursor: Cursor = .{};
         _ = try startDataPage(ctx, &batch, &cursor, .{ .header = header, .payload = &body, .offset = 0 });
-        try decodeEntries(ctx, &batch, &cursor, 3, false);
+        try decodeEntries(ctx, &batch, &cursor, 3, null);
         if (borrow) {
             try std.testing.expectEqual(@as([*]const u8, &body), batch.borrowed_values.?.ptr);
             try std.testing.expectEqual(@as(usize, 12), batch.borrowed_values.?.len);
@@ -1555,7 +1551,7 @@ test "[unit] - [borrowed values]: a PLAIN step lends the page's values and a lat
             try std.testing.expectEqual(@as(?[]const u8, null), batch.borrowed_values);
         }
         // A second step into the same batch needs one buffer for all four values.
-        try decodeEntries(ctx, &batch, &cursor, 1, false);
+        try decodeEntries(ctx, &batch, &cursor, 1, null);
         try finishDataPage(&cursor);
         try std.testing.expectEqual(@as(?[]const u8, null), batch.borrowed_values);
         const values = try batch.values(i32);

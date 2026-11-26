@@ -15,6 +15,7 @@ Faster column cursors and nested writes, float statistics in IEEE 754 total orde
   - Filters prune the row groups and pages of FLOAT and DOUBLE columns whose statistics use that order, as they prune `TYPE_ORDER` ones.
 - **Example programs:** `examples/` holds the programs behind the wiki's runs. `zig build examples` builds the Zig ones, and two Python scripts read their output back with PyArrow.
 - **`ColumnChunk.valueBytes()`:** the bytes of the fixed-width value slots, whether the batch holds them or reads them in place from a page.
+- **`metadata.Column.list_definition_levels`:** the definition level of each repeated node on a leaf's path.
 
 ### Changed
 
@@ -31,8 +32,10 @@ Faster column cursors and nested writes, float statistics in IEEE 754 total orde
 - **Reading:**
   - A filtered read of a chunk whose first page is an index page skips that page; it failed with `CorruptPage`.
   - A page of a repeated leaf whose records differ from the rows its OffsetIndex gives is refused with `CorruptPage`; its values were paired with the wrong rows.
+  - Levels that add an element to a null or empty list are refused with `CorruptPage`; a damaged page without a checksum could read as lists the file never held.
   - The IPC reader keeps each map's keys-sorted flag; it marked every map as sorted.
 - **Writing:**
+  - `Writer.appendLeaf` refuses the same levels in a batch with `InvalidBatch`.
   - Decimal statistics keep their bounds whole, since a truncated decimal bound could make a filter skip valid rows; `truncate_bounds` shortens only byte-array bounds.
   - `Writer.initSchema` requires FIXED_LEN_BYTE_ARRAY(2) for FLOAT16 and FIXED_LEN_BYTE_ARRAY(16) for UUID, and refuses other physical types for them.
   - A column with no defined order, such as a BOOLEAN annotated UNKNOWN, writes no minimum or maximum.

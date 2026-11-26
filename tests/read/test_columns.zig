@@ -767,7 +767,7 @@ test "[failure] - [columns]: a repeated chunk that starts inside a record is cor
     // A repeated INT32 leaf of two values, both at definition level 1. The first
     // chunk's repetition levels are 1, 1, so it starts inside a record; the second
     // chunk's are 0, 0, two records of one value each.
-    const repeated: zparq.metadata.Column = .{ .node = 0, .path = &.{"x"}, .physical_type = .int32, .type_length = 0, .max_definition_level = 1, .max_repetition_level = 1, .element_definition_level = 1 };
+    const repeated: zparq.metadata.Column = .{ .node = 0, .path = &.{"x"}, .physical_type = .int32, .type_length = 0, .max_definition_level = 1, .max_repetition_level = 1, .element_definition_level = 1, .list_definition_levels = &.{1} };
     // A v1 page: its header gives the body size (20), two values, PLAIN, and RLE levels.
     // The body is the repetition levels, the definition levels, then 1 and 2.
     const starts_inside = [_]u8{ 0x15, 0x00, 0x15, 0x28, 0x15, 0x28, 0x2c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 2, 0, 0, 0, 4, 1, 2, 0, 0, 0, 4, 1, 1, 0, 0, 0, 2, 0, 0, 0 };
@@ -783,6 +783,53 @@ test "[failure] - [columns]: a repeated chunk that starts inside a record is cor
     try support.expectValues(i32, &.{ 1, 2 }, try batch.values(i32));
     try std.testing.expectEqualSlices(u16, &.{ 0, 0 }, batch.rep_levels.items);
     try std.testing.expectEqual(@as(usize, 2), batch.rowCount());
+}
+
+/// Appends a v1 PLAIN page of entries without a value. Each level section is one
+/// bit-packed group, which holds up to 8 levels of 2 bits.
+fn appendLevelsPage(chunk: *std.ArrayList(u8), repetition: []const u2, definition: []const u2) !void {
+    // The header: 14 bytes of body, the entries, PLAIN, and RLE levels.
+    const entries: u8 = @intCast(2 * repetition.len);
+    try chunk.appendSlice(gpa, &.{ 0x15, 0x00, 0x15, 0x1c, 0x15, 0x1c, 0x2c, 0x15, entries, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00 });
+    for ([_][]const u2{ repetition, definition }) |levels| {
+        var group: [2]u8 = @splat(0);
+        for (levels, 0..) |level, i| group[i / 4] |= @as(u8, level) << @intCast(2 * (i % 4));
+        try chunk.appendSlice(gpa, &.{ 3, 0, 0, 0, 0x03, group[0], group[1] });
+    }
+}
+
+test "[failure] - [columns]: an entry that adds to a list no element started is corrupt" {
+    // repeated group a { repeated group b { optional int32 x } }: an entry with an
+    // element of `a` has definition level 1 or more, and one with an element of `b` 2.
+    const column: zparq.metadata.Column = .{ .node = 0, .path = &.{ "a", "b", "x" }, .physical_type = .int32, .type_length = 0, .max_definition_level = 3, .max_repetition_level = 2, .element_definition_level = 2, .list_definition_levels = &.{ 1, 2 } };
+    const Case = struct { repetition: []const u2, definition: []const u2, valid: bool };
+    for ([_]Case{
+        .{ .repetition = &.{ 0, 1, 1, 0, 0 }, .definition = &.{ 1, 1, 2, 0, 0 }, .valid = true },
+        .{ .repetition = &.{ 0, 2, 1, 2 }, .definition = &.{ 2, 2, 2, 2 }, .valid = true },
+        // The entry before has no element of `a`; then the entry itself has none.
+        .{ .repetition = &.{ 0, 1 }, .definition = &.{ 0, 2 }, .valid = false },
+        .{ .repetition = &.{ 0, 1 }, .definition = &.{ 2, 0 }, .valid = false },
+        // The same for `b`, inside an element of `a`.
+        .{ .repetition = &.{ 0, 1, 2 }, .definition = &.{ 2, 1, 2 }, .valid = false },
+        .{ .repetition = &.{ 0, 0, 2 }, .definition = &.{ 0, 2, 1 }, .valid = false },
+    }) |case| {
+        // All the entries in one page, then one page for each.
+        for ([_]usize{ case.repetition.len, 1 }) |per_page| {
+            var chunk: std.ArrayList(u8) = .empty;
+            defer chunk.deinit(gpa);
+            var at: usize = 0;
+            while (at < case.repetition.len) : (at += per_page) {
+                try appendLevelsPage(&chunk, case.repetition[at..][0..per_page], case.definition[at..][0..per_page]);
+            }
+            var reader = try openChunk(gpa, chunk.items, column, @intCast(case.repetition.len), .uncompressed, .{});
+            defer reader.deinit();
+            reader.metadata.row_groups[0].num_rows = @intCast(std.mem.countScalar(u2, case.repetition, 0));
+            var batch: zparq.ColumnChunk = .{};
+            defer batch.deinit(gpa);
+            const result = reader.readColumnInto(gpa, 0, 0, .{}, &batch);
+            if (case.valid) try result else try std.testing.expectError(error.CorruptPage, result);
+        }
+    }
 }
 
 /// An INDEX_PAGE header with a 4-byte body, as written before a page's values.
