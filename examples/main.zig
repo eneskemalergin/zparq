@@ -19,14 +19,19 @@ pub fn main(init: std.process.Init) !void {
     var reader = try zparq.openFile(init.gpa, init.io, file, .{});
     defer reader.deinit();
     if (std.mem.eql(u8, command, "levels")) return levels(init.gpa, out, &reader);
-    if (std.mem.eql(u8, command, "cursor")) return cursor(out, &reader, try std.fmt.parseInt(usize, args[3], 10));
+    if (std.mem.eql(u8, command, "cursor")) return cursor(out, &reader, try std.fmt.parseInt(usize, try operand(args, 3), 10));
     if (std.mem.eql(u8, command, "records")) return rowRecords(init.gpa, out, &reader);
-    if (std.mem.eql(u8, command, "batches")) return batches(init.gpa, out, &reader, try std.fmt.parseInt(usize, args[3], 10));
-    if (std.mem.eql(u8, command, "filter")) return filter(init.gpa, out, &reader, try std.fmt.parseInt(i64, args[3], 10), try std.fmt.parseInt(i64, args[4], 10));
+    if (std.mem.eql(u8, command, "batches")) return batches(init.gpa, out, &reader, try std.fmt.parseInt(usize, try operand(args, 3), 10));
+    if (std.mem.eql(u8, command, "filter")) return filter(init.gpa, out, &reader, try std.fmt.parseInt(i64, try operand(args, 3), 10), try std.fmt.parseInt(i64, try operand(args, 4), 10));
     if (std.mem.eql(u8, command, "arrow")) return arrowTypes(init.gpa, out, &reader);
-    if (std.mem.eql(u8, command, "copy")) return copy(init, &reader, args[3]);
-    if (std.mem.eql(u8, command, "ipc")) return ipcFile(init, &reader, args[3]);
+    if (std.mem.eql(u8, command, "copy")) return copy(init, &reader, try operand(args, 3));
+    if (std.mem.eql(u8, command, "ipc")) return ipcFile(init, &reader, try operand(args, 3));
     return error.InvalidArgument;
+}
+
+/// The argument at `index`, which the command needs.
+fn operand(args: []const [:0]const u8, index: usize) error{InvalidArgument}![]const u8 {
+    return if (index < args.len) args[index] else error.InvalidArgument;
 }
 
 /// The levels and slots of the first leaf, row by row.
