@@ -2,16 +2,16 @@
 
 For each input file and each variant of it (the file as written, and copies
 rewritten with a page index by PyArrow, DuckDB, and zparq; --as-written keeps
-only the file as written), random filters
+only the file as written, as does a file over COPY_LIMIT), random filters
 on flat top-level fields are run through `zparq-prune`. PyArrow evaluates the
 same filter on the same file. The check requires:
 
 - completeness: every row PyArrow keeps is among the rows zparq returns;
 - superset: every row zparq returns is a row of the file, in file order.
 
-Rows are compared by their values on the selected fields, in file order. Two
-identical rows in one file would match either way, so the check is exact for
-files whose selected rows are distinct, as the fixtures are.
+Rows are compared by a 64-bit hash of their values on the selected fields, in
+file order. Both readers are read in batches, and only the hashes of the file's
+rows and one bit per row and case are kept.
 
 Run with the pinned PyArrow from the repository root:
 
@@ -22,39 +22,33 @@ import argparse
 import hashlib
 import csv
 import functools
-import math
 import os
 import random
-import struct
 import subprocess
-import tempfile
 import sys
+import tempfile
+import threading
 
-import pyarrow as pa
-import pyarrow.compute as pc
-import pyarrow.parquet as pq
+# The row hashes run on this process's one core. Polars reads the limit on import.
+os.environ["POLARS_MAX_THREADS"] = "1"
 
+import polars as pl  # noqa: E402
+import pyarrow as pa  # noqa: E402
+import pyarrow.compute as pc  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
+
+BATCH_ROWS = 65_536
+PRUNE_TIMEOUT = 600
+# Page-indexed copies are made of files whose pages hold at most this many bytes
+# uncompressed. A copy has four row groups, each written from memory, and the
+# larger files repeat the schemas and writers of smaller ones.
+COPY_LIMIT = 1 << 30
 OPS = ["eq", "lt", "le", "gt", "ge", "between", "isnull", "notnull"]
 
 
 def supported(field_type: pa.DataType) -> bool:
     # float16 is FIXED_LEN_BYTE_ARRAY on disk and has no physical comparison here.
     return pa.types.is_integer(field_type) or pa.types.is_float32(field_type) or pa.types.is_float64(field_type) or pa.types.is_string(field_type) or pa.types.is_binary(field_type)
-
-
-def encode(value, field_type: pa.DataType) -> str:
-    if value is None:
-        return "-"
-    if pa.types.is_integer(field_type):
-        return str(value)
-    # A NaN is one token: its payload does not identify the row, and Python does not keep it.
-    if pa.types.is_float32(field_type):
-        return "fnan" if math.isnan(value) else "f" + format(struct.unpack("<I", struct.pack("<f", value))[0], "08x")
-    if pa.types.is_float64(field_type):
-        return "dnan" if math.isnan(value) else "d" + format(struct.unpack("<Q", struct.pack("<d", value))[0], "016x")
-    if isinstance(value, str):
-        value = value.encode("utf-8")
-    return "x" + value.hex()
 
 
 def literal_text(value, field_type: pa.DataType) -> str:
@@ -73,117 +67,166 @@ def scalar(value, field_type: pa.DataType):
     return pa.scalar(value, type=field_type)
 
 
+def read_batches(path: str, names: list):
+    """The columns NAMES of a file, a batch at a time. PyArrow reads ahead by default,
+    which on a file of many row groups holds most of the file's column chunks."""
+    for batch in pq.ParquetFile(path, pre_buffer=False).iter_batches(BATCH_ROWS, columns=names, use_threads=False):
+        if batch.schema.names != names:
+            raise RuntimeError(f"PyArrow read the columns {batch.schema.names}, not {names}")
+        yield batch
+
+
 class Values:
-    """The non-null, non-NaN values of a column, kept as one Arrow array: a
-    literal is drawn from it without turning the column into Python objects."""
+    """The values of one column that a literal is drawn from: neither null nor NaN,
+    in file order. They are read again for each question instead of being kept."""
 
-    def __init__(self, array: pa.Array):
-        self.array = array
+    def __init__(self, path: str, name: str):
+        self.path, self.name = path, name
+        self.count, self.low, self.high = 0, None, None
+        for array in self.batches():
+            self.count += len(array)
+            if len(array):
+                low, high = pc.min_max(array).as_py().values()
+                self.low = low if self.low is None else min(self.low, low)
+                self.high = high if self.high is None else max(self.high, high)
 
-    def __len__(self):
-        return len(self.array)
+    def batches(self):
+        for batch in read_batches(self.path, [self.name]):
+            array = batch.column(0).drop_null()
+            yield array.filter(pc.invert(pc.is_nan(array))) if pa.types.is_floating(array.type) else array
 
-    def __bool__(self):
-        return len(self.array) > 0
-
-
-def sample_values(column) -> Values:
-    array = column.combine_chunks().drop_null()
-    if pa.types.is_floating(array.type):
-        array = array.filter(pc.invert(pc.is_nan(array)))
-    return Values(array)
+    def at(self, index: int):
+        for array in self.batches():
+            if index < len(array):
+                return array[index].as_py()
+            index -= len(array)
+        raise IndexError(index)
 
 
 def pick(rng: random.Random, values: Values):
     """A literal: the smallest or largest value half the time, so bounds are tested at their edges."""
     choice = rng.random()
     if choice < 0.25:
-        return pc.min(values.array).as_py()
+        return values.low
     if choice < 0.5:
-        return pc.max(values.array).as_py()
-    return values.array[rng.randrange(len(values))].as_py()
+        return values.high
+    return values.at(rng.randrange(values.count))
 
 
 class Case:
     """One random filter: its text for zparq-prune and its mask for PyArrow."""
 
-    def __init__(self, rng: random.Random, table: pa.Table, fields: list):
+    def __init__(self, rng: random.Random, path: str, schema: pa.Schema, fields: list, values: dict):
         self.terms = []
         self.masks = []
         for _ in range(rng.choice([1, 1, 2])):
             index = rng.choice(fields)
-            column = table.column(index)
-            field_type = column.type
+            field_type = schema.field(index).type
             op = rng.choice(OPS)
             # A NaN literal is rejected by design, so only non-null, non-NaN values are sampled.
-            values = sample_values(column)
-            if op in ("isnull", "notnull") or not values:
-                if not values:
+            if index not in values:
+                values[index] = Values(path, schema.field(index).name)
+            drawn = values[index]
+            column = fields.index(index)
+            if op in ("isnull", "notnull") or not drawn.count:
+                if not drawn.count:
                     op = "isnull"
                 text = f"{index} {op}"
-                mask = pc.is_null(column) if op == "isnull" else pc.is_valid(column)
+                mask = (column, pc.is_null if op == "isnull" else pc.is_valid, [])
             elif op == "between":
-                lo, hi = sorted([pick(rng, values), pick(rng, values)])
+                lo, hi = sorted([pick(rng, drawn), pick(rng, drawn)])
                 text = f"{index} between {literal_text(lo, field_type)} {literal_text(hi, field_type)}"
-                mask = pc.and_(pc.greater_equal(column, scalar(lo, field_type)), pc.less_equal(column, scalar(hi, field_type)))
+                mask = (column, between, [scalar(lo, field_type), scalar(hi, field_type)])
             else:
-                value = pick(rng, values)
+                value = pick(rng, drawn)
                 text = f"{index} {op} {literal_text(value, field_type)}"
                 function = {"eq": pc.equal, "lt": pc.less, "le": pc.less_equal, "gt": pc.greater, "ge": pc.greater_equal}[op]
-                mask = function(column, scalar(value, field_type))
+                mask = (column, function, [scalar(value, field_type)])
             self.terms.append(text)
             self.masks.append(mask)
 
-    def mask(self):
-        result = self.masks[0]
-        for mask in self.masks[1:]:
-            result = pc.and_(result, mask)
-        return pc.fill_null(result, False)
+    def mask(self, batch: pa.RecordBatch) -> pa.Array:
+        """Which rows of a batch of the selected fields the filter keeps."""
+        results = [function(batch.column(column), *literals) for column, function, literals in self.masks]
+        kept = pc.fill_null(functools.reduce(pc.and_, results), False)
+        # Without its validity bitmap, which is all set and as large as the mask itself.
+        return pa.Array.from_buffers(pa.bool_(), len(kept), [None, kept.buffers()[1]], 0, kept.offset)
 
 
-def is_subsequence(needle, haystack) -> bool:
-    iterator = iter(haystack)
-    return all(item in iterator for item in needle)
+def between(column: pa.Array, lo: pa.Scalar, hi: pa.Scalar) -> pa.Array:
+    return pc.and_(pc.greater_equal(column, lo), pc.less_equal(column, hi))
 
 
-def row_key(cells) -> int:
-    """A row's fingerprint: the hash of its encoded cells. Rows are compared by
-    fingerprint, so a file's rows need not be held as Python strings."""
-    return hash(tuple(cells))
+def fingerprints(batch: pa.RecordBatch) -> pl.Series:
+    """One 64-bit hash per row of a batch. Floats are hashed by their bits, so the two
+    zeros differ, and every NaN as one value: its payload does not identify the row."""
+    columns = {}
+    for index, column in enumerate(batch.columns):
+        if pa.types.is_floating(column.type):
+            bits = pa.int32() if pa.types.is_float32(column.type) else pa.int64()
+            nan = pa.scalar(float("nan"), type=column.type)
+            column = pc.if_else(pc.is_nan(column), nan, column).view(bits)
+        columns[str(index)] = column
+    return pl.from_arrow(pa.table(columns)).hash_rows(seed=1)
 
 
-def run_prune(prune: str, path: str, fields: list, terms: list):
-    """The fingerprints of the rows zparq-prune returns, in order, or None and the reason."""
+def mismatch(blocks: list, kept: list, returned) -> str | None:
+    """Why the rows zparq returned are wrong, or None. BLOCKS holds the hashes of the
+    file's rows, KEPT the masks of the rows the filter matches, block by block, and
+    RETURNED yields the hashes of the returned rows. Each returned row takes the first
+    file row equal to it after the one before; a matching file row that none takes was
+    skipped. Equal rows match a filter alike, so the first is always a right choice."""
+    source = iter(returned)
+    pending = pl.Series(dtype=pl.UInt64)
+    for block, mask in zip(blocks, kept):
+        while len(pending) < len(block) and (more := next(source, None)) is not None:
+            pending = pl.concat([pending, more], rechunk=True)
+        window = pending.slice(0, len(block))
+        if window.equals(block):
+            pending = pending.slice(len(block))
+            continue
+        rows, taken = window.to_list(), 0
+        for row, matches in zip(block.to_list(), mask.to_pylist()):
+            if taken < len(rows) and rows[taken] == row:
+                taken += 1
+            elif matches:
+                return "a matching row was not returned"
+        pending = pending.slice(taken)
+    if len(pending) or any(len(more) for more in source):
+        return "returned rows are not rows of the file in order"
+    return None
+
+
+def run_prune(prune: str, path: str, fields: list, terms: list, types: list, check) -> str | None:
+    """Runs zparq-prune and gives the batches it returns to CHECK, which returns what is
+    wrong with them or None. Returns that, or why the run failed."""
     command = [prune, "--fields", ",".join(str(f) for f in fields)]
     for term in terms:
         command += ["--filter", term]
     command.append(path)
     with tempfile.TemporaryFile("w+") as errors:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors, text=True)
-        rows, first, refused = [], None, None
-        try:
-            for line in process.stdout:
-                line = line.rstrip("\n")
-                if first is None:
-                    first = line
-                    continue
-                if line.startswith("refused "):
-                    refused = refused or line
-                    continue
-                rows.append(row_key(line.split("\t")))
-            process.wait(timeout=600)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-            return None, "zparq-prune timed out"
-        if process.returncode != 0:
-            errors.seek(0)
-            return None, errors.read().strip()
-    if first is None or not first.startswith("fields "):
-        return None, (first or "")[:200]
-    if refused:
-        return None, refused
-    return rows, None
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors) as process:
+            limit = threading.Timer(PRUNE_TIMEOUT, process.kill)
+            limit.start()
+            try:
+                with pa.ipc.open_stream(process.stdout) as stream:
+                    problem = check(stream) if stream.schema.types == types else f"types {stream.schema.types}, PyArrow reads {types}"
+            except (pa.ArrowInvalid, OSError) as error:
+                problem = str(error)
+            process.stdout.close()
+            status = process.wait()
+            limit.cancel()
+        errors.seek(0)
+        reason = errors.read().strip()[:200]
+    if problem or status != 0:
+        return "; ".join(part for part in (problem, reason or f"exit {status}") if part)
+    return None
+
+
+def read_through(stream) -> None:
+    """Accepts any rows: an unfiltered read is only asked whether zparq refuses it."""
+    for _ in stream:
+        pass
 
 
 def candidate_fields(schema: pa.Schema) -> list[int]:
@@ -193,8 +236,8 @@ def candidate_fields(schema: pa.Schema) -> list[int]:
 
 def check_variant(prune: str, path: str, label: str, cases: int, rng: random.Random) -> tuple[int, int]:
     """The failures found, and 1 when the cases ran or 0 when the variant was skipped."""
-    table = pq.read_table(path)
-    candidates = candidate_fields(table.schema)
+    schema = pq.read_schema(path)
+    candidates = candidate_fields(schema)
     if not candidates:
         print(f"SKIP {label}: no field of a type the prune check filters")
         return 0, 0
@@ -202,55 +245,65 @@ def check_variant(prune: str, path: str, label: str, cases: int, rng: random.Ran
     # here and left out: the check is about what a filter skips. One read of every
     # candidate settles the common case; the fields are probed one by one only
     # when that read fails.
+    def types_of(selected):
+        return [schema.field(i).type for i in selected]
+
     fields = list(candidates)
-    whole = run_prune(prune, path, fields, [])[0]
-    if whole is None:
+    if run_prune(prune, path, fields, [], types_of(fields), read_through):
         fields = []
         for index in candidates:
-            rows, error = run_prune(prune, path, [index], [])
-            if rows is None:
-                print(f"SKIP {label} field {index}: zparq refuses the unfiltered read: {error}")
+            problem = run_prune(prune, path, [index], [], types_of([index]), read_through)
+            if problem:
+                print(f"SKIP {label} field {index}: zparq refuses the unfiltered read: {problem}")
             else:
                 fields.append(index)
-    if not fields:
-        print(f"SKIP {label}: zparq refuses the unfiltered read of every candidate field")
-        return 0, 0
-    if whole is None and run_prune(prune, path, fields, [])[0] is None:
-        print(f"SKIP {label}: zparq refuses the unfiltered read of these fields {fields}")
-        return 0, 0
-    # The file's rows as fingerprints, built a slice at a time.
-    types = [table.schema.field(i).type for i in fields]
-    all_rows = []
-    for batch in table.select(fields).to_batches(max_chunksize=65_536):
-        columns = [[encode(v, t) for v in batch.column(k).to_pylist()] for k, t in enumerate(types)]
-        all_rows.extend(row_key(cells) for cells in zip(*columns))
+        if not fields:
+            print(f"SKIP {label}: zparq refuses the unfiltered read of every candidate field")
+            return 0, 0
+        if run_prune(prune, path, fields, [], types_of(fields), read_through):
+            print(f"SKIP {label}: zparq refuses the unfiltered read of these fields {fields}")
+            return 0, 0
+    values: dict = {}
+    drawn = [Case(rng, path, schema, fields, values) for _ in range(cases)]
+    blocks, kept = [], [[] for _ in drawn]
+    for batch in read_batches(path, [schema.field(i).name for i in fields]):
+        blocks.append(fingerprints(batch))
+        for masks, case in zip(kept, drawn):
+            masks.append(case.mask(batch))
     failures = 0
-    for _ in range(cases):
-        case = Case(rng, table, fields)
-        returned, error = run_prune(prune, path, fields, case.terms)
-        if returned is None:
-            print(f"FAIL {label} {case.terms}: zparq-prune: {error}")
-            failures += 1
-            continue
-        keep = case.mask().to_pylist()
-        truth = [row for row, kept in zip(all_rows, keep) if kept]
-        if not is_subsequence(returned, all_rows):
-            print(f"FAIL {label} {case.terms}: returned rows are not rows of the file in order")
-            failures += 1
-        elif not is_subsequence(truth, returned):
-            missing = len(truth) - len(returned)
-            print(f"FAIL {label} {case.terms}: {len(truth)} matching rows, not all returned (returned {len(returned)}, difference {missing})")
+    for case, masks in zip(drawn, kept):
+        problem = run_prune(prune, path, fields, case.terms, types_of(fields), lambda stream: mismatch(blocks, masks, map(fingerprints, stream)))
+        if problem:
+            print(f"FAIL {label} {case.terms}: {problem}")
             failures += 1
     if failures == 0:
-        print(f"PASS {label} cases={cases} rows={len(all_rows)}")
+        print(f"PASS {label} cases={cases} rows={sum(len(block) for block in blocks)}")
     return failures, 1
 
 
+def row_groups(file: pq.ParquetFile, size: int):
+    """The rows of a file as tables of SIZE rows each, the last one shorter, or as one
+    empty table. Only one of them is held at a time."""
+    held, count = [], 0
+    for batch in file.iter_batches(BATCH_ROWS, use_threads=False):
+        while count + len(batch) >= size:
+            yield pa.Table.from_batches([*held, batch.slice(0, size - count)])
+            batch = batch.slice(size - count)
+            held, count = [], 0
+        if len(batch):
+            held.append(batch)
+            count += len(batch)
+    if held or file.metadata.num_rows == 0:
+        yield pa.Table.from_batches(held, file.schema_arrow)
+
+
 def with_index_pyarrow(source: str, destination: str, page_version: str = "1.0") -> None:
-    table = pq.read_table(source)
-    rows = table.num_rows
-    pq.write_table(table, destination, row_group_size=max(1024, rows // 4), data_page_size=4096,
-                   write_batch_size=64, write_page_index=True, write_statistics=True, data_page_version=page_version)
+    file = pq.ParquetFile(source, pre_buffer=False)
+    size = max(1024, file.metadata.num_rows // 4)
+    with pq.ParquetWriter(destination, file.schema_arrow, data_page_size=4096, write_batch_size=64,
+                          write_page_index=True, write_statistics=True, data_page_version=page_version) as writer:
+        for table in row_groups(file, size):
+            writer.write_table(table, row_group_size=size)
 
 
 def with_index_duckdb(duckdb, source: str, destination: str) -> None:
@@ -261,6 +314,12 @@ def with_index_duckdb(duckdb, source: str, destination: str) -> None:
     connection.execute("PRAGMA threads=1")
     connection.execute(f"COPY (SELECT * FROM read_parquet('{source}')) TO '{destination}' (FORMAT PARQUET, COMPRESSION 'uncompressed', ROW_GROUP_SIZE {max(1024, rows // 4)})")
     connection.close()
+
+
+def copyable(path: str) -> bool:
+    """Whether page-indexed copies are made of a file: see COPY_LIMIT."""
+    metadata = pq.read_metadata(path)
+    return sum(metadata.row_group(group).total_byte_size for group in range(metadata.num_row_groups)) <= COPY_LIMIT
 
 
 def with_index_zparq(rewrite: str, source: str, destination: str) -> None:
@@ -292,20 +351,31 @@ def claim(directory: str, path: str) -> bool:
 
 
 def selftest() -> int:
-    """Negative controls: a missing match and a foreign row must each fail the comparison."""
-    all_rows = [(str(i),) for i in range(10)]
-    truth = [("3",), ("7",)]
-    complete = [row for row in all_rows if row[0] not in ("0", "9")]
-    missing_match = [row for row in complete if row != ("3",)]
-    foreign = complete + [("42",)]
-    if not is_subsequence(truth, complete) or not is_subsequence(complete, all_rows):
-        print("FAIL prune selftest: a complete result was rejected")
-        return 1
-    if is_subsequence(truth, missing_match):
-        print("FAIL prune selftest: a missing match was accepted")
-        return 1
-    if is_subsequence(foreign, all_rows):
-        print("FAIL prune selftest: a foreign row was accepted")
+    """Negative controls: a missing match, a foreign row, and rows out of order must each fail."""
+    def verdict(returned: list, matching: list) -> str | None:
+        # Two blocks of five rows. Row 8 repeats row 2, and only the later one is returned below.
+        rows = [0, 1, 2, 3, 4, 5, 6, 7, 2, 9]
+        kept = [pa.array([row in matching for row in part]) for part in (rows[:5], rows[5:])]
+        blocks = [pl.Series(part, dtype=pl.UInt64) for part in (rows[:5], rows[5:])]
+        return mismatch(blocks, kept, [pl.Series([row], dtype=pl.UInt64) for row in returned])
+
+    for name, returned, matching, passes in [
+        ("every row", [0, 1, 2, 3, 4, 5, 6, 7, 2, 9], [3, 7], True),
+        ("a range that holds every match", [5, 6, 7], [5, 7], True),
+        ("no row and no match", [], [], True),
+        ("the later of two equal rows", [7, 2, 9], [7, 9], True),
+        ("a missing match in a block with rows", [5, 6], [5, 7], False),
+        ("a missing match in a block without rows", [5, 6, 7], [3, 7], False),
+        ("one of two equal matches missing", [2, 3], [2, 3], False),
+        ("a foreign row", [5, 6, 42], [5], False),
+        ("rows out of order", [7, 6], [6], False),
+    ]:
+        if (verdict(returned, matching) is None) != passes:
+            print(f"FAIL prune selftest: {name} was {'rejected' if passes else 'accepted'}")
+            return 1
+    same = fingerprints(pa.record_batch({"a": pa.array([0.0, -0.0, None, float("nan")]), "b": pa.array([1, 1, 1, 1])}))
+    if len(set(same.to_list())) != 4:
+        print("FAIL prune selftest: two different rows have one hash")
         return 1
     with tempfile.TemporaryDirectory() as directory:
         path = os.path.join(directory, "lists.parquet")
@@ -361,58 +431,56 @@ def main() -> int:
         import duckdb
     except ImportError:
         duckdb = None
-    failures = 0
-    made = []
-    try:
-        checked = skipped = unfilterable = 0
-        for source in files:
-            if args.claims is not None and not claim(args.claims, source):
-                continue
-            name = os.path.splitext(os.path.basename(source))[0]
-            # A file with no field of a type the check filters has nothing to prune,
-            # in any variant: it is reported and counted apart, never as checked.
-            if not candidate_fields(pq.read_schema(source)):
-                print(f"SKIP {name}: no field of a type the prune check filters")
-                unfilterable += 1
-                continue
-            checked += 1
-            # Each file draws its cases from its own seed, so a file's cases are the
-            # same whichever shard checks it.
-            rng = random.Random(f"{args.seed}:{name}")
-            file_failures, ran = check_variant(args.prune, source, f"{name} as written", args.cases, rng)
-            failures += file_failures
-            skipped += 1 - ran
-            cases_run = ran
-            variants = []
-            if not args.as_written:
-                variants = [
-                    ("pyarrow-index", with_index_pyarrow),
-                    ("pyarrow-v2-index", functools.partial(with_index_pyarrow, page_version="2.0")),
-                    ("zparq-index", functools.partial(with_index_zparq, args.rewrite)),
-                ]
-                if duckdb is not None:
-                    variants.append(("duckdb-index", functools.partial(with_index_duckdb, duckdb)))
-            for label, make in variants:
-                destination = os.path.join(args.directory, f"{name}-{label}.parquet")
+    failures = checked = skipped = unfilterable = 0
+    for source in files:
+        if args.claims is not None and not claim(args.claims, source):
+            continue
+        name = os.path.splitext(os.path.basename(source))[0]
+        # A file with no field of a type the check filters has nothing to prune,
+        # in any variant: it is reported and counted apart, never as checked.
+        if not candidate_fields(pq.read_schema(source)):
+            print(f"SKIP {name}: no field of a type the prune check filters")
+            unfilterable += 1
+            continue
+        checked += 1
+        # Each file draws its cases from its own seed, so a file's cases are the
+        # same whichever shard checks it.
+        rng = random.Random(f"{args.seed}:{name}")
+        file_failures, ran = check_variant(args.prune, source, f"{name} as written", args.cases, rng)
+        failures += file_failures
+        skipped += 1 - ran
+        cases_run = ran
+        variants = []
+        if not args.as_written and not copyable(source):
+            print(f"NOTE {name}: checked as written only, over the size that is copied")
+        elif not args.as_written:
+            variants = [
+                ("pyarrow-index", with_index_pyarrow),
+                ("pyarrow-v2-index", functools.partial(with_index_pyarrow, page_version="2.0")),
+                ("zparq-index", functools.partial(with_index_zparq, args.rewrite)),
+            ]
+            if duckdb is not None:
+                variants.append(("duckdb-index", functools.partial(with_index_duckdb, duckdb)))
+        for label, make in variants:
+            destination = os.path.join(args.directory, f"{name}-{label}.parquet")
+            try:
                 try:
                     make(source, destination)
                 except Exception as error:  # a writer that refuses the input is reported as skipped
                     print(f"SKIP {name} {label}: {error}")
                     skipped += 1
                     continue
-                made.append(destination)
                 file_failures, ran = check_variant(args.prune, destination, f"{name} {label}", args.cases, rng)
-                failures += file_failures
-                skipped += 1 - ran
-                cases_run += ran
-            # A file whose variants all skipped has no checked case, which is not a pass.
-            if not cases_run:
-                print(f"FAIL {name}: no variant was checked")
-                failures += 1
-    finally:
-        for destination in made:
-            if os.path.exists(destination):
-                os.remove(destination)
+            finally:
+                if os.path.exists(destination):
+                    os.remove(destination)
+            failures += file_failures
+            skipped += 1 - ran
+            cases_run += ran
+        # A file whose variants all skipped has no checked case, which is not a pass.
+        if not cases_run:
+            print(f"FAIL {name}: no variant was checked")
+            failures += 1
     print(f"{'PASS' if failures == 0 else 'FAIL'} prune checks files={checked} shard={shard}/{shards} failures={failures} skipped={skipped} unfilterable={unfilterable}")
     return 0 if failures == 0 else 1
 

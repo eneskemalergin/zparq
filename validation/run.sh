@@ -58,8 +58,10 @@
 # Stages that read only zparq's built binaries and files run side by side, up to
 # --jobs at a time. A timing stage, a build, and the stages of a mode run one at a
 # time, after the running ones finish, so no timing shares the machine with another
-# stage of the run; timing runs also take the machine-wide lock. The stage lines
-# and stages.tsv keep the order in which the stages are declared.
+# stage of the run; timing runs also take the machine-wide lock. So do the stages of
+# real and peers that read the corpus with another reader, which can need gigabytes:
+# alone, a stage has all of --memory. The stage lines and stages.tsv keep the order in
+# which the stages are declared.
 set -uo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -394,11 +396,11 @@ real_time() {
 # View output: byte-array fields as binary and utf-8 view arrays, their digests against
 # PyArrow's plain values. The interop check reads the same streams through PyArrow and DuckDB.
 real_view() {
-  parallel_stage real-view-values "$real_dir/corpus.tsv" -- "${real_check[@]}" view-values --zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir"
+  stage real-view-values "$real_dir/corpus.tsv" -- "${real_check[@]}" view-values --zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir"
 }
 
 real_dictionary() {
-  parallel_stage real-dictionary-values "$real_dir/corpus.tsv" -- "${real_check[@]}" dictionary-values --zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir"
+  stage real-dictionary-values "$real_dir/corpus.tsv" -- "${real_check[@]}" dictionary-values --zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir"
   stage real-dictionary-cost "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- timing_lock "${real_check[@]}" dictionary-cost --zparq "$fast/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds"
 }
 
@@ -433,11 +435,6 @@ ipc_stage() {
   parallel_stage ipc "$python" "$safe/bin/zparq-ipc-write" "$safe/bin/zparq-ipc-rewrite" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zparq-ipc-write" --rewrite "$safe/bin/zparq-ipc-rewrite" --directory "$output/ipc" "$@"
 }
 
-# The prune stages: one per job, side by side. They take their input files from one
-# shared list, largest first, so each takes more while the others work, and each file
-# draws its cases from its own seed. PREFIX names the stages (PREFIX-1 to PREFIX-N), TIER
-# is the corpus tier, and SCOPE is written (each file as written) or all (with its
-# page-indexed copies); the files follow.
 # Runs one `validate` sweep as `jobs` stages, PREFIX-1 to PREFIX-N. Each stage reads
 # every file and runs its part of the cases (`--part K/N`: the failure points or byte
 # offsets whose position modulo N is K), so the stages together run each case once
@@ -453,6 +450,11 @@ validate_shards() {
   done
 }
 
+# The prune stages: one per job, side by side. They take their input files from one
+# shared list, largest first, so each takes more while the others work, and each file
+# draws its cases from its own seed. PREFIX names the stages (PREFIX-1 to PREFIX-N), TIER
+# is the corpus tier, and SCOPE is written (each file as written) or all (with its
+# page-indexed copies); the files follow.
 prune_stages() {
   local prefix=$1 tier_name=$2 scope=$3 shard
   local -a variants=()
@@ -568,7 +570,7 @@ for mode in "${modes[@]}"; do
     real)
       real_setup
       fast_build_stage
-      real_checks parallel_stage
+      real_checks stage
       time_flags=()
       real_time
       real_dictionary
@@ -582,7 +584,7 @@ for mode in "${modes[@]}"; do
       real_setup
       fast_build_stage
       peer_setup
-      parallel_stage real-peers-values "${peer_requirements[@]}" -- "${real_peers[@]}" values "${real_peer_args[@]}"
+      stage real-peers-values "${peer_requirements[@]}" -- "${real_peers[@]}" values "${real_peer_args[@]}"
       stage real-peers "${peer_requirements[@]}" -- timing_lock systemd-run --user --scope -q -p CPUQuota=100% -p MemoryMax=4G -- "${real_peers[@]}" time "${real_peer_args[@]}" --rounds 3
       stage real-peers-default "${peer_requirements[@]}" -- timing_lock systemd-run --user --scope -q -p CPUQuota=200% -p MemoryMax=4G -- "${real_peers[@]}" time "${real_peer_args[@]}" --rounds 3 --default-threads
       ;;

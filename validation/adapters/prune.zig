@@ -1,5 +1,5 @@
 //! Streams selected top-level fields through a filtered RecordBatchReader and
-//! prints the rows it returns, for the pruning check (checks/prune_check.py).
+//! writes the rows it returns, for the pruning check (checks/prune_check.py).
 //!
 //!   zparq-prune [--count] [--fields LIST] [--filter SPEC]... FILE
 //!
@@ -10,11 +10,9 @@
 //! behind an `x`. LIST is comma-separated field indices; the default is every
 //! top-level leaf of an integer, float, or byte-array type.
 //!
-//! The output is `fields LIST`, then one line per returned row with its values
-//! tab-separated: `-` for a null, a decimal integer, `f` or `d` then the bits
-//! of a float or double in hex, or `x` then the bytes of a byte array in hex.
-//! With --count, prints `rows N batches M` instead. A refused stream prints
-//! `refused ERROR`.
+//! The output is an Arrow IPC stream of the selected fields. With --count, it is
+//! the line `rows N batches M read BYTES` instead. A refused stream ends in the
+//! error's name on stderr and a failing exit status.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -86,41 +84,32 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     var terms: std.ArrayList(predicate.Term) = .empty;
     for (specs.items) |spec| try terms.append(arena, try parseTerm(arena, fields, spec));
 
-    var buffer: [4096]u8 = undefined;
+    var buffer: [65_536]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(io, &buffer);
-    const writer = &output.interface;
-    var stream = zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = selected.items, .filter = terms.items }) catch |err| {
-        try writer.print("refused {s}\n", .{@errorName(err)});
-        return writer.flush();
-    };
+    const sink = &output.interface;
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = selected.items, .filter = terms.items });
     defer stream.deinit();
-    var rows: usize = 0;
-    var batches: usize = 0;
-    if (!count_only) {
-        try writer.writeAll("fields");
-        for (selected.items, 0..) |field, i| try writer.print("{s}{d}", .{ if (i == 0) " " else ",", field });
-        try writer.writeAll("\n");
-    }
-    while (true) {
-        const batch = stream.next() catch |err| {
-            try writer.print("refused {s}\n", .{@errorName(err)});
-            break;
-        } orelse break;
-        batches += 1;
-        rows += batch.rows;
-        if (count_only) continue;
-        for (0..batch.rows) |row| {
-            for (batch.columns, 0..) |view, column| {
-                if (column > 0) try writer.writeByte('\t');
-                try writeValue(writer, view, row, fields[selected.items[column]].kind.?);
-            }
-            try writer.writeByte('\n');
-        }
-    }
     if (count_only) {
-        try writer.print("rows {d} batches {d} read {d}\n", .{ rows, batches, try readBytes(init) });
+        var rows: usize = 0;
+        var batches: usize = 0;
+        while (try stream.next()) |batch| {
+            rows += batch.rows;
+            batches += 1;
+        }
+        try sink.print("rows {d} batches {d} read {d}\n", .{ rows, batches, try readBytes(init) });
+    } else {
+        var schema = try stream.arrowSchema();
+        defer schema.release.?(&schema);
+        var writer = try zparq.ipc.StreamWriter.init(gpa, sink, &schema, .{});
+        defer writer.deinit();
+        while (try stream.nextArray()) |batch| {
+            var array = batch;
+            defer array.release.?(&array);
+            try writer.writeArray(&array);
+        }
+        try writer.finish();
     }
-    try writer.flush();
+    try sink.flush();
 }
 
 /// The bytes this process has read from storage so far (the `rchar` of
@@ -206,29 +195,4 @@ fn literal(arena: std.mem.Allocator, kind: Kind, token: []const u8) !predicate.L
         } else .{ .bytes = token },
         else => error.Usage,
     };
-}
-
-fn writeValue(writer: *std.Io.Writer, view: zparq.ColumnView, row: usize, kind: Kind) !void {
-    if (view.isNull(row)) return writer.writeByte('-');
-    switch (kind.physical) {
-        .int32 => {
-            const value = (try view.values(i32))[row];
-            if (kind.unsigned) try writer.print("{d}", .{@as(u32, @bitCast(value))}) else try writer.print("{d}", .{value});
-        },
-        .int64 => {
-            const value = (try view.values(i64))[row];
-            if (kind.unsigned) try writer.print("{d}", .{@as(u64, @bitCast(value))}) else try writer.print("{d}", .{value});
-        },
-        // A NaN prints as one token: its payload does not identify the row.
-        .float => {
-            const value = (try view.values(f32))[row];
-            if (std.math.isNan(value)) try writer.writeAll("fnan") else try writer.print("f{x:0>8}", .{@as(u32, @bitCast(value))});
-        },
-        .double => {
-            const value = (try view.values(f64))[row];
-            if (std.math.isNan(value)) try writer.writeAll("dnan") else try writer.print("d{x:0>16}", .{@as(u64, @bitCast(value))});
-        },
-        .byte_array => try writer.print("x{x}", .{view.byteArray(row)}),
-        else => return error.Usage,
-    }
 }

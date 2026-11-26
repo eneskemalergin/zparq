@@ -103,8 +103,10 @@ class Failure(Exception):
 
 # --- zparq: the adapter's outcome and digests -------------------------------
 
-# Every zparq process this module starts runs with the allocator tunables of
-# parquet_common (validation/README.md). The peers' environments are not changed.
+# A timed zparq process runs with the allocator tunables of parquet_common
+# (validation/README.md). A process whose peak is measured runs with the caller's
+# environment: the bound is the library's, and the tunables make glibc keep freed
+# pages that the library has returned. The peers' environments are not changed.
 
 
 def zparq_env():
@@ -407,7 +409,7 @@ def stage_memory(args):
                 continue
             layout = Layout(path, args.zparq)
             bound = layout.bound()
-            ours = sampled([args.zparq, str(path)], env=ZPARQ_ENV)
+            ours = sampled([args.zparq, str(path)])
             theirs = sampled([sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(path)])
             if ours.returncode or theirs.returncode:
                 raise Failure(f"exit {ours.returncode} zparq, {theirs.returncode} PyArrow")
@@ -772,7 +774,7 @@ def stage_dictionary_cost(args):
             listed = ",".join(str(index) for index in indices)
             zparq_argv = [str(args.zparq), "--dictionary", listed, str(path)]
             pyarrow_argv = [sys.executable, "-I", "-B", __file__, "pyarrow-dictionary-stream", "--indices", listed, str(path)]
-            ours = sampled(zparq_argv, env=ZPARQ_ENV)
+            ours = sampled(zparq_argv)
             theirs = sampled(pyarrow_argv)
             if ours.returncode or theirs.returncode or not ours.output.startswith("pass ") or not theirs.output.startswith("pass "):
                 raise Failure(f"exit {ours.returncode} zparq, {theirs.returncode} PyArrow")
