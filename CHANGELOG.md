@@ -4,7 +4,7 @@
 
 All notable changes to zparq are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Each version starts with a short summary, followed by its changes grouped by type, each led by the area it touches. Until 1.0, a minor version may change the API, and every breaking change is listed under its version. Files written by any version stay standard Parquet that other readers read back with the same values.
 
-## [Unreleased]
+## [0.2.0] - 2026-11-26
 
 Faster column cursors and nested writes, float statistics in IEEE 754 total order, example programs, and fixes across reading, writing, and Arrow input. Two changes can stop code from compiling, both under Changed: typed value slices may be unaligned, and `ColumnView.copy` has a wider error set.
 
