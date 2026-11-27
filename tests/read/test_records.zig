@@ -768,6 +768,34 @@ test "[property] - [record batch reader]: peak live bytes follow the batch, not 
     try std.testing.expect(peaks[2] <= peaks[1] + peaks[1] / 8);
 }
 
+/// Peak live bytes of exporting every batch of `bytes` as an Arrow array of `max_rows`
+/// rows, each released before the next one is asked for.
+fn exportedPeak(bytes: []const u8, max_rows: usize) !usize {
+    var counting: Counting = .{ .backing = gpa };
+    const allocator = counting.allocator();
+    var reader = try zparq.openBuffer(allocator, bytes, .{});
+    defer reader.deinit();
+    var stream = try zparq.RecordBatchReader.init(allocator, &reader, .{ .max_rows = max_rows });
+    defer stream.deinit();
+    var rows: usize = 0;
+    while (try stream.nextArray()) |next| {
+        var array = next;
+        rows += @intCast(array.length);
+        array.release.?(&array);
+    }
+    try std.testing.expectEqual(@as(usize, 48 * 1024), rows);
+    return counting.peak;
+}
+
+test "[property] - [record batch reader]: Arrow batches released in turn keep one window per leaf" {
+    const max_rows: usize = 8 * 1024;
+    const file = try groupedFile(gpa, 48 * 1024, 48 * 1024);
+    defer gpa.free(file);
+    // The two columns hold 8 bytes per row, so a second window per leaf would add
+    // 128 KiB. The descriptors and the schema plan of an export take a few KiB.
+    try std.testing.expect(try exportedPeak(file, max_rows) <= try batchedPeak(file, max_rows) + 8 * 1024);
+}
+
 /// Reads the nested fixture's first field one record per batch with a budget of
 /// `max_output_bytes`. The first record alone exceeds 16 bytes, so the first
 /// batch fails and nothing else is returned.

@@ -443,26 +443,29 @@ const CountingAllocator = struct {
     }
 };
 
-test "[integration] - [Arrow stream]: a released batch's block serves the next batch without allocating" {
+test "[integration] - [Arrow stream]: a released batch's storage serves the next batch without allocating" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
-    var counting: CountingAllocator = .{ .backing = gpa };
-    var records = try zparq.RecordBatchReader.init(counting.allocator(), &reader, .{ .fields = &.{1}, .max_rows = 1 });
-    defer records.deinit();
-    var batch_index: usize = 0;
-    while (true) {
-        const before = counting.allocs;
-        var array = (try records.nextArray()) orelse break;
-        const allocated = counting.allocs - before;
-        array.release.?(&array);
-        if (batch_index == 0) {
-            try std.testing.expect(allocated > 0);
-        } else {
-            try std.testing.expectEqual(@as(usize, 0), allocated);
+    // One field, then every field: each column must get back storage of its own type.
+    for ([_][]const usize{ &.{1}, &.{} }) |fields| {
+        var counting: CountingAllocator = .{ .backing = gpa };
+        var records = try zparq.RecordBatchReader.init(counting.allocator(), &reader, .{ .fields = fields, .max_rows = 1 });
+        defer records.deinit();
+        var batch_index: usize = 0;
+        while (true) {
+            const before = counting.allocs;
+            var array = (try records.nextArray()) orelse break;
+            const allocated = counting.allocs - before;
+            array.release.?(&array);
+            if (batch_index == 0) {
+                try std.testing.expect(allocated > 0);
+            } else {
+                try std.testing.expectEqual(@as(usize, 0), allocated);
+            }
+            batch_index += 1;
         }
-        batch_index += 1;
+        try std.testing.expectEqual(@as(usize, 8), batch_index);
     }
-    try std.testing.expectEqual(@as(usize, 8), batch_index);
 }
 
 test "[integration] - [Arrow stream]: held arrays keep their values while later batches decode" {

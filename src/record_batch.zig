@@ -167,6 +167,9 @@ const Leaf = struct {
     out: ColumnChunk = .{},
     /// Storage for compacting the window, which keeps the entries not yet taken.
     spare: ColumnChunk = .{},
+    /// Capacity of the window that the last Arrow batch took, until the next batch
+    /// starts and `renewWindows` gives the leaf as much again.
+    taken: ?Capacity = null,
     /// Span of the first records of a repeated leaf's window, extended record by
     /// record as the batch grows; see `spanOf`.
     cursor: Cursor = .{},
@@ -186,6 +189,25 @@ const Leaf = struct {
         leaf.spare.deinit(allocator);
         if (leaf.locations.len > 0) allocator.free(leaf.locations);
         leaf.* = undefined;
+    }
+};
+
+/// The capacity of each buffer of a flat leaf's window, in elements.
+const Capacity = struct {
+    validity_bits: usize,
+    value_bytes: usize,
+    offsets: usize,
+    bytes: usize,
+    def_levels: usize,
+
+    fn of(batch: *const ColumnChunk) Capacity {
+        return .{
+            .validity_bits = batch.validity_bits.capacity,
+            .value_bytes = batch.value_bytes.capacity,
+            .offsets = batch.offsets.capacity,
+            .bytes = batch.bytes.capacity,
+            .def_levels = batch.def_levels.capacity,
+        };
     }
 };
 
@@ -319,7 +341,9 @@ pub const RecordBatchReader = struct {
             if (stream_reader.loaded) try stream_reader.finishGroup();
             if (!try stream_reader.startSegment()) return null;
         }
+        try stream_reader.renewWindows();
         stream_reader.totalFootprint();
+        stream_reader.limitPool();
 
         const limit = @min(stream_reader.limits.max_rows, stream_reader.group_remaining);
         const complete = try stream_reader.fillWindows(limit);
@@ -347,9 +371,10 @@ pub const RecordBatchReader = struct {
     /// reader, and its allocator is the one given to `init`. End of stream is
     /// null. After an error the stream must be rewound or destroyed.
     ///
-    /// Flat leaves are adopted: the array takes the leaf's window and the stream
-    /// continues with a fresh one, which starts with the records the batch did
-    /// not take.
+    /// Flat leaves are adopted: the array takes the leaf's window, and the stream
+    /// keeps only the records the batch did not take. The next batch decodes into
+    /// the storage of a released array, so a caller that releases each array before
+    /// it asks for the next one keeps one window per leaf alive.
     pub fn nextArray(stream_reader: *RecordBatchReader) Error!?arrow.Array {
         errdefer stream_reader.failed = true;
         const batch = (try stream_reader.next()) orelse return null;
@@ -360,47 +385,69 @@ pub const RecordBatchReader = struct {
         const taken = stream_reader.taken;
         errdefer for (taken) |*window| pool.giveBatch(window);
         for (plan.adopt_leaves, taken) |index, *window| {
-            window.* = try stream_reader.detachWindow(index, batch.rows, pool);
+            window.* = try stream_reader.detachWindow(index, batch.rows);
             plan.columns[index] = .{ .batch = window, .entry = 0, .entry_end = batch.rows, .slot = 0, .slot_end = batch.rows };
         }
         stream_reader.totalFootprint();
-        pool.byte_limit = if (stream_reader.retained >= stream_reader.limits.max_decode_bytes) 0 else stream_reader.limits.max_decode_bytes - stream_reader.retained;
+        stream_reader.limitPool();
         return try record.assemble(stream_reader.allocator, plan, batch.rows, pool, taken);
     }
 
     /// Moves the window of leaf `index` out for an export, which adopts its
-    /// first `rows` entries. The window continues in a batch from `pool` that
-    /// holds the entries after them, so the adopted buffers never change again.
-    fn detachWindow(stream_reader: *RecordBatchReader, index: usize, rows: usize, pool: *record.Pool) Error!ColumnChunk {
+    /// first `rows` entries. The window continues in a new batch that holds only
+    /// the entries after them, so the adopted buffers never change again.
+    fn detachWindow(stream_reader: *RecordBatchReader, index: usize, rows: usize) Error!ColumnChunk {
         const leaf = &stream_reader.leaves[index];
         if (!leaf.borrowed or leaf.borrow_slot != 0) return error.InvalidMetadata;
-        var fresh = pool.takeBatch() orelse ColumnChunk{};
-        errdefer pool.giveBatch(&fresh);
         var old = leaf.pages.batch;
-        fresh.physical_type = old.physical_type;
-        fresh.type_length = old.type_length;
-        fresh.max_definition_level = old.max_definition_level;
-        fresh.max_repetition_level = old.max_repetition_level;
-        fresh.element_definition_level = old.element_definition_level;
-        fresh.layout = old.layout;
-        fresh.dictionary = old.dictionary;
-        dropUnused(stream_reader.allocator, &fresh);
-        // The window that follows starts with the capacity of the one it replaces,
-        // so decoding into it does not grow it again.
-        try reserveLike(stream_reader.allocator, &fresh.validity_bits, old.validity_bits.capacity);
-        try reserveLike(stream_reader.allocator, &fresh.value_bytes, old.value_bytes.capacity);
-        try reserveLike(stream_reader.allocator, &fresh.offsets, old.offsets.capacity);
-        try reserveLike(stream_reader.allocator, &fresh.bytes, old.bytes.capacity);
-        try reserveLike(stream_reader.allocator, &fresh.def_levels, old.def_levels.capacity);
-        try reserveLike(stream_reader.allocator, &fresh.rep_levels, old.rep_levels.capacity);
+        var fresh: ColumnChunk = .{
+            .physical_type = old.physical_type,
+            .type_length = old.type_length,
+            .max_definition_level = old.max_definition_level,
+            .max_repetition_level = old.max_repetition_level,
+            .element_definition_level = old.element_definition_level,
+            .layout = old.layout,
+            .dictionary = old.dictionary,
+        };
+        errdefer fresh.deinit(stream_reader.allocator);
         if (old.len > rows) try appendRange(stream_reader.allocator, &fresh, &old, rows, old.len, rows, old.value_count, &stream_reader.remap);
         fresh.row_count = rowCountOf(&fresh);
         maskPadding(&old, rows);
         leaf.pages.batch = fresh;
         leaf.entry = 0;
         leaf.slot = 0;
+        leaf.taken = .of(&old);
         if (old.dictionary) leaf.pages.scratch.renumberDictionary();
         return old;
+    }
+
+    /// Gives every leaf whose window an Arrow batch took a window of the same
+    /// capacity, so decoding does not grow it step by step. It takes the storage of
+    /// released arrays first. That waits until a batch is about to be decoded, since
+    /// the caller releases the last array after it was returned. An array gives its
+    /// windows back in leaf order and the pool returns the last one first, so the
+    /// leaves are walked backwards and each gets its own storage.
+    fn renewWindows(stream_reader: *RecordBatchReader) Error!void {
+        const pool = stream_reader.pool orelse return;
+        const adopted = (try stream_reader.ensurePlan()).adopt_leaves;
+        var i = adopted.len;
+        while (i > 0) {
+            i -= 1;
+            const leaf = &stream_reader.leaves[adopted[i]];
+            const capacity = leaf.taken orelse continue;
+            var storage = pool.takeBatch() orelse ColumnChunk{};
+            defer storage.deinit(stream_reader.allocator);
+            inline for (.{ "validity_bits", "value_bytes", "offsets", "bytes", "def_levels" }) |name| {
+                try moveInto(stream_reader.allocator, &@field(leaf.pages.batch, name), &@field(storage, name), @field(capacity, name));
+            }
+            leaf.taken = null;
+        }
+    }
+
+    /// Lets the pool keep what the decode budget has left beside the leaves' storage.
+    fn limitPool(stream_reader: *RecordBatchReader) void {
+        const pool = stream_reader.pool orelse return;
+        pool.byte_limit = @as(u128, stream_reader.limits.max_decode_bytes) -| stream_reader.retained;
     }
 
     /// The pool of released storage, created on first use with one batch per adopted leaf.
@@ -1051,26 +1098,14 @@ fn newLeaf(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, colum
     return .{ .column = column, .pages = pages };
 }
 
-/// Frees the buffers of `batch` that its column does not fill. Released storage
-/// is pooled across columns, so a window can start with buffers of another
-/// column's type, or with levels its column does not use.
-fn dropUnused(allocator: std.mem.Allocator, batch: *ColumnChunk) void {
-    if (batch.physical_type == .byte_array) {
-        // A dictionary batch keeps its indices in `value_bytes`.
-        if (!batch.dictionary) batch.value_bytes.clearAndFree(allocator);
-    } else {
-        batch.offsets.clearAndFree(allocator);
-        batch.bytes.clearAndFree(allocator);
-    }
-    if (!batch.dictionary) batch.dict_offsets.clearAndFree(allocator);
-    if (batch.max_definition_level == 0) batch.validity_bits.clearAndFree(allocator);
-    if (batch.max_definition_level <= 1 and batch.max_repetition_level == 0) batch.def_levels.clearAndFree(allocator);
-    if (batch.max_repetition_level == 0) batch.rep_levels.clearAndFree(allocator);
-}
-
-/// Grows `list` to at least `capacity` elements, without shrinking it.
-fn reserveLike(allocator: std.mem.Allocator, list: anytype, capacity: usize) Error!void {
-    if (list.capacity < capacity) try list.ensureTotalCapacityPrecise(allocator, capacity);
+/// Gives `list` at least `capacity` elements of room, by moving its items into
+/// `storage` and swapping the two. A list that has the room keeps its buffer.
+fn moveInto(allocator: std.mem.Allocator, list: anytype, storage: @TypeOf(list), capacity: usize) Error!void {
+    if (list.capacity >= capacity) return;
+    storage.clearRetainingCapacity();
+    try storage.ensureTotalCapacityPrecise(allocator, @max(storage.capacity, capacity));
+    storage.appendSliceAssumeCapacity(list.items);
+    std.mem.swap(@TypeOf(list.*), list, storage);
 }
 
 /// Clears the bits past `rows` in the last byte of the bitmaps an export reads,
@@ -1446,45 +1481,25 @@ test "[unit] - [record batch]: compacts a window to the entries no batch has tak
     try std.testing.expectEqual(@as(u128, 0), decode.batchBytes(&leaf.spare));
 }
 
-test "[unit] - [record batch]: a pooled window keeps only the buffers its column fills" {
+test "[unit] - [record batch]: a window moves into released storage with its entries and its capacity" {
     const allocator = std.testing.allocator;
-    var required: ColumnChunk = .{ .physical_type = .int64, .layout = .spaced };
-    defer required.deinit(allocator);
-    try required.value_bytes.ensureTotalCapacity(allocator, 64);
-    try required.offsets.ensureTotalCapacity(allocator, 16);
-    try required.bytes.ensureTotalCapacity(allocator, 16);
-    try required.validity_bits.ensureTotalCapacity(allocator, 8);
-    try required.def_levels.ensureTotalCapacity(allocator, 8);
-    dropUnused(allocator, &required);
-    try std.testing.expect(required.value_bytes.capacity >= 64);
-    try std.testing.expectEqual(@as(usize, 0), required.offsets.capacity);
-    try std.testing.expectEqual(@as(usize, 0), required.bytes.capacity);
-    try std.testing.expectEqual(@as(usize, 0), required.validity_bits.capacity);
-    try std.testing.expectEqual(@as(usize, 0), required.def_levels.capacity);
-
-    var optional: ColumnChunk = .{ .physical_type = .byte_array, .max_definition_level = 1, .layout = .spaced };
-    defer optional.deinit(allocator);
-    try optional.value_bytes.ensureTotalCapacity(allocator, 64);
-    try optional.offsets.ensureTotalCapacity(allocator, 16);
-    try optional.bytes.ensureTotalCapacity(allocator, 16);
-    try optional.validity_bits.ensureTotalCapacity(allocator, 8);
-    dropUnused(allocator, &optional);
-    try std.testing.expectEqual(@as(usize, 0), optional.value_bytes.capacity);
-    try std.testing.expect(optional.offsets.capacity >= 16);
-    try std.testing.expect(optional.bytes.capacity >= 16);
-    try std.testing.expect(optional.validity_bits.capacity >= 8);
-
-    var window: ColumnChunk = .{ .physical_type = .byte_array, .max_definition_level = 1, .layout = .spaced, .dictionary = true };
-    defer window.deinit(allocator);
-    try window.value_bytes.ensureTotalCapacity(allocator, 64);
-    try window.offsets.ensureTotalCapacity(allocator, 16);
-    try window.bytes.ensureTotalCapacity(allocator, 16);
-    try window.dict_offsets.ensureTotalCapacity(allocator, 8);
-    dropUnused(allocator, &window);
-    try std.testing.expect(window.value_bytes.capacity >= 64);
-    try std.testing.expect(window.offsets.capacity >= 16);
-    try std.testing.expect(window.bytes.capacity >= 16);
-    try std.testing.expect(window.dict_offsets.capacity >= 8);
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(allocator);
+    try list.appendSlice(allocator, &.{ 7, 8, 9 });
+    var storage: std.ArrayList(u32) = .empty;
+    defer storage.deinit(allocator);
+    try storage.ensureTotalCapacityPrecise(allocator, 1000);
+    const released = storage.allocatedSlice().ptr;
+    try moveInto(allocator, &list, &storage, 1000);
+    try std.testing.expectEqual(released, list.items.ptr);
+    try std.testing.expectEqualSlices(u32, &.{ 7, 8, 9 }, list.items);
+    // Storage that is too small grows, and a list with the room keeps its buffer.
+    try moveInto(allocator, &list, &storage, 2000);
+    try std.testing.expect(list.capacity >= 2000);
+    try std.testing.expectEqualSlices(u32, &.{ 7, 8, 9 }, list.items);
+    const kept = list.items.ptr;
+    try moveInto(allocator, &list, &storage, 10);
+    try std.testing.expectEqual(kept, list.items.ptr);
 }
 
 test "[failure] - [record batch]: a row group over the group budget fails and returns no part of it" {

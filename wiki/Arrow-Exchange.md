@@ -12,7 +12,7 @@ Three calls produce Arrow arrays from a reader. They differ in how much they hol
 | `arrow.exportRecordStream` | Arrow C stream   | one batch         |
 | `readRowGroup`             | one struct array | a whole row group |
 
-`nextArray()` and `nextArrow()` return the next batch of a [`RecordBatchReader`](Record-Batches) as an owned struct array, with one child per selected field. `nextArrow()` returns the schema with it, and `arrowSchema()` returns the schema alone. A flat leaf whose values Arrow stores as Parquet does (booleans, byte arrays, and fixed-width values that need no conversion) is not copied: the array takes over the leaf's decoded window, and the stream continues in a fresh one. Other leaves are copied into the array.
+`nextArray()` and `nextArrow()` return the next batch of a [`RecordBatchReader`](Record-Batches) as an owned struct array, with one child per selected field. `nextArrow()` returns the schema with it, and `arrowSchema()` returns the schema alone. A flat leaf whose values Arrow stores as Parquet does (booleans, byte arrays, and fixed-width values that need no conversion) is not copied: the array takes over the leaf's decoded window, and the next batch decodes into released storage, or into a new window when none was released. Other leaves are copied into the array.
 
 ```mermaid
 sequenceDiagram
