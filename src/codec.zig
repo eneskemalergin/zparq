@@ -62,6 +62,32 @@ pub fn decompress(scratch: *Scratch, codec: metadata.Codec, src: []const u8, dst
     }
 }
 
+/// The stored bytes of a page that are read as they are decoded, in pieces.
+pub const Pieces = struct {
+    context: *anyopaque,
+    /// Returns the next piece and sets its length, or returns null when it cannot be
+    /// read. A piece stays valid until the next call. The first one holds at least
+    /// 5 bytes, or the whole page.
+    next: *const fn (context: *anyopaque, length: *usize) callconv(.c) ?[*]const u8,
+    /// Bytes of all pieces together.
+    len: usize,
+};
+
+/// Whether `decompressPieces` decodes `codec`.
+pub fn readsPieces(codec: metadata.Codec) bool {
+    return codec == .snappy;
+}
+
+/// Decompresses a page whose stored bytes come in pieces into exactly `dst.len` bytes.
+pub fn decompressPieces(codec: metadata.Codec, pieces: Pieces, dst: []u8) Error!void {
+    if (!readsPieces(codec)) return error.UnsupportedCompression;
+    switch (c.zparq_snappy_uncompress_pieces(pieces.context, pieces.next, pieces.len, dst.ptr, dst.len)) {
+        0 => {},
+        2 => return error.DecompressedSizeMismatch,
+        else => return error.CorruptCompressedData,
+    }
+}
+
 fn decodeZstd(scratch: *Scratch, src: []const u8, dst: []u8) Error!void {
     if (src.len == 0) return error.CorruptCompressedData;
     const context = scratch.zstd_context orelse blk: {
@@ -306,6 +332,60 @@ test "[property] - [gzip]: validates independent members, checksums, and every t
     try std.testing.expectError(error.DecompressedSizeMismatch, decodeGzip(&scratch, &member, output[0..8]));
     try std.testing.expectError(error.DecompressedSizeMismatch, decodeGzip(&scratch, &(member ++ member), output[0..17]));
     try std.testing.expectError(error.CorruptCompressedData, decodeGzip(&scratch, &(member ++ [_]u8{0}), output[0..9]));
+}
+
+/// Hands out `bytes` in pieces of `size` bytes, and fails after `available` of them.
+const TestPieces = struct {
+    bytes: []const u8,
+    size: usize,
+    available: usize,
+    /// Each piece is a copy that the next call overwrites, as a file's pieces are.
+    buffer: [128]u8 = undefined,
+    pos: usize = 0,
+
+    fn next(context: *anyopaque, length: *usize) callconv(.c) ?[*]const u8 {
+        const pieces: *TestPieces = @ptrCast(@alignCast(context));
+        const count = @min(pieces.size, pieces.bytes.len - pieces.pos);
+        if (pieces.pos + count > pieces.available) return null;
+        @memset(&pieces.buffer, 0xaa);
+        @memcpy(pieces.buffer[0..count], pieces.bytes[pieces.pos..][0..count]);
+        pieces.pos += count;
+        length.* = count;
+        return &pieces.buffer;
+    }
+
+    fn decode(pieces: *TestPieces, dst: []u8) Error!void {
+        pieces.pos = 0;
+        return decompressPieces(.snappy, .{ .context = pieces, .next = next, .len = pieces.bytes.len }, dst);
+    }
+};
+
+test "[property] - [snappy pieces]: a block decodes the same however it is cut" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    // Long literals between runs that repeat, so tags, lengths, and literals all cross pieces.
+    var raw: [3000]u8 = undefined;
+    for (&raw, 0..) |*byte, i| byte.* = if (i % 600 < 250) prng.random().int(u8) else @intCast(i % 11);
+    const block = try gpa.alloc(u8, Encoder.maxCompressedSize(.snappy, raw.len));
+    defer gpa.free(block);
+    var encoder: Encoder = .{ .codec = .snappy };
+    defer encoder.deinit();
+    const bytes = block[0..try encoder.compress(&raw, block)];
+    var out: [raw.len + 1]u8 = undefined;
+    for (5..129) |size| {
+        var pieces: TestPieces = .{ .bytes = bytes, .size = size, .available = bytes.len };
+        @memset(&out, 0);
+        try pieces.decode(out[0..raw.len]);
+        try std.testing.expectEqualSlices(u8, &raw, out[0..raw.len]);
+        try std.testing.expectError(error.DecompressedSizeMismatch, pieces.decode(&out));
+        try std.testing.expectError(error.DecompressedSizeMismatch, pieces.decode(out[0 .. raw.len - 1]));
+        // A piece that cannot be read, the first one included.
+        for ([_]usize{ 0, bytes.len / 2, bytes.len - 1 }) |available| {
+            pieces.available = available;
+            try std.testing.expectError(error.CorruptCompressedData, pieces.decode(out[0..raw.len]));
+        }
+    }
 }
 
 test "[unit] - [encoder]: round-trips pages of every writable codec through the decoders" {

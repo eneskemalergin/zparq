@@ -9,6 +9,7 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 ### Changed
 
 - **Arrow batches from `RecordBatchReader`:** a stream keeps one decoded window per column alive instead of two when each array is released before the next one is asked for, and each column gets its own released buffers back. Peak memory falls by 7 to 19% on the measured files, and reads are 3 to 11% faster with glibc's default settings.
+- **Large Snappy pages:** a data page in version 1 or a dictionary page over 256 KiB is read from its file in pieces while it is decompressed, instead of whole. A file that stores a column's row group as one page, as DuckDB writes them, peaks 12 to 18% lower.
 
 ## [0.2.0] - 2026-11-26
 

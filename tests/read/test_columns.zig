@@ -349,6 +349,79 @@ test "[failure] - [columns]: enforces byte budgets and permits reuse after failu
     try std.testing.expectError(error.OutOfMemory, reader.readColumn(std.testing.failing_allocator, 0, 1, .{}));
 }
 
+/// One required int64 column of `rows` random values as one Snappy page, which Snappy
+/// cannot shrink, so the stored page is as large as its values. Caller frees.
+fn snappyPage(rows: usize, random: std.Random, checksums: bool) ![]u8 {
+    var values: zparq.ColumnChunk = .{ .physical_type = .int64, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
+    defer values.deinit(gpa);
+    try values.value_bytes.resize(gpa, rows * 8);
+    random.bytes(values.value_bytes.items);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    const fields = [_]zparq.writer.Field{.{ .name = "value", .physical_type = .int64, .nullable = false }};
+    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{ .compression = .snappy, .max_page_rows = rows, .max_page_bytes = 1 << 24, .checksums = checksums });
+    defer writer.deinit();
+    try writer.beginRowGroup(rows);
+    try writer.appendColumn(.{ .batch = &values, .offset = 0, .len = rows });
+    try writer.endColumn();
+    try writer.finish();
+    return output.toOwnedSlice();
+}
+
+test "[property] - [columns]: a large Snappy page reads from a file as from a buffer, damaged or not" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const rows = 40_000;
+    for ([_]bool{ true, false }) |checksums| {
+        const bytes = try snappyPage(rows, random, checksums);
+        defer gpa.free(bytes);
+        try tmp.dir.writeFile(io, .{ .sub_path = "page.parquet", .data = bytes });
+        const file = try tmp.dir.openFile(io, "page.parquet", .{ .mode = .read_write });
+        defer file.close(io);
+        var from_file = try zparq.openFile(gpa, io, file, .{});
+        defer from_file.deinit();
+        var from_buffer = try zparq.openBuffer(gpa, bytes, .{});
+        defer from_buffer.deinit();
+        const chunk = from_buffer.metadata.row_groups[0].columns[0];
+        const start: usize = @intCast(chunk.data_page_offset);
+        const size: usize = @intCast(chunk.total_compressed_size);
+        // Larger than the 256 KiB that a file source reads at a time.
+        try std.testing.expect(size > 300_000);
+        var batch: zparq.ColumnChunk = .{};
+        defer batch.deinit(gpa);
+        var expected: zparq.ColumnChunk = .{};
+        defer expected.deinit(gpa);
+        // The page undamaged, then with one byte changed: the bytes after its header,
+        // which hold the block's size and first tag, and places across its pieces.
+        for (0..12) |round| {
+            const at = start + switch (round) {
+                0...5 => 20 + 8 * round,
+                else => random.uintLessThan(usize, size - 100) + 100,
+            };
+            if (round > 0) {
+                bytes[at] ^= 0x5a;
+                try file.writePositionalAll(io, bytes[at..][0..1], at);
+            }
+            defer if (round > 0) {
+                bytes[at] ^= 0x5a;
+                file.writePositionalAll(io, bytes[at..][0..1], at) catch unreachable;
+            };
+            if (from_buffer.readColumnInto(gpa, 0, 0, .{}, &expected)) {
+                try from_file.readColumnInto(gpa, 0, 0, .{}, &batch);
+                try std.testing.expectEqual(@as(usize, rows), batch.len);
+                try std.testing.expectEqualSlices(u8, expected.value_bytes.items, batch.value_bytes.items);
+            } else |err| {
+                try std.testing.expect(round > 0);
+                try std.testing.expectError(err, from_file.readColumnInto(gpa, 0, 0, .{}, &batch));
+            }
+        }
+    }
+}
+
 test "[integration] - [columns]: file reads obey chunk limits without padding allocations" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

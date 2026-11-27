@@ -63,9 +63,11 @@ pub fn build(b: *std.Build) void {
                 .flags = flags,
                 .language = .cpp,
             });
-            module.link_libcpp = true;
         },
     }
+    // Snappy reads a block in pieces only through its C++ interface.
+    module.addCSourceFiles(.{ .files = &.{"src/snappy_pieces.cc"}, .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" }, .language = .cpp });
+    module.link_libcpp = true;
 
     // Zig 0.17 takes the paths of a format step as LazyPath values; Zig 0.16 takes strings.
     const fmt_paths = if (comptime builtin.zig_version.minor >= 17)

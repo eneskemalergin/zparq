@@ -178,6 +178,9 @@ pub const Context = struct {
     column: Column,
     compression: metadata.Codec,
     options: Options,
+    /// The stored bytes of the page being started, when they are read as they are
+    /// decompressed. The page's payload is then empty.
+    pieces: ?codec.Pieces = null,
 };
 
 /// Decoder of one level section.
@@ -478,7 +481,11 @@ fn decompress(ctx: Context, payload: []const u8, uncompressed_size: usize) Error
     // as much capacity, and the leaf holds that until its next page.
     try ctx.scratch.decompressed.ensureTotalCapacityPrecise(ctx.scratch_allocator, uncompressed_size);
     try ctx.scratch.decompressed.resize(ctx.scratch_allocator, uncompressed_size);
-    try codec.decompress(&ctx.scratch.codec, ctx.compression, payload, ctx.scratch.decompressed.items);
+    if (ctx.pieces) |pieces| {
+        try codec.decompressPieces(ctx.compression, pieces, ctx.scratch.decompressed.items);
+    } else {
+        try codec.decompress(&ctx.scratch.codec, ctx.compression, payload, ctx.scratch.decompressed.items);
+    }
     return ctx.scratch.decompressed.items;
 }
 

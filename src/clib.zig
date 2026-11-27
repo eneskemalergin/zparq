@@ -40,6 +40,8 @@ pub const libdeflate_insufficient_space = 3;
 pub extern fn snappy_uncompressed_length(compressed: [*]const u8, length: usize, result: *usize) c_int;
 pub extern fn snappy_uncompress(compressed: [*]const u8, length: usize, uncompressed: [*]u8, uncompressed_length: *usize) c_int;
 pub extern fn snappy_compress(input: [*]const u8, input_length: usize, compressed: [*]u8, compressed_length: *usize) c_int;
+/// Decodes a block that arrives in pieces (`snappy_pieces.cc`).
+pub extern fn zparq_snappy_uncompress_pieces(context: *anyopaque, next: *const fn (*anyopaque, *usize) callconv(.c) ?[*]const u8, length: usize, output: [*]u8, size: usize) c_int;
 pub extern fn snappy_max_compressed_length(source_length: usize) usize;
 pub extern fn LZ4_decompress_safe(src: [*]const u8, dst: [*]u8, compressed_size: c_int, dst_capacity: c_int) c_int;
 pub extern fn LZ4_compress_default(src: [*]const u8, dst: [*]u8, src_size: c_int, dst_capacity: c_int) c_int;

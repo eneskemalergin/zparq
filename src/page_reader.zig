@@ -6,7 +6,8 @@
 //! the next entries of the chunk to its batch, reading the next page when the
 //! current one is spent; `readWindow` empties the batch first. The decoded
 //! entries of a leaf therefore follow its callers' windows, not the page
-//! size. Stored-page and header buffers are reused across pages and rewinds.
+//! size. Stored-page and header buffers are reused across pages and rewinds. A
+//! large Snappy page is read from a file in pieces while it is decompressed.
 //! Limits are passed per call, so a caller that owns several readers can
 //! share one decode budget. `readWhole` runs the same loop over a whole chunk
 //! into a caller's batch.
@@ -17,6 +18,7 @@
 const std = @import("std");
 
 const batch_mod = @import("batch.zig");
+const codec = @import("codec.zig");
 const decode = @import("decode.zig");
 const metadata = @import("metadata.zig");
 const page = @import("page.zig");
@@ -314,26 +316,35 @@ pub const PageReader = struct {
         const header = try pages.readHeader(limits);
         if (header.compressed_size > limits.max_stored_page_bytes or header.uncompressed_size > pages.reader.options.max_uncompressed_page_bytes) return error.PageTooLarge;
         if (header.compressed_size > pages.end - pages.pos) return error.Truncated;
+        var pieces: ?PieceReader = null;
         const payload: []const u8 = switch (pages.reader.source) {
             .buffer => |bytes| bytes[@intCast(pages.pos)..][0..header.compressed_size],
             .file => blk: {
                 const buffer = pages.payloadBuffer(header, limits);
+                if (pages.inPieces(header)) {
+                    try buffer.ensureTotalCapacityPrecise(allocator, piece_bytes);
+                    pieces = .init(pages, header, buffer.allocatedSlice()[0..piece_bytes]);
+                    break :blk &.{};
+                }
                 try buffer.ensureTotalCapacityPrecise(allocator, header.compressed_size);
                 buffer.items.len = header.compressed_size;
                 try pages.readAt(buffer.items, pages.pos);
                 break :blk buffer.items;
             },
         };
-        pages.pos += payload.len;
+        pages.pos += header.compressed_size;
         const count: u64 = header.valueCount();
         if (count > pages.remaining) return error.CorruptPage;
-        const options = pages.context(limits).options;
+        var ctx = pages.context(limits);
+        if (pieces) |*source| ctx.pieces = source.interface();
         switch (header.page_type) {
             .dictionary_page => {
                 if (pages.seen_dictionary or pages.seen_data) return error.CorruptPage;
                 pages.seen_dictionary = true;
-                try decode.checkPage(options, header, payload);
-                try decode.decodeDictionary(pages.context(limits), &pages.batch, header, payload);
+                if (pieces == null) try decode.checkPage(ctx.options, header, payload);
+                const decoded = decode.decodeDictionary(ctx, &pages.batch, header, payload);
+                if (pieces) |*source| try source.check(header);
+                try decoded;
             },
             .data_page, .data_page_v2 => {
                 // An indexed page must hold the rows its index gives, or the leaves of a row
@@ -354,8 +365,10 @@ pub const PageReader = struct {
                 }
                 pages.seen_data = true;
                 const current: page.Page = .{ .header = header, .payload = payload, .offset = 0 };
-                try decode.checkPage(options, header, payload);
-                _ = try decode.startDataPage(pages.context(limits), &pages.batch, &pages.cursor, current);
+                if (pieces == null) try decode.checkPage(ctx.options, header, payload);
+                const started = decode.startDataPage(ctx, &pages.batch, &pages.cursor, current);
+                if (pieces) |*source| try source.check(header);
+                _ = try started;
                 if (records) |expected| try decode.checkRecords(pages.context(limits), &pages.batch, &pages.cursor, count, expected);
                 pages.remaining -= count;
                 if (count == 0) try decode.finishDataPage(&pages.cursor);
@@ -364,6 +377,14 @@ pub const PageReader = struct {
             _ => return error.UnsupportedPage,
         }
         if (count > 0 and pages.remaining == 0) try pages.checkTail(limits);
+    }
+
+    /// Whether a page is read from its file while it is decompressed, so that its
+    /// stored bytes are never held whole. A version 2 data page is not: its levels are
+    /// stored before the compressed values, and the cursor reads them in place.
+    fn inPieces(pages: *const PageReader, header: page.Header) bool {
+        if (!codec.readsPieces(pages.compression) or header.compressed_size <= piece_bytes) return false;
+        return header.page_type == .data_page or header.page_type == .dictionary_page;
     }
 
     /// The buffer a stored page is read into. A dictionary page is copied out
@@ -382,6 +403,56 @@ pub const PageReader = struct {
             .buffer => |bytes| @memcpy(destination, bytes[@intCast(offset)..][0..destination.len]),
             .file => |file| if (try file.file.readPositionalAll(file.io, destination, offset) != destination.len) return error.Truncated,
         }
+    }
+};
+
+/// Bytes read at a time from a page that is decompressed as it is read.
+pub const piece_bytes = 256 * 1024;
+
+/// Reads the stored bytes of one page in pieces for `codec.decompressPieces`.
+const PieceReader = struct {
+    pages: *PageReader,
+    buffer: []u8,
+    pos: u64,
+    left: usize,
+    /// The checksum of the pieces read so far, when the page has one to compare.
+    crc: ?std.hash.Crc32,
+    failure: ?reader_mod.ReadError = null,
+
+    /// The reader's position must be at the page's first stored byte.
+    fn init(pages: *PageReader, header: page.Header, buffer: []u8) PieceReader {
+        const checked = pages.reader.options.verify_checksums and header.crc != null;
+        return .{ .pages = pages, .buffer = buffer, .pos = pages.pos, .left = header.compressed_size, .crc = if (checked) .init() else null };
+    }
+
+    /// The pieces as the codec takes them. The PieceReader must outlive them.
+    fn interface(source: *PieceReader) codec.Pieces {
+        return .{ .context = source, .next = next, .len = source.left };
+    }
+
+    fn next(context: *anyopaque, length: *usize) callconv(.c) ?[*]const u8 {
+        const source: *PieceReader = @ptrCast(@alignCast(context));
+        const piece = source.buffer[0..@min(source.buffer.len, source.left)];
+        source.pages.readAt(piece, source.pos) catch |err| {
+            source.failure = err;
+            return null;
+        };
+        source.pos += piece.len;
+        source.left -= piece.len;
+        if (source.crc) |*crc| crc.update(piece);
+        length.* = piece.len;
+        return piece.ptr;
+    }
+
+    /// Called once the page was decoded, before its values or the decoder's error are
+    /// used: a failed read and a wrong checksum explain either.
+    fn check(source: *PieceReader, header: page.Header) Error!void {
+        if (source.failure) |failure| return failure;
+        if (source.crc == null) return;
+        // A page that the decoder refused early has bytes left that the checksum covers.
+        var length: usize = undefined;
+        while (source.left > 0) _ = next(source, &length) orelse return source.failure.?;
+        if (source.crc.?.final() != header.crc.?) return error.PageChecksumMismatch;
     }
 };
 
