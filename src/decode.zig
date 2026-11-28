@@ -8,6 +8,7 @@
 //! page is decoded from the cursor alone. `page_reader.zig` drives these
 //! steps for every read, whole chunks included.
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 const batch_mod = @import("batch.zig");
@@ -479,7 +480,10 @@ fn decompress(ctx: Context, payload: []const u8, uncompressed_size: usize) Error
     if (!codec.isSupported(ctx.compression)) return error.UnsupportedCompression;
     // A page body is sized to its page. `resize` alone keeps up to half again
     // as much capacity, and the leaf holds that until its next page.
-    try ctx.scratch.decompressed.ensureTotalCapacityPrecise(ctx.scratch_allocator, uncompressed_size);
+    if (uncompressed_size > ctx.scratch.decompressed.capacity) {
+        try ctx.scratch.decompressed.ensureTotalCapacityPrecise(ctx.scratch_allocator, uncompressed_size);
+        adviseHugePages(ctx.scratch.decompressed.allocatedSlice());
+    }
     try ctx.scratch.decompressed.resize(ctx.scratch_allocator, uncompressed_size);
     if (ctx.pieces) |pieces| {
         try codec.decompressPieces(ctx.compression, pieces, ctx.scratch.decompressed.items);
@@ -487,6 +491,18 @@ fn decompress(ctx: Context, payload: []const u8, uncompressed_size: usize) Error
         try codec.decompress(&ctx.scratch.codec, ctx.compression, payload, ctx.scratch.decompressed.items);
     }
     return ctx.scratch.decompressed.items;
+}
+
+/// Asks the kernel to back the whole huge pages inside `buffer` with huge pages, so
+/// that filling a new page body takes one page fault per 2 MiB instead of 512. It is
+/// advice: a kernel that ignores or refuses it leaves the buffer as it was.
+fn adviseHugePages(buffer: []u8) void {
+    if (builtin.os.tag != .linux) return;
+    const size = 2 * 1024 * 1024;
+    const start = std.mem.alignForward(usize, @intFromPtr(buffer.ptr), size);
+    const end = std.mem.alignBackward(usize, @intFromPtr(buffer.ptr) + buffer.len, size);
+    if (end <= start) return;
+    _ = std.os.linux.madvise(@ptrFromInt(start), end - start, std.os.linux.MADV.HUGEPAGE);
 }
 
 /// Byte width of one fixed-width value of `column`, or 0 for byte arrays and booleans.
@@ -1166,6 +1182,17 @@ fn compactByteArrays(buffer: []u8, ends: []u32) Error!usize {
         end.* = @intCast(write);
     }
     return write;
+}
+
+test "[edge] - [page body]: huge page advice takes any buffer and keeps its bytes" {
+    const gpa = std.testing.allocator;
+    const size = 2 * 1024 * 1024;
+    const buffer = try gpa.alloc(u8, 2 * size + 4097);
+    defer gpa.free(buffer);
+    @memset(buffer, 0x5a);
+    // Empty, too short to hold a huge page, one that may, and one at an odd address that does.
+    for ([_][]u8{ buffer[0..0], buffer[1..4096], buffer[0..size], buffer[1..] }) |part| adviseHugePages(part);
+    try std.testing.expect(std.mem.allEqual(u8, buffer, 0x5a));
 }
 
 test "[failure] - [dictionary page]: rejects impossible entry counts before allocating offsets" {

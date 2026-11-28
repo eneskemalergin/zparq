@@ -39,6 +39,7 @@ The reader's options apply to everything read through it, cursors and streams in
 - A cursor keeps the largest page, dictionary, and scratch it has seen, so its memory follows the page size. `max_output_bytes` counts validity and offsets with the values, and a single value that cannot fit fails rather than being split.
 - A stream's `max_decode_bytes` defaults to 64 MiB plus 4 MiB for each selected leaf. The base covers one page body at the default page limit. Each leaf's share covers its other pages, its dictionary, and its window of one batch.
 - The decode budget is one budget for every selected leaf together. It covers the decoded windows, page bodies, scratch, and dictionaries, with their retained capacity, and the released storage kept for the next Arrow batch.
+- On Linux, zparq asks the kernel for huge pages (`madvise`) for a page body that spans at least one, since filling a large new buffer costs a page fault per 4 KiB otherwise. The kernel may decline, and the limits count the same bytes either way.
 - The leaves of a row group are decoded in step, so the current page body of every selected leaf is held at once. A writer that stores a whole row group's column in one page makes those bodies large. Set `max_decode_bytes` yourself for such files.
 
 For a stream over a file, the peak of requested live bytes is bounded by:
