@@ -19,6 +19,7 @@ const std = @import("std");
 
 const batch_mod = @import("batch.zig");
 const codec = @import("codec.zig");
+const crc32 = @import("crc32.zig");
 const decode = @import("decode.zig");
 const metadata = @import("metadata.zig");
 const page = @import("page.zig");
@@ -416,13 +417,13 @@ const PieceReader = struct {
     pos: u64,
     left: usize,
     /// The checksum of the pieces read so far, when the page has one to compare.
-    crc: ?std.hash.Crc32,
+    crc: ?u32,
     failure: ?reader_mod.ReadError = null,
 
     /// The reader's position must be at the page's first stored byte.
     fn init(pages: *PageReader, header: page.Header, buffer: []u8) PieceReader {
         const checked = pages.reader.options.verify_checksums and header.crc != null;
-        return .{ .pages = pages, .buffer = buffer, .pos = pages.pos, .left = header.compressed_size, .crc = if (checked) .init() else null };
+        return .{ .pages = pages, .buffer = buffer, .pos = pages.pos, .left = header.compressed_size, .crc = if (checked) crc32.initial else null };
     }
 
     /// The pieces as the codec takes them. The PieceReader must outlive them.
@@ -439,7 +440,7 @@ const PieceReader = struct {
         };
         source.pos += piece.len;
         source.left -= piece.len;
-        if (source.crc) |*crc| crc.update(piece);
+        if (source.crc) |crc| source.crc = crc32.update(crc, piece);
         length.* = piece.len;
         return piece.ptr;
     }
@@ -452,7 +453,7 @@ const PieceReader = struct {
         // A page that the decoder refused early has bytes left that the checksum covers.
         var length: usize = undefined;
         while (source.left > 0) _ = next(source, &length) orelse return source.failure.?;
-        if (source.crc.?.final() != header.crc.?) return error.PageChecksumMismatch;
+        if (source.crc.? != header.crc.?) return error.PageChecksumMismatch;
     }
 };
 

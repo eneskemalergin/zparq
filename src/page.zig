@@ -8,6 +8,7 @@ const std = @import("std");
 
 const metadata = @import("metadata.zig");
 const compat = @import("compat.zig");
+const crc32 = @import("crc32.zig");
 const thrift = @import("thrift.zig");
 
 const Encoding = metadata.Encoding;
@@ -125,7 +126,7 @@ pub fn parseHeader(bytes: []const u8) Error!struct { header: Header, len: usize 
 /// polynomial over the stored page bytes). A header without a CRC matches.
 pub fn checksumMatches(header: Header, payload: []const u8) bool {
     const expected = header.crc orelse return true;
-    return std.hash.Crc32.hash(payload) == expected;
+    return crc32.hash(payload) == expected;
 }
 
 fn readSize(r: *thrift.Reader) thrift.Error!u32 {

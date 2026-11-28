@@ -1081,7 +1081,7 @@ pub const Writer = struct {
         const stored = try writer.storePayload(payload, prefix);
         const stored_len = stored.len + tail.len;
         if (stored_len > std.math.maxInt(i32)) return error.PageTooLarge;
-        const checksum: ?u32 = if (writer.options.checksums) crc32.finish(crc32.update(crc32.update(crc32.initial, stored), tail)) else null;
+        const checksum: ?u32 = if (writer.options.checksums) crc32.update(crc32.hash(stored), tail) else null;
         const header = try writer.pageHeader(.data, .{ .entries = entries, .rows = rows, .encoding = encoding, .sections = sections }, payload_len, stored_len, checksum);
         writer.column_raw = std.math.add(u64, writer.column_raw, header.len + payload_len) catch return error.MetadataTooLarge;
         if (writer.column_raw > std.math.maxInt(i64) - writer.group_raw) return error.MetadataTooLarge;

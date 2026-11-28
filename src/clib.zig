@@ -2,7 +2,7 @@
 //! libdeflate, libsnappy, and liblz4. Brotli is declared in `brotli.zig`.
 
 // Zstd frames are decoded by libzstd; gzip members are inflated and deflated
-// by libdeflate.
+// by libdeflate, which also computes the CRC-32 of pages.
 pub const ZstdContext = opaque {};
 pub extern fn ZSTD_createDCtx() ?*ZstdContext;
 pub extern fn ZSTD_freeDCtx(context: *ZstdContext) usize;
@@ -33,6 +33,7 @@ pub extern fn libdeflate_gzip_decompress_ex(
 pub extern fn libdeflate_alloc_compressor(level: c_int) ?*Compressor;
 pub extern fn libdeflate_free_compressor(compressor: *Compressor) void;
 pub extern fn libdeflate_gzip_compress(compressor: *Compressor, in: [*]const u8, in_nbytes: usize, out: [*]u8, out_nbytes_avail: usize) usize;
+pub extern fn libdeflate_crc32(crc: u32, buffer: [*]const u8, len: usize) u32;
 pub const libdeflate_success = 0;
 pub const libdeflate_insufficient_space = 3;
 
