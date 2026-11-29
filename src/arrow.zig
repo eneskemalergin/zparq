@@ -11,6 +11,7 @@ const batch_mod = @import("batch.zig");
 const bits = @import("bits.zig");
 const metadata = @import("metadata.zig");
 const record_batch = @import("record_batch.zig");
+const utf8 = @import("utf8.zig");
 
 pub const Array = extern struct {
     length: i64 = 0,
@@ -1022,7 +1023,7 @@ fn appendEntry(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) Er
             if (batch.offsets.items.len == 0) try batch.offsets.append(allocator, 0);
             if (valid) {
                 const bytes = try elementBytes(node, source.?);
-                if (node.utf8 and !bits.isAscii(bytes) and !std.unicode.utf8ValidateSlice(bytes)) return error.InvalidArray;
+                if (node.utf8 and !bits.isAscii(bytes) and !utf8.isValid(bytes)) return error.InvalidArray;
                 try batch.bytes.appendSlice(allocator, bytes);
                 ctx.cost += 4 + bytes.len;
             } else ctx.cost += 4;
@@ -1065,7 +1066,7 @@ fn appendDirect(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) E
             ctx.cost += 4;
             if (!valid) return;
             const bytes = try elementBytes(node, source.?);
-            if (node.utf8 and !bits.isAscii(bytes) and !std.unicode.utf8ValidateSlice(bytes)) return error.InvalidArray;
+            if (node.utf8 and !bits.isAscii(bytes) and !utf8.isValid(bytes)) return error.InvalidArray;
             entries.value_bytes += bytes.len;
             if (entries.value_bytes > std.math.maxInt(u32)) return error.OffsetOverflow;
             try entries.plain.ensureUnusedCapacity(allocator, 4 + bytes.len);
@@ -1305,7 +1306,7 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
                 const index = first + k;
                 if (bitmap == null or bitAt(bitmap.?, index)) {
                     const bytes = try viewBytes(child, index);
-                    if (node.utf8 and !bits.isAscii(bytes) and !std.unicode.utf8ValidateSlice(bytes)) return error.InvalidArray;
+                    if (node.utf8 and !bits.isAscii(bytes) and !utf8.isValid(bytes)) return error.InvalidArray;
                     try batch.bytes.appendSlice(allocator, bytes);
                     cost += bytes.len;
                 }
@@ -1331,7 +1332,7 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
                 for (0..count) |k| {
                     const end = try offsetAt(offsets, first + k + 1, wide);
                     if (end < previous) return error.InvalidArray;
-                    if (!ascii and !std.unicode.utf8ValidateSlice(data[previous..end])) return error.InvalidArray;
+                    if (!ascii and !utf8.isValid(data[previous..end])) return error.InvalidArray;
                     cost += end - previous;
                     previous = end;
                     const total = stored + (end - base);
@@ -1346,7 +1347,7 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
                     const end = try offsetAt(offsets, index + 1, wide);
                     if (end < begin) return error.InvalidArray;
                     const data = try bufferOf(child, 2);
-                    if (node.utf8 and !std.unicode.utf8ValidateSlice(data[begin..end])) return error.InvalidArray;
+                    if (node.utf8 and !utf8.isValid(data[begin..end])) return error.InvalidArray;
                     try batch.bytes.appendSlice(allocator, data[begin..end]);
                     cost += end - begin;
                 }

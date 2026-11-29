@@ -48,6 +48,7 @@ const dict_encoding = @import("encoding/dictionary.zig");
 const delta = @import("encoding/delta.zig");
 const byte_stream_split = @import("encoding/byte_stream_split.zig");
 const crc32 = @import("crc32.zig");
+const utf8 = @import("utf8.zig");
 
 pub const BufferedWriter = @import("buffered_writer.zig").BufferedWriter;
 pub const BufferedWriterOptions = @import("buffered_writer.zig").BufferedWriterOptions;
@@ -383,7 +384,7 @@ pub const Writer = struct {
         if (view.len > writer.group_rows - writer.column_rows) return error.RowCountMismatch;
         if (!field.nullable and view.nullCount() != 0) return error.InvalidBatch;
         if (field.utf8) for (0..view.len) |i| {
-            if (!view.isNull(i) and !std.unicode.utf8ValidateSlice(view.byteArray(i))) return error.InvalidBatch;
+            if (!view.isNull(i) and !utf8.isValid(view.byteArray(i))) return error.InvalidBatch;
         };
         errdefer writer.state = .failed;
         if (writer.options.coalesce_pages) {
@@ -458,7 +459,7 @@ pub const Writer = struct {
             if (batch.physical_type != .byte_array) return error.InvalidSchema;
             // ASCII bytes are valid UTF-8, so a scan of all the bytes usually settles the check.
             if (!bits.isAscii(batch.byteArrayData())) for (0..batch.value_count) |i| {
-                if (!batch.isNull(i) and !std.unicode.utf8ValidateSlice(batch.byteArray(i))) return error.InvalidBatch;
+                if (!batch.isNull(i) and !utf8.isValid(batch.byteArray(i))) return error.InvalidBatch;
             };
         }
         errdefer writer.state = .failed;

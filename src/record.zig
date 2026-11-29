@@ -28,6 +28,7 @@ const decode = @import("decode.zig");
 const logical = @import("logical.zig");
 const metadata = @import("metadata.zig");
 const reader_mod = @import("reader.zig");
+const utf8 = @import("utf8.zig");
 const pool_mod = @import("record_pool.zig");
 pub const Pool = pool_mod.Pool;
 const BlockOwner = pool_mod.BlockOwner;
@@ -507,7 +508,7 @@ fn adoptDictionary(node: *Node, batch: *const batch_mod.ColumnChunk, rows: usize
     node.dict_values = batch.bytes.items[0..ends[count]];
     if (node.value == .utf8) {
         // Every entry is whole UTF-8, so no entry starts inside a character.
-        if (!std.unicode.utf8ValidateSlice(node.dict_values)) return error.InvalidArray;
+        if (!utf8.isValid(node.dict_values)) return error.InvalidArray;
         for (ends[1..count]) |end| {
             if (end < node.dict_values.len and node.dict_values[end] & 0xc0 == 0x80) return error.InvalidArray;
         }
@@ -1207,7 +1208,7 @@ fn checkUtf8(column: Column) Error!void {
     const end = offsets[offsets.len - 1];
     if (end < start or batch.bytes.items.len < end) return error.InvalidMetadata;
     const bytes = batch.bytes.items[start..end];
-    if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidArray;
+    if (!utf8.isValid(bytes)) return error.InvalidArray;
     for (offsets[1 .. offsets.len - 1]) |offset| {
         const at = offset - start;
         if (at < bytes.len and bytes[at] & 0xc0 == 0x80) return error.InvalidArray;

@@ -8,6 +8,7 @@ const std = @import("std");
 const batch_mod = @import("batch.zig");
 const bits = @import("bits.zig");
 const stream = @import("stream.zig");
+const utf8 = @import("utf8.zig");
 const writer_mod = @import("writer.zig");
 
 pub const BufferedWriterOptions = struct {
@@ -84,7 +85,7 @@ pub const BufferedWriter = struct {
             if (field.physical_type == .fixed_len_byte_array and field.type_length != batch.type_length) return error.InvalidBatch;
             if (!field.nullable and view.nullCount() != 0) return error.InvalidBatch;
             if (field.utf8) for (0..rows) |i| {
-                if (!view.isNull(i) and !std.unicode.utf8ValidateSlice(view.byteArray(i))) return error.InvalidBatch;
+                if (!view.isNull(i) and !utf8.isValid(view.byteArray(i))) return error.InvalidBatch;
             };
         }
         if (rows == 0) return;
