@@ -529,7 +529,7 @@ pub const Writer = struct {
                 const count = entry - first;
                 const values = batch.valueBytes()[first_slot * width ..][0 .. count * width];
                 const order = writer.orders[writer.column];
-                if (order != .none) for (0..count) |k| try writer.observe(batch.physical_type, order, values[k * width ..][0..width]);
+                try writer.observeRun(batch.physical_type, order, width, values);
                 try out.writeAll(values);
                 writer.page_values = count;
                 current_slot = first_slot + count;
@@ -962,15 +962,22 @@ pub const Writer = struct {
         // staging writer, which reports them as WriteFailed.
         if (staged) try writer.plain_values.ensureUnusedCapacity(capacity);
         const out = if (staged) &writer.plain_values.writer else &writer.payload.writer;
-        const bulk = builtin.cpu.arch.endian() == .little and view.nullCount() == 0 and field.physical_type != .boolean and field.physical_type != .byte_array and !use_dictionary;
+        const bulk = builtin.cpu.arch.endian() == .little and field.physical_type != .boolean and field.physical_type != .byte_array and !use_dictionary;
         if (bulk) {
             const width = field.physical_type.fixedWidth(field.type_length).?;
             const order = writer.orders[writer.column];
-            if (order != .none) for (0..view.len) |i| {
-                const start = (view.offset + i) * width;
-                try writer.observe(field.physical_type, order, view.batch.valueBytes()[start..][0..width]);
-            };
-            try out.writeAll(view.batch.valueBytes()[view.offset * width ..][0 .. view.len * width]);
+            const slots = view.batch.valueBytes()[view.offset * width ..][0 .. view.len * width];
+            if (writer.page_values == view.len) {
+                try writer.observeRun(field.physical_type, order, width, slots);
+                try out.writeAll(slots);
+            } else {
+                // The present values move together in the page, where they are one run too.
+                writer.page.nulls += view.len - writer.page_values;
+                const run = (try out.writableSliceGreedy(writer.page_values * width))[0 .. writer.page_values * width];
+                packPresent(run, slots, width, view.batch.validity().?, view.offset, view.len);
+                out.end += run.len;
+                try writer.observeRun(field.physical_type, order, width, run);
+            }
         } else if (field.physical_type == .byte_array and !use_dictionary and view.nullCount() == 0) {
             try writer.writePlainByteArrays(out, view);
         } else for (0..view.len) |i| {
@@ -1388,6 +1395,18 @@ pub const Writer = struct {
         }
     }
 
+    /// `observe` for the PLAIN bytes of fixed-width values that follow each other.
+    fn observeRun(writer: *Writer, physical: metadata.PhysicalType, order: Order, width: usize, values: []const u8) WriteError!void {
+        if (!writer.tracks_bounds or order == .none) return;
+        switch (physical) {
+            .int32, .int64, .float, .double => writer.page.addRun(physical, order, values),
+            else => {
+                var at: usize = 0;
+                while (at < values.len) : (at += width) try writer.observe(physical, order, values[at..][0..width]);
+            },
+        }
+    }
+
     /// Writes the fields of a Statistics struct in id order. NaN counts are
     /// written for floating-point columns even when zero, so a reader can tell a
     /// count of zero from an absent count.
@@ -1691,6 +1710,35 @@ fn expectHybrid(levels: []const u16, bit_width: u8, expected: []const u8) !void 
     var decoded: [256]u16 = undefined;
     try decoder.decode(u16, decoded[0..levels.len]);
     try std.testing.expectEqualSlices(u16, levels, decoded[0..levels.len]);
+}
+
+/// Copies the values of the slots that `validity` marks, from bit `start` on, to `dst`
+/// without gaps. `slots` holds `len` values of `width` bytes, and `dst` as many as are marked.
+fn packPresent(dst: []u8, slots: []const u8, width: usize, validity: []const u8, start: usize, len: usize) void {
+    switch (width) {
+        inline 4, 8 => |known| packWidth(dst, slots, known, validity, start, len),
+        else => packWidth(dst, slots, width, validity, start, len),
+    }
+}
+
+inline fn packWidth(dst: []u8, slots: []const u8, width: usize, validity: []const u8, start: usize, len: usize) void {
+    var to: usize = 0;
+    var from: usize = 0;
+    while (from < len) : (from += 64) {
+        const count = @min(64, len - from);
+        var marked = bits.load64(validity, start + from);
+        if (count < 64) marked &= (@as(u64, 1) << @intCast(count)) - 1;
+        if (marked == std.math.maxInt(u64)) {
+            @memcpy(dst[to..][0 .. 64 * width], slots[from * width ..][0 .. 64 * width]);
+            to += 64 * width;
+            continue;
+        }
+        while (marked != 0) : (marked &= marked - 1) {
+            @memcpy(dst[to..][0..width], slots[(from + @ctz(marked)) * width ..][0..width]);
+            to += width;
+        }
+    }
+    std.debug.assert(to == dst.len);
 }
 
 test "[failure] - [page header]: a size past the i32 header field is refused" {

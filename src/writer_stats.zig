@@ -31,6 +31,10 @@ pub const Bounds = struct {
     nan_hi: u64 = 0,
     lo_bytes: std.ArrayList(u8) = .empty,
     hi_bytes: std.ArrayList(u8) = .empty,
+    /// The first bytes of `lo_bytes` and `hi_bytes` as integers (see `leadingKey`),
+    /// which settle most comparisons.
+    lo_key: u128 = 0,
+    hi_key: u128 = 0,
 
     pub fn reset(bounds: *Bounds) void {
         bounds.nulls = 0;
@@ -68,16 +72,69 @@ pub const Bounds = struct {
         bounds.nans += 1;
     }
 
+    /// Adds the PLAIN bytes of INT32, INT64, FLOAT, or DOUBLE values that follow each
+    /// other, in one pass over vectors of them.
+    pub fn addRun(bounds: *Bounds, physical: metadata.PhysicalType, order: Order, bytes: []const u8) void {
+        switch (physical) {
+            .int32 => {
+                const flip: u32 = if (order == .signed) 1 << 31 else 0;
+                const run = integerRange(u32, bytes, flip) orelse return;
+                // A signed key of 32 bits widens to the key of the same value in 64 bits.
+                const signed = order == .signed;
+                bounds.addRange(if (signed) signedKey(@as(i32, @bitCast(run.lo ^ flip))) else run.lo, if (signed) signedKey(@as(i32, @bitCast(run.hi ^ flip))) else run.hi, bytes.len / 4);
+            },
+            .int64 => {
+                const run = integerRange(u64, bytes, if (order == .signed) sign_bit else 0) orelse return;
+                bounds.addRange(run.lo, run.hi, bytes.len / 8);
+            },
+            .float => bounds.addFloats(u32, bytes),
+            .double => bounds.addFloats(u64, bytes),
+            else => unreachable,
+        }
+    }
+
+    fn addRange(bounds: *Bounds, lo: u64, hi: u64, count: u64) void {
+        bounds.lo = if (bounds.count == 0) lo else @min(bounds.lo, lo);
+        bounds.hi = if (bounds.count == 0) hi else @max(bounds.hi, hi);
+        bounds.count += count;
+    }
+
+    fn addFloats(bounds: *Bounds, comptime Bits: type, bytes: []const u8) void {
+        const run = floatRange(Bits, bytes);
+        const total = bytes.len / @sizeOf(Bits);
+        if (run.nans < total) bounds.addRange(run.lo, run.hi, total - run.nans);
+        if (run.nans == 0) return;
+        bounds.nan_lo = if (bounds.nans == 0) run.nan_lo else @min(bounds.nan_lo, run.nan_lo);
+        bounds.nan_hi = if (bounds.nans == 0) run.nan_hi else @max(bounds.nan_hi, run.nan_hi);
+        bounds.nans += run.nans;
+    }
+
     pub fn addBytes(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, value: []const u8) error{OutOfMemory}!void {
-        if (bounds.count == 0 or compareBytes(order, value, bounds.lo_bytes.items) == .lt) {
-            bounds.lo_bytes.clearRetainingCapacity();
-            try bounds.lo_bytes.appendSlice(allocator, value);
+        defer bounds.count += 1;
+        const first = bounds.count == 0;
+        const key = leadingKey(order, value);
+        // Keys that differ order the values as the values themselves are ordered. Keys of
+        // decimals do only when the values have one length.
+        const keyed = !first and (order == .bytes or (value.len == bounds.lo_bytes.items.len and value.len == bounds.hi_bytes.items.len));
+        if (keyed and key > bounds.lo_key and key < bounds.hi_key) return;
+        if (first or (if (keyed and key != bounds.lo_key) key < bounds.lo_key else compareBytes(order, value, bounds.lo_bytes.items) == .lt)) {
+            try bounds.setLow(allocator, order, value);
         }
-        if (bounds.count == 0 or compareBytes(order, value, bounds.hi_bytes.items) == .gt) {
-            bounds.hi_bytes.clearRetainingCapacity();
-            try bounds.hi_bytes.appendSlice(allocator, value);
+        if (first or (if (keyed and key != bounds.hi_key) key > bounds.hi_key else compareBytes(order, value, bounds.hi_bytes.items) == .gt)) {
+            try bounds.setHigh(allocator, order, value);
         }
-        bounds.count += 1;
+    }
+
+    fn setLow(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, value: []const u8) error{OutOfMemory}!void {
+        bounds.lo_bytes.clearRetainingCapacity();
+        try bounds.lo_bytes.appendSlice(allocator, value);
+        bounds.lo_key = leadingKey(order, value);
+    }
+
+    fn setHigh(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, value: []const u8) error{OutOfMemory}!void {
+        bounds.hi_bytes.clearRetainingCapacity();
+        try bounds.hi_bytes.appendSlice(allocator, value);
+        bounds.hi_key = leadingKey(order, value);
     }
 
     /// Folds a finished page into a chunk's bounds.
@@ -97,12 +154,10 @@ pub const Bounds = struct {
         switch (order) {
             .bytes, .decimal_bytes => {
                 if (bounds.count == 0 or compareBytes(order, page.lo_bytes.items, bounds.lo_bytes.items) == .lt) {
-                    bounds.lo_bytes.clearRetainingCapacity();
-                    try bounds.lo_bytes.appendSlice(allocator, page.lo_bytes.items);
+                    try bounds.setLow(allocator, order, page.lo_bytes.items);
                 }
                 if (bounds.count == 0 or compareBytes(order, page.hi_bytes.items, bounds.hi_bytes.items) == .gt) {
-                    bounds.hi_bytes.clearRetainingCapacity();
-                    try bounds.hi_bytes.appendSlice(allocator, page.hi_bytes.items);
+                    try bounds.setHigh(allocator, order, page.hi_bytes.items);
                 }
             },
             else => {
@@ -118,6 +173,99 @@ pub const Bounds = struct {
         bounds.count += page.count;
     }
 };
+
+/// The first 16 bytes of `value` as a big-endian integer, with zeros after a shorter
+/// value. A decimal's sign bit is flipped, so that keys of one length order as the
+/// two's complement values do.
+fn leadingKey(order: Order, value: []const u8) u128 {
+    const key: u128 = switch (value.len) {
+        0 => 0,
+        1...3 => blk: {
+            var short: u32 = 0;
+            for (value) |byte| short = short << 8 | byte;
+            break :blk @as(u128, short) << @intCast(8 * (16 - value.len));
+        },
+        // Two loads that overlap where the value is shorter than both together.
+        4...7 => @as(u128, std.mem.readInt(u32, value[0..4], .big)) << 96 |
+            @as(u128, std.mem.readInt(u32, value[value.len - 4 ..][0..4], .big)) << @intCast(8 * (16 - value.len)),
+        8...15 => @as(u128, std.mem.readInt(u64, value[0..8], .big)) << 64 |
+            @as(u128, std.mem.readInt(u64, value[value.len - 8 ..][0..8], .big)) << @intCast(8 * (16 - value.len)),
+        else => std.mem.readInt(u128, value[0..16], .big),
+    };
+    return if (order == .decimal_bytes) key ^ (1 << 127) else key;
+}
+
+/// Bytes that one step of a run covers.
+const run_step = 64;
+
+/// The smallest and largest key of a run of little-endian integers, the key of a value
+/// being its bits with `flip` changed. Null when the run is empty.
+fn integerRange(comptime Bits: type, bytes: []const u8, flip: Bits) ?struct { lo: Bits, hi: Bits } {
+    const width = @sizeOf(Bits);
+    if (bytes.len < width) return null;
+    const lanes = run_step / width;
+    const Keys = @Vector(lanes, Bits);
+    var lows: Keys = @splat(std.math.maxInt(Bits));
+    var highs: Keys = @splat(0);
+    var at: usize = 0;
+    while (at + run_step <= bytes.len) : (at += run_step) {
+        const keys = @as(Keys, @bitCast(bytes[at..][0..run_step].*)) ^ @as(Keys, @splat(flip));
+        lows = @min(lows, keys);
+        highs = @max(highs, keys);
+    }
+    var lo = @reduce(.Min, lows);
+    var hi = @reduce(.Max, highs);
+    while (at < bytes.len) : (at += width) {
+        const key = std.mem.readInt(Bits, bytes[at..][0..width], .little) ^ flip;
+        lo = @min(lo, key);
+        hi = @max(hi, key);
+    }
+    return .{ .lo = lo, .hi = hi };
+}
+
+/// The smallest and largest total order key of a run of floats, for its NaNs and for its
+/// other values apart, and the count of its NaNs. A range that holds nothing is not set.
+fn floatRange(comptime Bits: type, bytes: []const u8) struct { lo: Bits, hi: Bits, nan_lo: Bits, nan_hi: Bits, nans: u64 } {
+    const width = @sizeOf(Bits);
+    const lanes = run_step / width;
+    const Keys = @Vector(lanes, Bits);
+    const max: Bits = std.math.maxInt(Bits);
+    const sign: Bits = 1 << (@bitSizeOf(Bits) - 1);
+    // The bits of infinity: a NaN has the same exponent and a larger fraction.
+    const infinity: Bits = if (Bits == u32) 0x7f800000 else 0x7ff0000000000000;
+    var lows: Keys = @splat(max);
+    var highs: Keys = @splat(0);
+    var nan_lows: Keys = @splat(max);
+    var nan_highs: Keys = @splat(0);
+    var nan_counts: Keys = @splat(0);
+    var padded: [run_step]u8 = undefined;
+    var at: usize = 0;
+    while (at < bytes.len) : (at += run_step) {
+        const rest = bytes[at..];
+        // The last step repeats the run's last value, which changes no range.
+        const step: *const [run_step]u8 = if (rest.len >= run_step) rest[0..run_step] else blk: {
+            @memcpy(padded[0..rest.len], rest);
+            var filled = rest.len;
+            while (filled < run_step) : (filled += width) @memcpy(padded[filled..][0..width], rest[rest.len - width ..]);
+            break :blk &padded;
+        };
+        const bits: Keys = @bitCast(step.*);
+        const negative = bits >= @as(Keys, @splat(sign));
+        const keys = @select(Bits, negative, ~bits, bits | @as(Keys, @splat(sign)));
+        const nan = (bits & @as(Keys, @splat(sign - 1))) > @as(Keys, @splat(infinity));
+        lows = @min(lows, @select(Bits, nan, @as(Keys, @splat(max)), keys));
+        highs = @max(highs, @select(Bits, nan, @as(Keys, @splat(0)), keys));
+        nan_lows = @min(nan_lows, @select(Bits, nan, keys, @as(Keys, @splat(max))));
+        nan_highs = @max(nan_highs, @select(Bits, nan, keys, @as(Keys, @splat(0))));
+        const counted: Keys = if (rest.len >= run_step) @splat(1) else counted: {
+            var ones: [lanes]Bits = @splat(0);
+            @memset(ones[0 .. rest.len / width], 1);
+            break :counted ones;
+        };
+        nan_counts += @select(Bits, nan, counted, @as(Keys, @splat(0)));
+    }
+    return .{ .lo = @reduce(.Min, lows), .hi = @reduce(.Max, highs), .nan_lo = @reduce(.Min, nan_lows), .nan_hi = @reduce(.Max, nan_highs), .nans = @reduce(.Add, nan_counts) };
+}
 
 /// The key of the minimum or maximum of a page or chunk: its smallest or
 /// largest non-NaN key, or, when every value is NaN, its smallest or largest NaN key.
@@ -327,4 +475,95 @@ test "[unit] - [float order]: keys round-trip through encodeKey at each float wi
     }
     try std.testing.expect(isNanBits(@as(u16, @bitCast(std.math.nan(f16))), 16));
     try std.testing.expect(!isNanBits(@as(u64, @bitCast(-std.math.inf(f64))), 64));
+}
+
+/// Adds the values of `bytes` one at a time, as `addRun` must.
+fn addEach(bounds: *Bounds, physical: metadata.PhysicalType, order: Order, bytes: []const u8) void {
+    const width = physical.fixedWidth(0).?;
+    var at: usize = 0;
+    while (at < bytes.len) : (at += width) {
+        const raw: u64 = if (width == 4) std.mem.readInt(u32, bytes[at..][0..4], .little) else std.mem.readInt(u64, bytes[at..][0..8], .little);
+        if (floatWidth(physical)) |bits| {
+            const key = totalKey(raw, bits);
+            if (isNanBits(raw, bits)) bounds.addNan(key) else bounds.addKey(key);
+        } else if (width == 4) {
+            bounds.addKey(if (order == .signed) signedKey(@as(i32, @bitCast(@as(u32, @truncate(raw))))) else raw);
+        } else bounds.addKey(if (order == .signed) raw ^ sign_bit else raw);
+    }
+}
+
+test "[property] - [bounds]: a run of numbers has the bounds of its values added one by one" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    const Case = struct { physical: metadata.PhysicalType, order: Order };
+    const cases = [_]Case{
+        .{ .physical = .int32, .order = .signed }, .{ .physical = .int32, .order = .unsigned },
+        .{ .physical = .int64, .order = .signed }, .{ .physical = .int64, .order = .unsigned },
+        .{ .physical = .float, .order = .ieee },   .{ .physical = .double, .order = .ieee },
+    };
+    var bytes: [8 * 40]u8 = undefined;
+    for (cases) |case| {
+        const width = case.physical.fixedWidth(0).?;
+        for (0..400) |round| {
+            var run: Bounds = .{};
+            var each: Bounds = .{};
+            // Two runs in turn, the first often empty, of random bits, small numbers, and NaNs.
+            for (0..2) |_| {
+                const count = random.uintLessThan(usize, 40);
+                const values = bytes[0 .. count * width];
+                random.bytes(values);
+                if (case.order == .ieee) for (0..count) |i| {
+                    // The top bytes of a NaN, an infinity, or a zero, of either sign.
+                    const top = values[(i + 1) * width - 2 ..][0..2];
+                    switch (random.uintLessThan(u8, if (round % 4 == 0) 1 else 5)) {
+                        0 => top.* = if (width == 4) .{ 0xc0, 0x7f } else .{ 0xf8, 0x7f },
+                        1 => @memset(values[i * width ..][0..width], 0),
+                        2 => {
+                            @memset(values[i * width ..][0..width], 0);
+                            top.* = if (width == 4) .{ 0x80, 0x7f } else .{ 0xf0, 0x7f };
+                        },
+                        else => {},
+                    }
+                    if (random.boolean()) top[1] ^= 0x80;
+                };
+                run.addRun(case.physical, case.order, values);
+                addEach(&each, case.physical, case.order, values);
+            }
+            try std.testing.expectEqual(each.count, run.count);
+            try std.testing.expectEqual(each.nans, run.nans);
+            if (each.count > 0) try std.testing.expectEqual([2]u64{ each.lo, each.hi }, [2]u64{ run.lo, run.hi });
+            if (each.nans > 0) try std.testing.expectEqual([2]u64{ each.nan_lo, each.nan_hi }, [2]u64{ run.nan_lo, run.nan_hi });
+        }
+    }
+}
+
+test "[property] - [bounds]: byte bounds are the least and greatest values, whatever their leading bytes" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    for ([_]Order{ .bytes, .decimal_bytes }) |order| for (0..250) |round| {
+        var bounds: Bounds = .{};
+        defer bounds.deinit(gpa);
+        var values: [24][20]u8 = undefined;
+        var lens: [24]usize = undefined;
+        // Few distinct bytes and long shared starts make ties and prefixes common.
+        const alphabet = [_]u8{ 0x00, 0x01, 0x7f, 0x80, 0xff };
+        const shared = random.uintLessThan(usize, 19);
+        const one_length = random.boolean();
+        const length = random.uintLessThan(usize, 21);
+        var lo: usize = 0;
+        var hi: usize = 0;
+        for (&values, &lens, 0..) |*value, *len, i| {
+            for (value, 0..) |*byte, k| byte.* = if (k < shared and i > 0) values[0][k] else alphabet[random.uintLessThan(usize, if (round % 3 == 0) 2 else 5)];
+            len.* = if (one_length) length else random.uintLessThan(usize, 21);
+            try bounds.addBytes(gpa, order, value[0..len.*]);
+            if (compareBytes(order, value[0..len.*], values[lo][0..lens[lo]]) == .lt) lo = i;
+            if (compareBytes(order, value[0..len.*], values[hi][0..lens[hi]]) == .gt) hi = i;
+        }
+        try std.testing.expectEqualSlices(u8, values[lo][0..lens[lo]], bounds.lo_bytes.items);
+        try std.testing.expectEqualSlices(u8, values[hi][0..lens[hi]], bounds.hi_bytes.items);
+        try std.testing.expectEqual(@as(u64, values.len), bounds.count);
+    };
 }

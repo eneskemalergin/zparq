@@ -12,6 +12,7 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 - **Large Snappy pages:** a data page in version 1 or a dictionary page over 256 KiB is read from its file in pieces while it is decompressed, instead of whole. A file that stores a column's row group as one page, as DuckDB writes them, peaks 12 to 18% lower.
 - **Large page bodies:** on Linux, zparq asks for huge pages for a decompressed page of 2 MiB or more. Files written by DuckDB read 10 to 15% faster with glibc's default settings.
 - **UTF-8 checks:** strings are checked 32 bytes at a time when they are read and written. A file of English text with some other characters reads 25% faster.
+- **Writer statistics:** the bounds of a page's numbers are taken over whole vectors, also where the column has nulls, and strings are compared by their first 16 bytes. Flat files are written 16 to 23% faster with statistics on, and the files are the same byte for byte.
 - **Page checksums:** libdeflate computes them, for reading and writing. Uncompressed files whose pages carry checksums, as zparq writes them, read 3 to 7 times faster.
 
 ## [0.2.0] - 2026-11-26
