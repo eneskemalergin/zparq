@@ -1237,6 +1237,34 @@ fn validityBitmap(array: *const Array) ?[*]const u8 {
     return @ptrCast(raw);
 }
 
+/// Widens little-endian integers of type `T` to INT32 values, sixteen at a time.
+fn widenRun(comptime T: type, dst: []u8, source: []const u8) void {
+    const lanes = 16;
+    const size = @sizeOf(T);
+    const count = source.len / size;
+    var k: usize = 0;
+    if (builtin.cpu.arch.endian() == .little) while (k + lanes <= count) : (k += lanes) {
+        const narrow: @Vector(lanes, T) = @bitCast(source[k * size ..][0 .. lanes * size].*);
+        dst[k * 4 ..][0 .. lanes * 4].* = @bitCast(@as(@Vector(lanes, i32), narrow));
+    };
+    while (k < count) : (k += 1) std.mem.writeInt(i32, dst[k * 4 ..][0..4], std.mem.readInt(T, source[k * size ..][0..size], .little), .little);
+}
+
+/// Writes decimals of 16 little-endian bytes as `width` big-endian bytes. A present
+/// value that does not fit is refused; `present` is null when every value is.
+fn decimalRun(comptime width: usize, dst: []u8, source: []const u8, present: ?[*]const u8, first: usize) Error!void {
+    const spare = 8 * (16 - width);
+    for (0..source.len / 16) |k| {
+        const value = std.mem.readInt(i128, source[k * 16 ..][0..16], .little);
+        // The value's low bytes, moved to the top and back, give it again when it fits.
+        const top = value << spare;
+        if (top >> spare != value and (present == null or bitAt(present.?, first + k))) return error.DecimalOutOfRange;
+        var big: [16]u8 = undefined;
+        std.mem.writeInt(i128, &big, top, .big);
+        dst[k * width ..][0..width].* = big[0..width].*;
+    }
+}
+
 /// Shreds rows `first..first + count` of one flat leaf (see `Records.shredFlat`)
 /// and returns the logical bytes they add. `first` is the physical index of the
 /// first row in `child`.
@@ -1290,12 +1318,29 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
         .decimal, .widen_i8, .widen_u8, .widen_i16, .widen_u16 => {
             const width = node.width;
             const dst = try batch.value_bytes.addManyAsSlice(allocator, try checkedMul(count, width));
-            for (0..count) |k| {
-                const slot = dst[k * width ..][0..width];
-                if (bitmap == null or bitAt(bitmap.?, first + k)) {
-                    try copyFixed(node, .{ .node = node, .array = child, .index = first + k }, slot);
-                } else @memset(slot, 0);
+            const raw = try bufferOf(child, 1);
+            const source_width: usize = switch (node.store) {
+                .decimal => 16,
+                .widen_i16, .widen_u16 => 2,
+                else => 1,
+            };
+            const source = raw[try checkedMul(first, source_width)..try checkedMul(stop, source_width)];
+            const present: ?[*]const u8 = if (nulls == 0) null else bitmap;
+            switch (node.store) {
+                .decimal => switch (width) {
+                    inline 1...16 => |known| try decimalRun(known, dst, source, present, first),
+                    else => return error.UnsupportedFormat,
+                },
+                .widen_i8 => widenRun(i8, dst, source),
+                .widen_u8 => widenRun(u8, dst, source),
+                .widen_i16 => widenRun(i16, dst, source),
+                .widen_u16 => widenRun(u16, dst, source),
+                else => unreachable,
             }
+            // The slot of a null holds zeros, whatever the producer left in it.
+            if (present) |marked| for (0..count) |k| {
+                if (!bitAt(marked, first + k)) @memset(dst[k * width ..][0..width], 0);
+            };
             cost += count * width;
         },
         .view => {

@@ -5,6 +5,7 @@
 const std = @import("std");
 
 const metadata = @import("metadata.zig");
+const short_key = @import("short_key.zig");
 
 /// Sort order that bounds use for one leaf. `ieee` is the IEEE 754 total order
 /// of a FLOAT, DOUBLE, or FLOAT16 leaf. `none` writes null counts only.
@@ -174,24 +175,10 @@ pub const Bounds = struct {
     }
 };
 
-/// The first 16 bytes of `value` as a big-endian integer, with zeros after a shorter
-/// value. A decimal's sign bit is flipped, so that keys of one length order as the
-/// two's complement values do.
+/// The leading bytes of `value` as an integer (see `short_key.of`). A decimal's sign
+/// bit is flipped, so that keys of one length order as the two's complement values do.
 fn leadingKey(order: Order, value: []const u8) u128 {
-    const key: u128 = switch (value.len) {
-        0 => 0,
-        1...3 => blk: {
-            var short: u32 = 0;
-            for (value) |byte| short = short << 8 | byte;
-            break :blk @as(u128, short) << @intCast(8 * (16 - value.len));
-        },
-        // Two loads that overlap where the value is shorter than both together.
-        4...7 => @as(u128, std.mem.readInt(u32, value[0..4], .big)) << 96 |
-            @as(u128, std.mem.readInt(u32, value[value.len - 4 ..][0..4], .big)) << @intCast(8 * (16 - value.len)),
-        8...15 => @as(u128, std.mem.readInt(u64, value[0..8], .big)) << 64 |
-            @as(u128, std.mem.readInt(u64, value[value.len - 8 ..][0..8], .big)) << @intCast(8 * (16 - value.len)),
-        else => std.mem.readInt(u128, value[0..16], .big),
-    };
+    const key = short_key.of(value);
     return if (order == .decimal_bytes) key ^ (1 << 127) else key;
 }
 
