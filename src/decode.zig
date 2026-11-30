@@ -17,6 +17,7 @@ const budget_mod = @import("budget.zig");
 const codec = @import("codec.zig");
 const delta = @import("encoding/delta.zig");
 const dictionary = @import("encoding/dictionary.zig");
+const level_bits = @import("levels.zig");
 const metadata = @import("metadata.zig");
 const page = @import("page.zig");
 const plain = @import("encoding/plain.zig");
@@ -654,9 +655,7 @@ fn decodeEntriesInner(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usi
     if (max_rep > 0) {
         const out = try addSlice(ctx.allocator, &batch.rep_levels, n);
         try cursor.rep.decode(out, max_rep);
-        var rows: usize = 0;
-        for (out) |level| rows += @intFromBool(level == 0);
-        batch.row_count += rows;
+        batch.row_count += level_bits.countZero(out);
     } else {
         batch.row_count += n;
     }
@@ -791,20 +790,22 @@ fn levelStep(step: Step, n: usize) Error!Counts {
         break :blk ctx.scratch.levels.items;
     };
     try step.cursor.def.decode(out, max_def);
-    var present: usize = 0;
-    for (out) |level| present += @intFromBool(level == max_def);
+    // No level is above the maximum: the decoder refuses it.
+    const present = level_bits.countAtLeast(out, max_def);
     if (!spaced) return record(batch, n, .{ .present = present, .slots = present });
     // A slot exists for every entry at or below the innermost repeated node;
     // a flat column's element level is 0, so every entry is one.
     const element_def = batch.element_definition_level;
-    var slots: usize = 0;
-    for (out) |level| slots += @intFromBool(level >= element_def);
+    const slots = level_bits.countAtLeast(out, element_def);
     try growBitmap(ctx.allocator, &batch.validity_bits, batch.value_count + slots);
     var slot = batch.value_count;
-    for (out) |level| {
-        if (level < element_def) continue;
-        bits.set(batch.validity_bits.items, slot, level == max_def);
-        slot += 1;
+    var at: usize = 0;
+    while (at < out.len) : (at += level_bits.block) {
+        const part = out[at..@min(at + level_bits.block, out.len)];
+        const kept = level_bits.atLeast(part, element_def);
+        const count = @popCount(kept);
+        bits.store(batch.validity_bits.items, slot, level_bits.pack(level_bits.atLeast(part, max_def), kept), count);
+        slot += count;
     }
     return record(batch, n, .{ .present = present, .slots = slots });
 }

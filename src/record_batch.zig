@@ -40,6 +40,7 @@ const bits = @import("bits.zig");
 const budget_mod = @import("budget.zig");
 const codec = @import("codec.zig");
 const decode = @import("decode.zig");
+const level_bits = @import("levels.zig");
 const metadata = @import("metadata.zig");
 const page_reader = @import("page_reader.zig");
 const predicate = @import("predicate.zig");
@@ -1222,6 +1223,11 @@ fn completeRecords(leaf: *Leaf, limit: usize) usize {
     const batch = &leaf.pages.batch;
     if (batch.max_repetition_level == 0) return @min(limit, batch.len - leaf.entry);
     var index = leaf.entry + leaf.scanned;
+    while (index + level_bits.block <= batch.len) : (index += level_bits.block) {
+        const starts = level_bits.countZero(batch.rep_levels.items[index..][0..level_bits.block]);
+        if (leaf.starts + starts > limit) break;
+        leaf.starts += starts;
+    }
     while (index < batch.len and leaf.starts <= limit) : (index += 1) {
         leaf.starts += @intFromBool(batch.rep_levels.items[index] == 0);
     }
@@ -1268,9 +1274,15 @@ fn spanOf(leaf: *Leaf, records: usize) Error!RecordSpan {
 
 /// Extends the span `from` of repeated `leaf` to `records` records.
 fn advanceTo(leaf: *const Leaf, from: Cursor, records: usize) Error!Cursor {
-    var cursor = from;
-    while (cursor.records < records) cursor = try stepRecord(leaf, cursor);
-    return cursor;
+    if (records <= from.records) return from;
+    const batch = &leaf.pages.batch;
+    const first = leaf.entry + from.entries;
+    if (first >= batch.len) return .{ .records = records, .entries = from.entries, .slots = from.slots };
+    // The records end where the record after them starts. The first entry starts one of
+    // them, whatever its level.
+    const entries = 1 + level_bits.indexOfZero(batch.rep_levels.items[first + 1 .. batch.len], records - from.records);
+    const slots = level_bits.countAtLeast(batch.def_levels.items[first..][0..entries], batch.element_definition_level);
+    return .{ .records = records, .entries = from.entries + entries, .slots = from.slots + slots };
 }
 
 /// The span one record past `from` in a repeated leaf: the entries of the next
@@ -1379,8 +1391,8 @@ fn appendRange(allocator: std.mem.Allocator, dst: *ColumnChunk, src: *const Colu
     }
     if (src.max_definition_level > 1 or src.max_repetition_level != 0) try dst.def_levels.appendSlice(allocator, src.def_levels.items[entry_from..entry_to]);
     if (src.max_repetition_level != 0) try dst.rep_levels.appendSlice(allocator, src.rep_levels.items[entry_from..entry_to]);
-    if (src.definitionLevels()) |levels| {
-        for (levels[entry_from..entry_to]) |level| dst.null_entries += @intFromBool(level != src.max_definition_level);
+    if (src.definitionLevels()) |definitions| {
+        dst.null_entries += entry_to - entry_from - level_bits.countAtLeast(definitions[entry_from..entry_to], src.max_definition_level);
     } else {
         dst.null_entries += nulls;
     }

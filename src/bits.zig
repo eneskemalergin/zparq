@@ -68,11 +68,22 @@ pub fn copy(dst: []u8, dst_start: usize, src: []const u8, src_start: usize, len:
     }
 }
 
-/// Writes the low `len` bits of `word` (at most 64) at bit `start`. Each
-/// byte the bits touch is merged in one step, so a range costs one step per
-/// byte whatever its alignment.
+/// Writes the low `len` bits of `word` (at most 64) at bit `start`. Away from the end
+/// of `bits` that takes one step; near it, one step per byte the bits touch.
 pub fn store(bits: []u8, start: usize, word: u64, len: usize) void {
     std.debug.assert(len <= 64 and start + len <= bits.len * 8);
+    const first = start >> 3;
+    if (len > 0 and bits.len >= 9 and first <= bits.len - 9) {
+        const ones = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - len);
+        const shift: u6 = @intCast(start & 7);
+        const low = bits[first..][0..8];
+        std.mem.writeInt(u64, low, (std.mem.readInt(u64, low, .little) & ~(ones << shift)) | ((word & ones) << shift), .little);
+        if (shift + len <= 64) return;
+        const back: u6 = @intCast(@as(u7, 64) - shift);
+        const rest: u8 = @truncate(ones >> back);
+        bits[first + 8] = (bits[first + 8] & ~rest) | (@as(u8, @truncate(word >> back)) & rest);
+        return;
+    }
     var k: usize = 0;
     var w = word;
     var pos = start;

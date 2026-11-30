@@ -25,6 +25,7 @@ const batch_mod = @import("batch.zig");
 const bits = @import("bits.zig");
 const compat = @import("compat.zig");
 const decode = @import("decode.zig");
+const level_bits = @import("levels.zig");
 const logical = @import("logical.zig");
 const metadata = @import("metadata.zig");
 const reader_mod = @import("reader.zig");
@@ -647,6 +648,74 @@ fn structRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows
     if (node.validity.len * 8 < rows) return error.InvalidMetadata;
     var row: usize = 0;
     var nulls: usize = 0;
+    var instances = Instances.init(column, context_rep, context_def) orelse return structRowsBySlot(plan, node, context_rep, context_def, rows);
+    while (instances.next()) |step| {
+        const valid = level_bits.atLeast(step.definitions, node.definition);
+        const missing = @popCount(step.starts & ~valid);
+        const count = @popCount(step.starts);
+        if (count > rows - row or (missing != 0 and !node.nullable)) return error.InvalidMetadata;
+        bits.store(node.validity, row, level_bits.pack(valid, step.starts), count);
+        nulls += missing;
+        row += count;
+    }
+    if (row != rows) return error.InvalidMetadata;
+    node.nulls = nulls;
+    if (nulls == 0) return;
+    for (plan.columns[node.first_leaf..node.leaf_end]) |leaf| {
+        try checkNullRows(leaf, node, context_rep, context_def, rows);
+    }
+}
+
+/// Walks the entries of a leaf a block at a time, and marks those that start an
+/// instance of the node that the leaf lies under.
+const Instances = struct {
+    definitions: []const u16,
+    repetitions: ?[]const u16,
+    context_rep: u16,
+    context_def: u16,
+
+    const Step = struct {
+        definitions: []const u16,
+        /// The entries' repetition levels, or null when the leaf has none.
+        repetitions: ?[]const u16,
+        /// The entries that start an instance.
+        starts: u64,
+    };
+
+    /// Null when the leaf keeps no definition levels, so its slots give them.
+    fn init(column: Column, context_rep: u16, context_def: u16) ?Instances {
+        const definitions = column.batch.definitionLevels() orelse return null;
+        const repetitions = column.batch.repetitionLevels();
+        return .{
+            .definitions = definitions[column.entry..column.entry_end],
+            .repetitions = if (repetitions) |all| all[column.entry..column.entry_end] else null,
+            .context_rep = context_rep,
+            .context_def = context_def,
+        };
+    }
+
+    fn next(instances: *Instances) ?Step {
+        const count = @min(level_bits.block, instances.definitions.len);
+        if (count == 0) return null;
+        const definitions = instances.definitions[0..count];
+        instances.definitions = instances.definitions[count..];
+        var starts = level_bits.atLeast(definitions, instances.context_def);
+        var step: Step = .{ .definitions = definitions, .repetitions = null, .starts = undefined };
+        if (instances.repetitions) |all| {
+            step.repetitions = all[0..count];
+            instances.repetitions = all[count..];
+            starts &= level_bits.atMost(all[0..count], instances.context_rep);
+        }
+        step.starts = starts;
+        return step;
+    }
+};
+
+/// `structRows` for a leaf without definition levels.
+fn structRowsBySlot(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: usize) Error!void {
+    const column = plan.columns[node.first_leaf];
+    var row: usize = 0;
+    var nulls: usize = 0;
     var slot = column.slot;
     for (column.entry..column.entry_end) |entry| {
         const level = levelsAt(column, entry, slot);
@@ -672,6 +741,18 @@ fn structRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows
 /// null: each such row has a definition level below the struct's.
 fn checkNullRows(column: Column, node: *const Node, context_rep: u16, context_def: u16, rows: usize) Error!void {
     var row: usize = 0;
+    if (Instances.init(column, context_rep, context_def)) |walk| {
+        var instances = walk;
+        while (instances.next()) |step| {
+            const count = @popCount(step.starts);
+            if (count > rows - row) return error.InvalidMetadata;
+            // An instance whose level reaches the struct's must be one where it is not null.
+            const reached = level_bits.pack(level_bits.atLeast(step.definitions, node.definition), step.starts);
+            if (reached & ~bits.load64(node.validity, row) != 0) return error.InvalidMetadata;
+            row += count;
+        }
+        return if (row != rows) error.InvalidMetadata;
+    }
     var slot = column.slot;
     for (column.entry..column.entry_end) |entry| {
         const level = levelsAt(column, entry, slot);
@@ -696,22 +777,30 @@ fn listRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: 
     var row: usize = 0;
     var nulls: usize = 0;
     var elements: usize = 0;
-    var slot = column.slot;
-    for (column.entry..column.entry_end) |entry| {
-        const level = levelsAt(column, entry, slot);
-        if (level.repetition <= context_rep and level.definition >= context_def) {
-            if (row == rows) return error.InvalidMetadata;
-            const valid = level.definition >= node.definition;
-            if (!valid and !node.nullable) return error.InvalidMetadata;
-            if (row == 0 and elements != 0) return error.InvalidMetadata;
-            bits.set(node.validity, row, valid);
-            nulls += @intFromBool(!valid);
-            node.offsets[row] = std.math.cast(i32, elements) orelse return error.OffsetOverflow;
+    // A leaf below a list is repeated, so it keeps both kinds of level.
+    var instances = Instances.init(column, context_rep, context_def) orelse return error.InvalidMetadata;
+    while (instances.next()) |step| {
+        const repetitions = step.repetitions orelse return error.InvalidMetadata;
+        const valid = level_bits.atLeast(step.definitions, node.definition);
+        const starts_element = level_bits.atMost(repetitions, context_rep + 1) & level_bits.atLeast(step.definitions, element_def);
+        const missing = @popCount(step.starts & ~valid);
+        const count = @popCount(step.starts);
+        if (count > rows - row or (missing != 0 and !node.nullable)) return error.InvalidMetadata;
+        const total = elements + @popCount(starts_element);
+        if (total > std.math.maxInt(i32)) return error.OffsetOverflow;
+        bits.store(node.validity, row, level_bits.pack(valid, step.starts), count);
+        nulls += missing;
+        // A list begins at the elements that start before it.
+        var starts = step.starts;
+        while (starts != 0) : (starts &= starts - 1) {
+            const before = starts_element & ((starts & (~starts +% 1)) - 1);
+            node.offsets[row] = @intCast(elements + @popCount(before));
             row += 1;
         }
-        if (level.repetition <= context_rep + 1 and level.definition >= element_def) elements += 1;
-        slot += @intFromBool(level.definition >= column.batch.element_definition_level);
+        elements = total;
     }
+    // Every element lies in a list, so none starts before the first.
+    if (rows > 0 and row > 0 and node.offsets[0] != 0) return error.InvalidMetadata;
     if (row != rows) return error.InvalidMetadata;
     node.offsets[rows] = std.math.cast(i32, elements) orelse return error.OffsetOverflow;
     node.offsets_used = rows + 1;

@@ -85,6 +85,7 @@ test {
     std.testing.refAllDecls(bits);
     std.testing.refAllDecls(codec);
     std.testing.refAllDecls(@import("crc32.zig"));
+    std.testing.refAllDecls(@import("levels.zig"));
     std.testing.refAllDecls(@import("short_key.zig"));
     std.testing.refAllDecls(@import("utf8.zig"));
     std.testing.refAllDecls(decode);
