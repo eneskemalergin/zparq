@@ -1134,9 +1134,13 @@ fn gatherFixed(comptime width: usize, step: Step, region: []u8, dict: []const u8
 }
 
 fn checkLevels(levels: []const u16, max_level: u16) Error!void {
-    for (levels) |level| {
-        if (level > max_level) return error.CorruptPage;
-    }
+    const lanes = 32;
+    var highest: @Vector(lanes, u16) = @splat(0);
+    var i: usize = 0;
+    while (i + lanes <= levels.len) : (i += lanes) highest = @max(highest, @as(@Vector(lanes, u16), levels[i..][0..lanes].*));
+    var most = @reduce(.Max, highest);
+    for (levels[i..]) |level| most = @max(most, level);
+    if (most > max_level) return error.CorruptPage;
 }
 
 fn decodeDictionaryByteArrays(allocator: std.mem.Allocator, body: []const u8, scratch: *Scratch) Error!void {

@@ -170,9 +170,21 @@ fn fillRun(comptime T: type, dest: []T, value: T) void {
 }
 
 /// Unpacks 8 values of `width` bits, packed LSB first from the start of
-/// `bytes`, which holds at least `width + 8` bytes. Each value is one
-/// unaligned 64-bit load at its first byte, shifted down to its bit.
+/// `bytes`, which holds at least `width + 8` bytes. Up to 4 bits, the values are one
+/// 32-bit word, shifted by a different count in each lane of a vector. Wider, each value
+/// is one unaligned 64-bit load at its first byte, shifted down to its bit.
 fn unpack8(comptime width: comptime_int, comptime T: type, bytes: []const u8, out: *[8]T) void {
+    if (width <= 4) {
+        const words: @Vector(8, u32) = @splat(std.mem.readInt(u32, bytes[0..4], .little));
+        const shifts: @Vector(8, u5) = comptime shifts: {
+            var counts: [8]u5 = undefined;
+            for (&counts, 0..) |*count, j| count.* = j * width;
+            break :shifts counts;
+        };
+        const values = (words >> shifts) & @as(@Vector(8, u32), @splat((1 << width) - 1));
+        out.* = @as(@Vector(8, T), if (T == u32) values else @truncate(values));
+        return;
+    }
     const mask: u64 = (@as(u64, 1) << width) - 1;
     inline for (0..8) |j| {
         const bit = j * width;
