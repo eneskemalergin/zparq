@@ -990,6 +990,16 @@ fn decimalAt(comptime source: DecimalSource, batch: *const batch_mod.ColumnChunk
 
 fn copyDecimal(comptime source: DecimalSource, node: *Node, column: Column, rows: usize) Error!void {
     const batch = column.batch;
+    if (source != .bytes) {
+        // A null slot holds zero, which widens to zero, so every slot is converted alike.
+        const T = if (source == .int32) i32 else i64;
+        const size = @sizeOf(T);
+        const values = batch.value_bytes.items;
+        if (values.len < (column.slot + rows) * size) return error.InvalidMetadata;
+        const slots = values[column.slot * size ..][0 .. rows * size];
+        for (0..rows) |row| writeWide(node.values[row * 16 ..][0..16], std.mem.readInt(T, slots[row * size ..][0..size], .little));
+        return;
+    }
     for (0..rows) |row| {
         const out = node.values[row * 16 ..][0..16];
         if (batch.isNull(column.slot + row)) {
@@ -1000,26 +1010,30 @@ fn copyDecimal(comptime source: DecimalSource, node: *Node, column: Column, rows
     }
 }
 
+/// Writes a value of at most 64 bits as a decimal of 128, in two words.
+inline fn writeWide(out: *[16]u8, value: i64) void {
+    std.mem.writeInt(i64, out[0..8], value, .little);
+    std.mem.writeInt(i64, out[8..16], value >> 63, .little);
+}
+
 /// Copies decimals stored as fixed-width values of 1 to 8 bytes: one load per
 /// value. A value whose 8-byte window would pass the buffer takes the general
-/// conversion.
+/// conversion. A null slot holds zeros, which convert to zero.
 noinline fn copyDecimalWindow(node: *Node, column: Column, rows: usize) Error!void {
     const batch = column.batch;
     const width: usize = batch.type_length;
     const values = batch.value_bytes.items;
-    for (0..rows) |row| {
-        const slot = column.slot + row;
-        const out = node.values[row * 16 ..][0..16];
-        if (batch.isNull(slot)) {
-            @memset(out, 0);
-            continue;
-        }
-        const from = slot * width;
-        const value = if (from + 8 <= values.len)
-            logical.decimalWindow(values[from..][0..8], width)
-        else
-            try logical.decimalToI128(batch.byteArray(slot));
-        std.mem.writeInt(i128, out, value, .little);
+    if (values.len < (column.slot + rows) * width) return error.InvalidMetadata;
+    // The slots whose window lies inside the buffer.
+    const windows = if (values.len < 8) 0 else (values.len - 8) / width + 1;
+    const loaded = @min(rows, windows -| column.slot);
+    for (0..loaded) |row| {
+        const window = values[(column.slot + row) * width ..][0..8];
+        writeWide(node.values[row * 16 ..][0..16], logical.decimalWindow(window, width));
+    }
+    for (loaded..rows) |row| {
+        const value = try logical.decimalToI128(batch.byteArray(column.slot + row));
+        std.mem.writeInt(i128, node.values[row * 16 ..][0..16], value, .little);
     }
 }
 

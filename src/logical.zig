@@ -24,9 +24,9 @@ pub fn int96ToUnixNanos(value: [12]u8) error{TimestampOutOfRange}!i64 {
 }
 
 /// Converts the big-endian two's complement value in the first `width` bytes of
-/// `window`, with 1 <= width <= 8, to i128. One load replaces the byte loop:
+/// `window`, with 1 <= width <= 8. One load replaces the byte loop:
 /// the arithmetic shift drops the bytes past `width` and sign-fills the rest.
-pub fn decimalWindow(window: *const [8]u8, width: usize) i128 {
+pub fn decimalWindow(window: *const [8]u8, width: usize) i64 {
     std.debug.assert(width >= 1 and width <= 8);
     const raw: i64 = @bitCast(std.mem.readInt(u64, window, .big));
     const shift: u6 = @intCast(64 - 8 * width);

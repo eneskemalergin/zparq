@@ -17,6 +17,7 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 - **Nested reads:** repetition and definition levels are read 64 entries at a time into bit masks, from which rows, list offsets, and validity follow. Files of lists and structs read 26 to 36% faster.
 - **Fewer file reads:** a small page is read together with its header, and a small column chunk whole. A file of a thousand columns takes a quarter of the reads and 5% less time.
 - **Small packed values:** levels and dictionary indices of up to 4 bits are unpacked eight at a time from one load. Files of lists read 4% faster.
+- **Decimals:** decimals of up to 8 bytes are widened to Arrow's 16 without a test for each value. A file with four such columns reads 3% faster.
 - **Page checksums:** libdeflate computes them, for reading and writing. Uncompressed files whose pages carry checksums, as zparq writes them, read 3 to 7 times faster.
 
 ## [0.2.0] - 2026-11-26
