@@ -768,6 +768,43 @@ test "[property] - [record batch reader]: peak live bytes follow the batch, not 
     try std.testing.expect(peaks[2] <= peaks[1] + peaks[1] / 8);
 }
 
+test "[property] - [record batch reader]: leaves of small pages read the same from a file as from a buffer" {
+    // Pages of 8 KiB, so a read of the file serves more than one of them, and the two
+    // leaves take turns. A second stream starts over on the same reader.
+    const bytes = try groupedFile(gpa, 48 * 1024, 8 * 1024);
+    defer gpa.free(bytes);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "small.parquet", .data = bytes });
+    const file = try tmp.dir.openFile(io, "small.parquet", .{});
+    defer file.close(io);
+    var from_file = try zparq.openFile(gpa, io, file, .{});
+    defer from_file.deinit();
+    var from_buffer = try zparq.openBuffer(gpa, bytes, .{});
+    defer from_buffer.deinit();
+    for ([_]usize{ 700, 5000 }) |max_rows| {
+        var streamed = try zparq.RecordBatchReader.init(gpa, &from_file, .{ .max_rows = max_rows });
+        defer streamed.deinit();
+        var expected = try zparq.RecordBatchReader.init(gpa, &from_buffer, .{ .max_rows = max_rows });
+        defer expected.deinit();
+        var rows: usize = 0;
+        for (0..2) |_| {
+            while (try expected.next()) |want| {
+                const got = (try streamed.next()) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(want.rows, got.rows);
+                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try want.columns[0].values(i64)), std.mem.sliceAsBytes(try got.columns[0].values(i64)));
+                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try want.columns[1].values(f64)), std.mem.sliceAsBytes(try got.columns[1].values(f64)));
+                rows += got.rows;
+            }
+            try std.testing.expectEqual(null, try streamed.next());
+            streamed.rewind();
+            expected.rewind();
+        }
+        try std.testing.expectEqual(@as(usize, 2 * 48 * 1024), rows);
+    }
+}
+
 /// Peak live bytes of exporting every batch of `bytes` as an Arrow array of `max_rows`
 /// rows, each released before the next one is asked for.
 fn exportedPeak(bytes: []const u8, max_rows: usize) !usize {

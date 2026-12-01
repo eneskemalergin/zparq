@@ -35,6 +35,30 @@ pub const Limits = struct {
     /// Buffer shared by the leaves of a stream that decode in turn. A stored
     /// page that nothing refers to after its call is read into it; see `payloadBuffer`.
     payloads: ?*std.ArrayList(u8) = null,
+    /// Bytes read past a page header, shared by the leaves of a stream; see `ReadAhead`.
+    ahead: ?*ReadAhead = null,
+};
+
+/// The last bytes read from a file source past what a read asked for. A small page
+/// follows its header at once, and a dictionary page and the first data page of a small
+/// chunk follow each other, so one read of the file serves them all. The bytes are kept
+/// by their place in the file, so the leaves of a stream share one buffer.
+pub const ReadAhead = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    start: u64 = 0,
+
+    const size = 16 * 1024;
+
+    pub fn deinit(ahead: *ReadAhead, allocator: std.mem.Allocator) void {
+        ahead.bytes.deinit(allocator);
+        ahead.* = undefined;
+    }
+
+    /// The bytes held from `offset` on.
+    fn at(ahead: *const ReadAhead, offset: u64) []const u8 {
+        if (offset < ahead.start or offset - ahead.start >= ahead.bytes.items.len) return &.{};
+        return ahead.bytes.items[@intCast(offset - ahead.start)..];
+    }
 };
 
 pub const Error = reader_mod.ReadError;
@@ -52,6 +76,9 @@ pub const PageReader = struct {
     /// must start before `declared`.
     declared: u64,
     end: u64,
+    /// Where a read past what is asked for must stop: the chunk's end, or the end of the
+    /// page being read when only some pages of the chunk are.
+    ahead_end: u64,
     /// Entries of the chunk in pages not started yet.
     remaining: u64,
     total: u64,
@@ -97,6 +124,7 @@ pub const PageReader = struct {
             .start = 0,
             .declared = 0,
             .end = 0,
+            .ahead_end = 0,
             .remaining = 0,
             .total = 0,
         };
@@ -116,6 +144,7 @@ pub const PageReader = struct {
             .start = span.start,
             .declared = span.declared,
             .end = span.end,
+            .ahead_end = span.end,
             .remaining = @intCast(span.chunk.num_values),
             .total = @intCast(span.chunk.num_values),
         };
@@ -153,6 +182,7 @@ pub const PageReader = struct {
     /// the current batch are discarded.
     pub fn rewind(pages: *PageReader) void {
         pages.pos = pages.start;
+        pages.ahead_end = pages.end;
         pages.remaining = pages.total;
         pages.batch.clear();
         pages.cursor = .{};
@@ -184,6 +214,7 @@ pub const PageReader = struct {
             decode.setColumn(&pages.batch, pages.column, pages.layout);
             pages.batch.dictionary = pages.dictionary;
             pages.pos = pages.start;
+            pages.ahead_end = @min(pages.end, first_offset);
             while (pages.pos < first_offset) {
                 try pages.readPage(limits);
                 if (pages.seen_data) return error.CorruptPage;
@@ -245,7 +276,9 @@ pub const PageReader = struct {
         while (pages.cursor.left == 0) {
             if (!pages.pagesLeft()) return 0;
             if (pages.locations.len > 0) {
-                pages.pos = @intCast(pages.locations[pages.next_page].offset);
+                const location = pages.locations[pages.next_page];
+                pages.pos = @intCast(location.offset);
+                pages.ahead_end = @min(pages.end, pages.pos +| (std.math.cast(u64, location.compressed_size) orelse 0));
                 pages.next_page += 1;
             }
             try pages.readPage(limits);
@@ -283,7 +316,7 @@ pub const PageReader = struct {
         const parsed = while (true) {
             try pages.header_bytes.ensureTotalCapacityPrecise(allocator, size);
             pages.header_bytes.items.len = size;
-            try pages.readAt(pages.header_bytes.items, pages.pos);
+            try pages.readAhead(limits, pages.header_bytes.items, pages.pos);
             const result = page.parseHeader(pages.header_bytes.items) catch |err| {
                 if (err != error.InvalidThrift or size == limit) return if (size == limits.max_header_bytes) error.HeaderTooLarge else err;
                 size = @min(limit, size *| 2);
@@ -329,7 +362,7 @@ pub const PageReader = struct {
                 }
                 try buffer.ensureTotalCapacityPrecise(allocator, header.compressed_size);
                 buffer.items.len = header.compressed_size;
-                try pages.readAt(buffer.items, pages.pos);
+                try pages.readAhead(limits, buffer.items, pages.pos);
                 break :blk buffer.items;
             },
         };
@@ -397,6 +430,29 @@ pub const PageReader = struct {
         const shared = limits.payloads orelse return &pages.stored;
         const transient = header.page_type == .dictionary_page or (header.page_type == .data_page and pages.compression != .uncompressed);
         return if (transient) shared else &pages.stored;
+    }
+
+    /// `readAt` that takes what an earlier read of a file source already holds, and reads
+    /// on past `destination` when that is small.
+    fn readAhead(pages: *PageReader, limits: Limits, destination: []u8, offset: u64) reader_mod.ReadError!void {
+        const ahead = limits.ahead orelse return pages.readAt(destination, offset);
+        if (pages.reader.source != .file) return pages.readAt(destination, offset);
+        const held = ahead.at(offset);
+        const taken = @min(held.len, destination.len);
+        @memcpy(destination[0..taken], held[0..taken]);
+        const rest = destination[taken..];
+        if (rest.len == 0) return;
+        const from = offset + taken;
+        const reach: usize = @intCast(@min(ReadAhead.size, pages.ahead_end -| from));
+        if (reach <= rest.len) return pages.readAt(rest, from);
+        try ahead.bytes.ensureTotalCapacityPrecise(pages.reader.gpa, ReadAhead.size);
+        // Nothing is held until the read succeeds.
+        ahead.bytes.items.len = 0;
+        const target = ahead.bytes.allocatedSlice()[0..reach];
+        try pages.readAt(target, from);
+        ahead.start = from;
+        ahead.bytes.items.len = reach;
+        @memcpy(rest, target[0..rest.len]);
     }
 
     fn readAt(pages: *PageReader, destination: []u8, offset: u64) reader_mod.ReadError!void {

@@ -232,6 +232,8 @@ pub const RecordBatchReader = struct {
     step: decode.Scratch = .{},
     /// Stored bytes of the pages that a decode call reads and does not keep, shared by the leaves.
     payloads: std.ArrayList(u8) = .empty,
+    /// Bytes read from the file past a page header, shared by the leaves.
+    ahead: page_reader.ReadAhead = .{},
     views: []stream.ColumnView,
     groups: []usize,
     /// Index in `groups` of the next row group to find ranges in.
@@ -297,6 +299,7 @@ pub const RecordBatchReader = struct {
         stream_reader.codec_scratch.deinit(stream_reader.reader.gpa);
         stream_reader.step.deinit(stream_reader.reader.gpa);
         stream_reader.payloads.deinit(stream_reader.reader.gpa);
+        stream_reader.ahead.deinit(stream_reader.reader.gpa);
         stream_reader.allocator.free(stream_reader.leaves);
         stream_reader.allocator.free(stream_reader.views);
         stream_reader.allocator.free(stream_reader.groups);
@@ -763,6 +766,7 @@ pub const RecordBatchReader = struct {
             .max_header_bytes = stream_reader.limits.max_header_bytes,
             .max_decode_bytes = budget - @as(usize, @intCast(others)),
             .payloads = &stream_reader.payloads,
+            .ahead = &stream_reader.ahead,
         };
     }
 

@@ -51,7 +51,7 @@ For a stream over a file, the peak of requested live bytes is bounded by:
 - $`F`$: the footer bytes, at most `max_footer_bytes`, and the parsed footer, at most `limits.max_metadata_bytes`.
 - $`S_l`$: the stored bytes of leaf $`l`$'s current page, at most `max_stored_page_bytes`. A buffer source stores nothing, so $`S_l = 0`$. A compressed v1 page or dictionary page in Snappy is read 256 KiB at a time while it is decompressed, so it counts at most that.
 - $`H`$: one leaf's header buffer, at most `max_header_bytes`.
-- $`L`$: the stream's fixed state for one leaf: its page reader, two batches, and a view.
+- $`L`$: the stream's fixed state for one leaf: its page reader, two batches, and a view. A stream over a file also has one 16 KiB buffer, which its leaves share, for the bytes that follow a page header.
 - $`D`$: `max_decode_bytes`. It holds the retained decode state of every leaf, its window included, the released storage kept for reuse, and the decode temporaries the leaves take in turn. A filtered stream's index bytes, parsed OffsetIndex locations, and the row ranges that may match its filter count here too.
 - $`O`$: the copied rows of one batch, at most `max_output_bytes`, and their retained capacity.
 
