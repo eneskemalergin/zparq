@@ -5,9 +5,8 @@
 #
 # Modes (default: integration):
 #   dev          the development check: the builds, the conformance outcomes, the bench
-#                harness's tests, and the quick real-world tier (its selftest, values, memory, and time against
-#                PyArrow; the time ratios are reported, not enforced, since the machine
-#                is shared), then a table of each file's time and peak against PyArrow's
+#                harness's tests, and the quick real-world tier (its selftest, values,
+#                memory, and the instructions zparq executes against the recorded ones)
 #   integration  comparator self-tests, unit-test time budget, values against
 #                PyArrow and parquet-rs in the spaced layout and through the
 #                default reader (RecordBatchReader, at the default and at one
@@ -29,8 +28,9 @@
 #   real         the real-world corpus (the real-data peer, tiers in its corpus.tsv):
 #                each file streamed with the default options through the default
 #                reader, values against PyArrow, peak memory and growth against the
-#                bound of the memory formula, and time against PyArrow; the outcomes
-#                and the ratios are in validation/real/expected.tsv. The corpus is
+#                bound of the memory formula, instructions against the recorded ones,
+#                and with --deep the time against PyArrow; the outcomes and the ratios
+#                are in validation/real/expected.tsv. The corpus is
 #                the installation named by ZPARQ_REAL_DATA, or else the one that
 #                tools/.local/installs/real-data/current points to when the run starts
 #   peers        the peers of tools/peers on the real-world files of the tier: each one's
@@ -321,8 +321,9 @@ half_stage() { declare_stage half "$@"; }
 
 # The ReleaseFast build: the timed stages measure it, so it is declared once.
 fast_declared=0
-# The extra options of the real-time stage: dev reports its ratios, and real enforces them.
-time_flags=() memory_flags=()
+# The extra options of the real-memory stage: PyArrow's peaks are for --deep.
+memory_flags=(--bound-only)
+(( deep )) && memory_flags=()
 fast_build_stage() {
   (( fast_declared )) && return
   fast_declared=1
@@ -439,8 +440,6 @@ EOF
 # The real-world settings of the modes that check or time the quick, standard, or full tier.
 real_setup() {
   real_tier=${tier:-quick}
-  # One round, and more for a file that comes out over its bound.
-  real_rounds=$(( deep ? 3 : 1 ))
   real_check=("$python" -I -B "$checks/real_data.py")
   real_common=(--zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir" "${skip[@]}")
   real_timed=(--zparq "$fast/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir" "${skip[@]}")
@@ -465,10 +464,16 @@ real_checks() {
   "$1" real-memory "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- "${real_check[@]}" memory "${real_timed[@]}" "${memory_flags[@]}"
 }
 
+# The instructions and the peak of the build that users run, against the recorded ones.
+# Neither depends on what else the machine does, so the stage runs beside others.
+work_stage() {
+  parallel_stage real-work "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" "$(command -v perf || echo perf)" -- "$python" -I -B "$checks/work.py" --bin "$fast/bin" --real "$real_dir" --table "$validation/real/work.tsv"
+}
+
 # Timing runs from every checkout on this machine take one lock, so two runs never
 # load the machine at once and skew each other's ratios. The stage runs alone.
 real_time() {
-  stage real-time "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- timing_lock "${real_check[@]}" time "${real_timed[@]}" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds" "${time_flags[@]}"
+  stage real-time "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- timing_lock "${real_check[@]}" time "${real_timed[@]}" --fixture "$root/tests/data/flat_plain.parquet" --rounds 3
 }
 
 # Dictionary output: byte-array fields as dictionaries, their values against PyArrow's
@@ -484,7 +489,7 @@ real_dictionary_values() {
 }
 
 real_dictionary_cost() {
-  stage real-dictionary-cost "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- timing_lock "${real_check[@]}" dictionary-cost --zparq "$fast/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds" "${skip[@]}"
+  stage real-dictionary-cost "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- timing_lock "${real_check[@]}" dictionary-cost --zparq "$fast/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir" --fixture "$root/tests/data/flat_plain.parquet" --rounds 3 "${skip[@]}"
 }
 
 # The peers of tools/peers, each full-file streaming every column, over the files of
@@ -550,34 +555,6 @@ prune_stages() {
   done
 }
 
-# The development table: each file's time and peak against PyArrow's, from the logs of
-# real-time and real-memory. A file that is not timed shows dashes in the time columns.
-dev_summary() {
-  awk '
-    function after(key,   i, v) {
-      for (i = 1; i < NF; i++) if ($i == key) { v = $(i + 1); gsub(/[(),]/, "", v); return v }
-      return "-"
-    }
-    /^PASS / && FILENAME ~ /real-memory/ && /: peak [0-9]/ {
-      name = $2; sub(/:$/, "", name)
-      rows[++count] = name
-      memory[name] = after("peak") "\t" after("PyArrow") "\t" after("ratio")
-    }
-    /^(PASS|OVER) / && FILENAME ~ /real-time/ && /median/ {
-      name = $2; sub(/:$/, "", name)
-      timing[name] = after("median") "\t" after("PyArrow") "\t" after("ratio")
-    }
-    END {
-      printf "\n%-34s %9s %9s %8s %11s %11s %8s\n", "file", "zparq s", "PyArrow s", "time x", "zparq MiB", "PyArrow MiB", "peak x"
-      for (i = 1; i <= count; i++) {
-        name = rows[i]
-        split(memory[name], m, "\t")
-        split((name in timing) ? timing[name] : "-\t-\t-", t, "\t")
-        printf "%-34s %9s %9s %8s %11s %11s %8s\n", name, t[1], t[2], t[3], m[1], m[2], m[3]
-      }
-    }' "$output/real-memory.log" "$output/real-time.log" 2>/dev/null
-}
-
 safe="$validation/zig-out/safe"
 fast="$validation/zig-out/fast"
 passed="$validation/zig-out/passed"
@@ -600,8 +577,7 @@ for mode in "${modes[@]}"; do
       record_writer_stage
       ipc_stage "${record_fixtures[@]}"
       parallel_stage prune "$python" "$safe/bin/zparq-prune" "$safe/bin/zparq-rewrite" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zparq-prune" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/prune" --cases 12 "$root/tests/data/pruning.parquet"
-      time_flags=(--report-only)
-      real_time
+      work_stage
       ;;
     consumer)
       parallel_stage consumer "$validation/consumer/build.zig" -- consumer
@@ -661,18 +637,19 @@ for mode in "${modes[@]}"; do
     real)
       real_setup
       fast_build_stage
-      # PyArrow's peaks are for the development table and for --deep.
       # With --deep, the long files are read by PyArrow too, which needs gigabytes for
       # them: each of these stages then runs alone, with all of --memory.
       reading=parallel_stage
-      if (( deep )); then reading=stage; else memory_flags=(--bound-only); fi
+      (( deep )) && reading=stage
       real_checks "$reading"
       real_view "$reading"
       real_dictionary_values "$reading"
       prune_stages prune-real "$real_tier" all "${fixtures[@]}"
-      time_flags=()
-      real_time
-      real_dictionary_cost
+      work_stage
+      if (( deep )); then
+        real_time
+        real_dictionary_cost
+      fi
       if (( deep )) && [[ $real_tier == full ]]; then
         stage real-cold "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- "${real_check[@]}" cold "${real_timed[@]}"
       fi
@@ -690,7 +667,6 @@ done
 drain
 rm -f -- "$results"/*
 rmdir -- "$results"
-if [[ " ${modes[*]} " == *" dev "* ]]; then dev_summary; fi
 
 state=pass
 grep -qP '\tfail\t' "$stages" && state=fail

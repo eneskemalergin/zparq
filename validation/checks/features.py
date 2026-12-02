@@ -14,7 +14,7 @@ STAGES = {"selftest", "tools-check", "tools-test", "unit-budget", "values", "ora
           "records", "ingestion", "leaks", "sources", "corrupt", "consumer", "conformance", "corpus-leaks",
           "corpus-corrupt", "corpus-sources", "mutate", "coverage", "record-values", "record-tiny", "record-identity",
           "record-oracles", "record-oracles-tiny", "leak-control", "conformance-record", "mutate-record",
-          "single-stream", "corpus-single-stream", "real-values", "real-memory", "real-time",
+          "single-stream", "corpus-single-stream", "real-values", "real-memory", "real-time", "real-work",
           "real-dictionary-values", "real-dictionary-cost", "record-writer", "ipc", "real-peers-values", "real-peers"}
 
 

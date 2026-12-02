@@ -1,0 +1,36 @@
+# The work of zparq's ReleaseFast adapters on the real-world files; checks/work.py writes and
+# reads this table. Instructions in millions, peak in MiB.
+# machine: zig 0.16.0, processor d71b027d6621
+# mode	file	instructions	peak
+read	yellow_tripdata_2024-01	1733.2	30.8
+read	green_tripdata_2024-01	35.5	11.7
+read	hits_1	3719.0	59.9
+read	imdb_train	344.1	7.8
+read	events-nested-1m	1438.2	27.0
+read	timeseries-1m	421.9	11.0
+read	columns-100	87.1	13.5
+read	columns-1000	197.1	39.0
+read	matrix-none-v1	92.2	14.2
+read	matrix-snappy-v1	237.6	17.4
+read	matrix-gzip-v1	315.7	17.2
+read	matrix-zstd-v2	305.1	17.8
+read	matrix-lz4-raw-v2	149.9	17.5
+read	matrix-brotli-v1	798.8	21.3
+read	matrix-zstd-nodict-v2	372.1	13.0
+read	lineitem_sf0_1_duckdb	482.4	46.2
+read	orders_sf1_duckdb	1233.9	84.9
+dictionary	yellow_tripdata_2024-01	1743.3	30.7
+dictionary	hits_1	4227.0	60.3
+dictionary	imdb_train	347.0	8.2
+dictionary	matrix-snappy-v1	271.1	17.5
+views	yellow_tripdata_2024-01	1852.3	31.3
+views	hits_1	4672.7	64.4
+views	imdb_train	344.6	8.0
+views	matrix-snappy-v1	268.7	18.2
+write	yellow_tripdata_2024-01	3055.1	77.2
+write	imdb_train	408.8	43.2
+write	events-nested-200k	1878.5	56.4
+write	timeseries-1m	821.7	57.7
+write	columns-1000	273.7	78.4
+write	lineitem_sf0_1_duckdb	1561.4	99.9
+write	matrix-none-v1	442.6	45.3

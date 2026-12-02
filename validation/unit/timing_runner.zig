@@ -1,4 +1,5 @@
-//! Test runner that times every unit test. Each test runs with a fresh testing
+//! Test runner that times every unit test, in processor time, which other programs on the
+//! machine do not stretch as they do elapsed time. Each test runs with a fresh testing
 //! allocator and fails on a leak, like the default runner. One line per test
 //! goes to stdout: result, microseconds, and name, separated by tabs. The exit
 //! status is 1 when any test fails, leaks, or logs an error. `--seed=N` sets
@@ -41,12 +42,12 @@ pub fn main(init: std.process.Init.Minimal) void {
         testing.log_level = .warn;
         testing.environ = init.environ;
         const errors_before = log_errors;
-        const started = Io.Timestamp.now(runner_io, .awake);
+        const started = Io.Timestamp.now(runner_io, .cpu_process);
         const outcome: []const u8 = if (test_fn.func()) |_| "pass" else |err| switch (err) {
             error.SkipZigTest => "skip",
             else => "fail",
         };
-        const elapsed = started.untilNow(runner_io, .awake).toMicroseconds();
+        const elapsed = started.untilNow(runner_io, .cpu_process).toMicroseconds();
         testing.io_instance.deinit();
         // Zig 0.17's `deinit` returns the number of leaks; Zig 0.16's returns `.leak` or `.ok`.
         const leaked = if (comptime builtin.zig_version.minor >= 17)
