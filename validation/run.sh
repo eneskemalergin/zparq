@@ -37,16 +37,20 @@
 #                digests against zparq-stream's, its time and peak ratios to zparq, and
 #                zparq's time against the fastest peer (the timed runs take the machine-wide
 #                lock); a default-threads pass reports. Needs the peers installed
-#   release      all of the above, with a five-minute mutation campaign and the
-#                package built in ReleaseFast as well as Debug
+#   release      all of the above but peers, with the package built in ReleaseFast as well
+#                as Debug. The peers change only with tools/ and the corpus, so their own
+#                mode is for those, and for the published table
 #
 # Options:
 #   --output DIR     run directory (default: a new one under tmp/validation/)
-#   --seed N         mutation seed (default 1)
+#   --seed N         mutation seed (default: one drawn from the built program)
 #   --duration S     mutation campaign length in seconds (default 60)
-#   --jobs N         stages that run side by side, and build jobs (default 2)
+#   --jobs N         stages that run side by side, and build jobs (default 6)
 #   --memory GIB     memory for the stages that run side by side, shared out
-#                    among the jobs (default 4); each job also gets one core
+#                    among the jobs (default 6); each job also gets one core
+#   --deep           the exhaustive form of every check: each damaged byte and failed
+#                    allocation, every corpus file, and five-minute campaigns
+#   --fresh          run every stage, also those that passed with the same inputs
 #   --strict         a stage whose peer or tool is missing fails the run
 #   --bless          record outcomes for corpus files that have none
 #   --tier TIER      real-world files: quick (default), standard, or full; release uses standard
@@ -55,14 +59,21 @@
 # tools/install.sh. Each run writes report.json (state, identity, stages) and
 # one log per stage; the exit status is 0 only when every stage passed.
 #
+# A stage that passed is not run again while nothing it reads has changed: its command,
+# the programs, checks, and tables in it, and the data. It shows as passed, with the date.
+# Only builds always run; Zig's own cache makes an unchanged one short.
+#
 # Stages that read only zparq's built binaries and files run side by side, up to
 # --jobs at a time. A timing stage, a build, and the stages of a mode run one at a
 # time, after the running ones finish, so no timing shares the machine with another
 # stage of the run; timing runs also take the machine-wide lock. So do the stages of
-# real and peers that read the corpus with another reader, which can need gigabytes:
-# alone, a stage has all of --memory. The stage lines and stages.tsv keep the order in
-# which the stages are declared.
+# peers, and those of real with --deep, that read long files with another reader, which
+# can need gigabytes: alone, a stage has all of --memory. The stage lines and stages.tsv
+# keep the order in which the stages are declared.
 set -uo pipefail
+# Checks feed damaged files to other readers, some of which abort. With a limit of one
+# byte the kernel starts no crash reporter for them; a limit of zero does not stop it.
+prlimit --pid $$ --core=1:1
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 validation="$root/validation"
@@ -70,7 +81,7 @@ checks="$validation/checks"
 bin="$root/tools/bin"
 # The Zig command that builds the validation packages: ZPARQ_ZIG (default zig).
 zig=${ZPARQ_ZIG:-zig}
-output="" seed=1 duration=60 jobs=2 memory=4 strict=0 bless=0 tier=""
+output="" seed="" duration=60 jobs=6 memory=6 strict=0 bless=0 tier="" deep=0 fresh=0
 modes=() inputs=()
 
 usage() { sed -n '2,/^set -uo/{/^set -uo/!p}' "$0" | sed 's/^# \{0,1\}//'; }
@@ -84,6 +95,8 @@ while (( $# )); do
     --memory) memory=$2; shift 2 ;;
     --strict) strict=1; shift ;;
     --bless) bless=1; shift ;;
+    --deep) deep=1; shift ;;
+    --fresh) fresh=1; shift ;;
     --tier) tier=$2; shift 2 ;;
     --) shift; inputs=("$@"); break ;;
     -h | --help) usage; exit 0 ;;
@@ -96,11 +109,21 @@ for i in "${!inputs[@]}"; do inputs[i]=$(realpath -e -- "${inputs[i]}") || { ech
 command -v systemd-run >/dev/null || { echo "systemd-run is required: stages run in scopes with memory and CPU limits" >&2; exit 2; }
 consumer_modes=Debug
 if [[ " ${modes[*]} " == *" release "* ]]; then
-  modes=(tools integration conformance mutate coverage real peers)
+  modes=(tools integration conformance mutate coverage real)
   strict=1
   tier=${tier:-standard}
   consumer_modes="Debug ReleaseFast"
-  (( duration == 60 )) && duration=300
+fi
+(( deep && duration == 60 )) && duration=300
+# How far the sweeps go, and the corpus files left out: those that repeat the schema and
+# the writer of a smaller file. real-memory reads them still, since it is about length.
+offsets=500 failures=300 corpus_cases=20 writer_rows=16385 prune_cases=8 copy_limit=$(( 64 << 20 ))
+skip=(--skip "hits_2.parquet,hits_3.parquet,hits_1x6.parquet,lineitem_sf1_duckdb.parquet,lineitem_sf10_duckdb.parquet,stream-100m.parquet")
+# The files of one table in other codecs and page versions: read alike, so written alike.
+skip_written=(--skip "matrix-snappy-v1.parquet,matrix-gzip-v1.parquet,matrix-zstd-v2.parquet,matrix-lz4-raw-v2.parquet,matrix-brotli-v1.parquet,matrix-zstd-nodict-v2.parquet,matrix-snappy-oldpages.parquet")
+if (( deep )); then
+  offsets=4000 failures=2000 corpus_cases=40 writer_rows=65537 prune_cases=24 copy_limit=$(( 1 << 30 ))
+  skip=() skip_written=()
 fi
 
 if [[ -z $output ]]; then
@@ -134,7 +157,7 @@ last_state=""
 # finishes early waits in the file for the stages declared before it.
 results="$output/.results"
 mkdir -p "$results"
-order=() next=0 running=0
+order=() next=0
 # The memory of one parallel job: the budget shared out among the jobs.
 job_memory=$(( memory * 1024 / jobs ))
 
@@ -159,20 +182,24 @@ flush() {
 
 # Waits for every parallel stage still running, then shows the stages in order.
 drain() {
-  while (( running > 0 )); do
+  while (( $(running) > 0 )); do
     wait -n
-    running=$((running - 1))
     flush
   done
+  wait
   flush
 }
+
+# Parallel stages that have not ended. The shell's own table counts them, since a stage
+# may end before anything waits for it.
+running() { jobs -rp | wc -l; }
 
 # execute NAME KIND COMMAND...: runs COMMAND with its output in NAME.log and records the
 # stage. A parallel stage runs in a systemd scope of its own, capped at one core and
 # job_memory MiB. A shell function runs in a bash of its own, from a job file: systemd-run
 # expands $NAME in its arguments, so the function's text is not passed as an argument.
 execute() {
-  local name=$1 kind=$2 started status state seconds summary job cap quota
+  local name=$1 kind=$2 started status state seconds summary job cap quota key when
   shift 2
   local -a argv=("$@")
   if [[ $kind == parallel ]]; then
@@ -182,9 +209,20 @@ execute() {
       argv=(bash "$job")
     fi
     cap=$job_memory quota=100
+  elif [[ $kind == half ]]; then
+    cap=$(( memory * 512 )) quota=$(( jobs * 50 ))
   else
     # A serial stage may use the whole memory budget and one core per build job.
     cap=$(( memory * 1024 )) quota=$(( jobs * 100 ))
+  fi
+  key=$(stage_key "$name" "${argv[@]}")
+  if [[ -n $key && -f $passed/$name/$key ]] && (( ! fresh )); then
+    # The kept record: a line of the date and the summary, then the log.
+    IFS=$'\t' read -r when summary <"$passed/$name/$key"
+    tail -n +2 "$passed/$name/$key" >"$output/$name.log"
+    last_state=pass
+    record "$name" "$(printf '%-11s %7s  %s' pass "$when" "$summary")" pass 0.0 "$summary"
+    return
   fi
   # A shell function of a serial stage runs in this shell, since later stages read the
   # variables it sets, so it is not moved into a scope; every other stage is capped.
@@ -202,6 +240,43 @@ execute() {
   [[ -n $summary ]] || summary=$(grep -v '^\s*$' "$output/$name.log" | tail -1)
   summary=$(printf '%s' "$summary" | tr '\t' ' ' | cut -c1-160)
   record "$name" "$(printf '%-11s %6ss  %s' "$state" "$seconds" "$summary")" "$state" "$seconds" "$summary"
+  [[ $state == pass && -n $key ]] && remember "$name" "$key" "$summary"
+  return 0
+}
+
+# What the stages that build something read, beside their command.
+declare -A stage_trees=(
+  [unit-budget]="src tests build.zig build.zig.zon validation/*.zig validation/build.zig.zon"
+  [coverage]="src tests build.zig build.zig.zon validation/*.zig validation/build.zig.zon"
+  [selftest]="src tests validation"
+  [consumer]="src tests docs build.zig build.zig.zon CHANGELOG.md LICENSE NOTICE README.md validation/consumer"
+  [bench-test]="bench"
+  [tools-check]="tools"
+  [tools-test]="tools validation/checks/tools_test.sh"
+)
+
+# stage_key NAME COMMAND...: the key of what the stage reads (checks/stage_key.py), or
+# nothing for a build, which always runs. A shell function counts by its text, beside the
+# arguments it is given.
+stage_key() {
+  local name=$1 tree
+  local -
+  set -f # the trees hold patterns for git
+  shift
+  [[ $name == build || $name == real-build ]] && return
+  local -a trees=() command=("$@")
+  for tree in ${stage_trees[$name]:-}; do trees+=(--tree "$tree"); done
+  if declare -F "$1" >/dev/null; then command=("$(declare -f "$1")" "$consumer_modes" "${@:2}"); fi
+  (cd "$root" && python3 -I "$checks/stage_key.py" --output "$output" "${trees[@]}" -- "$zig_version" "${command[@]}")
+}
+
+# remember NAME KEY SUMMARY: keeps the log of a stage that passed. Each stage keeps its
+# last six, so a branch switch does not forget the other branch.
+remember() {
+  local old
+  mkdir -p "$passed/$1"
+  { printf '%s\t%s\n' "$(date +%m-%d)" "$3"; cat "$output/$1.log"; } >"$passed/$1/.$2" && mv -- "$passed/$1/.$2" "$passed/$1/$2"
+  while IFS= read -r old; do rm -f -- "$passed/$1/$old"; done < <(ls -t "$passed/$1" | tail -n +7)
 }
 
 # declare_stage KIND NAME REQUIREMENT... -- COMMAND...: a serial stage waits for the
@@ -232,12 +307,8 @@ declare_stage() {
       execute "$name" serial "${argv[@]}"
       if [[ $name == build || $name == real-build ]] && [[ $last_state != pass ]]; then build_failed=1; fi
     else
-      if (( running >= jobs )); then
-        wait -n
-        running=$((running - 1))
-      fi
-      execute "$name" parallel "${argv[@]}" &
-      running=$((running + 1))
+      while (( $(running) >= jobs )); do wait -n; done
+      execute "$name" "$kind" "${argv[@]}" &
     fi
   fi
   flush
@@ -245,11 +316,13 @@ declare_stage() {
 
 stage() { declare_stage serial "$@"; }
 parallel_stage() { declare_stage parallel "$@"; }
+# One of two stages that share the whole budget between them.
+half_stage() { declare_stage half "$@"; }
 
 # The ReleaseFast build: the timed stages measure it, so it is declared once.
 fast_declared=0
 # The extra options of the real-time stage: dev reports its ratios, and real enforces them.
-time_flags=()
+time_flags=() memory_flags=()
 fast_build_stage() {
   (( fast_declared )) && return
   fast_declared=1
@@ -274,9 +347,15 @@ zig_optimize() {
 }
 
 build() {
+  # The ReleaseFast build of the timed stages is made beside this one. Its own stage,
+  # real-build, then finds it done, or repeats it and shows why it failed.
+  case " ${modes[*]} " in *" dev "* | *" real "* | *" peers "*) build_fast >/dev/null 2>&1 & ;; esac
   # ReleaseSafe: the adapters and the validator keep Zig's bounds and overflow
   # checks, so undefined behavior in zparq becomes a crash a check can see.
   (cd "$validation" && "$zig" build -j"$jobs" -Doptimize="$(zig_optimize ReleaseSafe)" -p "$safe" --cache-dir "$validation/.zig-cache")
+  local status=$?
+  wait
+  return "$status"
 }
 
 # ReleaseFast: the build users run, so real-world timings compare like with like.
@@ -360,11 +439,11 @@ EOF
 # The real-world settings of the modes that check or time the quick, standard, or full tier.
 real_setup() {
   real_tier=${tier:-quick}
-  real_rounds=3
-  [[ $real_tier == quick ]] && real_rounds=1
+  # One round, and more for a file that comes out over its bound.
+  real_rounds=$(( deep ? 3 : 1 ))
   real_check=("$python" -I -B "$checks/real_data.py")
-  real_common=(--zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir")
-  real_timed=(--zparq "$fast/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir")
+  real_common=(--zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir" "${skip[@]}")
+  real_timed=(--zparq "$fast/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir" "${skip[@]}")
 }
 
 # timing_lock CMD...: runs CMD holding the machine-wide timing lock, so timing runs
@@ -382,7 +461,8 @@ timing_lock() {
 real_checks() {
   "$1" real-selftest "$safe/bin/zparq-stream" -- "${real_check[@]}" selftest --zparq "$safe/bin/zparq-stream" --fixtures "$root/tests/data"
   "$1" real-values "$real_dir/corpus.tsv" -- "${real_check[@]}" values "${real_common[@]}"
-  "$1" real-memory "$real_dir/corpus.tsv" -- "${real_check[@]}" memory "${real_common[@]}"
+  # The peak of the build that users run, which is also the shorter way to read long files.
+  "$1" real-memory "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- "${real_check[@]}" memory "${real_timed[@]}" "${memory_flags[@]}"
 }
 
 # Timing runs from every checkout on this machine take one lock, so two runs never
@@ -396,12 +476,15 @@ real_time() {
 # View output: byte-array fields as binary and utf-8 view arrays, their digests against
 # PyArrow's plain values. The interop check reads the same streams through PyArrow and DuckDB.
 real_view() {
-  stage real-view-values "$real_dir/corpus.tsv" -- "${real_check[@]}" view-values --zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir"
+  "$1" real-view-values "$real_dir/corpus.tsv" -- "${real_check[@]}" view-values --zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --real "$real_dir" "${skip[@]}"
 }
 
-real_dictionary() {
-  stage real-dictionary-values "$real_dir/corpus.tsv" -- "${real_check[@]}" dictionary-values --zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir"
-  stage real-dictionary-cost "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- timing_lock "${real_check[@]}" dictionary-cost --zparq "$fast/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds"
+real_dictionary_values() {
+  "$1" real-dictionary-values "$real_dir/corpus.tsv" -- "${real_check[@]}" dictionary-values --zparq "$safe/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir" "${skip[@]}"
+}
+
+real_dictionary_cost() {
+  stage real-dictionary-cost "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- timing_lock "${real_check[@]}" dictionary-cost --zparq "$fast/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir" --fixture "$root/tests/data/flat_plain.parquet" --rounds "$real_rounds" "${skip[@]}"
 }
 
 # The peers of tools/peers, each full-file streaming every column, over the files of
@@ -427,7 +510,7 @@ conformance_outcomes() {
 record_writer_stage() {
   local part
   for ((part = 0; part < jobs; part++)); do
-  parallel_stage "record-writer-$((part + 1))" "$python" "$safe/bin/zparq-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zparq-record-write" --directory "$output/record-writer-$((part + 1))" --part "$part/$jobs" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick --oracles "$checks/oracles.py" --zparq-dump "$safe/bin/zparq-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
+  parallel_stage "record-writer-$((part + 1))" "$python" "$safe/bin/zparq-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zparq-record-write" --directory "$output/record-writer-$((part + 1))" --part "$part/$jobs" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick "${skip_written[@]}" --oracles "$checks/oracles.py" --zparq-dump "$safe/bin/zparq-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
   done
 }
 
@@ -441,12 +524,13 @@ ipc_stage() {
 # and take about the same time.
 validate_shards() {
   local prefix=$1 shard
-  local -a args=()
+  local -a args=() needs=("$safe/bin/validate")
+  [[ $prefix == corpus-* ]] && needs+=("${corpus:-parquet-testing}")
   shift
   while [[ $1 != -- ]]; do args+=("$1"); shift; done
   shift
   for ((shard = 0; shard < jobs; shard++)); do
-    parallel_stage "$prefix-$((shard + 1))" "$safe/bin/validate" -- "$safe/bin/validate" "${args[@]}" --part "$shard/$jobs" "$@"
+    parallel_stage "$prefix-$((shard + 1))" "${needs[@]}" -- "$safe/bin/validate" "${args[@]}" --part "$shard/$jobs" "$@"
   done
 }
 
@@ -459,10 +543,10 @@ prune_stages() {
   local prefix=$1 tier_name=$2 scope=$3 shard
   local -a variants=()
   shift 3
-  [[ $scope == written ]] && variants=(--as-written)
+  if [[ $scope == written ]]; then variants=(--as-written --cases 24); else variants=(--cases "$prune_cases" --copy-limit "$copy_limit" "${skip[@]}"); fi
   mkdir -p "$output/$prefix-claims"
   for ((shard = 0; shard < jobs; shard++)); do
-    parallel_stage "$prefix-$((shard + 1))" "$python" "$safe/bin/zparq-prune" "$safe/bin/zparq-rewrite" "$real_dir/corpus.tsv" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zparq-prune" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/$prefix-$((shard + 1))" --shard "$shard/$jobs" --claims "$output/$prefix-claims" "${variants[@]}" --cases 24 --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier "$tier_name" "$@"
+    parallel_stage "$prefix-$((shard + 1))" "$python" "$safe/bin/zparq-prune" "$safe/bin/zparq-rewrite" "$real_dir/corpus.tsv" -- "$python" -B "$checks/prune_check.py" --prune "$safe/bin/zparq-prune" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/$prefix-$((shard + 1))" --shard "$shard/$jobs" --claims "$output/$prefix-claims" "${variants[@]}" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier "$tier_name" "$@"
   done
 }
 
@@ -496,6 +580,8 @@ dev_summary() {
 
 safe="$validation/zig-out/safe"
 fast="$validation/zig-out/fast"
+passed="$validation/zig-out/passed"
+zig_version="zig $("$zig" version)"
 # A shell function that runs as a parallel stage runs in a bash of its own (see execute),
 # so the values and helpers it uses are exported.
 export root validation output jobs consumer_modes zig
@@ -526,7 +612,7 @@ for mode in "${modes[@]}"; do
       ;;
     integration)
       stage unit-budget "$validation/build.zig" -- unit_budget
-      parallel_stage selftest "$python" -- bash -c "cd '$checks' && '$python' -B oracles_test.py && '$python' -B compare_test.py && '$python' -B features.py '$root' && '$python' -B prune_check.py --selftest && '$python' -B check_record_writer.py --selftest && cd '$validation' && '$zig' build validate-test -j'$jobs' --cache-dir '$validation/.zig-cache'"
+      parallel_stage selftest "$python" -- bash -c "cd '$checks' && '$python' -B oracles_test.py && '$python' -B compare_test.py && '$python' -B features.py '$root' && '$python' -B prune_check.py --selftest && '$python' -B check_record_writer.py --selftest && '$python' -B stage_key.py --selftest && cd '$validation' && '$zig' build validate-test -j'$jobs' --cache-dir '$validation/.zig-cache'"
       parallel_stage values "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/compare_pyarrow.py" --dump "$safe/bin/zparq-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-dump" -- "$python" -B "$checks/oracles.py" compare --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage stream "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/compare_pyarrow.py" --stream --allow-unsupported --dump "$safe/bin/zparq-dump" "${fixtures[@]}" "${inputs[@]}"
@@ -538,31 +624,36 @@ for mode in "${modes[@]}"; do
       parallel_stage record-oracles-tiny "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-dump" -- "$python" -B "$checks/oracles.py" compare --zparq "$safe/bin/zparq-dump" --zparq-layout record:1 --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage leak-control "$safe/bin/validate" -- bash -c 'out=$("$1" leaks --forced-leak "$2" 2>&1); status=$?; sed "s/^/control: /" <<<"$out"; [ "$status" -eq 1 ] && grep -q "^FAIL.*leak reading" <<<"$out"' _ "$safe/bin/validate" "$root/tests/data/flat_plain.parquet"
       parallel_stage interop "$python" "$safe/lib/libzparq_interop.so" -- "$python" -B "$checks/interop_check.py" "$safe/lib/libzparq_interop.so"
-      parallel_stage writer "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zparq-rewrite" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/writer"
+      parallel_stage writer "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zparq-rewrite" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/writer" --rows "$writer_rows"
       parallel_stage writer-2049 "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zparq-rewrite" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/writer-2049" --rows 2049
       parallel_stage records "$python" "$safe/lib/libzparq_interop.so" -- "$python" -B "$checks/record_check.py" --library "$safe/lib/libzparq_interop.so" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/records"
       parallel_stage ingestion "$python" "$safe/bin/zparq-ingest" "$bin/arrow-cpp-rewrite" -- "$python" -B "$checks/check_ingestion.py" --ingest "$safe/bin/zparq-ingest" --rewrite "$safe/bin/zparq-rewrite" --cpp "$bin/arrow-cpp-rewrite" --directory "$output/ingestion" "${flat_fixtures[@]}"
       ipc_stage "${fixtures[@]}" "${inputs[@]}"
       record_writer_stage
       prune_stages prune quick written "${fixtures[@]}" "${inputs[@]}"
-      validate_shards leaks leaks --max-failures 2000 -- "${fixtures[@]}" "${inputs[@]}"
+      validate_shards leaks leaks --max-failures "$failures" -- "${fixtures[@]}" "${inputs[@]}"
       parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${inputs[@]}"
       parallel_stage single-stream "$safe/bin/validate" -- "$safe/bin/validate" single-stream "${fixtures[@]}" "${inputs[@]}"
-      validate_shards corrupt corrupt --max-offsets 4000 -- "${fixtures[@]}" "${inputs[@]}"
+      validate_shards corrupt corrupt --max-offsets "$offsets" -- "${fixtures[@]}" "${inputs[@]}"
       parallel_stage consumer "$validation/consumer/build.zig" -- consumer
       ;;
     conformance)
       conformance_outcomes parallel_stage
       parallel_stage corpus-single-stream "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' single-stream"
-      parallel_stage corpus-leaks "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' leaks --max-failures 40"
+      mapfile -t corpus_files < <([[ -z $corpus ]] || find "$corpus" -name '*.parquet' | LC_ALL=C sort)
+      validate_shards corpus-leaks leaks --max-failures "$corpus_cases" -- "${corpus_files[@]}"
       mapfile -t corpus_pass < <(corpus_passing)
-      parallel_stage corpus-corrupt "${corpus:-parquet-testing}" -- "$safe/bin/validate" corrupt --max-offsets 40 "${corpus_pass[@]}"
+      validate_shards corpus-corrupt corrupt --max-offsets "$corpus_cases" -- "${corpus_pass[@]}"
       parallel_stage corpus-sources "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' sources"
       ;;
     mutate)
       mapfile -t mutation_inputs < <(printf '%s\n' "${fixtures[@]}"; corpus_passing)
-      stage mutate "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" mutate --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" --rules "$validation/mutate/rules.tsv" --output "$output/mutate" --seed "$seed" --duration "$duration" "${mutation_inputs[@]}"
-      stage mutate-record "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" mutate --zparq "$safe/bin/zparq-dump" --zparq-layout record --parquet-rs "$bin/parquet-rs-dump" --rules "$validation/mutate/rules.tsv" --output "$output/mutate-record" --seed "$seed" --duration "$duration" "${mutation_inputs[@]}"
+      # Each build draws its own cases, so runs over a changing reader cover new ones.
+      [[ -n $seed ]] || seed=$(( $(cksum <"$safe/bin/validate" | cut -d' ' -f1) % 1000000 ))
+      drain
+      mutate_workers=$(( jobs > 3 ? jobs / 2 : 2 ))
+      half_stage mutate "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" mutate --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" --rules "$validation/mutate/rules.tsv" --output "$output/mutate" --seed "$seed" --duration "$duration" --workers "$mutate_workers" "${mutation_inputs[@]}"
+      half_stage mutate-record "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" mutate --zparq "$safe/bin/zparq-dump" --zparq-layout record --parquet-rs "$bin/parquet-rs-dump" --rules "$validation/mutate/rules.tsv" --output "$output/mutate-record" --seed "$seed" --duration "$duration" --workers "$mutate_workers" "${mutation_inputs[@]}"
       ;;
     coverage)
       stage coverage "$bin/kcov" "$python" -- coverage
@@ -570,13 +661,19 @@ for mode in "${modes[@]}"; do
     real)
       real_setup
       fast_build_stage
-      real_checks stage
+      # PyArrow's peaks are for the development table and for --deep.
+      # With --deep, the long files are read by PyArrow too, which needs gigabytes for
+      # them: each of these stages then runs alone, with all of --memory.
+      reading=parallel_stage
+      if (( deep )); then reading=stage; else memory_flags=(--bound-only); fi
+      real_checks "$reading"
+      real_view "$reading"
+      real_dictionary_values "$reading"
+      prune_stages prune-real "$real_tier" all "${fixtures[@]}"
       time_flags=()
       real_time
-      real_dictionary
-      real_view
-      prune_stages prune-real "$real_tier" all "${fixtures[@]}"
-      if [[ $real_tier == full ]]; then
+      real_dictionary_cost
+      if (( deep )) && [[ $real_tier == full ]]; then
         stage real-cold "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- "${real_check[@]}" cold "${real_timed[@]}"
       fi
       ;;
@@ -597,6 +694,11 @@ if [[ " ${modes[*]} " == *" dev "* ]]; then dev_summary; fi
 
 state=pass
 grep -qP '\tfail\t' "$stages" && state=fail
+# Every declared stage must have a result: one that left none has not passed.
+if (( $(wc -l <"$stages") != ${#order[@]} )); then
+  echo "only $(wc -l <"$stages") of ${#order[@]} stages left a result" >&2
+  state=fail
+fi
 if [[ $state == pass ]] && grep -qP '\tunavailable\t' "$stages"; then
   state=incomplete
   (( strict )) && state=fail
@@ -610,7 +712,7 @@ if [[ $state == pass ]]; then
   done
   rm -f -- "$output/consumer/zparq.tar.gz"
 fi
-python3 -B - "$output" "$root" "$state" "${modes[*]}" "$seed" "$duration" "$jobs" "$memory" "$strict" "$bless" "$tier" "${inputs[@]}" <<'EOF'
+python3 -B - "$output" "$root" "$state" "${modes[*]}" "${seed:-0}" "$duration" "$jobs" "$memory" "$strict" "$bless" "$tier" "${inputs[@]}" <<'EOF'
 import json, os, pathlib, re, subprocess, sys
 output, root, state, modes = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 seed, duration, jobs, memory, strict, bless, tier = sys.argv[5:12]

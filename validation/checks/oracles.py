@@ -39,19 +39,20 @@ import weakref
 
 from dumps import capture
 
-# Both readers run with 1 GiB of address space and no core files. A reader
+# Both readers run with 1 GiB of address space and no core dump: a limit of one byte,
+# since a limit of zero still starts the crash reporter. A reader
 # that needs more fails fast (zparq with OutOfMemory, parquet-rs with an
 # abort), and a failure costs no core-dump processing, which takes seconds per
 # crash; the case file reproduces any failure. prlimit applies the limits and
 # then execs the reader, so the reader's exit status or signal is its own.
 MEMORY_LIMIT = 1 << 30
-# Mutation cases run this many at a time; each case is seeded by its index,
+# Mutation cases run this many at a time (--workers); each case is seeded by its index,
 # and results are bookkept in index order on the main thread.
 WORKERS = 2
 
 
 def limited(argv):
-    return ["prlimit", f"--as={MEMORY_LIMIT}", "--core=0", "--", *argv]
+    return ["prlimit", f"--as={MEMORY_LIMIT}", "--core=1", "--", *argv]
 
 
 class Columns(Mapping):
@@ -748,7 +749,7 @@ def cmd_mutate(args):
     pending = deque()
 
     def submit(pool):
-        while len(pending) < 2 * WORKERS:
+        while len(pending) < 2 * args.workers:
             if deadline and time.monotonic() > deadline:
                 return
             index = next(indices, None)
@@ -756,7 +757,7 @@ def cmd_mutate(args):
                 return
             pending.append((index, pool.submit(mutation_case, args, inputs, index, work)))
 
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
         submit(pool)
         while pending:
             index, future = pending.popleft()
@@ -829,6 +830,7 @@ def main(argv=None):
     mutate.add_argument("--output", type=Path, required=True)
     mutate.add_argument("--seed", type=int, default=1)
     mutate.add_argument("--duration", type=float)
+    mutate.add_argument("--workers", type=int, default=WORKERS)
     mutate.add_argument("--cases", type=int)
     mutate.add_argument("--case", type=int)
     mutate.add_argument("files", nargs="+", type=Path)

@@ -235,6 +235,7 @@ def main():
     parser.add_argument("--corpus", type=Path, help="real-world corpus table; its files of --tier are checked too")
     parser.add_argument("--real", type=Path, help="directory of the corpus files")
     parser.add_argument("--tier", choices=sorted(TIERS), default="quick")
+    parser.add_argument("--skip", default="", help="comma-separated names of corpus files to leave out")
     parser.add_argument("--oracles", type=Path, help="checks/oracles.py, which compares parquet-rs with zparq on the outputs")
     parser.add_argument("--zparq-dump", type=Path)
     parser.add_argument("--parquet-rs-dump", type=Path)
@@ -245,7 +246,8 @@ def main():
     if args.corpus:
         if args.real is None:
             parser.error("--corpus needs --real")
-        inputs += corpus_files(args.corpus, args.real, args.tier)
+        left_out = set(filter(None, args.skip.split(",")))
+        inputs += [path for path in corpus_files(args.corpus, args.real, args.tier) if path.name not in left_out]
     if not inputs:
         parser.error("no input files")
     part, parts = (int(value) for value in args.part.split("/"))

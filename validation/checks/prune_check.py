@@ -316,10 +316,10 @@ def with_index_duckdb(duckdb, source: str, destination: str) -> None:
     connection.close()
 
 
-def copyable(path: str) -> bool:
+def copyable(path: str, limit: int) -> bool:
     """Whether page-indexed copies are made of a file: see COPY_LIMIT."""
     metadata = pq.read_metadata(path)
-    return sum(metadata.row_group(group).total_byte_size for group in range(metadata.num_row_groups)) <= COPY_LIMIT
+    return sum(metadata.row_group(group).total_byte_size for group in range(metadata.num_row_groups)) <= limit
 
 
 def with_index_zparq(rewrite: str, source: str, destination: str) -> None:
@@ -331,12 +331,14 @@ def with_index_zparq(rewrite: str, source: str, destination: str) -> None:
 TIERS = {"quick": 0, "standard": 1, "full": 2}
 
 
-def corpus_files(corpus: str, real: str, tier: str) -> list:
-    """The real-world files of `tier` or smaller, from the corpus table."""
+def corpus_files(corpus: str, real: str, tier: str, skip: str) -> list:
+    """The real-world files of `tier` or smaller, from the corpus table, without the
+    comma-separated names in `skip`."""
+    left_out = set(filter(None, skip.split(",")))
     with open(corpus, encoding="utf-8") as table:
         lines = [line for line in table.read().splitlines() if line and not line.startswith("#")]
     rows = csv.DictReader(lines, delimiter="\t")
-    return [os.path.join(real, row["file"]) for row in rows if TIERS[row["tier"]] <= TIERS[tier]]
+    return [os.path.join(real, row["file"]) for row in rows if TIERS[row["tier"]] <= TIERS[tier] and row["file"] not in left_out]
 
 
 def claim(directory: str, path: str) -> bool:
@@ -404,6 +406,8 @@ def main() -> int:
     parser.add_argument("--corpus", help="real-world corpus table; its files of --tier are checked too")
     parser.add_argument("--real", help="directory of the corpus files")
     parser.add_argument("--tier", choices=sorted(TIERS), default="quick")
+    parser.add_argument("--skip", default="", help="comma-separated names of corpus files to leave out")
+    parser.add_argument("--copy-limit", type=int, default=COPY_LIMIT, help="bytes of pages, uncompressed, up to which page-indexed copies of a file are made")
     parser.add_argument("--shard", default="0/1", help="K/N: check only every Nth input file, starting at K")
     parser.add_argument("--claims", help="directory shared by the shards: each file goes to the first shard that claims it, largest files first; overrides the K/N split")
     parser.add_argument("files", nargs="*")
@@ -416,7 +420,7 @@ def main() -> int:
     if args.corpus:
         if args.real is None:
             parser.error("--corpus needs --real")
-        files += corpus_files(args.corpus, args.real, args.tier)
+        files += corpus_files(args.corpus, args.real, args.tier, args.skip)
     try:
         shard, shards = (int(part) for part in args.shard.split("/"))
     except ValueError:
@@ -451,7 +455,7 @@ def main() -> int:
         skipped += 1 - ran
         cases_run = ran
         variants = []
-        if not args.as_written and not copyable(source):
+        if not args.as_written and not copyable(source, args.copy_limit):
             print(f"NOTE {name}: checked as written only, over the size that is copied")
         elif not args.as_written:
             variants = [
