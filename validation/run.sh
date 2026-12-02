@@ -16,7 +16,8 @@
 #                every single-byte corruption of each file, buffer and
 #                file input, and the package as a dependency; the features
 #                table is checked in selftest
-#   conformance  the pinned parquet-testing corpus against its recorded outcomes
+#   conformance  the pinned parquet-testing corpus, and small files by every installed
+#                writer (checks/write_shapes.py), against their recorded outcomes
 #                in both zparq layouts, with leak and source checks on every
 #                corpus file
 #   mutate       damaged files against parquet-rs and the undamaged original,
@@ -145,6 +146,29 @@ corpus=$(realpath -e "$root/tools/.local/installs/parquet-testing/current" 2>/de
 # The real-world corpus that `real` reads. ZPARQ_REAL_DATA names an installation
 # directly, so a run does not follow the shared `current` link.
 real_dir=$(realpath -m -- "${ZPARQ_REAL_DATA:-$root/tools/.local/installs/real-data/current}")
+
+# The small files of write_shapes.py, which the installed writers write once for each
+# version of the script and of themselves. shapes is their folder, empty when a writer is
+# missing. shape_files are those that zparq reads as Arrow too.
+shapes="" shape_files=()
+write_shapes() {
+  local all="$validation/zig-out/shapes" key old file
+  [[ -x $python && -x $bin/clickhouse-local ]] || return 0
+  key=$({ cat "$checks/write_shapes.py"; realpath -- "$python" "$bin/clickhouse-local"; } | sha256sum | cut -c1-12)
+  if [[ ! -f $all/$key/complete ]]; then
+    mkdir -p "$all/$key"
+    "$python" -B "$checks/write_shapes.py" --clickhouse "$bin/clickhouse-local" "$all/$key" || { echo "write_shapes.py failed" >&2; return 1; }
+    : >"$all/$key/complete"
+    for old in "$all"/*/; do
+      [[ $old == "$all/$key/" ]] && continue
+      for file in "$old"*.parquet "$old"*.arrow "$old"complete; do [[ -f $file ]] && rm -f -- "$file"; done
+      rmdir -- "$old" 2>/dev/null
+    done
+  fi
+  shapes="$all/$key"
+  mapfile -t shape_files < <(awk -F'\t' -v dir="$shapes" '!/^#/ && $2 == "pass" && $1 !~ /columns-only/ { print dir "/" $1 }' "$validation/shapes/expected.tsv")
+}
+[[ " ${modes[*]} " == *" dev "* || " ${modes[*]} " == *" integration "* || " ${modes[*]} " == *" conformance "* || " ${modes[*]} " == *" mutate "* ]] && { write_shapes || exit 1; }
 
 # Stages that do not run zparq's binaries: they run whatever the build failed.
 build_free="selftest unit-budget tools-check tools-test coverage consumer bench-test"
@@ -501,8 +525,18 @@ conformance_outcomes() {
   local bless_flag=()
   (( bless )) && bless_flag=(--bless)
   "$1" conformance "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" conformance --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" --corpus "$corpus" --expected "$validation/conformance/expected.tsv" "${bless_flag[@]}"
+  "$1" shapes "$python" "$bin/parquet-rs-dump" "${shapes:-the writers of write_shapes.py}" -- "$python" -B "$checks/oracles.py" conformance --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" --corpus "$shapes" --expected "$validation/shapes/expected.tsv" "${bless_flag[@]}"
   # A serial stage waits for the stages declared before it, so the record reads the outcomes the blessing wrote.
   stage conformance-record "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" conformance --zparq "$safe/bin/zparq-dump" --zparq-layout record --parquet-rs "$bin/parquet-rs-dump" --corpus "$corpus" --expected "$validation/conformance/expected.tsv" --overrides "$validation/conformance/expected-record.tsv"
+  "$1" shapes-record "$python" "$bin/parquet-rs-dump" "${shapes:-the writers of write_shapes.py}" -- "$python" -B "$checks/oracles.py" conformance --zparq "$safe/bin/zparq-dump" --zparq-layout record --parquet-rs "$bin/parquet-rs-dump" --corpus "$shapes" --expected "$validation/shapes/expected.tsv"
+}
+
+# The files of write_shapes.py through the other checks of a reader and a writer.
+shapes_stages() {
+  local need="${shapes:-the writers of write_shapes.py}"
+  parallel_stage shapes-values "$python" "$need" -- "$python" -B "$checks/compare_pyarrow.py" --record --dump "$safe/bin/zparq-dump" "${shape_files[@]}"
+  parallel_stage shapes-ipc "$python" "$need" -- "$python" -B "$checks/ipc_check.py" --write "$safe/bin/zparq-ipc-write" --rewrite "$safe/bin/zparq-ipc-rewrite" --directory "$output/shapes-ipc" "${shape_files[@]}"
+  parallel_stage shapes-written "$python" "$bin/parquet-rs-dump" "$need" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zparq-record-write" --directory "$output/shapes-written" --oracles "$checks/oracles.py" --zparq-dump "$safe/bin/zparq-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${shape_files[@]}"
 }
 
 # The record-writer and ipc stages, declared by dev and by integration. record-writer
@@ -601,10 +635,11 @@ for mode in "${modes[@]}"; do
       parallel_stage ingestion "$python" "$safe/bin/zparq-ingest" "$bin/arrow-cpp-rewrite" -- "$python" -B "$checks/check_ingestion.py" --ingest "$safe/bin/zparq-ingest" --rewrite "$safe/bin/zparq-rewrite" --cpp "$bin/arrow-cpp-rewrite" --directory "$output/ingestion" "${flat_fixtures[@]}"
       ipc_stage "${fixtures[@]}" "${inputs[@]}"
       record_writer_stage
-      prune_stages prune quick written "${fixtures[@]}" "${inputs[@]}"
+      shapes_stages
+      prune_stages prune quick written "${fixtures[@]}" "${shape_files[@]}" "${inputs[@]}"
       validate_shards leaks leaks --max-failures "$failures" -- "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage single-stream "$safe/bin/validate" -- "$safe/bin/validate" single-stream "${fixtures[@]}" "${inputs[@]}"
+      parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${shape_files[@]}" "${inputs[@]}"
+      parallel_stage single-stream "$safe/bin/validate" -- "$safe/bin/validate" single-stream "${fixtures[@]}" "${shape_files[@]}" "${inputs[@]}"
       validate_shards corrupt corrupt --max-offsets "$offsets" -- "${fixtures[@]}" "${inputs[@]}"
       parallel_stage consumer "$validation/consumer/build.zig" -- consumer
       ;;
@@ -618,7 +653,7 @@ for mode in "${modes[@]}"; do
       parallel_stage corpus-sources "${corpus:-parquet-testing}" -- bash -c "find '$corpus' -name '*.parquet' | LC_ALL=C sort | xargs -d '\n' '$safe/bin/validate' sources"
       ;;
     mutate)
-      mapfile -t mutation_inputs < <(printf '%s\n' "${fixtures[@]}"; corpus_passing)
+      mapfile -t mutation_inputs < <(printf '%s\n' "${fixtures[@]}" "${shape_files[@]}" "$shapes"/*.arrow; corpus_passing)
       # Each build draws its own cases, so runs over a changing reader cover new ones.
       [[ -n $seed ]] || seed=$(( $(cksum <"$safe/bin/validate" | cut -d' ' -f1) % 1000000 ))
       stage mutate "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" "$safe/bin/validate" "$safe/bin/zparq-dump" "$checks/oracles.py" -- bash "$checks/mutate.sh" "$safe/bin" "$python" "$checks/oracles.py" "$bin/parquet-rs-dump" "$validation/mutate/rules.tsv" "$output/mutate" "$seed" "$duration" "$jobs" "${mutation_inputs[@]}"
@@ -675,7 +710,7 @@ fi
 # writer, ingestion, and record checks wrote, and the consumer's archive, are kept only
 # so that a failed run can be diagnosed.
 if [[ $state == pass ]]; then
-  for file in "$output"/writer/*.parquet "$output"/writer-2049/*.parquet "$output"/ingestion/*.parquet "$output"/record-writer*/*.parquet "$output"/records/*.parquet "$output"/ipc/*.arrow; do
+  for file in "$output"/writer/*.parquet "$output"/writer-2049/*.parquet "$output"/ingestion/*.parquet "$output"/record-writer*/*.parquet "$output"/records/*.parquet "$output"/ipc/*.arrow "$output"/shapes-ipc/*.arrow "$output"/shapes-written/*.parquet; do
     [[ -f $file ]] && rm -f -- "$file"
   done
   rm -f -- "$output/consumer/zparq.tar.gz"
