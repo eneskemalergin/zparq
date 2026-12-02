@@ -10,6 +10,7 @@
 //! its operands as its own program did: `zparq-dump FILE file spaced` and
 //! `zparq-validate dump FILE file spaced` are the same run.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const dump = @import("adapters/dump.zig");
 const ingest = @import("adapters/ingest.zig");
@@ -19,6 +20,25 @@ const record_write = @import("adapters/record_write.zig");
 const rewrite = @import("adapters/rewrite.zig");
 const stream = @import("adapters/stream.zig");
 const validate = @import("validate.zig");
+
+// In a safety build, Zig fills every new and every freed allocation. The memset that Zig
+// 0.16 links for that stores one byte at a time, which takes most of a sweep's time, so
+// this program brings its own. The timed ReleaseFast build keeps what a user's program has.
+comptime {
+    if (std.debug.runtime_safety and builtin.cpu.arch == .x86_64 and builtin.zig_version.minor < 17) {
+        @export(&fill, .{ .name = "memset", .linkage = .strong });
+    }
+}
+
+fn fill(target: [*]u8, value: c_int, count: usize) callconv(.c) [*]u8 {
+    asm volatile ("rep stosb"
+        :
+        : [target] "{rdi}" (target),
+          [count] "{rcx}" (count),
+          [value] "{al}" (@as(u8, @truncate(@as(c_uint, @bitCast(value))))),
+        : .{ .rdi = true, .rcx = true, .memory = true });
+    return target;
+}
 
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();

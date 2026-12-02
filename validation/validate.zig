@@ -41,6 +41,9 @@
 //!     statistic must decode to that many NaN values, nulls excluded. A file
 //!     with no such statistic is skipped: nothing was checked.
 //!
+//!   validate fuzz --seed N --seconds S [--part K/N] [--keep DIR] [--case I] FILE...
+//!     Reads damaged copies of the files; see fuzz.zig.
+//!
 //! With `--part K/N`, leaks and corrupt run only the failure points or offsets
 //! whose position modulo N is K, so N processes with parts 0/N to N-1/N split one
 //! sweep between them and together run each case once.
@@ -54,6 +57,9 @@
 const std = @import("std");
 const zparq = @import("zparq");
 
+const Ledger = @import("ledger.zig").Ledger;
+const fuzz = @import("fuzz.zig");
+
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -64,6 +70,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
     var max_failures: usize = 2000;
     var forced_leak = false;
     var part: Part = .{};
+    var fuzzing: fuzz.Options = .{};
     var first: usize = 1;
     while (first < args.len and std.mem.startsWith(u8, args[first], "--")) : (first += 1) {
         if (std.mem.eql(u8, args[first], "--forced-leak")) {
@@ -72,6 +79,16 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
             first += 1;
             if (first >= args.len) return usage();
             part = Part.parse(args[first]) orelse return usage();
+        } else if (std.mem.eql(u8, args[first], "--keep")) {
+            first += 1;
+            if (first >= args.len) return usage();
+            fuzzing.keep = args[first];
+        } else if (std.mem.eql(u8, args[first], "--seed") or std.mem.eql(u8, args[first], "--seconds") or std.mem.eql(u8, args[first], "--case")) {
+            first += 1;
+            if (first >= args.len) return usage();
+            const number = std.fmt.parseInt(u64, args[first], 10) catch return usage();
+            const name = args[first - 1];
+            if (std.mem.eql(u8, name, "--seed")) fuzzing.seed = number else if (std.mem.eql(u8, name, "--seconds")) fuzzing.seconds = number else fuzzing.case = number;
         } else if (std.mem.eql(u8, args[first], "--max-failures") or std.mem.eql(u8, args[first], "--max-offsets")) {
             first += 1;
             if (first >= args.len) return usage();
@@ -88,6 +105,13 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
     var out_buffer: [4096]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &out_buffer);
     const w = &out.interface;
+    if (std.mem.eql(u8, args[0], "fuzz")) {
+        fuzzing.part = part.index;
+        fuzzing.parts = part.count;
+        const status = try fuzz.run(init.gpa, io, w, fuzzing, args[first..]);
+        try w.flush();
+        return status;
+    }
     var failed = false;
     var skipped = false;
     for (args[first..]) |path| {
@@ -129,7 +153,7 @@ fn verdict(ok: bool) Outcome {
 }
 
 pub fn usage() u8 {
-    std.debug.print("usage: validate leaks [--max-failures N] [--part K/N] [--forced-leak] FILE... | validate corrupt [--max-offsets N] [--part K/N] FILE... | validate sources FILE... | validate single-stream FILE... | validate stats FILE...\n", .{});
+    std.debug.print("usage: validate leaks [--max-failures N] [--part K/N] [--forced-leak] FILE... | validate corrupt [--max-offsets N] [--part K/N] FILE... | validate sources FILE... | validate single-stream FILE... | validate stats FILE... | validate fuzz --seed N --seconds S [--part K/N] [--keep DIR] [--case I] FILE...\n", .{});
     return 2;
 }
 
@@ -192,10 +216,14 @@ fn readEverything(allocator: Allocator, input: Input, from_file: bool, options: 
             continue;
         };
         defer stream.deinit();
+        var batches: usize = 0;
         while (stream.next() catch |err| blk: {
             try passOom(err);
             break :blk null;
-        }) |_| {}
+        }) |_| {
+            batches += 1;
+            if (max_rows == 1 and batches == single_rows) break;
+        }
     }
     // Each top-level field that can be a dictionary is exported as one, through the
     // stream's Arrow arrays. A field that cannot be one is refused by the reader.
@@ -336,7 +364,7 @@ fn readFilteredAndSelected(allocator: Allocator, reader: *zparq.Reader, top_leve
 }
 
 /// The record stream as an Arrow C Data stream, pulled through its `get_next`
-/// callback until the end or an error status.
+/// callback until the end, an error status, or `single_rows` batches.
 fn exportedRecordStream(allocator: Allocator, reader: *const zparq.Reader) !void {
     var records = zparq.RecordBatchReader.init(allocator, reader, .{ .max_rows = 1 }) catch |err| return passOom(err);
     var stream = zparq.arrow.exportRecordStream(records) catch |err| {
@@ -344,7 +372,7 @@ fn exportedRecordStream(allocator: Allocator, reader: *const zparq.Reader) !void
         return passOom(err);
     };
     defer if (stream.release) |release| release(&stream);
-    while (true) {
+    for (0..single_rows) |_| {
         var array: zparq.arrow.Array = .{};
         if (stream.get_next.?(&stream, &array) != 0) break;
         const release = array.release orelse break;
@@ -450,6 +478,11 @@ fn drainArrowStream(stream: *zparq.arrow.Stream) void {
     }
 }
 
+/// Batches of one record that a read takes from a stream. They cross pages and row groups
+/// of the small files, and past them a long file repeats itself. The checks that compare
+/// values read every one.
+const single_rows = 200;
+
 const default_batch_rows = (zparq.RecordBatchReaderOptions{}).max_rows;
 
 /// The decode budget of the small-budget leak reads: small enough that some pages
@@ -482,34 +515,23 @@ fn failurePoint(i: usize, points: usize, allocations: usize) usize {
 fn leaks(w: *Io.Writer, io: Io, path: []const u8, bytes: []const u8, max_failures: usize, forced_leak: bool, part: Part) !bool {
     const input: Input = .{ .bytes = bytes, .io = io, .path = path, .forced_leak = forced_leak };
     var allocations: usize = 0;
+    var ledger: Ledger = .{};
+    defer ledger.deinit();
     for ([_]bool{ false, true }) |from_file| {
-        var debug: std.heap.DebugAllocator(.{}) = .init;
-        var counting = std.testing.FailingAllocator.init(debug.allocator(), .{});
+        var counting = std.testing.FailingAllocator.init(ledger.allocator(), .{});
         _ = readEverything(counting.allocator(), input, from_file, .{}) catch |err| {
-            _ = debug.deinit();
             try w.print("FAIL\t{s}\tunexpected {t} without an induced failure\n", .{ path, err });
             return false;
         };
-        if (debug.deinit() == .leak) {
-            try w.print("FAIL\t{s}\tleak reading from {s}\n", .{ path, if (from_file) "file" else "buffer" });
+        if (!ledger.settle()) {
+            try w.print("FAIL\t{s}\tleak or wrong free reading from {s}\n", .{ path, if (from_file) "file" else "buffer" });
             return false;
         }
         allocations = @max(allocations, counting.allocations);
     }
-    // The same reads under a small decode budget: the pages and windows that do not
-    // fit it are refused with DecodeTooLarge, and the refusals must not leak either.
-    for ([_]bool{ false, true }) |from_file| {
-        var debug: std.heap.DebugAllocator(.{}) = .init;
-        _ = readEverything(debug.allocator(), input, from_file, .{ .max_decode_bytes = small_decode_bytes }) catch |err| {
-            _ = debug.deinit();
-            try w.print("FAIL\t{s}\tunexpected {t} under a small decode budget\n", .{ path, err });
-            return false;
-        };
-        if (debug.deinit() == .leak) {
-            try w.print("FAIL\t{s}\tleak reading from {s} under a small decode budget\n", .{ path, if (from_file) "file" else "buffer" });
-            return false;
-        }
-    }
+    // One part of a sweep reads the file under the debug allocator too, which also unmaps
+    // what is freed, so a use after a free stops the program.
+    if (part.index == 0 and !try leaksStrictly(w, input)) return false;
     const points = @min(allocations, max_failures);
     var tried: usize = 0;
     var run_points: usize = 0;
@@ -518,16 +540,36 @@ fn leaks(w: *Io.Writer, io: Io, path: []const u8, bytes: []const u8, max_failure
         run_points += 1;
         const index = failurePoint(tried, points, allocations);
         for ([_]bool{ false, true }) |from_file| {
-            var debug: std.heap.DebugAllocator(.{}) = .init;
-            var failing = std.testing.FailingAllocator.init(debug.allocator(), .{ .fail_index = index });
+            var failing = std.testing.FailingAllocator.init(ledger.allocator(), .{ .fail_index = index });
             _ = readEverything(failing.allocator(), input, from_file, .{}) catch {};
-            if (debug.deinit() == .leak) {
-                try w.print("FAIL\t{s}\tleak after failing allocation {d} reading from {s}\n", .{ path, index, if (from_file) "file" else "buffer" });
+            if (!ledger.settle()) {
+                try w.print("FAIL\t{s}\tleak or wrong free after failing allocation {d} reading from {s}\n", .{ path, index, if (from_file) "file" else "buffer" });
                 return false;
             }
         }
     }
     try w.print("pass\t{s}\tallocations={d} failure_points={d}\n", .{ path, allocations, run_points });
+    return true;
+}
+
+/// Reads the file under the debug allocator, at the default limits and under a small decode
+/// budget: the pages and windows that do not fit that are refused with DecodeTooLarge, and
+/// the refusals must not leak either.
+fn leaksStrictly(w: *Io.Writer, input: Input) !bool {
+    for ([_]?usize{ null, small_decode_bytes }) |budget| for ([_]bool{ false, true }) |from_file| {
+        var debug: std.heap.DebugAllocator(.{}) = .init;
+        const options: zparq.ReaderOptions = if (budget) |bytes| .{ .max_decode_bytes = bytes } else .{};
+        const under = if (budget == null) "the default limits" else "a small decode budget";
+        _ = readEverything(debug.allocator(), input, from_file, options) catch |err| {
+            _ = debug.deinit();
+            try w.print("FAIL\t{s}\tunexpected {t} under {s}\n", .{ input.path, err, under });
+            return false;
+        };
+        if (debug.deinit() == .leak) {
+            try w.print("FAIL\t{s}\tleak reading from {s} under {s}\n", .{ input.path, if (from_file) "file" else "buffer", under });
+            return false;
+        }
+    };
     return true;
 }
 
@@ -550,6 +592,8 @@ fn corrupt(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []con
     };
     var decoded: usize = 0;
     var flipped: usize = 0;
+    var ledger: Ledger = .{};
+    defer ledger.deinit();
     for (0..offsets) |i| {
         if (!part.owns(i)) continue;
         flipped += 1;
@@ -557,10 +601,9 @@ fn corrupt(w: *Io.Writer, gpa: Allocator, io: Io, path: []const u8, bytes: []con
         copy[offset] ^= 0xff;
         defer copy[offset] ^= 0xff;
         for (option_sets) |options| {
-            var debug: std.heap.DebugAllocator(.{}) = .init;
-            const count = readEverything(debug.allocator(), .{ .bytes = copy, .io = io, .path = path }, false, options);
-            if (debug.deinit() == .leak) {
-                try w.print("FAIL\t{s}\tleak after flipping byte {d}\n", .{ path, offset });
+            const count = readEverything(ledger.allocator(), .{ .bytes = copy, .io = io, .path = path }, false, options);
+            if (!ledger.settle()) {
+                try w.print("FAIL\t{s}\tleak or wrong free after flipping byte {d}\n", .{ path, offset });
                 return .fail;
             }
             decoded += try count;

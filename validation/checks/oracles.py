@@ -2,8 +2,7 @@
 
   oracles.py compare     --zparq DUMP --parquet-rs DUMP [--allow-unsupported] FILE...
   oracles.py conformance --zparq DUMP --parquet-rs DUMP --corpus DIR --expected TSV [--overrides TSV] [--bless]
-  oracles.py mutate      --zparq DUMP --parquet-rs DUMP --rules TSV --output DIR
-                         [--seed N] [--duration SECONDS | --cases N | --case K] FILE...
+  oracles.py judge       --zparq DUMP --parquet-rs DUMP --rules TSV [--workers N] LIST...
 
 Both dumps write one JSON object per row group and leaf column (validation
 adapters/dump.zig and tools/peers/parquet-rs). zparq runs in its spaced
@@ -23,12 +22,11 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import itertools
 import json
 from pathlib import Path
-import random
-import shutil
+import re
 import subprocess
 import tempfile
 import sys
@@ -37,6 +35,7 @@ import time
 import types
 import weakref
 
+from dump_text import agree
 from dumps import capture
 
 # Both readers run with 1 GiB of address space and no core dump: a limit of one byte,
@@ -46,9 +45,12 @@ from dumps import capture
 # crash; the case file reproduces any failure. prlimit applies the limits and
 # then execs the reader, so the reader's exit status or signal is its own.
 MEMORY_LIMIT = 1 << 30
-# Mutation cases run this many at a time (--workers); each case is seeded by its index,
-# and results are bookkept in index order on the main thread.
+# Cases that are judged at a time (--workers).
 WORKERS = 2
+# A line of at most this many bytes is parsed when it is read, so malformed output shows
+# at once. A longer one is checked at its two ends and parsed when its values are needed.
+PARSED_AT_ONCE = 1 << 16
+LONG_LINE = re.compile(rb'\{"group":(\d+),"column":(\d+),')
 
 
 def limited(argv):
@@ -68,18 +70,40 @@ class Columns(Mapping):
         self.lock = threading.Lock()
         weakref.finalize(self, output.close)
 
-    def __getitem__(self, key):
+    def raw(self, key):
+        """The line of a column, as the dump wrote it."""
         offset, length = self.index[key]
         with self.lock:
             self.output.seek(offset)
-            raw = self.output.read(length)
-        return json.loads(raw.decode("utf-8", "replace"))
+            return self.output.read(length)
+
+    def __getitem__(self, key):
+        return json.loads(self.raw(key).decode("utf-8", "replace"))
 
     def __iter__(self):
         return iter(self.index)
 
     def __len__(self):
         return len(self.index)
+
+    def readable(self):
+        """The keys of the columns that were read, not refused. A quote inside a name is
+        escaped and a value holds none, so the text of the field is the field."""
+        return [key for key in self.index if b',"error":"' not in self.raw(key)]
+
+
+def readable_keys(columns):
+    """The keys of the columns of a dump that hold no error."""
+    return columns.readable() if isinstance(columns, Columns) else [key for key, column in columns.items() if "error" not in column]
+
+
+def same_column(first, second, key):
+    """Whether two dumps by one program hold the same column under a key."""
+    if key not in first or key not in second:
+        return False
+    if isinstance(first, Columns) and isinstance(second, Columns):
+        return first.raw(key) == second.raw(key)
+    return first[key] == second[key]
 
 
 class Run:
@@ -122,8 +146,15 @@ class Run:
             output.seek(0)
             offset = 0
             for raw in output:
-                entry = json.loads(raw.decode("utf-8", "replace"))
-                index[(entry["group"], entry["column"])] = (offset, len(raw))
+                if len(raw) <= PARSED_AT_ONCE:
+                    entry = json.loads(raw.decode("utf-8", "replace"))
+                    key = entry["group"], entry["column"]
+                else:
+                    start = LONG_LINE.match(raw)
+                    if start is None or not raw.endswith((b"]}\n", b'"}\n', b"null}\n")):
+                        raise ValueError(f"a line of {len(raw)} bytes that is no column")
+                    key = int(start[1]), int(start[2])
+                index[key] = (offset, len(raw))
                 offset += len(raw)
         except (ValueError, KeyError, TypeError) as error:
             self.status = "crash"
@@ -200,6 +231,10 @@ class FileResult:
             return ",".join(["peer-reject", *(f"unsupported:{name}" for name in refused)])
         outcomes = set()
         for key in sorted(set(z.columns) | set(r.columns)):
+            # The text decides most columns; only the others are parsed.
+            if isinstance(z.columns, Columns) and isinstance(r.columns, Columns) and key in z.columns and key in r.columns \
+                    and agree(z.columns.raw(key), r.columns.raw(key)):
+                continue
             zc, rc = z.columns.get(key), r.columns.get(key)
             if zc is None or rc is None:
                 self.details.append(f"group {key[0]} column {key[1]}: reported by only one reader")
@@ -223,7 +258,13 @@ class FileResult:
 
 
 def check_file(args, path):
-    return FileResult(path, dump_zparq(args.zparq, path, args.timeout, args.zparq_layout), dump_parquet_rs(args.parquet_rs, path, args.timeout))
+    return check_layouts(args, path, [args.zparq_layout])[0]
+
+
+def check_layouts(args, path, layouts):
+    """The result of a file in each layout of zparq, against one run of parquet-rs."""
+    peer = dump_parquet_rs(args.parquet_rs, path, args.timeout)
+    return [FileResult(path, dump_zparq(args.zparq, path, args.timeout, layout), peer) for layout in layouts]
 
 
 def cmd_compare(args):
@@ -328,48 +369,6 @@ def cmd_conformance(args):
     return 1 if failures else 0
 
 
-MUTATIONS = ("flip-bit", "set-byte", "zero-run", "truncate", "delete-run", "duplicate-run")
-# The share of cases aimed at the footer. Most cases change page bytes, where
-# pages are decoded; the footer cases exercise the footer parser.
-FOOTER_SHARE = 0.2
-
-
-def mutate_bytes(data, rng):
-    """Returns the damaged bytes, the changes made, and the region the case aims
-    at: "footer" or "page". A page case changes bytes from the leading magic to the
-    footer; a file with no page region is changed anywhere."""
-    data = bytearray(data)
-    footer_length = int.from_bytes(data[-8:-4], "little") if len(data) >= 12 else 0
-    footer_start = max(0, len(data) - 8 - min(footer_length, len(data)))
-    footer_aim = footer_start < len(data) and rng.random() < FOOTER_SHARE
-    if footer_aim:
-        low, high, region = footer_start, len(data), "footer"
-    elif footer_start > 4:
-        low, high, region = 4, footer_start, "page"
-    else:
-        low, high, region = 0, len(data), "page"
-    changes = []
-    for _ in range(rng.randint(1, 3)):
-        kind = rng.choice(MUTATIONS)
-        offset = rng.randrange(low, high) if high > low else 0
-        offset = min(offset, max(0, len(data) - 1))
-        length = rng.randint(1, 16)
-        if kind == "flip-bit" and data:
-            data[offset] ^= 1 << rng.randrange(8)
-        elif kind == "set-byte" and data:
-            data[offset] = rng.choice((0x00, 0xFF, 0x7F, 0x80, rng.randrange(256)))
-        elif kind == "zero-run":
-            data[offset:offset + length] = bytes(len(data[offset:offset + length]))
-        elif kind == "truncate":
-            del data[offset:]
-        elif kind == "delete-run":
-            del data[offset:offset + length]
-        elif kind == "duplicate-run":
-            data[offset:offset] = data[offset:offset + length]
-        changes.append(f"{kind}@{offset}")
-    return bytes(data), changes, region
-
-
 AGREEMENT = {"pass", "both-reject", "both-column-error"}
 
 
@@ -393,8 +392,7 @@ def rule_matches(part, details, rule):
 def matches_original(result, original):
     """Whether every column zparq read equals the undamaged file's column. With no
     column read this holds vacuously: zparq's refusal is not compared with any peer's."""
-    readable = {key: column for key, column in result.zparq.columns.items() if "error" not in column}
-    return all(original.columns.get(key) == column for key, column in readable.items())
+    return all(same_column(original.columns, result.zparq.columns, key) for key in readable_keys(result.zparq.columns))
 
 
 def record_refusals(record):
@@ -425,7 +423,9 @@ def explained(result, rules, original, peer=None, record=None):
     """
     if result.outcome == "crash":
         return False
-    readable = {key: column for key, column in result.zparq.columns.items() if "error" not in column}
+    if all(part in AGREEMENT for part in result.outcome.split(",")):
+        return True
+    readable = readable_keys(result.zparq.columns)
     matched = original is not None and matches_original(result, original)
     peer_crashed = "peer-crash" in result.outcome.split(",")
     cache = {}
@@ -454,12 +454,13 @@ def explained(result, rules, original, peer=None, record=None):
         found = verdicts()
         if found is None:
             return False
-        for key, column in readable.items():
+        for key in readable:
             verdict = found.get(key)
             if verdict == "agree":
                 continue
-            if verdict == "refused" and original is not None and original.columns.get(key) == column:
+            if verdict == "refused" and original is not None and same_column(original.columns, result.zparq.columns, key):
                 continue
+            column = result.zparq.columns[key]
             if verdict in ("differ", "refused") and read_alike(key, column) and column["path"][0] in refused_fields():
                 continue
             # parquet-rs crashed and PyArrow refuses, so no peer reads the column;
@@ -477,6 +478,9 @@ def explained(result, rules, original, peer=None, record=None):
                 continue
             return False
         if part.startswith("peer") and matched:
+            continue
+        # A crash of parquet-rs says nothing of zparq when PyArrow reads every column alike.
+        if part == "peer-crash" and agree_all():
             continue
         if any(rule_matches(part, result.details, rule) for rule in rules) and checked():
             continue
@@ -513,7 +517,11 @@ class PyArrowChild:
 
     def verdicts(self, path, zparq_columns, reader="pyarrow"):
         readable = [[key[0], key[1], column] for key, column in zparq_columns.items() if "error" not in column]
-        request = {"path": str(path), "columns": readable, "reader": reader, "group_rows": group_rows(zparq_columns)}
+        answer = self.ask({"path": str(path), "columns": readable, "reader": reader, "group_rows": group_rows(zparq_columns)})
+        return None if answer is None else {(group, column): verdict for group, column, verdict in answer}
+
+    def ask(self, request):
+        """The child's answer, or None when it crashed or timed out."""
         if self.process is None or self.process.poll() is not None:
             self.start()
         line = ""
@@ -530,7 +538,7 @@ class PyArrowChild:
         if not line.endswith("\n"):
             self.close()
             return None
-        return {(group, column): verdict for group, column, verdict in json.loads(line)}
+        return json.loads(line)
 
     def close(self):
         if self.process is not None:
@@ -546,6 +554,9 @@ def pyarrow_child():
 
     for line in sys.stdin:
         request = json.loads(line)
+        if "ipc" in request:
+            print(json.dumps(ipc_verdict(*request["ipc"])), flush=True)
+            continue
         if request.get("reader") == "duckdb":
             verdicts = duckdb_verdicts(compare_pyarrow, request)
         else:
@@ -601,16 +612,37 @@ def group_leaves(compare_pyarrow, reference, group, wanted_leaves):
     # A struct or list that holds a damaged leaf is refused whole, though its other
     # leaves may read alone. Each leaf still missing is read by its own path.
     for leaf in wanted_leaves:
-        if leaf in leaves:
-            continue
-        try:
-            table = reference.read_row_group(group, columns=[reference.schema.column(leaf).path])
-            found = compare_pyarrow.expected_leaves(table, reference.schema, first=leaf)
-        except Exception:
-            continue
-        if len(found) == 1 and table.num_rows == rows:
-            leaves[leaf] = found[0]
+        if leaf not in leaves and (alone := leaf_alone(compare_pyarrow, reference, group, leaf)) is not None:
+            leaves[leaf] = alone
     return leaves, rows
+
+
+def leaf_alone(compare_pyarrow, reference, group, leaf):
+    """PyArrow's expected leaf when it reads no other column, or None if it cannot."""
+    try:
+        table = reference.read_row_group(group, columns=[reference.schema.column(leaf).path])
+        found = compare_pyarrow.expected_leaves(table, reference.schema, first=leaf)
+    except Exception:
+        return None
+    return found[0] if len(found) == 1 and table.num_rows == reference.metadata.row_group(group).num_rows else None
+
+
+# The bytes of an INT32 that a column of a narrower integer uses.
+NARROW = {"INT_8": 1, "UINT_8": 1, "INT_16": 2, "UINT_16": 2}
+
+
+def narrowed(record, column):
+    """The record with each value of a narrow integer column cut to its width and
+    extended again, as PyArrow reads a stored INT32 that is out of the type's range."""
+    size = NARROW.get(column.converted_type)
+    if size is None:
+        return record
+
+    def cut(value):
+        number = int.from_bytes(bytes.fromhex(value)[:size], "little", signed=column.converted_type.startswith("INT"))
+        return number.to_bytes(4, "little", signed=number < 0).hex()
+
+    return {**record, "values": [None if value is None else cut(value) for value in record["values"]]}
 
 
 def pyarrow_verdicts(compare_pyarrow, request):
@@ -633,15 +665,110 @@ def pyarrow_verdicts(compare_pyarrow, request):
                 verdicts[key] = "refused"
                 continue
             leaf = leaves[key[1]]
-            record = wanted[key]
-            try:
-                if ".".join(record.get("path", [])) != leaf["column"].path:
-                    raise ValueError("path differs")
-                compare_pyarrow.validate_column(record, leaf, rows)
-                verdicts[key] = "agree"
-            except Exception:
-                verdicts[key] = "differ"
+            record = narrowed(wanted[key], leaf["column"])
+
+            def agrees(leaf):
+                try:
+                    if ".".join(record.get("path", [])) != leaf["column"].path:
+                        raise ValueError("path differs")
+                    compare_pyarrow.validate_column(record, leaf, rows)
+                    return True
+                except Exception:
+                    return False
+
+            # PyArrow takes a struct's nulls from one of its leaves. When damage makes the
+            # leaves disagree, the others are right only when they are read alone.
+            verdicts[key] = "agree" if agrees(leaf) or ((alone := leaf_alone(compare_pyarrow, reference, group, key[1])) is not None and agrees(alone)) else "differ"
     return [(group, column, verdict) for (group, column), verdict in verdicts.items()]
+
+
+# What PyArrow's full validation says of a value that its type does not allow. Both readers
+# pass values on as they are stored, so only the other messages, which are about lengths,
+# offsets, indices, and views, are of arrays that must not be handed out.
+VALUE_RULES = ("Invalid UTF8", "does not fit in precision", "whole number of days", "within the acceptable range", "padding bytes were not all zero",
+               "has inlined prefix")
+
+
+NAME_REFUSED = "Python takes no field name that is not UTF-8"
+
+
+def ipc_verdict(damaged, written):
+    """What PyArrow says of a damaged IPC file and of the stream that zparq wrote from what
+    it read there: invalid when the stream holds arrays that are not valid Arrow (VALUE_RULES aside), refused
+    when PyArrow does not take the damaged file itself, else agree or differ.
+
+    Names are not compared, since a name in Arrow's C interface ends at a NUL. A file holds
+    its schema twice, and PyArrow takes the copy that zparq does not, so a type that differs
+    there is no fault either."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    from equality import equal_array
+
+    def difference(first, second):
+        """What differs between two arrays, or None. Struct fields are taken by position."""
+        nested = [(pa.types.is_struct(array.type), pa.types.is_map(array.type), pa.types.is_list(array.type)) for array in (first, second)]
+        if nested[0] != nested[1] or not any(nested[0]) and first.type != second.type:
+            return f"type {first.type}, zparq {second.type}"
+        if not first.is_valid().equals(second.is_valid()):
+            return f"nulls of {first.type}"
+        if not any(nested[0]):
+            return None if equal_array(first, second) else f"values of {first.type}"
+        first, second = first.filter(first.is_valid()), second.filter(second.is_valid())
+        if pa.types.is_struct(first.type):
+            if first.type.num_fields != second.type.num_fields:
+                return f"type {first.type}, zparq {second.type}"
+            pairs = [(first.field(place), second.field(place)) for place in range(first.type.num_fields)]
+        elif not pc.list_value_length(first).equals(pc.list_value_length(second)):
+            return f"lengths of {first.type}"
+        else:
+            pairs = [(first.keys, second.keys), (first.items, second.items)] if pa.types.is_map(first.type) else [(first.flatten(), second.flatten())]
+        return next((found for found in (difference(*pair) for pair in pairs) if found), None)
+
+    def is_file(path):
+        with open(path, "rb") as source:
+            return source.read(6) == b"ARROW1"
+
+    def batches(path):
+        """The batches up to the first that cannot be read, and the error."""
+        found = []
+        try:
+            reader = pa.ipc.open_file(pa.memory_map(path)) if is_file(path) else pa.ipc.open_stream(path)
+            count = reader.num_record_batches if hasattr(reader, "num_record_batches") else None
+            for index in itertools.count():
+                if index == count:
+                    break
+                batch = reader.read_next_batch() if count is None else reader.get_batch(index)
+                for column in batch.columns:
+                    try:
+                        column.validate(full=True)
+                    except pa.ArrowInvalid as error:
+                        if not any(rule in str(error) for rule in VALUE_RULES):
+                            raise
+                found.append(batch)
+        except StopIteration:
+            pass
+        except UnicodeDecodeError:
+            return found, NAME_REFUSED
+        except (pa.ArrowException, OSError, ValueError) as error:
+            return found, str(error)
+        return found, None
+
+    ours, wrong = batches(written)
+    if wrong == NAME_REFUSED:
+        return ["refused", wrong]
+    if wrong is not None:
+        return ["invalid", wrong]
+    theirs, refusal = batches(damaged)
+    for number, (left, right) in enumerate(zip(theirs, ours)):
+        if left.num_rows != right.num_rows or left.num_columns != right.num_columns:
+            return ["differ", f"batch {number}: {left.num_rows} rows of {left.num_columns} columns, zparq {right.num_rows} of {right.num_columns}"]
+        for index, (expected, actual) in enumerate(zip(left.columns, right.columns)):
+            found = difference(expected, actual)
+            if found and not (found.startswith("type ") and is_file(damaged)):
+                return ["differ", f"batch {number} column {index}: {found}"]
+    if len(ours) > len(theirs):
+        return ["refused", refusal or f"PyArrow reads {len(theirs)} batches, zparq {len(ours)}"]
+    return ["agree", ""]
 
 
 def duckdb_column(compare_pyarrow, piece, record):
@@ -714,17 +841,6 @@ def describe_checks(checked):
     return ", ".join(f"{label} {counts[label]}" for label in sorted(counts)) or "no column read"
 
 
-def mutation_case(args, inputs, index, work):
-    """Writes case INDEX, checks it, and returns what the main thread records.
-    The case file stays in place until the main thread has kept it or not."""
-    rng = random.Random(f"{args.seed}:{index}")
-    source, data = inputs[rng.randrange(len(inputs))]
-    mutated, changes, region = mutate_bytes(data, rng)
-    case = work / f"case-{index}.parquet"
-    case.write_bytes(mutated)
-    return source, changes, region, case, check_file(args, case)
-
-
 def record_run(args, case):
     """The assembled record-layout dump of a mutation case: each top-level field
     the record layout refuses when it assembles its arrays, with an error for
@@ -732,74 +848,46 @@ def record_run(args, case):
     return dump_zparq(args.zparq, case, args.timeout, "assembled")
 
 
-def cmd_mutate(args):
+def cmd_judge(args):
+    """Judges the cases that `validate fuzz --keep` kept: damaged files of which zparq read
+    a column otherwise than in the undamaged file. See `explained` for what passes."""
     rules = load_rules(args.rules)
-    # Sorted by path, so a case depends on the seed and the set of files, not on
-    # the order in which the shell expanded them.
-    inputs = [(path, path.read_bytes()) for path in sorted(args.files, key=str)]
-    args.output.mkdir(parents=True, exist_ok=False)
-    work = args.output / "cases"
-    work.mkdir()
-    originals = {path: dump_zparq(args.zparq, path, args.timeout, args.zparq_layout) for path, _ in inputs}
-    counts, regions, unexplained, kept = {}, {}, 0, {}
+    cases, ipc_cases = [], []
+    for listing in args.lists:
+        for line in listing.read_text().splitlines():
+            index, source, reads, changes = line.split("\t")
+            if not source.endswith(".parquet"):
+                ipc_cases.append((listing.with_name(f"case-{index}.arrow"), Path(source), changes))
+                continue
+            layouts = {"columns": ["spaced"], "records": ["record"], "both": ["spaced", "record"]}[reads]
+            cases.append((listing.with_name(f"case-{index}.parquet"), Path(source), layouts, changes))
+    sources = sorted({(source, layout) for _, source, layouts, _ in cases for layout in layouts}, key=str)
+    counts, unexplained = {}, 0
     pyarrow = PyArrowChild(args.timeout)
-    deadline = time.monotonic() + args.duration if args.duration else None
-    indices = iter([args.case] if args.case is not None else range(args.cases if args.cases else 1 << 62))
-    total = 0
-    pending = deque()
-
-    def submit(pool):
-        while len(pending) < 2 * args.workers:
-            if deadline and time.monotonic() > deadline:
-                return
-            index = next(indices, None)
-            if index is None:
-                return
-            pending.append((index, pool.submit(mutation_case, args, inputs, index, work)))
-
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        submit(pool)
-        while pending:
-            index, future = pending.popleft()
-            source, changes, region, case, result = future.result()
-            submit(pool)
-            total += 1
-            outcome = result.outcome
-            counts[outcome] = counts.get(outcome, 0) + 1
-            tally = regions.setdefault(region, {"cases": 0, "outcomes": {}})
-            tally["cases"] += 1
-            tally["outcomes"][outcome] = tally["outcomes"].get(outcome, 0) + 1
-            bad = not explained(result, rules, originals[source], peer=lambda found: pyarrow.verdicts(case, found.zparq.columns),
-                                record=lambda: record_run(args, case))
-            if bad:
+        originals = dict(zip(sources, pool.map(lambda key: dump_zparq(args.zparq, key[0], args.timeout, key[1]), sources)))
+        # The dumps hold every value, so only a few cases wait at a time.
+        for start in range(0, len(cases), 4 * args.workers):
+            batch = cases[start:start + 4 * args.workers]
+            judged = pool.map(lambda item: check_layouts(args, item[0], item[2]), batch)
+            for case, source, layout, changes, result in ((case, source, layout, changes, result) for (case, source, layouts, changes), results in zip(batch, judged)
+                                                          for layout, result in zip(layouts, results)):
+                counts[result.outcome] = counts.get(result.outcome, 0) + 1
+                if explained(result, rules, originals[source, layout], peer=lambda found: pyarrow.verdicts(case, found.zparq.columns),
+                             record=lambda: record_run(args, case)):
+                    continue
                 unexplained += 1
-                kind = outcome.split(":")[0]
-                kept[kind] = kept.get(kind, 0) + 1
-                if kept[kind] <= 3 or args.case is not None:
-                    keep = args.output / f"unexplained-{index}.parquet"
-                    shutil.copyfile(case, keep)
-                    (args.output / f"unexplained-{index}.txt").write_text(
-                        f"seed {args.seed} case {index}\nsource {source}\nchanges {' '.join(changes)}\noutcome {outcome}\n"
-                        + "\n".join(result.details) + "\n")
-                print(f"FAIL\tcase {index}\t{outcome}\t{source.name} {' '.join(changes)}")
+                print(f"FAIL\t{case}\t{layout}\t{result.outcome}\t{source.name} {changes}")
                 for detail in result.details[:3]:
                     print(f"\t{detail}")
-            case.unlink()
+    for case, source, changes in ipc_cases:
+        verdict, reason = pyarrow.ask({"ipc": [str(case), str(case.with_suffix(".out"))]}) or ("peer-crash", "PyArrow crashed or timed out")
+        counts[f"ipc-{verdict}"] = counts.get(f"ipc-{verdict}", 0) + 1
+        if verdict in ("invalid", "differ"):
+            unexplained += 1
+            print(f"FAIL\t{case}\tipc\t{verdict}\t{source.name} {changes}\n\t{reason}")
     pyarrow.close()
-    work.rmdir()
-    summary = {
-        "seed": args.seed,
-        "cases": total,
-        "unexplained": unexplained,
-        "outcomes": counts,
-        "regions": regions,
-        "inputs": [{"path": str(path), "bytes": len(data)} for path, data in inputs],
-    }
-    (args.output / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-    print(f"cases={total} unexplained={unexplained} " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
-    if total == 0:
-        print("no case ran")
-        return 1
+    print(f"cases={len(cases) + len(ipc_cases)} readings={sum(counts.values())} unexplained={unexplained} " + " ".join(f"{k}={v}" for k, v in sorted(counts.items(), key=lambda item: -item[1])[:8]))
     return 1 if unexplained else 0
 
 
@@ -824,20 +912,13 @@ def main(argv=None):
     conformance.add_argument("--expected", type=Path, required=True)
     conformance.add_argument("--overrides", type=Path, help="outcomes that replace the recorded ones for their files")
     conformance.add_argument("--bless", action="store_true")
-    mutate = commands.add_parser("mutate")
-    common(mutate)
-    mutate.add_argument("--rules", type=Path, required=True)
-    mutate.add_argument("--output", type=Path, required=True)
-    mutate.add_argument("--seed", type=int, default=1)
-    mutate.add_argument("--duration", type=float)
-    mutate.add_argument("--workers", type=int, default=WORKERS)
-    mutate.add_argument("--cases", type=int)
-    mutate.add_argument("--case", type=int)
-    mutate.add_argument("files", nargs="+", type=Path)
+    judge = commands.add_parser("judge")
+    common(judge)
+    judge.add_argument("--rules", type=Path, required=True)
+    judge.add_argument("--workers", type=int, default=WORKERS)
+    judge.add_argument("lists", type=Path, nargs="+", help="the cases-K.tsv files that `validate fuzz --keep` wrote, beside their cases")
     args = parser.parse_args(argv)
-    if args.command == "mutate" and not (args.duration or args.cases or args.case is not None):
-        parser.error("mutate needs --duration, --cases, or --case")
-    return {"compare": cmd_compare, "conformance": cmd_conformance, "mutate": cmd_mutate}[args.command](args)
+    return {"compare": cmd_compare, "conformance": cmd_conformance, "judge": cmd_judge}[args.command](args)
 
 
 if __name__ == "__main__":

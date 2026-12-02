@@ -43,12 +43,12 @@
 # Options:
 #   --output DIR     run directory (default: a new one under tmp/validation/)
 #   --seed N         mutation seed (default: one drawn from the built program)
-#   --duration S     mutation campaign length in seconds (default 60)
+#   --duration S     seconds of fuzzing (default 10)
 #   --jobs N         stages that run side by side, and build jobs (default 6)
 #   --memory GIB     memory for the stages that run side by side, shared out
 #                    among the jobs (default 6); each job also gets one core
 #   --deep           the exhaustive form of every check: each damaged byte and failed
-#                    allocation, every corpus file, and five-minute campaigns
+#                    allocation, every corpus file, and five minutes of fuzzing
 #   --fresh          run every stage, also those that passed with the same inputs
 #   --strict         a stage whose peer or tool is missing fails the run
 #   --bless          record outcomes for corpus files that have none
@@ -80,7 +80,7 @@ checks="$validation/checks"
 bin="$root/tools/bin"
 # The Zig command that builds the validation packages: ZPARQ_ZIG (default zig).
 zig=${ZPARQ_ZIG:-zig}
-output="" seed="" duration=60 jobs=6 memory=6 strict=0 bless=0 tier="" deep=0 fresh=0
+output="" seed="" duration=10 jobs=6 memory=6 strict=0 bless=0 tier="" deep=0 fresh=0
 modes=() inputs=()
 
 usage() { sed -n '2,/^set -uo/{/^set -uo/!p}' "$0" | sed 's/^# \{0,1\}//'; }
@@ -113,15 +113,15 @@ if [[ " ${modes[*]} " == *" release "* ]]; then
   tier=${tier:-standard}
   (( deep )) && consumer_modes="Debug ReleaseFast"
 fi
-(( deep && duration == 60 )) && duration=300
+(( deep && duration == 10 )) && duration=300
 # How far the sweeps go, and the corpus files left out: those that repeat the schema and
 # the writer of a smaller file. real-memory reads them still, since it is about length.
-offsets=500 failures=300 corpus_cases=20 writer_rows=16385 prune_cases=8 copy_limit=$(( 64 << 20 ))
+offsets=1500 failures=2000 corpus_cases=40 writer_rows=16385 prune_cases=8 copy_limit=$(( 64 << 20 ))
 skip=(--skip "hits_2.parquet,hits_3.parquet,hits_1x6.parquet,lineitem_sf1_duckdb.parquet,lineitem_sf10_duckdb.parquet,stream-100m.parquet")
 # The files of one table in other codecs and page versions: read alike, so written alike.
 skip_written=(--skip "matrix-snappy-v1.parquet,matrix-gzip-v1.parquet,matrix-zstd-v2.parquet,matrix-lz4-raw-v2.parquet,matrix-brotli-v1.parquet,matrix-zstd-nodict-v2.parquet,matrix-snappy-oldpages.parquet")
 if (( deep )); then
-  offsets=4000 failures=2000 corpus_cases=40 writer_rows=65537 prune_cases=24 copy_limit=$(( 1 << 30 ))
+  offsets=1000000 failures=1000000 corpus_cases=400 writer_rows=65537 prune_cases=24 copy_limit=$(( 1 << 30 ))
   skip=() skip_written=()
 fi
 
@@ -208,8 +208,6 @@ execute() {
       argv=(bash "$job")
     fi
     cap=$job_memory quota=100
-  elif [[ $kind == half ]]; then
-    cap=$(( memory * 512 )) quota=$(( jobs * 50 ))
   else
     # A serial stage may use the whole memory budget and one core per build job.
     cap=$(( memory * 1024 )) quota=$(( jobs * 100 ))
@@ -315,8 +313,6 @@ declare_stage() {
 
 stage() { declare_stage serial "$@"; }
 parallel_stage() { declare_stage parallel "$@"; }
-# One of two stages that share the whole budget between them.
-half_stage() { declare_stage half "$@"; }
 
 # The ReleaseFast build: the timed stages measure it, so it is declared once.
 fast_declared=0
@@ -597,7 +593,7 @@ for mode in "${modes[@]}"; do
       parallel_stage record-identity "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/record_identity.py" --dump "$safe/bin/zparq-dump" --record-rows 1 "${fixtures[@]}" "${inputs[@]}"
       parallel_stage record-oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-dump" -- "$python" -B "$checks/oracles.py" compare --zparq "$safe/bin/zparq-dump" --zparq-layout record --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage record-oracles-tiny "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-dump" -- "$python" -B "$checks/oracles.py" compare --zparq "$safe/bin/zparq-dump" --zparq-layout record:1 --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
-      parallel_stage leak-control "$safe/bin/validate" -- bash -c 'out=$("$1" leaks --forced-leak "$2" 2>&1); status=$?; sed "s/^/control: /" <<<"$out"; [ "$status" -eq 1 ] && grep -q "^FAIL.*leak reading" <<<"$out"' _ "$safe/bin/validate" "$root/tests/data/flat_plain.parquet"
+      parallel_stage leak-control "$safe/bin/validate" -- bash -c 'out=$("$1" leaks --forced-leak "$2" 2>&1); status=$?; sed "s/^/control: /" <<<"$out"; [ "$status" -eq 1 ] && grep -q "^FAIL.*leak" <<<"$out"' _ "$safe/bin/validate" "$root/tests/data/flat_plain.parquet"
       parallel_stage interop "$python" "$safe/lib/libzparq_interop.so" -- "$python" -B "$checks/interop_check.py" "$safe/lib/libzparq_interop.so"
       parallel_stage writer "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zparq-rewrite" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/writer" --rows "$writer_rows"
       parallel_stage writer-2049 "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zparq-rewrite" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/writer-2049" --rows 2049
@@ -625,10 +621,7 @@ for mode in "${modes[@]}"; do
       mapfile -t mutation_inputs < <(printf '%s\n' "${fixtures[@]}"; corpus_passing)
       # Each build draws its own cases, so runs over a changing reader cover new ones.
       [[ -n $seed ]] || seed=$(( $(cksum <"$safe/bin/validate" | cut -d' ' -f1) % 1000000 ))
-      drain
-      mutate_workers=$(( jobs > 3 ? jobs / 2 : 2 ))
-      half_stage mutate "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" mutate --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" --rules "$validation/mutate/rules.tsv" --output "$output/mutate" --seed "$seed" --duration "$duration" --workers "$mutate_workers" "${mutation_inputs[@]}"
-      half_stage mutate-record "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" -- "$python" -B "$checks/oracles.py" mutate --zparq "$safe/bin/zparq-dump" --zparq-layout record --parquet-rs "$bin/parquet-rs-dump" --rules "$validation/mutate/rules.tsv" --output "$output/mutate-record" --seed "$seed" --duration "$duration" --workers "$mutate_workers" "${mutation_inputs[@]}"
+      stage mutate "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" "$safe/bin/validate" "$safe/bin/zparq-dump" "$checks/oracles.py" -- bash "$checks/mutate.sh" "$safe/bin" "$python" "$checks/oracles.py" "$bin/parquet-rs-dump" "$validation/mutate/rules.tsv" "$output/mutate" "$seed" "$duration" "$jobs" "${mutation_inputs[@]}"
       ;;
     coverage)
       stage coverage "$bin/kcov" "$python" -- coverage
@@ -712,13 +705,6 @@ for line in (output / "stages.tsv").read_text().splitlines():
     last = next((text for text in reversed(log.read_text(errors="replace").splitlines() if log.exists() else []) if text.strip()), "")
     counts = {key: int(value) for key, value in re.findall(r"(?:^|\s)([a-z_]+)=(\d+)(?=\s|$)", last)}
     stages.append({"name": name, "state": stage_state, "seconds": float(seconds or 0), "summary": summary, "counts": counts, "log": f"{name}.log"})
-# A mutation campaign's own summary: its seed, cases, unexplained cases, and inputs.
-mutation = {}
-for name in ("mutate", "mutate-record"):
-    path = output / name / "summary.json"
-    if path.exists():
-        found = json.loads(path.read_text())
-        mutation[name] = {"seed": found["seed"], "cases": found["cases"], "unexplained": found["unexplained"], "inputs": len(found["inputs"])}
 changed = run("git", "status", "--porcelain")
 report = {
     "schema": 2,
@@ -740,7 +726,6 @@ report = {
         "zig": run(os.environ.get("ZPARQ_ZIG", "zig"), "version") or "unavailable",
         "peers": peers,
     },
-    "mutation": mutation,
     "stages": stages,
 }
 (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")

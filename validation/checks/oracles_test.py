@@ -5,14 +5,15 @@ import argparse
 import copy
 from contextlib import redirect_stdout
 import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from oracles import AGREEMENT, FOOTER_SHARE, FileResult, Run, cmd_conformance, compare_column, explained, mutate_bytes, pyarrow_verdicts, zparq_output
+from dump_text import agree
+from oracles import AGREEMENT, FileResult, Run, cmd_conformance, compare_column, explained, pyarrow_verdicts, zparq_output
 
-import random
 import sys
 
 FLAT_Z = {"path": ["b"], "physical": 0, "rows": 4, "values": ["1", None, "0", "1"], "definition_levels": None, "repetition_levels": None}
@@ -53,6 +54,53 @@ class CompareColumn(unittest.TestCase):
         z = copy.deepcopy(FLAT_Z)
         z["rows"] = 5
         self.assertIn("rows", compare_column(z, FLAT_R))
+
+
+def line(values, definition, repetition=None, **head):
+    """One line of a dump, in the order of fields both dumps write."""
+    leaf = {"group": 0, "column": 0, "path": ['a "b"', "c"], "max_definition_level": 1, "max_repetition_level": 0, "physical": 1,
+            "rows": len(values), **head, "values": values, "definition_levels": definition, "repetition_levels": repetition}
+    return json.dumps(leaf, separators=(",", ":")).encode() + b"\n"
+
+
+class TextAgreement(unittest.TestCase):
+    """Two lines that `agree` accepts must also be equal once parsed."""
+
+    PEER = dict(values=["0a", "", "0b"], definition=[0, 1, 0, 1, 1, 0], repetition=[], rows=6)
+
+    def test_flat_leaf_with_nulls(self):
+        peer = line(**self.PEER)
+        self.assertTrue(agree(line([None, "0a", None, "", "0b", None], None), peer))
+        for values in ([None, "0a", None, "", "0c", None], ["0a", None, None, "", "0b", None], [None, "0a", None, "0b", "", None],
+                       [None, "0a", None, "", "0b"], [None, "0a", None, "", "0b", None, None], ["0a", "", "0b"], []):
+            self.assertFalse(agree(line(values, None, rows=6), peer), values)
+
+    def test_leaf_without_values(self):
+        self.assertTrue(agree(line([None, None], None), line([], [0, 0], [], rows=2)))
+        self.assertTrue(agree(line([], None), line([], [], [])))
+        self.assertFalse(agree(line([], None, rows=2), line([], [0, 0], [], rows=2)))
+
+    def test_required_leaf_has_no_nulls(self):
+        peer = line(["0a", "0b"], [], [], max_definition_level=0)
+        self.assertTrue(agree(line(["0a", "0b"], None), peer))
+        self.assertFalse(agree(line(["0a", None, "0b"], None, rows=2), peer))
+
+    def test_levels_are_compared_as_written(self):
+        peer = line(["0a"], [3, 1], [0, 1], max_definition_level=3, max_repetition_level=1, rows=1)
+        self.assertTrue(agree(line(["0a"], [3, 1], [0, 1], rows=1), peer))
+        for changed in (line(["0a"], [3, 2], [0, 1], rows=1), line(["0a"], [3, 1], [0, 0], rows=1), line(["0a"], [3, 1], rows=1), line(["0a"], None, rows=1)):
+            self.assertFalse(agree(changed, peer))
+
+    def test_head_is_compared(self):
+        peer = line(["0a"], [1], [])
+        self.assertTrue(agree(line(["0a"], None), peer))
+        for head in ({"rows": 2}, {"physical": 2}, {"path": ["a"]}):
+            self.assertFalse(agree(line(["0a"], None, **head), peer))
+
+    def test_a_line_that_is_cut_does_not_agree(self):
+        peer = line(["0a"], [1], [])
+        for end in range(len(peer) - 1):
+            self.assertFalse(agree(line(["0a"], None), peer[:end]))
 
 
 class Classify(unittest.TestCase):
@@ -366,16 +414,7 @@ class DumpColumns(unittest.TestCase):
         self.assertIsNone(run.columns.get((2, 0)))
 
 
-class Mutate(unittest.TestCase):
-    def test_cases_are_reproducible(self):
-        data = bytes(range(256)) * 4
-        self.assertEqual(mutate_bytes(data, random.Random("1:5")), mutate_bytes(data, random.Random("1:5")))
-
-    def test_most_cases_aim_at_the_page_region(self):
-        data = (Path(__file__).resolve().parents[2] / "tests/data/flat_plain.parquet").read_bytes()
-        regions = [mutate_bytes(data, random.Random(f"1:{index}"))[2] for index in range(1000)]
-        self.assertAlmostEqual(regions.count("footer") / len(regions), FOOTER_SHARE, delta=0.05)
-
+class Judge(unittest.TestCase):
     def test_malformed_dump_output_is_a_crash_of_that_reader(self):
         self.assertEqual(Run([sys.executable, "-c", "print('not json')"], timeout=60).status, "crash")
         self.assertEqual(Run([sys.executable, "-c", "print('{\"group\": 0}')"], timeout=60).status, "crash")
