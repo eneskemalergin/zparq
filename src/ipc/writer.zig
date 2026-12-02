@@ -649,7 +649,7 @@ fn fieldOf(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64,
         const id = next_id.*;
         next_id.* += 1;
         const children = try childFields(arena, values, next_id, depth);
-        try checkChildren(value_type, children.len);
+        if (!value_type.takesChildren(children.len)) return error.InvalidSchema;
         return .{
             .name = name,
             .nullable = nullable,
@@ -661,7 +661,7 @@ fn fieldOf(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64,
     var t = try ownType(arena, try format.fromFormat(text));
     if (t == .map) t.map.keys_sorted = schema.flags & 4 != 0;
     const children = try childFields(arena, schema, next_id, depth);
-    try checkChildren(t, children.len);
+    if (!t.takesChildren(children.len)) return error.InvalidSchema;
     return .{ .name = name, .nullable = nullable, .type = t, .children = children };
 }
 
@@ -670,17 +670,6 @@ fn ownType(arena: std.mem.Allocator, t: format.Type) WriteError!format.Type {
         .timestamp => |timestamp| .{ .timestamp = .{ .unit = timestamp.unit, .zone = try arena.dupe(u8, timestamp.zone) } },
         else => t,
     };
-}
-
-fn checkChildren(t: format.Type, count: usize) WriteError!void {
-    const expected: ?usize = switch (t) {
-        .list, .large_list, .map => 1,
-        .struct_ => null,
-        else => 0,
-    };
-    if (expected) |want| {
-        if (count != want) return error.InvalidSchema;
-    }
 }
 
 /// Whether two field trees have the same types, dictionaries, and nesting. Names

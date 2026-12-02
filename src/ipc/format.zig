@@ -62,6 +62,15 @@ pub const Type = union(enum) {
     large_list,
     struct_,
     map: struct { keys_sorted: bool },
+
+    /// Whether a field of this type may have `count` child fields.
+    pub fn takesChildren(t: Type, count: usize) bool {
+        return switch (t) {
+            .list, .large_list, .map => count == 1,
+            .struct_ => true,
+            else => count == 0,
+        };
+    }
 };
 
 /// The integer type of a dictionary's indices, the value type of its entries,
@@ -505,6 +514,7 @@ fn decodeField(arena: std.mem.Allocator, table: flatbuffer.Table, depth: usize) 
         dictionary = .{ .id = try encoding.scalar(i64, 0, 0), .index = index, .ordered = (try encoding.scalar(u8, 2, 0)) != 0 };
     }
     const children: []const Field = if (try table.vector(5)) |vector| try decodeFieldVector(arena, vector, depth + 1) else &.{};
+    if (!t.takesChildren(children.len)) return error.InvalidSchema;
     return .{
         .name = try arena.dupe(u8, name),
         .nullable = nullable,
@@ -664,6 +674,37 @@ pub fn fixedWidth(t: Type) error{UnsupportedType}!usize {
         .fixed_binary => |width| @intCast(width),
         else => error.UnsupportedType,
     };
+}
+
+test "[failure] - [format]: a schema field with children that its type does not take is refused" {
+    const gpa = std.testing.allocator;
+    // Type ids of Schema.fbs: Utf8 5, Bool 6, List 12, Struct 13.
+    const cases = [_]struct { id: u8, children: usize, valid: bool }{
+        .{ .id = 5, .children = 0, .valid = true },   .{ .id = 5, .children = 1, .valid = false },
+        .{ .id = 12, .children = 0, .valid = false }, .{ .id = 12, .children = 1, .valid = true },
+        .{ .id = 12, .children = 2, .valid = false }, .{ .id = 13, .children = 2, .valid = true },
+    };
+    for (cases) |case| {
+        var builder = flatbuffer.Builder.init(gpa);
+        defer builder.deinit();
+        const name = try builder.string("value");
+        const empty = try builder.table(&.{});
+        const child = try builder.table(&.{ .{ .ref = name }, .{ .u8 = 1 }, .{ .u8 = 6 }, .{ .ref = empty } });
+        const children = try builder.referenceVector(([_]@TypeOf(child){ child, child })[0..case.children]);
+        const field = try builder.table(&.{ .{ .ref = name }, .{ .u8 = 1 }, .{ .u8 = case.id }, .{ .ref = empty }, .none, .{ .ref = children } });
+        const fields = try builder.referenceVector(&.{field});
+        const schema = try builder.table(&.{ .none, .{ .ref = fields } });
+        const message = try builder.table(&.{ .{ .i16 = metadata_version }, .{ .u8 = compat.enumToInt(HeaderKind.schema) }, .{ .ref = schema }, .{ .i64 = 0 } });
+        const bytes = try builder.finish(message);
+        defer gpa.free(bytes);
+        const decoded = try readMessage(bytes);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const read = decodeFields(arena.allocator(), decoded.header);
+        if (case.valid) {
+            try std.testing.expectEqual(case.children, (try read)[0].children.len);
+        } else try std.testing.expectError(error.InvalidSchema, read);
+    }
 }
 
 test "[failure] - [format]: a schema field of a type zparq does not read is refused by name" {
