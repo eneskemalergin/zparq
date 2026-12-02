@@ -23,6 +23,7 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 ### Fixed
 
 - **Long text in page headers:** the default of `max_header_bytes` is 16 MiB instead of 64 KiB, as in Arrow C++. Polars stores the smallest and largest text of each page whole in its header, so a file it wrote with texts over 32 KiB failed with `HeaderTooLarge`.
+- **Damaged `BYTE_STREAM_SPLIT` pages:** a page whose value section is longer than its values fails with `CorruptPage`. It read as wrong numbers without an error.
 
 ## [0.2.0] - 2026-11-26
 

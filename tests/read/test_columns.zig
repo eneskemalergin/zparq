@@ -803,6 +803,26 @@ test "[failure] - [data page]: a PLAIN value section with bytes past its values 
     try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{ .layout = .dense }));
 }
 
+test "[failure] - [data page]: a BYTE_STREAM_SPLIT section of another length than its values is corrupt" {
+    // A required INT32 v1 page of three values: type DATA_PAGE, sizes 12, num_values 3,
+    // BYTE_STREAM_SPLIT values, RLE levels. The value count is the byte at `count_at`.
+    var bytes = [_]u8{ 0x15, 0x00, 0x15, 0x18, 0x15, 0x18, 0x2c, 0x15, 0x06, 0x15, 0x12, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const count_at = 8;
+    {
+        var reader = try openChunk(gpa, &bytes, int32_column, 3, .uncompressed, .{});
+        defer reader.deinit();
+        var batch = try reader.readColumn(gpa, 0, 0, .{});
+        defer batch.deinit(gpa);
+        try support.expectValues(i32, &.{ 1, 2, 3 }, try batch.values(i32));
+    }
+    for ([_]u8{ 2, 4 }) |count| {
+        bytes[count_at] = count * 2;
+        var reader = try openChunk(gpa, &bytes, int32_column, count, .uncompressed, .{});
+        defer reader.deinit();
+        try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{}));
+    }
+}
+
 test "[unit] - [columns]: a page header with a long bound is read, and refused past the header limit" {
     // The data page's statistics carry a 70000-byte binary, as a writer that does not
     // shorten the bounds of long text stores them. Whole-column reads and cursors apply

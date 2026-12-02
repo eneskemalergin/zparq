@@ -589,7 +589,9 @@ fn beginValues(ctx: Context, cursor: *Cursor, body: []const u8, encoding: metada
             }
             const width = columnWidth(column);
             const total_bytes = std.math.mul(usize, cursor.present_total, width) catch return error.CorruptPage;
-            if (total_bytes > body.len) return error.CorruptPage;
+            // The streams lie one present count apart, so in a section of any other
+            // length every value would be put together from the wrong bytes.
+            if (total_bytes != body.len) return error.CorruptPage;
         },
         else => {},
     }
