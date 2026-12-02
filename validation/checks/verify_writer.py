@@ -103,11 +103,16 @@ def total_bounds(values):
     """The bounds IEEE_754_TOTAL_ORDER stores for doubles, as their eight bytes, and
     the NaN count: the smallest and largest non-NaN value, or, when every value is
     NaN, the smallest and largest NaN."""
-    bits = [struct.unpack("<Q", struct.pack("<d", v))[0] for v in values]
-    nans = [b for b, v in zip(bits, values) if math.isnan(v)]
-    pool = [b for b, v in zip(bits, values) if not math.isnan(v)] or nans
-    low, high = min(pool, key=total_key), max(pool, key=total_key)
-    return struct.pack("<Q", low), struct.pack("<Q", high), len(nans)
+    numbers = [v for v in values if v == v]
+    if not numbers:
+        bits = [struct.unpack("<Q", struct.pack("<d", v))[0] for v in values]
+        return struct.pack("<Q", min(bits, key=total_key)), struct.pack("<Q", max(bits, key=total_key)), len(bits)
+    # The total order is the usual one, but for a negative zero below a positive one.
+    low, high = min(numbers), max(numbers)
+    if low == 0 or high == 0:
+        signs = [math.copysign(1.0, v) for v in numbers if v == 0]
+        low, high = (math.copysign(0.0, min(signs)) if low == 0 else low), (math.copysign(0.0, max(signs)) if high == 0 else high)
+    return struct.pack("<d", low), struct.pack("<d", high), len(values) - len(numbers)
 
 
 def expected_order(decode, mins, maxs, null_pages):
@@ -364,9 +369,17 @@ SOURCE_ROW_GROUP_ROWS = 16_384
 
 
 def parquet_rs_dump(binary, path):
-    """The columns that parquet-rs reads from `path`: their values, levels, and paths."""
-    run = subprocess.run([str(binary), str(path)], capture_output=True, timeout=120, check=True)
-    return [json.loads(line) for line in run.stdout.decode().splitlines()]
+    """The columns that parquet-rs reads from `path`, as the text of its dump: their
+    values, levels, and paths."""
+    return subprocess.run([str(binary), str(path)], capture_output=True, timeout=120, check=True).stdout
+
+
+def rewrite(command):
+    """Runs the rewriter. Its output is piped, so its exit is seen at once; a wait with a
+    timeout alone looks for it at growing intervals."""
+    done = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    if done.returncode:
+        raise AssertionError(f"exit {done.returncode}: {' '.join(map(str, command))}\n{done.stderr}")
 
 
 # Each value encoding the writer can choose, as rewrite options, with the
@@ -619,7 +632,7 @@ def main():
                 command = [args.rewrite.resolve(), source, target, codec]
                 if version == "v2":
                     command.append("--page-v2")
-                subprocess.run(command, check=True, timeout=120)
+                rewrite(command)
                 actual = pq.read_table(target, page_checksum_verification=True)
                 if not equal_values(source_table, actual):
                     raise AssertionError(f"PyArrow schema/values/nulls differ: {target}")
@@ -655,7 +668,7 @@ def main():
                     command = [args.rewrite.resolve(), plain_source, target, codec, buffering, *flags]
                     if version == "v2":
                         command.append("--page-v2")
-                    subprocess.run(command, check=True, timeout=120)
+                    rewrite(command)
                     actual = pq.read_table(target, page_checksum_verification=True)
                     if not equal_values(table, actual):
                         raise AssertionError(f"PyArrow schema/values/nulls differ: {target}")
@@ -700,7 +713,7 @@ def main():
                        "--annotate=doc:json", "--annotate=kind:enum", "--annotate=blob:bson"]
             if version == "v2":
                 command.append("--page-v2")
-            subprocess.run(command, check=True, timeout=120)
+            rewrite(command)
             actual = pq.read_table(target, page_checksum_verification=True)
             if not equal_annotated(annotated, actual):
                 raise AssertionError(f"PyArrow values/nulls differ: {target}")
@@ -735,7 +748,7 @@ def main():
             command = [args.rewrite.resolve(), bounds_source, target, "uncompressed", *flags]
             if version == "v2":
                 command.append("--page-v2")
-            subprocess.run(command, check=True, timeout=120)
+            rewrite(command)
             actual = pq.read_table(target, page_checksum_verification=True)
             if not equal_values(bounds_table, actual):
                 raise AssertionError(f"PyArrow schema/values/nulls differ: {target}")
@@ -760,7 +773,7 @@ def main():
             command = [args.rewrite.resolve(), plain_source, target, "uncompressed", *flags]
             if version == "v2":
                 command.append("--page-v2")
-            subprocess.run(command, check=True, timeout=120)
+            rewrite(command)
             actual = pq.read_table(target, page_checksum_verification=True)
             if not equal_values(table, actual):
                 raise AssertionError(f"PyArrow schema/values/nulls differ: {target}")
@@ -787,7 +800,7 @@ def main():
             command = [args.rewrite.resolve(), plain_source, target, codec, "--level", str(level)]
             if version == "v2":
                 command.append("--page-v2")
-            subprocess.run(command, check=True, timeout=120)
+            rewrite(command)
             actual = pq.read_table(target, page_checksum_verification=True)
             if not equal_values(table, actual):
                 raise AssertionError(f"PyArrow schema/values/nulls differ: {target}")

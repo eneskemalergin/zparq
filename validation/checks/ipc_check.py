@@ -23,7 +23,7 @@ import pyarrow as pa
 import pyarrow.ipc as ipc
 import pyarrow.parquet as pq
 
-from equality import equal_values
+from equality import equal_values, plain, plain_uuids
 
 CODECS = (("none", None), ("zstd", "zstd"), ("lz4", "lz4"))
 KINDS = ("stream", "file")
@@ -58,13 +58,13 @@ def large_type(kind):
     64-bit offsets, so a map keeps its own offsets and its keys and values take
     large types."""
     if pa.types.is_map(kind):
-        return pa.map_(large_type(kind.key_type), large_type(kind.item_type), kind.keys_sorted)
+        return pa.map_(large_type(kind.key_type), kind.item_field.with_type(large_type(kind.item_type)), kind.keys_sorted)
     if pa.types.is_string(kind):
         return pa.large_string()
     if pa.types.is_binary(kind):
         return pa.large_binary()
     if pa.types.is_list(kind):
-        return pa.large_list(large_type(kind.value_type))
+        return pa.large_list(kind.value_field.with_type(large_type(kind.value_type)))
     if pa.types.is_struct(kind):
         return pa.struct([pa.field(field.name, large_type(field.type), field.nullable) for field in kind])
     return kind
@@ -81,7 +81,7 @@ def decoded(table):
         elif pa.types.is_binary_view(column.type):
             column = column.cast(pa.binary())
         columns.append(column)
-    return pa.Table.from_arrays(columns, names=table.column_names)
+    return pa.Table.from_arrays(columns, schema=pa.schema([field.with_type(column.type) for field, column in zip(table.schema, columns)]))
 
 
 def main():
@@ -112,7 +112,8 @@ def main():
     for number, source in enumerate(args.inputs):
         source = source.resolve()
         cases_before = len(results)
-        table = pq.read_table(source)
+        read = plain_uuids(pq.read_table(source))
+        table = plain(read)
         strings = [i for i, field in enumerate(table.schema) if pa.types.is_string(field.type) or pa.types.is_binary(field.type)]
         for kind in KINDS:
             for label, codec in CODECS:
@@ -147,12 +148,12 @@ def main():
                 options = ipc.IpcWriteOptions(compression=codec)
                 with pa.OSFile(str(made), "wb") as sink:
                     writer_class = ipc.new_file if kind == "file" else ipc.new_stream
-                    with writer_class(sink, table.schema, options=options) as writer:
-                        writer.write_table(table, max_chunksize=65536)
+                    with writer_class(sink, read.schema, options=options) as writer:
+                        writer.write_table(read, max_chunksize=65536)
                 rewritten = fresh(args.directory / f"{number}-rewrite-{kind}-{label}.arrow")
                 command = [args.rewrite.resolve(), made, rewritten, kind, "none"]
                 subprocess.run([str(part) for part in command], check=True, capture_output=True, timeout=600)
-                check(f"{source.name} pyarrow {kind} {label} through zparq", table, read_ipc(rewritten, kind))
+                check(f"{source.name} pyarrow {kind} {label} through zparq", read, read_ipc(rewritten, kind))
         print(f"PASS {source.name}: {len(results) - cases_before} IPC cases", flush=True)
 
     print(json.dumps({"cases": len(results), "failures": failures}))

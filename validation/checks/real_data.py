@@ -52,6 +52,7 @@ under the recorded bound.
 import argparse
 import ctypes
 import hashlib
+import json
 import mmap
 import os
 from pathlib import Path
@@ -240,6 +241,32 @@ class Column:
         return (index, self.name, self.rows, self.nulls, self.validity.hexdigest(), self.lengths.hexdigest(), self.values.hexdigest())
 
 
+def kept(answer):
+    """Keeps what PyArrow makes of an installed corpus file, which changes only with the
+    file, PyArrow, or this module: the file's folder is named by the corpus's hash, and the
+    answer by the other two. A file outside an installation is read every time."""
+    def ask(path, *rest):
+        real = os.path.realpath(path)
+        if "/.local/installs/" not in real:
+            return answer(path, *rest)
+        name = hashlib.sha256(repr((answer.__name__, real, rest, pa.__version__, Path(__file__).read_bytes())).encode()).hexdigest()
+        place = Path(__file__).resolve().parents[1] / "zig-out/answers" / answer.__name__ / f"{Path(real).stem}.json"
+        try:
+            found = json.loads(place.read_text())
+            if found["name"] == name:
+                return [tuple(field) for field in found["fields"]]
+        except (OSError, ValueError, KeyError):
+            pass
+        fields = answer(path, *rest)
+        place.parent.mkdir(parents=True, exist_ok=True)
+        fresh = place.with_name(f".{os.getpid()}-{place.name}")
+        fresh.write_text(json.dumps({"name": name, "fields": fields}))
+        fresh.replace(place)
+        return fields
+    return ask
+
+
+@kept
 def pyarrow_fields(path):
     reader = pq.ParquetFile(path)
     columns = [Column(name) for name in reader.schema_arrow.names]
@@ -719,6 +746,7 @@ def zparq_dictionary_fields(binary, path, indices):
     return [parse_field(line) for line in lines[1:]]
 
 
+@kept
 def pyarrow_dictionary_fields(path, indices):
     """The digests of every field of PATH from PyArrow's read_dictionary batches,
     each dictionary decoded to its values."""
@@ -851,16 +879,6 @@ def zparq_view_fields(binary, path, indices):
     return [parse_field(line) for line in lines[1:]]
 
 
-def pyarrow_plain_fields(path):
-    """The digests of every field of PATH from PyArrow's batches, read as plain values."""
-    reader = pq.ParquetFile(path)
-    columns = [Column(name) for name in reader.schema_arrow.names]
-    for batch in reader.iter_batches(batch_size=BATCH_ROWS, use_threads=False):
-        for column, array in zip(columns, batch.columns):
-            column.add(array)
-    return [column.key(index) for index, column in enumerate(columns)]
-
-
 def stage_view_values(args):
     problems = checks = 0
     rows, missing = selected_rows(args)
@@ -879,7 +897,7 @@ def stage_view_values(args):
                 print(f"PASS {name}: no byte-array field")
                 checks += 1
                 continue
-            problem = compare_fields(zparq_view_fields(args.zparq, path, indices), pyarrow_plain_fields(path))
+            problem = compare_fields(zparq_view_fields(args.zparq, path, indices), pyarrow_fields(path))
             if problem:
                 raise Failure(problem)
             print(f"PASS {name}: {len(indices)} view fields, digests equal to PyArrow's plain values")

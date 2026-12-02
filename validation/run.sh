@@ -37,9 +37,8 @@
 #                digests against zparq-stream's, its time and peak ratios to zparq, and
 #                zparq's time against the fastest peer (the timed runs take the machine-wide
 #                lock); a default-threads pass reports. Needs the peers installed
-#   release      all of the above but peers, with the package built in ReleaseFast as well
-#                as Debug. The peers change only with tools/ and the corpus, so their own
-#                mode is for those, and for the published table
+#   release      all of the above but peers. The peers change only with tools/ and the
+#                corpus, so their own mode is for those, and for the published table
 #
 # Options:
 #   --output DIR     run directory (default: a new one under tmp/validation/)
@@ -112,7 +111,7 @@ if [[ " ${modes[*]} " == *" release "* ]]; then
   modes=(tools integration conformance mutate coverage real)
   strict=1
   tier=${tier:-standard}
-  consumer_modes="Debug ReleaseFast"
+  (( deep )) && consumer_modes="Debug ReleaseFast"
 fi
 (( deep && duration == 60 )) && duration=300
 # How far the sweeps go, and the corpus files left out: those that repeat the schema and

@@ -5,14 +5,16 @@
 
 The key covers the command, with the run's own output directory left out of it, and what
 the paths in the command hold: the content of a file, the content of each module that a
-check imports from its own folder, and the names in a directory of links. An installed
+check imports from its own folder, and the files of a directory. An installed
 tool or corpus is named by its installation, whose folder carries a hash of its inputs, so
-its files are not read. --tree adds the tracked and new files of a source folder, for the
+its files are not read. A built program counts by its code and data, without its symbols and
+debug information, so an edit of a comment changes no key. --tree adds the tracked and new files of a source folder, for the
 stages that build something.
 """
 
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -20,6 +22,7 @@ import sys
 import tempfile
 
 INSTALLS = "/.local/installs/"
+KEPT = Path(__file__).resolve().parents[1] / "zig-out/passed/.programs"
 
 
 def modules(script: Path, seen: dict) -> None:
@@ -34,13 +37,35 @@ def modules(script: Path, seen: dict) -> None:
             modules(module, seen)
 
 
+def program(path: Path) -> str:
+    """The hash of a program stripped of symbols and debug information. It is kept beside the
+    passes under the program's inode, time, and size, since every stage asks for it."""
+    status = path.stat()
+    kept = KEPT / f"{status.st_ino}-{status.st_mtime_ns}-{status.st_size}"
+    if kept.exists():
+        return kept.read_text()
+    KEPT.mkdir(parents=True, exist_ok=True)
+    fresh = kept.with_name(f".{os.getpid()}")
+    subprocess.run(["objcopy", "--strip-all", "--remove-section=.note.gnu.build-id", str(path), str(fresh)], check=True)
+    found = hashlib.sha256(fresh.read_bytes()).hexdigest()
+    fresh.write_text(found)
+    fresh.replace(kept)
+    for old in sorted(KEPT.iterdir(), key=lambda entry: entry.stat().st_mtime)[:-64]:
+        old.unlink(missing_ok=True)
+    return found
+
+
 def describe(path: Path, digest) -> None:
     real = path.resolve()
     if INSTALLS in str(real):
         digest.update(f"installed {real}\n".encode())
     elif real.is_dir():
         for entry in sorted(real.iterdir()):
-            digest.update(f"link {entry.name} {entry.resolve()}\n".encode())
+            digest.update(f"entry {entry.name}\n".encode())
+            if entry.is_file():
+                describe(entry, digest)
+            else:
+                digest.update(f"folder {entry.resolve()}\n".encode())
     elif real.suffix == ".py":
         seen: dict = {}
         modules(real, seen)
@@ -48,6 +73,10 @@ def describe(path: Path, digest) -> None:
             digest.update(f"module {name.name} {hashlib.sha256(seen[name]).hexdigest()}\n".encode())
     else:
         with open(real, "rb") as file:
+            if file.read(4) == b"\x7fELF":
+                digest.update(f"program {program(real)}\n".encode())
+                return
+            file.seek(0)
             digest.update(f"file {hashlib.file_digest(file, 'sha256').hexdigest()}\n".encode())
 
 
@@ -75,12 +104,13 @@ def selftest() -> int:
     must not."""
     with tempfile.TemporaryDirectory() as directory:
         folder = Path(directory)
-        files = {"check.py": "import helper\n", "helper.py": "from deeper import x\n", "deeper.py": "x = 1\n", "table.tsv": "a\t1\n", "program": "binary\n"}
+        (folder / "bin").mkdir()
+        files = {"bin/adapter": "machine code\n", "check.py": "import helper\n", "helper.py": "from deeper import x\n", "deeper.py": "x = 1\n", "table.tsv": "a\t1\n", "program": "binary\n"}
         for name, text in files.items():
             (folder / name).write_text(text)
 
         def now(output="/run/one", more=""):
-            command = ["timing_lock () { flock; }", f"{folder}/check.py", "--table", f"{folder}/table.tsv", f"find | xargs '{folder}/program' leaks", f"{output}/logs", more]
+            command = ["timing_lock () { flock; }", f"{folder}/check.py", "--table", f"{folder}/table.tsv", f"find | xargs '{folder}/program' leaks", f"{folder}/bin", f"{output}/logs", more]
             return key(output, [], command)
 
         first = now()

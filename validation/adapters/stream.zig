@@ -159,31 +159,51 @@ fn digestArray(format: []const u8, array: *const arrow.Array, field: *Field) !vo
     const is_string = std.mem.eql(u8, format, "u") or std.mem.eql(u8, format, "z");
     const fixed = width(format);
     if (!is_bool and !is_string and fixed == null) return error.UnsupportedFormat;
-    for (0..length) |row| {
-        const index = offset + row;
-        const present = if (validity) |bits| bitAt(bits, index) else true;
-        field.rows += 1;
-        field.validity.put(if (present) "\x01" else "\x00");
-        if (!present) {
+    field.rows += length;
+    putBits(&field.validity, validity, offset, length);
+    // The present rows between two nulls are one run, which is hashed whole.
+    var row: usize = 0;
+    while (row < length) {
+        const first = offset + row;
+        var count: usize = 0;
+        if (validity) |bits| {
+            while (row + count < length and bitAt(bits, first + count)) count += 1;
+        } else count = length;
+        if (count == 0) {
             field.nulls += 1;
+            row += 1;
             continue;
         }
         if (is_bool) {
-            const bits: [*]const u8 = @ptrCast(buffers[1].?);
-            field.values.put(if (bitAt(bits, index)) "\x01" else "\x00");
+            putBits(&field.values, @ptrCast(buffers[1].?), first, count);
         } else if (is_string) {
             const offsets: [*]align(1) const i32 = @ptrCast(buffers[1].?);
-            const start: usize = @intCast(offsets[index]);
-            const end: usize = @intCast(offsets[index + 1]);
             const data: [*]const u8 = @ptrCast(buffers[2].?);
-            const length_bytes = std.mem.toBytes(std.mem.nativeTo(u32, @intCast(end - start), .little));
-            field.lengths.put(&length_bytes);
-            field.values.put(data[start..end]);
+            for (offsets[first..][0..count], offsets[first + 1 ..][0..count]) |start, end| {
+                const length_bytes = std.mem.toBytes(std.mem.nativeTo(u32, @intCast(end - start), .little));
+                field.lengths.put(&length_bytes);
+            }
+            field.values.put(data[@intCast(offsets[first])..@intCast(offsets[first + count])]);
         } else {
             const size = fixed.?;
             const values: [*]const u8 = @ptrCast(buffers[1].?);
-            field.values.put(values[index * size ..][0..size]);
+            field.values.put(values[first * size ..][0 .. count * size]);
         }
+        row += count;
+    }
+}
+
+/// Hashes `count` bits from bit `first` on as one byte each, 0 or 1. Without `bits`, each is 1.
+fn putBits(sink: *Sink, bits: ?[*]const u8, first: usize, count: usize) void {
+    var bytes: [1024]u8 = @splat(1);
+    var done: usize = 0;
+    while (done < count) {
+        const take = @min(bytes.len, count - done);
+        if (bits) |source| for (bytes[0..take], first + done..) |*byte, index| {
+            byte.* = @intFromBool(bitAt(source, index));
+        };
+        sink.put(bytes[0..take]);
+        done += take;
     }
 }
 

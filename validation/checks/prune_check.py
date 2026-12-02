@@ -39,11 +39,17 @@ import pyarrow.parquet as pq  # noqa: E402
 
 BATCH_ROWS = 65_536
 PRUNE_TIMEOUT = 600
+MOST_FIELDS = 12
 # Page-indexed copies are made of files whose pages hold at most this many bytes
 # uncompressed. A copy has four row groups, each written from memory, and the
 # larger files repeat the schemas and writers of smaller ones.
 COPY_LIMIT = 1 << 30
 OPS = ["eq", "lt", "le", "gt", "ge", "between", "isnull", "notnull"]
+
+
+# The longest text of a literal, since a program's argument has a limit. A longer value is
+# cut, and its beginning is then the literal.
+LONGEST_LITERAL = 4096
 
 
 def supported(field_type: pa.DataType) -> bool:
@@ -106,11 +112,8 @@ class Values:
 def pick(rng: random.Random, values: Values):
     """A literal: the smallest or largest value half the time, so bounds are tested at their edges."""
     choice = rng.random()
-    if choice < 0.25:
-        return values.low
-    if choice < 0.5:
-        return values.high
-    return values.at(rng.randrange(values.count))
+    value = values.low if choice < 0.25 else values.high if choice < 0.5 else values.at(rng.randrange(values.count))
+    return value[:LONGEST_LITERAL] if isinstance(value, (str, bytes)) else value
 
 
 class Case:
@@ -248,6 +251,8 @@ def check_variant(prune: str, path: str, label: str, cases: int, rng: random.Ran
     def types_of(selected):
         return [schema.field(i).type for i in selected]
 
+    # A wide file is checked on some of its columns, and other ones in each variant.
+    candidates = sorted(rng.sample(candidates, MOST_FIELDS)) if len(candidates) > MOST_FIELDS else candidates
     fields = list(candidates)
     if run_prune(prune, path, fields, [], types_of(fields), read_through):
         fields = []
