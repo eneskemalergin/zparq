@@ -803,9 +803,10 @@ test "[failure] - [data page]: a PLAIN value section with bytes past its values 
     try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{ .layout = .dense }));
 }
 
-test "[failure] - [columns]: refuses a page header past the header limit on every path" {
-    // The data page's statistics carry a 70000-byte binary, so its header is
-    // larger than the 64 KiB header limit. Whole-column reads and cursors apply the same limit.
+test "[unit] - [columns]: a page header with a long bound is read, and refused past the header limit" {
+    // The data page's statistics carry a 70000-byte binary, as a writer that does not
+    // shorten the bounds of long text stores them. Whole-column reads and cursors apply
+    // the same limit.
     var chunk: std.ArrayList(u8) = .empty;
     defer chunk.deinit(gpa);
     // type DATA_PAGE, sizes 4 and 4, data_page_header { num_values 1, PLAIN, RLE, RLE,
@@ -816,14 +817,17 @@ test "[failure] - [columns]: refuses a page header past the header limit on ever
     try chunk.appendSlice(gpa, &.{ 0x00, 0x00, 0x00, 1, 0, 0, 0 });
     var reader = try openChunk(gpa, chunk.items, int32_column, 1, .uncompressed, .{});
     defer reader.deinit();
-    try std.testing.expectError(error.HeaderTooLarge, reader.readColumn(gpa, 0, 0, .{}));
-    var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 });
-    defer cursor.deinit();
-    try std.testing.expectError(error.HeaderTooLarge, cursor.next());
-    reader.options.max_header_bytes = 80 * 1024;
     var batch = try reader.readColumn(gpa, 0, 0, .{});
     defer batch.deinit(gpa);
     try support.expectValues(i32, &.{1}, try batch.values(i32));
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 });
+    defer cursor.deinit();
+    try support.expectValues(i32, &.{1}, try (try cursor.next()).?.values(i32));
+    reader.options.max_header_bytes = 64 * 1024;
+    try std.testing.expectError(error.HeaderTooLarge, reader.readColumn(gpa, 0, 0, .{}));
+    cursor.options.max_header_bytes = 64 * 1024;
+    cursor.rewind();
+    try std.testing.expectError(error.HeaderTooLarge, cursor.next());
 }
 
 test "[failure] - [columns]: a page that starts at its chunk's declared end is not read" {

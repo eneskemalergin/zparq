@@ -15,11 +15,11 @@ The reader's options apply to everything read through it, cursors and streams in
 | `max_index_bytes`             | 64 MiB    | `IndexTooLarge`    |
 | `max_uncompressed_page_bytes` | 64 MiB    | `PageTooLarge`     |
 | `max_chunk_bytes`             | unlimited | `ChunkTooLarge`    |
-| `max_header_bytes`            | 64 KiB    | `HeaderTooLarge`   |
+| `max_header_bytes`            | 16 MiB    | `HeaderTooLarge`   |
 | `max_decode_bytes`            | 1 GiB     | `DecodeTooLarge`   |
 
 - `max_uncompressed_page_bytes` applies to the uncompressed size that every page header declares, before anything is decompressed.
-- `max_header_bytes` limits a page header in a whole-column read. Cursors and streams take their own.
+- `max_header_bytes` limits a page header in a whole-column read. Cursors and streams take their own. A header holds the smallest and largest value of its page. Polars stores them whole, so a page of long documents can have a header of hundreds of kilobytes.
 - `max_chunk_bytes` is unlimited by default. `max_decode_bytes` is 1 GiB for whole-column reads, which hold a whole decoded chunk, so the limit follows the chunk. The footer's count sets the reservation, which is checked before any page is read, so a small file with a large count fails with `DecodeTooLarge`. The limit counts the `ColumnChunk` and decode scratch, with their retained capacity. It leaves out metadata, stored chunk bytes, and the input.
 - The parsed footer is charged to `limits.max_metadata_bytes` before each allocation, so a small footer cannot make the reader allocate far more than the budget. The schema is bounded by the two `limits` rows: at most 1,000,000 schema elements and a nesting depth of 64.
 - A file reader reads a chunk one stored page at a time, into a buffer that the call frees when it returns. It keeps no chunk bytes between reads.
@@ -33,7 +33,7 @@ The reader's options apply to everything read through it, cursors and streams in
 | `max_rows`              | 65,536 | 65,536  | ends the view    |
 | `max_output_bytes`      | 8 MiB  | 8 MiB   | `OutputTooLarge` |
 | `max_stored_page_bytes` | 64 MiB | 64 MiB  | `PageTooLarge`   |
-| `max_header_bytes`      | 64 KiB | 64 KiB  | `HeaderTooLarge` |
+| `max_header_bytes`      | 16 MiB | 16 MiB  | `HeaderTooLarge` |
 | `max_decode_bytes`      | 64 MiB | see below  | `DecodeTooLarge` |
 
 - A cursor keeps the largest page, dictionary, and scratch it has seen, so its memory follows the page size. `max_output_bytes` counts validity and offsets with the values, and a single value that cannot fit fails rather than being split.
@@ -50,7 +50,7 @@ For a stream over a file, the peak of requested live bytes is bounded by:
 
 - $`F`$: the footer bytes, at most `max_footer_bytes`, and the parsed footer, at most `limits.max_metadata_bytes`.
 - $`S_l`$: the stored bytes of leaf $`l`$'s current page, at most `max_stored_page_bytes`. A buffer source stores nothing, so $`S_l = 0`$. A compressed v1 page or dictionary page in Snappy is read 256 KiB at a time while it is decompressed, so it counts at most that.
-- $`H`$: one leaf's header buffer, at most `max_header_bytes`.
+- $`H`$: one leaf's header buffer, at most `max_header_bytes`. It is as large as the longest header, which is a few hundred bytes unless the writer stores long text whole in the page statistics.
 - $`L`$: the stream's fixed state for one leaf: its page reader, two batches, and a view. A stream over a file also has one 16 KiB buffer, which its leaves share, for the bytes that follow a page header.
 - $`D`$: `max_decode_bytes`. It holds the retained decode state of every leaf, its window included, the released storage kept for reuse, and the decode temporaries the leaves take in turn. A filtered stream's index bytes, parsed OffsetIndex locations, and the row ranges that may match its filter count here too.
 - $`O`$: the copied rows of one batch, at most `max_output_bytes`, and their retained capacity.

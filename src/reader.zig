@@ -30,8 +30,9 @@ pub const ReaderOptions = struct {
     /// Applied to the declared uncompressed size of every page.
     max_uncompressed_page_bytes: u32 = 64 * 1024 * 1024,
     /// Bytes a page header may take in a whole-column read. Cursors and streams
-    /// take their own `max_header_bytes`.
-    max_header_bytes: usize = 64 * 1024,
+    /// take their own `max_header_bytes`. A header holds its page's smallest and
+    /// largest value, which some writers store whole however long the text is.
+    max_header_bytes: usize = 16 * 1024 * 1024,
     /// Maximum stored chunk bytes read or borrowed. Compatibility padding
     /// uses only the remaining budget. Unlimited by default.
     max_chunk_bytes: usize = std.math.maxInt(usize),

@@ -24,7 +24,8 @@ pub const ColumnCursorOptions = struct {
     /// Excludes stored-page/header buffers, reader metadata, and caller input.
     /// Null selects `default_cursor_decode_bytes`.
     max_decode_bytes: ?usize = null,
-    max_header_bytes: usize = 64 * 1024,
+    /// One page header. The buffer grows to what the longest header takes.
+    max_header_bytes: usize = 16 * 1024 * 1024,
 };
 
 pub const Error = reader_mod.ReadError || error{ InvalidOptions, UnsupportedNesting, OutputTooLarge, HeaderTooLarge, CursorFailed };

@@ -20,6 +20,10 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 - **Decimals:** decimals of up to 8 bytes are widened to Arrow's 16 without a test for each value. A file with four such columns reads 3% faster.
 - **Page checksums:** libdeflate computes them, for reading and writing. Uncompressed files whose pages carry checksums, as zparq writes them, read 3 to 7 times faster.
 
+### Fixed
+
+- **Long text in page headers:** the default of `max_header_bytes` is 16 MiB instead of 64 KiB, as in Arrow C++. Polars stores the smallest and largest text of each page whole in its header, so a file it wrote with texts over 32 KiB failed with `HeaderTooLarge`.
+
 ## [0.2.0] - 2026-11-26
 
 Faster column cursors and nested writes, float statistics in IEEE 754 total order, example programs, and fixes across reading, writing, and Arrow input. Two changes can stop code from compiling, both under Changed: typed value slices may be unaligned, and `ColumnView.copy` has a wider error set.

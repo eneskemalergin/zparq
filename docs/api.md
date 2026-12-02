@@ -215,7 +215,7 @@ Reader (`ReaderOptions`), with `verify_checksums` (default `true`):
 | `max_index_bytes`             | 64 MiB    | `IndexTooLarge`    |
 | `max_uncompressed_page_bytes` | 64 MiB    | `PageTooLarge`     |
 | `max_chunk_bytes`             | unlimited | `ChunkTooLarge`    |
-| `max_header_bytes`            | 64 KiB    | `HeaderTooLarge`   |
+| `max_header_bytes`            | 16 MiB    | `HeaderTooLarge`   |
 | `max_decode_bytes`            | 1 GiB     | `DecodeTooLarge`   |
 
 Cursor (`ColumnCursorOptions`) and record batches (`RecordBatchReaderOptions`):
@@ -225,7 +225,7 @@ Cursor (`ColumnCursorOptions`) and record batches (`RecordBatchReaderOptions`):
 | `max_rows`              | 65,536 | 65,536    | `none`           |
 | `max_output_bytes`      | 8 MiB  | 8 MiB     | `OutputTooLarge` |
 | `max_stored_page_bytes` | 64 MiB | 64 MiB    | `PageTooLarge`   |
-| `max_header_bytes`      | 64 KiB | 64 KiB    | `HeaderTooLarge` |
+| `max_header_bytes`      | 16 MiB | 16 MiB    | `HeaderTooLarge` |
 | `max_decode_bytes`      | 64 MiB | see below | `DecodeTooLarge` |
 
 Writers (`WriterOptions`, `BufferedWriterOptions`, `RecordWriterOptions`):

@@ -73,8 +73,8 @@ from timing import TIMEOUT, ratio_text, seconds_text, sampled, timed  # noqa: E4
 
 BATCH_ROWS = 65_536
 MIB = 1 << 20
-# The default limits of docs/api.md: the decode budget, the output per batch,
-# the header buffer of each leaf. SLACK covers what the formula leaves outside
+# The default limits of docs/api.md: the decode budget and the output per batch. No page
+# header of the corpus takes more than HEADER_BUDGET. SLACK covers what the formula leaves outside
 # its bound: allocator overhead, the libzstd state, and the process itself.
 DECODE_BUDGET = 64 * MIB
 OUTPUT_BUDGET = 8 * MIB

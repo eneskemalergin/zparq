@@ -88,8 +88,9 @@ pub const RecordBatchReaderOptions = struct {
     max_output_bytes: usize = 8 * 1024 * 1024,
     /// Compressed bytes of one stored page, per selected leaf.
     max_stored_page_bytes: usize = 64 * 1024 * 1024,
-    /// One page header, per selected leaf.
-    max_header_bytes: usize = 64 * 1024,
+    /// One page header, per selected leaf. The buffer grows to what the longest
+    /// header takes.
+    max_header_bytes: usize = 16 * 1024 * 1024,
     /// Decoded windows, pages, scratch, dictionaries, and codec state of all
     /// selected leaves together. Null allows `default_decode_base_bytes` plus
     /// `default_decode_leaf_bytes` for each selected leaf.
