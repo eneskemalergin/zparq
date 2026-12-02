@@ -51,6 +51,18 @@ Settings come from the environment for `run`, and from the options of the same n
 | `HELPER_TIMEOUT` | `--helper-timeout` | 120     | the reference helper and the input generator, s |
 | `BUILD_TIMEOUT`  | `--build-timeout`  | 1800    | one build, s                                    |
 
+## Compare two versions
+
+`compare.py` answers whether a change made zparq faster or smaller, in about a minute:
+
+```bash
+python3 bench/compare.py                 # the working tree against main
+python3 bench/compare.py v0.2.0          # against any revision
+python3 bench/compare.py HEAD~1 --seconds 20 --reads hits_1 --writes
+```
+
+It builds both versions, runs them in turns on eight files read and four written, and prints for each the times, their ratio, the ratio of the instructions, and the peak memory. Instructions do not vary with the load of the machine, so they settle a difference of a few percent that the times leave open. It times no other reader; `run` does.
+
 ## Readers
 
 - `zparq`: dense values, preloaded input, reader reopened per scan.
