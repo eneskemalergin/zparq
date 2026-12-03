@@ -925,10 +925,15 @@ fn exportNode(gpa: std.mem.Allocator, nodes: *std.ArrayList(metadata.SchemaNode)
         },
         .map => {
             try nodes.append(gpa, .{ .name = node.name, .repetition = repetition, .num_children = 1, .converted_type = .map, .logical_type = .map });
+            // Parquet names the parts of a map, whatever the Arrow schema calls them.
             const entries = node.children[0];
-            try nodes.append(gpa, .{ .name = entries.name, .repetition = .repeated, .num_children = 2, .converted_type = .map_key_value });
+            try nodes.append(gpa, .{ .name = "key_value", .repetition = .repeated, .num_children = 2, .converted_type = .map_key_value });
+            const parts = nodes.items.len;
             try exportNode(gpa, nodes, entries.children[0], .required);
+            nodes.items[parts].name = "key";
+            const value = nodes.items.len;
             try exportNode(gpa, nodes, entries.children[1], repetitionOf(entries.children[1]));
+            nodes.items[value].name = "value";
         },
     }
 }

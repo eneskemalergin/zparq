@@ -261,6 +261,20 @@ test "[unit] - [record writer]: nested rows round trip to the same values" {
     try std.testing.expectEqualSlices(usize, &.{4}, groups.items);
 }
 
+test "[regression] - [record writer]: the parts of a map have the names that Parquet gives them" {
+    var input: Input = .{};
+    var built: Built = .{};
+    built.build(&input);
+    built.key.name = "keys";
+    built.value.name = "values";
+    var output = try writeRows(gpa, &built.root, &.{built.root_array}, .{});
+    defer output.deinit();
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    try std.testing.expect(reader.findColumn("pairs.key_value.key") != null);
+    try std.testing.expect(reader.findColumn("pairs.key_value.value") != null);
+}
+
 test "[unit] - [record writer]: slices of one struct array keep their rows and cut groups at records" {
     var input: Input = .{};
     var built: Built = .{};

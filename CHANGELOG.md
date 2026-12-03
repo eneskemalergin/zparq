@@ -22,6 +22,7 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+- **Names inside maps:** `RecordWriter` names the parts of a map `key_value`, `key`, and `value`, as the format does, and not as the Arrow schema names them.
 - **Long text in page headers:** the default of `max_header_bytes` is 16 MiB instead of 64 KiB, as in Arrow C++. Polars stores the smallest and largest text of each page whole in its header, so a file it wrote with texts over 32 KiB failed with `HeaderTooLarge`.
 - **Files of fastparquet:** its pages end with eight zero bytes, which failed with `CorruptPage`, and its files without rows failed with `InvalidThrift`. Both read now. The tables of 10x Genomics Xenium are such files.
 - **Damaged `BYTE_STREAM_SPLIT` pages:** a page whose value section is longer than its values fails with `CorruptPage`. It read as wrong numbers without an error.
