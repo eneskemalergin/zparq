@@ -6,6 +6,10 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+
+- **Page index for repeated columns:** every column with an order gets a ColumnIndex and an OffsetIndex. The pages of a repeated column then start at a record.
+
 ### Changed
 
 - **Arrow batches from `RecordBatchReader`:** a stream keeps one decoded window per column alive instead of two when each array is released before the next one is asked for, and each column gets its own released buffers back. Peak memory falls by 7 to 19% on the measured files, and reads are 3 to 11% faster with glibc's default settings.
@@ -22,6 +26,7 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+- **Data page v2 of repeated columns:** a page no longer splits a row, which the format forbids for version 2 pages.
 - **Names inside maps:** `RecordWriter` names the parts of a map `key_value`, `key`, and `value`, as the format does, and not as the Arrow schema names them.
 - **Long text in page headers:** the default of `max_header_bytes` is 16 MiB instead of 64 KiB, as in Arrow C++. Polars stores the smallest and largest text of each page whole in its header, so a file it wrote with texts over 32 KiB failed with `HeaderTooLarge`.
 - **Files of fastparquet:** its pages end with eight zero bytes, which failed with `CorruptPage`, and its files without rows failed with `InvalidThrift`. Both read now. The tables of 10x Genomics Xenium are such files.

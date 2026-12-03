@@ -1235,7 +1235,7 @@ test "[unit] - [writer statistics]: statistics and page index are off on request
     try std.testing.expectEqual(@as(usize, 0), reader.metadata.column_orders.len);
 }
 
-test "[unit] - [writer statistics]: repeated leaves keep bounds and no page index" {
+test "[unit] - [writer statistics]: nested leaves have bounds and a page index" {
     var source = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer source.deinit();
     var output: std.Io.Writer.Allocating = .init(gpa);
@@ -1253,11 +1253,8 @@ test "[unit] - [writer statistics]: repeated leaves keep bounds and no page inde
 
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
-    for (reader.metadata.row_groups[0].columns, reader.metadata.columns) |chunk, column| {
-        try std.testing.expect(chunk.statistics != null);
-        const indexed = column.max_repetition_level == 0;
-        try std.testing.expectEqual(indexed, chunk.column_index != null);
-        try std.testing.expectEqual(indexed, chunk.offset_index != null);
+    for (reader.metadata.row_groups[0].columns) |chunk| {
+        try std.testing.expect(chunk.statistics != null and chunk.column_index != null and chunk.offset_index != null);
     }
 }
 

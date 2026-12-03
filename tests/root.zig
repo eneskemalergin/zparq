@@ -11,6 +11,7 @@ test {
     _ = @import("read/test_views.zig");
     _ = @import("arrow/test_arrow.zig");
     _ = @import("write/test_writer.zig");
+    _ = @import("write/test_writer_layout.zig");
     _ = @import("write/test_record_writer.zig");
     _ = @import("ipc/test_ipc.zig");
 }

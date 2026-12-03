@@ -136,8 +136,8 @@ pub const WriterOptions = struct {
     /// Writes column chunk statistics: null counts, NaN counts for floats, and
     /// min and max when the column has a defined order.
     statistics: bool = true,
-    /// Writes a ColumnIndex and an OffsetIndex for each flat column chunk.
-    /// Repeated leaves have none, because their pages may begin inside a record.
+    /// Writes a ColumnIndex and an OffsetIndex for each column chunk. The pages of a
+    /// repeated leaf then hold whole records.
     page_index: bool = true,
     /// Byte-array bounds longer than this are truncated and marked inexact:
     /// min keeps a prefix, max keeps a prefix with its last byte raised. Null
@@ -165,7 +165,37 @@ pub const WriteError = std.Io.Writer.Error || error{
 
 const Group = struct { rows: u64, bytes: u64 };
 
-/// One page of a flat column, for the OffsetIndex and ColumnIndex.
+/// What the entries of a page are charged, and the most a page takes. It holds the writer's
+/// settings, which the loops over a page's entries would otherwise load for each one.
+const PageRoom = struct {
+    bytes: usize,
+    /// The least a present value is charged: a dictionary index takes up to four bytes.
+    least: usize,
+
+    fn init(writer: *const Writer) PageRoom {
+        return .{ .bytes = writer.options.max_page_bytes, .least = if (writer.dict_enabled) 4 else 0 };
+    }
+
+    /// The bytes of an entry whose value takes `width`: the value, and up to six for its levels.
+    inline fn charge(room: PageRoom, width: usize, present: bool) usize {
+        return (if (present) @max(width, room.least) else width) +| 6;
+    }
+};
+
+/// Where a page of a nested leaf ends: the entry after its last, the value slot or the byte
+/// of the values there, the bytes the page may take, and the rows and nulls in it.
+const Cut = struct {
+    entry: usize,
+    place: usize,
+    cost: usize,
+    rows: u64,
+    nulls: usize,
+
+    /// What a page without entries costs: the length prefixes of its two level sections.
+    const empty_cost = 8;
+};
+
+/// One page of a column, for the OffsetIndex and ColumnIndex.
 const PageEntry = struct {
     offset: u64,
     size: u64,
@@ -238,7 +268,7 @@ pub const Writer = struct {
     /// them. Without either, the per-value work is skipped.
     tracks_bounds: bool = true,
     page_first_row: u64 = 0,
-    /// Pages of finished flat columns, in file order; a chunk names its range.
+    /// Pages of finished columns, in file order; a chunk names its range.
     pages: std.ArrayList(PageEntry) = .empty,
     /// Bound bytes referenced by `pages` and by chunk statistics.
     bound_bytes: std.ArrayList(u8) = .empty,
@@ -262,6 +292,9 @@ pub const Writer = struct {
     /// is not PLAIN transforms them into the payload. `page_values` counts them.
     plain_values: std.Io.Writer.Allocating,
     page_values: usize = 0,
+    /// The most bytes the values of the page being written may take: `max_page_bytes`, or
+    /// more for a page that holds one long record.
+    page_limit: usize = 0,
 
     /// Borrows fields, their names, and sink until deinit. A successful init
     /// writes the leading magic. Failure may leave a partial destination.
@@ -441,8 +474,9 @@ pub const Writer = struct {
     }
 
     /// Appends complete root records of the current leaf. A batch must be spaced
-    /// and carry the schema's levels. Pages may split a repeated record; the
-    /// next append still starts at a root-record boundary.
+    /// and carry the schema's levels. A page of a repeated leaf holds whole records when
+    /// `page_index` is set or the pages are version 2, and a record that is larger than
+    /// the page limits has a page of its own. Otherwise the limits may split a record.
     pub fn appendLeaf(writer: *Writer, batch: *const batch_mod.ColumnChunk) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
         const leaves = writer.leaves orelse return error.InvalidSchema;
@@ -481,32 +515,22 @@ pub const Writer = struct {
             writer.indices.clearRetainingCapacity();
             writer.plain_values.clearRetainingCapacity();
             writer.page_values = 0;
-            var cost: usize = 8;
-            var page_rows: u64 = 0;
-            var page_nulls: usize = 0;
             const computed_levels = batch.definitionLevels() == null and leaf.max_definition_level > 0;
             if (computed_levels) {
                 writer.levels.clearRetainingCapacity();
                 try writer.levels.ensureTotalCapacityPrecise(writer.allocator, @min(writer.options.max_page_rows, batch.len - first));
             }
-            while (entry < batch.len and entry - first < writer.options.max_page_rows) {
-                const definition: u16 = if (batch.definitionLevels()) |levels| levels[entry] else if (leaf.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(slot));
-                if (definition > leaf.max_definition_level or (leaf.max_repetition_level > 0 and batch.rep_levels.items[entry] > leaf.max_repetition_level)) return error.InvalidBatch;
-                const has_slot = definition >= leaf.element_definition_level;
-                const present = definition == leaf.max_definition_level;
-                if (has_slot and slot >= batch.value_count) return error.InvalidBatch;
-                const width: usize = if (!present) 0 else if (batch.physical_type == .byte_array) batch.byteArray(slot).len + 4 else fixed_width;
-                const charged = if (present and writer.dict_enabled) @max(width, 4) else width;
-                const next = std.math.add(usize, cost, charged + 6) catch return error.PageTooLarge;
-                if (next > writer.options.max_page_bytes) break;
-                cost = next;
-                slot += @intFromBool(has_slot);
-                if (computed_levels) writer.levels.appendAssumeCapacity(definition);
-                page_rows += @intFromBool(leaf.max_repetition_level == 0 or batch.rep_levels.items[entry] == 0);
-                page_nulls += @intFromBool(definition < leaf.max_definition_level);
-                entry += 1;
+            var cut = try writer.cutSlots(batch, leaf, fixed_width, first, first_slot, batch.len, true);
+            if (writer.recordAt(leaf, batch.rep_levels.items, first, cut.entry)) |end| {
+                cut = try writer.cutSlots(batch, leaf, fixed_width, first, first_slot, end, false);
             }
-            if (entry == first) return error.PageTooLarge;
+            if (cut.entry == first) return error.PageTooLarge;
+            entry = cut.entry;
+            slot = cut.place;
+            const cost = cut.cost;
+            const page_rows = cut.rows;
+            const page_nulls = cut.nulls;
+            writer.page_limit = @max(writer.options.max_page_bytes, cost);
             try writer.payload.ensureTotalCapacityPrecise(cost);
             writer.payload.clearRetainingCapacity();
             try writer.header.ensureTotalCapacityPrecise(128);
@@ -616,33 +640,18 @@ pub const Writer = struct {
             writer.indices.clearRetainingCapacity();
             writer.plain_values.clearRetainingCapacity();
             writer.page_values = 0;
-            var cost: usize = 8;
-            var page_rows: u64 = 0;
-            var page_nulls: usize = 0;
-            while (entry < entries.len and entry - first < writer.options.max_page_rows) {
-                const definition = def_levels[entry];
-                if (definition > leaf.max_definition_level or (leaf.max_repetition_level > 0 and rep_levels[entry] > leaf.max_repetition_level)) return error.InvalidBatch;
-                const present = definition == leaf.max_definition_level;
-                var width: usize = 0;
-                if (present) {
-                    width = fixed_width;
-                    if (width == 0) {
-                        if (plain.len - at < 4) return error.InvalidBatch;
-                        width = @as(usize, std.mem.readInt(u32, plain[at..][0..4], .little)) + 4;
-                    }
-                    if (width > plain.len - at) return error.InvalidBatch;
-                }
-                const charged = if (present and writer.dict_enabled) @max(width, 4) else width;
-                const next = std.math.add(usize, cost, charged + 6) catch return error.PageTooLarge;
-                if (next > writer.options.max_page_bytes) break;
-                cost = next;
-                at += width;
-                values += @intFromBool(present);
-                page_rows += @intFromBool(leaf.max_repetition_level == 0 or rep_levels[entry] == 0);
-                page_nulls += @intFromBool(definition < leaf.max_definition_level);
-                entry += 1;
+            var cut = try writer.cutEntries(entries, leaf, fixed_width, first, first_at, entries.len, true);
+            if (writer.recordAt(leaf, rep_levels, first, cut.entry)) |end| {
+                cut = try writer.cutEntries(entries, leaf, fixed_width, first, first_at, end, false);
             }
-            if (entry == first) return error.PageTooLarge;
+            if (cut.entry == first) return error.PageTooLarge;
+            entry = cut.entry;
+            at = cut.place;
+            const cost = cut.cost;
+            const page_rows = cut.rows;
+            const page_nulls = cut.nulls;
+            values += entry - first - page_nulls;
+            writer.page_limit = @max(writer.options.max_page_bytes, cost);
             try writer.payload.ensureTotalCapacityPrecise(cost);
             writer.payload.clearRetainingCapacity();
             try writer.header.ensureTotalCapacityPrecise(128);
@@ -681,6 +690,92 @@ pub const Writer = struct {
         if (at != plain.len or values != entries.values) return error.InvalidBatch;
         writer.column_rows += entries.row_count;
         writer.column_values += entries.len;
+    }
+
+    /// The entries of one page of `batch`, from entry `first` and value slot `slot`: as many
+    /// as the page limits allow, and none from `stop` on. Without `limited` they end at
+    /// `stop`, and only a value that is larger than a page is refused.
+    fn cutSlots(writer: *Writer, batch: *const batch_mod.ColumnChunk, leaf: metadata.Column, fixed_width: usize, first: usize, slot: usize, stop: usize, comptime limited: bool) WriteError!Cut {
+        const computed_levels = batch.definitionLevels() == null and leaf.max_definition_level > 0;
+        const last = if (limited) @min(stop, first +| writer.options.max_page_rows) else stop;
+        const room: PageRoom = .init(writer);
+        var entry = first;
+        var place = slot;
+        var cost: usize = Cut.empty_cost;
+        var rows: u64 = 0;
+        var nulls: usize = 0;
+        while (entry < last) {
+            const definition: u16 = if (batch.definitionLevels()) |levels| levels[entry] else if (leaf.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(place));
+            if (definition > leaf.max_definition_level or (leaf.max_repetition_level > 0 and batch.rep_levels.items[entry] > leaf.max_repetition_level)) return error.InvalidBatch;
+            const has_slot = definition >= leaf.element_definition_level;
+            const present = definition == leaf.max_definition_level;
+            if (has_slot and place >= batch.value_count) return error.InvalidBatch;
+            const width: usize = if (!present) 0 else if (batch.physical_type == .byte_array) batch.byteArray(place).len + 4 else fixed_width;
+            const charged = room.charge(width, present);
+            if (limited and charged > room.bytes - cost) break;
+            if (!limited and charged > room.bytes - Cut.empty_cost) return error.PageTooLarge;
+            cost = std.math.add(usize, cost, charged) catch return error.PageTooLarge;
+            place += @intFromBool(has_slot);
+            if (computed_levels) writer.levels.appendAssumeCapacity(definition);
+            rows += @intFromBool(leaf.max_repetition_level == 0 or batch.rep_levels.items[entry] == 0);
+            nulls += @intFromBool(!present);
+            entry += 1;
+        }
+        return .{ .entry = entry, .place = place, .cost = cost, .rows = rows, .nulls = nulls };
+    }
+
+    /// `cutSlots` for the entries of a nested leaf, whose next value is at byte `at` of the
+    /// PLAIN bytes.
+    fn cutEntries(writer: *const Writer, entries: *const batch_mod.LeafEntries, leaf: metadata.Column, fixed_width: usize, first: usize, at: usize, stop: usize, comptime limited: bool) WriteError!Cut {
+        const plain = entries.plain.items;
+        const def_levels = entries.def_levels.items;
+        const rep_levels = entries.rep_levels.items;
+        const last = if (limited) @min(stop, first +| writer.options.max_page_rows) else stop;
+        const room: PageRoom = .init(writer);
+        var entry = first;
+        var place = at;
+        var cost: usize = Cut.empty_cost;
+        var rows: u64 = 0;
+        var nulls: usize = 0;
+        while (entry < last) {
+            const definition = def_levels[entry];
+            if (definition > leaf.max_definition_level or (leaf.max_repetition_level > 0 and rep_levels[entry] > leaf.max_repetition_level)) return error.InvalidBatch;
+            const present = definition == leaf.max_definition_level;
+            var width: usize = 0;
+            if (present) {
+                width = fixed_width;
+                if (width == 0) {
+                    if (plain.len - place < 4) return error.InvalidBatch;
+                    width = @as(usize, std.mem.readInt(u32, plain[place..][0..4], .little)) + 4;
+                }
+                if (width > plain.len - place) return error.InvalidBatch;
+            }
+            const charged = room.charge(width, present);
+            if (limited and charged > room.bytes - cost) break;
+            if (!limited and charged > room.bytes - Cut.empty_cost) return error.PageTooLarge;
+            cost = std.math.add(usize, cost, charged) catch return error.PageTooLarge;
+            place += width;
+            rows += @intFromBool(leaf.max_repetition_level == 0 or rep_levels[entry] == 0);
+            nulls += @intFromBool(!present);
+            entry += 1;
+        }
+        return .{ .entry = entry, .place = place, .cost = cost, .rows = rows, .nulls = nulls };
+    }
+
+    /// The entry at which a page of a repeated leaf that starts at `first` ends when the
+    /// page limits end it at `entry`, inside a record: the start of that record, or the end
+    /// of a record that is the page's only one. Null when the page may end at `entry`.
+    fn recordAt(writer: *const Writer, leaf: metadata.Column, rep_levels: []const u16, first: usize, entry: usize) ?usize {
+        if (leaf.max_repetition_level == 0 or !writer.wholeRecords()) return null;
+        if (entry == first or entry == rep_levels.len or rep_levels[entry] == 0) return null;
+        if (std.mem.lastIndexOfScalar(u16, rep_levels[first + 1 .. entry], 0)) |start| return first + 1 + start;
+        return if (std.mem.indexOfScalarPos(u16, rep_levels, entry, 0)) |end| end else rep_levels.len;
+    }
+
+    /// Whether a page of a repeated leaf holds whole records. An OffsetIndex gives the row
+    /// that a page starts with, and a version 2 page counts the rows it holds.
+    fn wholeRecords(writer: *const Writer) bool {
+        return writer.options.page_index or writer.options.page_version == .v2;
     }
 
     /// Ends the current column; ending the last column commits its row group.
@@ -935,6 +1030,7 @@ pub const Writer = struct {
     }
 
     fn writePage(writer: *Writer, view: stream.ColumnView, field: Field, capacity: usize) WriteError!void {
+        writer.page_limit = writer.options.max_page_bytes;
         try writer.payload.ensureTotalCapacityPrecise(capacity);
         try writer.header.ensureTotalCapacityPrecise(128);
         writer.payload.clearRetainingCapacity();
@@ -1081,7 +1177,7 @@ pub const Writer = struct {
         // The page limit counts the PLAIN size of the values, which the callers
         // estimate before encoding. An encoded page may exceed that size by its
         // encoding's overhead, so only PLAIN payloads are checked against the limit.
-        if (encoding == .plain and payload_len > writer.options.max_page_bytes) return error.PageTooLarge;
+        if (encoding == .plain and payload_len > writer.page_limit) return error.PageTooLarge;
         const v2 = writer.options.page_version == .v2;
         const prefix = if (v2) sections.repetition + sections.definition else 0;
         const stored = try writer.storePayload(payload, prefix);
@@ -1367,11 +1463,9 @@ pub const Writer = struct {
         return stats;
     }
 
-    /// Whether the current column gets a page index: flat, ordered, and enabled.
+    /// Whether the current column gets a page index: one with a defined order, when enabled.
     fn pageIndexed(writer: *const Writer) bool {
-        if (!writer.options.page_index or writer.orders[writer.column] == .none) return false;
-        if (writer.leaves) |leaves| return leaves[writer.column].max_repetition_level == 0;
-        return true;
+        return writer.options.page_index and writer.orders[writer.column] != .none;
     }
 
     /// Adds one plain-encoded non-null value to the page bounds. Byte arrays

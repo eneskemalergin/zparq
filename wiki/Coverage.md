@@ -97,8 +97,8 @@ Reading a column gives physical values, whatever the annotation. The annotation 
 | dictionary page    | yes           | yes         |
 | page CRC-32        | checked       | yes         |
 | chunk statistics   | used to prune | yes         |
-| ColumnIndex        | used to prune | flat leaves |
-| OffsetIndex        | used to prune | flat leaves |
+| ColumnIndex        | used to prune | yes         |
+| OffsetIndex        | used to prune | yes         |
 | bloom filter       | ignored       | no          |
 | modular encryption | no            | no          |
 | external chunks    | no            | no          |

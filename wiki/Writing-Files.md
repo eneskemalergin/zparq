@@ -62,7 +62,7 @@ same as the source columns: True
 
 - `writeBatch(views)` writes one row group from aligned views. An empty batch adds no group, and an empty file is still valid.
 - For more control, call `beginRowGroup(rows)`, then `appendColumn(view)` for each column, then `endColumn()` after exactly `rows` rows. Appends borrow their input only during the call, and pages are written as they fill. A dictionary-encoded chunk holds its pages until its dictionary is final ([Options](#options)).
-- Nested schemas and logical annotations use `initSchema` with a flattened Parquet schema, and `appendLeaf(&batch)` once per leaf. Batches hold complete root records in spaced layout. Pages can split repeated records, and `max_page_rows` bounds their level entries. This path does not coalesce appends.
+- Nested schemas and logical annotations use `initSchema` with a flattened Parquet schema, and `appendLeaf(&batch)` once per leaf. Batches hold complete root records in spaced layout. `max_page_rows` bounds the level entries of a page, which [ends at a record](#statistics-and-the-page-index). This path does not coalesce appends.
 
 ## Small batches: BufferedWriter
 
@@ -150,7 +150,9 @@ These options change the bytes of the file. The size limits on pages, groups, an
 
 With the defaults, every column chunk carries its null count, for floats its NaN count, and its minimum and maximum when the column has an order and both bounds fit `max_bound_bytes`. Bounds follow the logical type. Integers compare as signed or unsigned. FLOAT, DOUBLE, and FLOAT16 columns use the IEEE 754 total order, so -0.0 sorts below +0.0: their bounds leave NaN out, and only when every value is NaN are they the smallest and largest NaN. Bytes compare unsigned, and decimals are signed big-endian numbers. INT96 columns carry null counts only, and their footer has no column orders.
 
-Each flat column chunk of an ordered type also gets a ColumnIndex and an OffsetIndex, written after the last row group. INT96 chunks get neither. Repeated leaves get statistics but no page index, because their pages may begin inside a record. These are what let a reader skip row groups and pages, zparq's own [filters](Filters-and-Pruning) included.
+Each column chunk of an ordered type also gets a ColumnIndex and an OffsetIndex, written after the last row group. INT96 chunks get neither. These are what let a reader skip row groups and pages, zparq's own [filters](Filters-and-Pruning) included.
+
+An OffsetIndex names the row that each page starts with, so a page of a repeated leaf holds whole records: it ends at the last record that fits its limits, and a record that alone exceeds them gets a page of its own. Data page v2 requires the same. Only with `page_index` off and v1 pages do the limits split a long record.
 
 `truncate_bounds` cuts byte-array bounds longer than that many bytes. The minimum keeps a prefix, and the maximum keeps a prefix with its last byte raised. Both are marked inexact. A maximum whose prefix is all `0xff` bytes has no shorter upper bound, so it is kept whole and exact. A bound still longer than `max_bound_bytes` is left out. Its chunk then has no ColumnIndex but keeps its OffsetIndex.
 

@@ -43,7 +43,7 @@ Its reads are checked value by value against PyArrow and parquet-rs, two readers
 ## What it does
 
 - **Reads Parquet** from a buffer or an open file: whole column chunks, page-by-page column cursors, or batches of whole records over the fields you select, nested fields included. Statistics and page indexes skip the row groups and pages a filter excludes.
-- **Writes Parquet** from column views, nested Parquet schemas, or Arrow struct arrays: dictionary, delta, and BYTE_STREAM_SPLIT encodings, data pages v1 and v2, Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), and Brotli pages, page checksums, statistics, and page indexes for flat columns.
+- **Writes Parquet** from column views, nested Parquet schemas, or Arrow struct arrays: dictionary, delta, and BYTE_STREAM_SPLIT encodings, data pages v1 and v2, Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), and Brotli pages, page checksums, statistics, and page indexes.
 - **Exchanges Arrow:** record batches leave as Arrow C Data arrays or an Arrow C stream, struct arrays come in to the record writer, and Arrow IPC streams and files are read and written.
 - **Keeps memory to its limits:** stored pages, headers, decoding, returned output, footer metadata, and buffered row groups each have their own limit, and a record that does not fit fails whole rather than in fragments.
 
