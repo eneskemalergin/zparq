@@ -66,6 +66,7 @@ pub const ColumnDictionary = @import("stream.zig").ColumnDictionary;
 pub const RecordBatchReader = @import("record_batch.zig").RecordBatchReader;
 pub const RecordBatch = @import("record_batch.zig").RecordBatch;
 pub const RecordBatchReaderOptions = @import("record_batch.zig").RecordBatchReaderOptions;
+pub const RowRange = @import("record_batch.zig").RowRange;
 
 pub const PhysicalType = metadata.PhysicalType;
 pub const LogicalType = metadata.LogicalType;

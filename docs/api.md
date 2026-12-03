@@ -81,14 +81,17 @@ stream.next() Error!?*const RecordBatch
 stream.nextArray() Error!?arrow.Array
 stream.nextArrow() Error!?arrow.Export
 stream.arrowSchema() Error!arrow.Schema
+stream.selectRows(rows: []const RowRange) Error!void
+stream.batchRange() RowRange
 stream.rewind() void
 stream.deinit() void
 ```
 
-- **Copies** the option slices. The byte literals of `filter` must outlive the stream.
+- `RowRange` is `{ group, start, end }`: the rows of one row group from `start` up to `end`, which is not included. `RecordBatchReaderOptions.rows` opens a stream over ranges, and `selectRows` moves it to others. It keeps the buffers, and it makes a failed stream usable again. `batchRange` gives the rows that the last batch holds.
+- **Copies** the option slices and the ranges. The byte literals of `filter` must outlive the stream.
 - **Borrows** the batch from `next` until the next call, `rewind`, or `deinit`.
 - **Owns** the arrays from `nextArray` and `nextArrow`, which outlive the stream.
-- **Fails with** `InvalidOptions` for a zero `max_rows`, `max_output_bytes`, or `max_header_bytes`, and at `init` with `ColumnOutOfRange`, `RowGroupOutOfRange`, `InvalidPredicate`, `UnsupportedPredicate`, `DictionaryUnsupported`, or `ViewUnsupported`.
+- **Fails with** `InvalidOptions` for a zero `max_rows`, `max_output_bytes`, or `max_header_bytes`, for `rows` together with `row_groups`, and at `init` with `ColumnOutOfRange`, `RowGroupOutOfRange`, `RowOutOfRange`, `InvalidPredicate`, `UnsupportedPredicate`, `DictionaryUnsupported`, or `ViewUnsupported`.
 
 Filter terms, passed in `RecordBatchReaderOptions.filter`:
 

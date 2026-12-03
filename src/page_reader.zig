@@ -89,6 +89,10 @@ pub const PageReader = struct {
     header_bytes: std.ArrayList(u8) = .empty,
     seen_dictionary: bool = false,
     seen_data: bool = false,
+    /// The chunk whose dictionary `scratch` holds, by where it and its data pages start, and
+    /// the entries of that dictionary. A seek within the chunk does not read it again. Null
+    /// for a window in dictionary form, whose dictionary is numbered as the pages use it.
+    held_dictionary: ?struct { start: u64, data: u64, count: usize } = null,
     /// Whether the bytes after the chunk's last value were checked (see `checkTail`).
     tail_checked: bool = false,
     /// Decode the leaf's values into the window in dictionary form (see `ColumnChunk.dictionary`).
@@ -209,7 +213,11 @@ pub const PageReader = struct {
         if (locations.len == 0 or row >= end or end > rows) return error.InvalidMetadata;
         pages.rewind();
         const first_offset: u64 = @intCast(locations[0].offset);
-        if (pages.start < first_offset) {
+        const held = pages.held_dictionary;
+        if (held != null and held.?.start == pages.start and held.?.data == first_offset) {
+            pages.scratch.dict_count = held.?.count;
+            pages.seen_dictionary = true;
+        } else if (pages.start < first_offset) {
             // The locations are not installed yet, so these read the pages at the chunk start in order.
             decode.setColumn(&pages.batch, pages.column, pages.layout);
             pages.batch.dictionary = pages.dictionary;
@@ -220,6 +228,7 @@ pub const PageReader = struct {
                 if (pages.seen_data) return error.CorruptPage;
             }
             if (pages.pos != first_offset) return error.CorruptPage;
+            if (pages.seen_dictionary and !pages.dictionary) pages.held_dictionary = .{ .start = pages.start, .data = first_offset, .count = pages.scratch.dict_count };
         }
         pages.locations = locations;
         pages.rows = rows;
@@ -233,6 +242,18 @@ pub const PageReader = struct {
         // leaf's entries are counted by its pages, and the total bounds them.
         if (pages.column.max_repetition_level == 0) pages.remaining = pages.total - first_row;
         return row - first_row;
+    }
+
+    /// Whether row `row`, which is not before the rows read last, is in the window, in the
+    /// page being decoded, or in a chunk without locations, which is read in order.
+    pub fn reaches(pages: *const PageReader, row: u64) bool {
+        if (pages.locations.len == 0 or pages.next_page == pages.locations.len) return true;
+        return row < @as(u64, @intCast(pages.locations[pages.next_page].first_row));
+    }
+
+    /// Moves the end of a seeked chunk's rows to `end`, which is not before the rows read last.
+    pub fn extend(pages: *PageReader, end: u64) void {
+        if (pages.locations.len > 0) pages.stop_page = countBelow(pages.locations, end);
     }
 
     /// Number of pages whose first row is below `limit`. The locations are sorted by row.
@@ -375,6 +396,7 @@ pub const PageReader = struct {
             .dictionary_page => {
                 if (pages.seen_dictionary or pages.seen_data) return error.CorruptPage;
                 pages.seen_dictionary = true;
+                pages.held_dictionary = null;
                 if (pieces == null) try decode.checkPage(ctx.options, header, payload);
                 const decoded = decode.decodeDictionary(ctx, &pages.batch, header, payload);
                 if (pieces) |*source| try source.check(header);

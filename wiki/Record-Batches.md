@@ -50,9 +50,50 @@ The rules:
 
 - `fields` lists top-level field indices, in the order the batch returns them. An empty list selects every field. A field with several leaves, such as a struct, contributes all of them, in schema order.
 - `row_groups` selects and orders row groups. `null` reads all of them.
+- `rows` selects ranges of rows instead, as below. Setting both fails with `error.InvalidOptions`.
 - `reader.fieldIndex(name)` returns the index of the top-level field with exactly that name, or null. A nested name such as `point.x` is not a top-level field.
 
-`init` checks the options, the selection, and the first row group's chunks at once. A bad option or index fails there, with `InvalidOptions`, `ColumnOutOfRange`, or `RowGroupOutOfRange`.
+`init` checks the options, the selection, and the first row group's chunks at once. A bad option or index fails there, with `InvalidOptions`, `ColumnOutOfRange`, `RowGroupOutOfRange`, or `RowOutOfRange`.
+
+## Reading rows by range
+
+A `RowRange` is the rows of one row group from `start` up to `end`, which is not included. `selectRows` moves an open stream to other ranges, so a program that looks up many places of a file opens one stream:
+
+```zig
+var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .rows = &.{} });
+defer stream.deinit();
+for (places) |place| {
+    try stream.selectRows(&.{.{ .group = place.group, .start = place.first, .end = place.first + 20 }});
+    while (try stream.next()) |batch| {
+        // the 20 rows of this place, in one batch or more
+    }
+}
+```
+
+- The ranges are read in the order given, and a batch never spans two of them. They may overlap, go back, or be empty.
+- With an OffsetIndex, a range starts at the page that holds its first row. Without one, its column chunk is read from the start.
+- A range that starts later in a page that is open reads on in it, and a chunk's dictionary is kept while the ranges stay in the chunk. Ranges in rising order therefore unpack each page once.
+- The fields and the filter stay as they were given to `init`. A filter narrows the ranges.
+- Each range gives batches of its own, so ten thousand single rows are ten thousand batches. Where the wanted rows lie close together, one range over them all costs less, and the caller skips the rows between.
+- A range outside its row group fails with `error.RowOutOfRange` and leaves the stream as it was. After any other error, `selectRows` makes the stream usable again, as `rewind` does.
+
+### Finding rows by one field
+
+`batchRange()` gives the rows that the last batch from `next`, `nextArray`, or `nextArrow` holds. A filter skips pages, so counting the rows of the batches would not tell. A program that looks for a value reads that one field, notes the ranges that match, and reads the other fields only there:
+
+```zig
+var keys = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{protein}, .filter = &filter });
+defer keys.deinit();
+while (try keys.next()) |batch| {
+    const range = keys.batchRange();
+    for (0..batch.rows) |i| {
+        if (!std.mem.eql(u8, batch.columns[0].byteArray(i), wanted)) continue;
+        try matches.append(gpa, .{ .group = range.group, .start = range.start + i, .end = range.start + i + 1 });
+    }
+}
+```
+
+Join matches that follow each other into one range before you pass them to `rows` or `selectRows`.
 
 ## What a batch holds
 

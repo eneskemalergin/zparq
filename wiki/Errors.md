@@ -45,7 +45,7 @@ The file is valid, but it uses something zparq does not read or write. [Coverage
 
 The arguments, the options, or the order of calls break the contract.
 
-- `InvalidOptions`, `ColumnOutOfRange`, `RowGroupOutOfRange`, `InvalidPredicate`: options or indices that cannot apply to this file.
+- `InvalidOptions`, `ColumnOutOfRange`, `RowGroupOutOfRange`, `RowOutOfRange`, `InvalidPredicate`: options or indices that cannot apply to this file.
 - `TypeMismatch`: `values(T)` with a `T` that is not the column's physical type. `NotRepeated`: `listView` on a flat column.
 - `InvalidArray`, `InvalidBatch`, `InvalidSchema`: input to a writer that does not match its schema, such as a null in a required column or a string that is not UTF-8. `readRowGroupFields` also returns `InvalidSchema` for a field index listed twice.
 - `InvalidState`, `RowCountMismatch`: writer calls out of order, or a column that ended after the wrong number of rows.
