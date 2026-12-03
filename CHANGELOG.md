@@ -11,6 +11,7 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 - **Reading rows by range:** `RecordBatchReader` takes `rows`, ranges of rows of a row group, and `selectRows` moves an open stream to others. A page index finds them, a page that is open is read on, and a chunk's dictionary is kept. `batchRange` gives the rows of the last batch, which a filter makes hard to count.
 - **Page index for repeated columns:** every column with an order gets a ColumnIndex and an OffsetIndex. The pages of a repeated column then start at a record.
 - **Filters on columns inside structs:** a `predicate.Term` names a leaf by `column` in place of a top-level `field`, which is optional now.
+- **Files inside files:** `openFileRegion` opens a Parquet file at an offset of another file, such as a member of an uncompressed ZIP archive.
 
 ### Changed
 

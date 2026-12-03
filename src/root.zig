@@ -55,6 +55,7 @@ pub const OpenError = reader.OpenError;
 pub const FileOpenError = reader.FileOpenError;
 pub const openBuffer = reader.openBuffer;
 pub const openFile = reader.openFile;
+pub const openFileRegion = reader.openFileRegion;
 pub const ReadColumnOptions = reader.ReadColumnOptions;
 pub const ReadError = reader.ReadError;
 pub const ColumnChunk = batch.ColumnChunk;

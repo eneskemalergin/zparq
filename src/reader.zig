@@ -219,7 +219,7 @@ pub const Reader = struct {
             .file => |file| {
                 const len: usize = @intCast(end - start);
                 try buffer.resize(reader.gpa, len);
-                if (try file.file.readPositionalAll(file.io, buffer.items, start) != len) return error.Truncated;
+                try file.read(buffer.items, start);
                 return buffer.items;
             },
         }
@@ -254,7 +254,21 @@ pub const Reader = struct {
 
 pub const Source = union(enum) {
     buffer: []const u8,
-    file: struct { io: std.Io, file: std.Io.File, size: u64 },
+    file: FileSource,
+};
+
+/// A Parquet file of `size` bytes that starts at `start` in `file`. Offsets are the Parquet
+/// file's own.
+pub const FileSource = struct {
+    io: std.Io,
+    file: std.Io.File,
+    start: u64,
+    size: u64,
+
+    /// Fills `buffer` with the bytes from `offset` on.
+    pub fn read(source: FileSource, buffer: []u8, offset: u64) (std.Io.File.ReadPositionalError || error{Truncated})!void {
+        if (try source.file.readPositionalAll(source.io, buffer, source.start + offset) != buffer.len) return error.Truncated;
+    }
 };
 
 /// Opens a file held in `bytes`. The reader borrows `bytes` until `deinit`.
@@ -279,24 +293,33 @@ pub fn openBuffer(gpa: std.mem.Allocator, bytes: []const u8, options: ReaderOpti
 /// Opens `file`, reading only its footer. The caller keeps `file` open until
 /// the reader's `deinit`.
 pub fn openFile(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, options: ReaderOptions) FileOpenError!Reader {
-    const size = try file.length(io);
+    return openFileRegion(gpa, io, file, 0, try file.length(io), options);
+}
+
+/// Opens the Parquet file that lies in `file` from `offset` on, `size` bytes long, such as a
+/// member that a ZIP archive stores uncompressed. The caller keeps `file` open until the
+/// reader's `deinit`. A region that ends past the end of `file` fails with `Truncated`.
+pub fn openFileRegion(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, offset: u64, size: u64, options: ReaderOptions) FileOpenError!Reader {
+    const source: FileSource = .{ .io = io, .file = file, .start = offset, .size = size };
+    // Every offset inside the region is below `size`, so no later sum overflows either.
+    _ = std.math.add(u64, offset, size) catch return error.Truncated;
     var tail: [8]u8 = undefined;
     if (size < tail.len) return error.Truncated;
-    try readExact(io, file, &tail, size - tail.len);
+    try source.read(&tail, size - tail.len);
     const footer_len = try checkTail(size, &tail, options);
     var head: [4]u8 = undefined;
-    try readExact(io, file, &head, 0);
+    try source.read(&head, 0);
     if (!std.mem.eql(u8, &head, file_magic)) return error.InvalidMagic;
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const footer = try arena.allocator().alloc(u8, footer_len);
-    try readExact(io, file, footer, size - 8 - footer_len);
+    try source.read(footer, size - 8 - footer_len);
     const meta = try metadata.parse(arena.allocator(), footer, options.limits);
     return .{
         .gpa = gpa,
         .arena = arena,
-        .source = .{ .file = .{ .io = io, .file = file, .size = size } },
+        .source = .{ .file = source },
         .footer_len = footer_len,
         .metadata = meta,
         .options = options,
@@ -318,11 +341,6 @@ fn checkTail(size: u64, tail: []const u8, options: ReaderOptions) OpenError!u32 
     if (footer_len > options.max_footer_bytes) return error.FooterTooLarge;
     if (footer_len > size - 12) return error.Truncated;
     return footer_len;
-}
-
-fn readExact(io: std.Io, file: std.Io.File, buffer: []u8, offset: u64) (std.Io.File.ReadPositionalError || error{Truncated})!void {
-    const n = try file.readPositionalAll(io, buffer, offset);
-    if (n != buffer.len) return error.Truncated;
 }
 
 test "[edge] - [reader]: a parquet-mr version too large to parse takes no legacy padding" {

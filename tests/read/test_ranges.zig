@@ -365,3 +365,38 @@ test "[failure] - [record batch]: a term names one column, and none inside a lis
         .{ .term = .{ .field = 3, .op = .is_null }, .err = error.UnsupportedPredicate },
     }) |case| try std.testing.expectError(case.err, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &.{case.term} }));
 }
+
+test "[integration] - [reader]: a file inside another file reads as it does alone" {
+    const bytes = try writeFile(.{ .max_page_rows = 30, .dictionary = .all, .compression = .snappy });
+    defer gpa.free(bytes);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const before = "before";
+    {
+        const outer = try tmp.dir.createFile(io, "outer", .{});
+        defer outer.close(io);
+        try outer.writePositionalAll(io, before, 0);
+        try outer.writePositionalAll(io, bytes, before.len);
+        try outer.writePositionalAll(io, "after", before.len + bytes.len);
+    }
+    const outer = try tmp.dir.openFile(io, "outer", .{});
+    defer outer.close(io);
+    var reader = try zparq.openFileRegion(gpa, io, outer, before.len, bytes.len, .{});
+    defer reader.deinit();
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_rows = 70 });
+    defer stream.deinit();
+    var row: usize = 0;
+    while (try stream.next()) |batch| : (row += batch.rows) try expectRows(batch, row);
+    try std.testing.expectEqual(@as(usize, groups * group_rows), row);
+    try stream.selectRows(&.{.{ .group = 1, .start = 250, .end = 260 }});
+    try expectRows((try stream.next()).?, group_rows + 250);
+    var column = try reader.readColumn(gpa, 1, 0, .{});
+    defer column.deinit(gpa);
+    try std.testing.expectEqual(@as(i64, group_rows), (try column.values(i64))[0]);
+
+    try std.testing.expectError(error.InvalidMagic, zparq.openFileRegion(gpa, io, outer, before.len, bytes.len - 1, .{}));
+    try std.testing.expectError(error.Truncated, zparq.openFileRegion(gpa, io, outer, before.len, bytes.len + 100, .{}));
+    try std.testing.expectError(error.Truncated, zparq.openFileRegion(gpa, io, outer, std.math.maxInt(u64), bytes.len, .{}));
+    try std.testing.expectError(error.Truncated, zparq.openFileRegion(gpa, io, outer, before.len, 3, .{}));
+}

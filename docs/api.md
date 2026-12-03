@@ -7,10 +7,12 @@ The public surface of [`src/root.zig`](../src/root.zig): signatures, what each c
 ```zig
 openBuffer(gpa, bytes: []const u8, options: ReaderOptions) OpenError!Reader
 openFile(gpa, io: std.Io, file: std.Io.File, options: ReaderOptions) FileOpenError!Reader
+openFileRegion(gpa, io: std.Io, file: std.Io.File, offset: u64, size: u64, options: ReaderOptions) FileOpenError!Reader
 ```
 
 - **Borrows** `bytes`, or the open `file`, until `Reader.deinit`.
 - **Owns** the parsed footer, allocated from `gpa`, which must outlive the reader.
+- `openFileRegion` opens a Parquet file that lies in `file` from `offset` on, such as a member that a ZIP archive stores uncompressed.
 - **Fails with** `InvalidMagic`, `Truncated`, `Encrypted`, `FooterTooLarge`, and the metadata errors of [Errors](../wiki/Errors.md).
 
 See [Inside a Parquet file](../wiki/Inside-a-Parquet-File.md).

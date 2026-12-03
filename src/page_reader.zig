@@ -480,7 +480,7 @@ pub const PageReader = struct {
     fn readAt(pages: *PageReader, destination: []u8, offset: u64) reader_mod.ReadError!void {
         switch (pages.reader.source) {
             .buffer => |bytes| @memcpy(destination, bytes[@intCast(offset)..][0..destination.len]),
-            .file => |file| if (try file.file.readPositionalAll(file.io, destination, offset) != destination.len) return error.Truncated,
+            .file => |file| try file.read(destination, offset),
         }
     }
 };
