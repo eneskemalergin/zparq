@@ -99,6 +99,7 @@ Reading a column gives physical values, whatever the annotation. The annotation 
 | chunk statistics   | used to prune | yes         |
 | ColumnIndex        | used to prune | yes         |
 | OffsetIndex        | used to prune | yes         |
+| sorting columns    | given         | as declared |
 | key-value metadata | given         | yes         |
 | bloom filter       | ignored       | no          |
 | modular encryption | no            | no          |

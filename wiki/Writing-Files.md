@@ -126,6 +126,7 @@ These options change the bytes of the file. The size limits on pages, groups, an
 | `page_version`      | `.v1`           | data page format            |
 | `dictionary`        | `.byte_arrays`  | types with a dictionary     |
 | `encodings`         | PLAIN           | non-dictionary pages        |
+| `sorting_columns`   | none            | declared row order          |
 | `coalesce_pages`    | `false`         | join small appends          |
 | `checksums`         | `true`          | page CRC-32                 |
 | `statistics`        | `true`          | chunk statistics            |
@@ -146,6 +147,7 @@ These options change the bytes of the file. The size limits on pages, groups, an
 
   The delta encoders write blocks of 128 values in four miniblocks. `delta_byte_array` shares each value's prefix with the previous value, for fixed-width values too. A page with one of these encodings is collected as PLAIN bytes and encoded when the page ends.
 
+- **Row order.** `sorting_columns` declares in each row group the columns that your rows are sorted by, each by its leaf index, with `descending` and `nulls_first`. Readers may rely on it. The writer does not check it.
 
 ## Key-value metadata
 

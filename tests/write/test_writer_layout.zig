@@ -149,6 +149,23 @@ test "[integration] - [writer metadata]: the buffered and the record writer pass
     try expectPairs(&.{.{ .key = "k", .value = "records" }}, copy.written());
 }
 
+test "[unit] - [writer order]: each row group declares the sorting columns" {
+    var pair = try Pair.init(4);
+    defer pair.deinit();
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    const order = [_]zparq.metadata.SortingColumn{ .{ .column = 1, .descending = true, .nulls_first = true }, .{ .column = 0 } };
+    var writer = try Writer.init(gpa, &output.writer, &Pair.fields, .{ .sorting_columns = &order });
+    defer writer.deinit();
+    for (0..2) |_| try writer.writeBatch(&pair.views());
+    try writer.finish();
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(usize, 2), reader.metadata.row_groups.len);
+    for (reader.metadata.row_groups) |group| try std.testing.expectEqualSlices(zparq.metadata.SortingColumn, &order, group.sorting_columns);
+    try std.testing.expectError(error.InvalidSchema, Writer.init(gpa, &output.writer, &Pair.fields, .{ .sorting_columns = &.{.{ .column = 2 }} }));
+}
+
 /// `list`, an optional list of optional INT32 elements.
 const list_schema = [_]zparq.metadata.SchemaNode{
     .{ .name = "schema", .num_children = 1 },

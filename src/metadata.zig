@@ -275,6 +275,14 @@ pub const ColumnChunk = struct {
     column_index: ?IndexLocation = null,
 };
 
+/// A column that the rows of a row group are sorted by, after the columns listed before it.
+pub const SortingColumn = struct {
+    /// Index of the leaf column.
+    column: usize,
+    descending: bool = false,
+    nulls_first: bool = false,
+};
+
 pub const RowGroup = struct {
     num_rows: i64,
     total_byte_size: i64,
@@ -282,6 +290,8 @@ pub const RowGroup = struct {
     total_compressed_size: ?i64 = null,
     ordinal: ?i16 = null,
     columns: []ColumnChunk,
+    /// The order the writer declared for the rows, or empty. It is not checked against them.
+    sorting_columns: []SortingColumn = &.{},
 };
 
 pub const KeyValue = struct {
@@ -769,6 +779,39 @@ fn parseRowGroups(allocator: std.mem.Allocator, r: *thrift.Reader, columns: []co
     return groups;
 }
 
+fn parseSortingColumns(allocator: std.mem.Allocator, r: *thrift.Reader, column_count: usize) Error![]SortingColumn {
+    const sorting = try allocator.alloc(SortingColumn, try structCount(r));
+    for (sorting) |*entry| {
+        try r.enter();
+        defer r.depth -= 1;
+        var column: ?i32 = null;
+        var descending: ?bool = null;
+        var nulls_first: ?bool = null;
+        var last: i16 = 0;
+        while (try r.readFieldBegin(&last)) |field| switch (field.id) {
+            1 => if (field.type == .i32) {
+                column = try r.readI32();
+            } else return error.InvalidThrift,
+            2 => switch (field.type) {
+                .bool_true, .bool_false => descending = field.type == .bool_true,
+                else => return error.InvalidThrift,
+            },
+            3 => switch (field.type) {
+                .bool_true, .bool_false => nulls_first = field.type == .bool_true,
+                else => return error.InvalidThrift,
+            },
+            else => try r.skipField(field.type),
+        };
+        entry.* = .{
+            .column = std.math.cast(usize, column orelse return error.InvalidThrift) orelse return error.InvalidMetadata,
+            .descending = descending orelse return error.InvalidThrift,
+            .nulls_first = nulls_first orelse return error.InvalidThrift,
+        };
+        if (entry.column >= column_count) return error.InvalidMetadata;
+    }
+    return sorting;
+}
+
 fn parseRowGroup(allocator: std.mem.Allocator, r: *thrift.Reader, columns: []const Column) Error!RowGroup {
     try r.enter();
     defer r.depth -= 1;
@@ -793,6 +836,9 @@ fn parseRowGroup(allocator: std.mem.Allocator, r: *thrift.Reader, columns: []con
             group.num_rows = try r.readI64();
             seen_num_rows = true;
         } else return error.InvalidThrift,
+        4 => if (field.type == .list) {
+            group.sorting_columns = try parseSortingColumns(allocator, r, columns.len);
+        } else try r.skipField(field.type),
         5 => if (field.type == .i64) {
             group.file_offset = try r.readI64();
         } else try r.skipField(field.type),

@@ -121,6 +121,9 @@ pub const WriterOptions = struct {
     /// default for every type, so `all` matches them; this default covers byte
     /// arrays only.
     dictionary: DictionaryPolicy = .byte_arrays,
+    /// The order that the caller's rows have in each row group, which readers may rely on.
+    /// The writer declares it and does not check it. Borrowed until `finish`.
+    sorting_columns: []const metadata.SortingColumn = &.{},
     /// Bound on the dictionary page, in PLAIN bytes. A page that leaves the
     /// dictionary past the bound is still dictionary encoded; later pages use
     /// `encodings`. The default, 1 MiB, is PyArrow's and parquet-rs's default.
@@ -321,6 +324,7 @@ pub const Writer = struct {
             }
             if (field.utf8 and field.physical_type != .byte_array) return error.InvalidSchema;
         }
+        for (options.sorting_columns) |sorting| if (sorting.column >= fields.len) return error.InvalidSchema;
         const orders = try allocator.alloc(Order, fields.len);
         errdefer allocator.free(orders);
         for (orders, fields) |*order, field| order.* = fieldOrder(field.physical_type);
@@ -959,6 +963,7 @@ pub const Writer = struct {
         for (writer.key_values.items) |pair| {
             schema_bytes = std.math.add(usize, schema_bytes, pair.key.len + (if (pair.value) |value| value.len else 0) + 32) catch return error.MetadataTooLarge;
         }
+        group_bytes = std.math.add(usize, group_bytes, std.math.mul(usize, writer.options.sorting_columns.len, 16) catch return error.MetadataTooLarge) catch return error.MetadataTooLarge;
         const groups_bytes = std.math.mul(usize, group_bytes, writer.groups.items.len) catch return error.MetadataTooLarge;
         const footer_capacity = std.math.add(usize, schema_bytes, groups_bytes) catch return error.MetadataTooLarge;
         if (footer_capacity > writer.options.max_footer_bytes) return error.MetadataTooLarge;
@@ -1028,6 +1033,16 @@ pub const Writer = struct {
             }
             try compact.long(2, @intCast(group.bytes));
             try compact.long(3, @intCast(group.rows));
+            if (writer.options.sorting_columns.len > 0) {
+                try compact.field(4, 9);
+                try compact.list(writer.options.sorting_columns.len, 12);
+                for (writer.options.sorting_columns) |sorting| {
+                    try compact.integer(1, @intCast(sorting.column));
+                    try compact.field(2, if (sorting.descending) 1 else 2);
+                    try compact.field(3, if (sorting.nulls_first) 1 else 2);
+                    try compact.stop();
+                }
+            }
             try compact.stop();
             if (writer.header.written().len > writer.options.max_footer_bytes) return error.MetadataTooLarge;
         }
