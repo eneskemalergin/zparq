@@ -133,6 +133,7 @@ writer.appendColumn(view: ColumnView) WriteError!void
 writer.appendLeaf(batch: *const ColumnChunk) WriteError!void
 writer.endColumn() WriteError!void
 writer.writeBatch(columns: []const ColumnView) WriteError!void
+writer.setKeyValue(key: []const u8, value: ?[]const u8) WriteError!void
 writer.finish() WriteError!void
 writer.deinit() void
 ```
@@ -140,6 +141,7 @@ writer.deinit() void
 - **Borrows** the sink and the field list until `deinit`. An append borrows its input only during the call.
 - `beginRowGroup` takes a positive row count. `endColumn` follows exactly that many rows, for each column in schema order.
 - `writeBatch` with no rows writes no row group.
+- `setKeyValue` **copies** a pair into the footer's key-value metadata, replacing the value of a key set before. It fails with `InvalidSchema` for text that is not UTF-8. `BufferedWriter` and `RecordWriter` have it too.
 - `appendColumn` and `appendLeaf` check shape, nulls, row counts, and UTF-8 before writing, so a failed check leaves the writer usable.
 - `finish` rejects an incomplete group and cannot be repeated. `deinit` never fails. Flushing is not an fsync.
 

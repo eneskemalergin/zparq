@@ -295,6 +295,10 @@ pub const Writer = struct {
     /// The most bytes the values of the page being written may take: `max_page_bytes`, or
     /// more for a page that holds one long record.
     page_limit: usize = 0,
+    /// Pairs of the footer's key-value metadata, in the order they were first set, with
+    /// their text in `key_value_arena`.
+    key_values: std.ArrayList(metadata.KeyValue) = .empty,
+    key_value_arena: std.heap.ArenaAllocator,
 
     /// Borrows fields, their names, and sink until deinit. A successful init
     /// writes the leading magic. Failure may leave a partial destination.
@@ -322,7 +326,7 @@ pub const Writer = struct {
         for (orders, fields) |*order, field| order.* = fieldOrder(field.physical_type);
         try sink.writeAll("PAR1");
         const encoder: codec.Encoder = .{ .codec = options.compression, .level = options.compression_level };
-        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator), .staged = .init(allocator), .plain_values = .init(allocator), .encoder = encoder, .orders = orders, .tracks_bounds = options.statistics or options.page_index };
+        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator), .staged = .init(allocator), .plain_values = .init(allocator), .encoder = encoder, .orders = orders, .tracks_bounds = options.statistics or options.page_index, .key_value_arena = .init(allocator) };
     }
 
     pub fn deinit(writer: *Writer) void {
@@ -344,6 +348,8 @@ pub const Writer = struct {
         writer.encoder.deinit();
         writer.pending.deinit(writer.allocator);
         if (writer.schema_arena) |*arena| arena.deinit();
+        writer.key_values.deinit(writer.allocator);
+        writer.key_value_arena.deinit();
         writer.* = undefined;
     }
 
@@ -377,6 +383,24 @@ pub const Writer = struct {
         writer.leaves = leaves;
         writer.schema_arena = arena;
         return writer;
+    }
+
+    /// Sets a pair of the footer's key-value metadata, replacing the value of a key that is
+    /// set already. A null value stores the key alone. Both texts are copied and must be
+    /// UTF-8, which the format requires. Any time before `finish` will do, so a value may be
+    /// one that only the written rows give.
+    pub fn setKeyValue(writer: *Writer, key: []const u8, value: ?[]const u8) WriteError!void {
+        if (writer.state != .ready and writer.state != .group) return error.InvalidState;
+        const text: []const u8 = value orelse "";
+        if (!utf8.isValid(key) or !utf8.isValid(text)) return error.InvalidSchema;
+        if (key.len +| text.len > writer.options.max_footer_bytes) return error.MetadataTooLarge;
+        const arena = writer.key_value_arena.allocator();
+        const copied: ?[]const u8 = if (value != null) try arena.dupe(u8, text) else null;
+        for (writer.key_values.items) |*pair| if (std.mem.eql(u8, pair.key, key)) {
+            pair.value = copied;
+            return;
+        };
+        try writer.key_values.append(writer.allocator, .{ .key = try arena.dupe(u8, key), .value = copied });
     }
 
     /// Starts one row group. Every column must receive exactly rows values.
@@ -932,6 +956,9 @@ pub const Writer = struct {
         if (writer.leaves) |leaves| for (leaves) |leaf| {
             for (leaf.path) |name| group_bytes = std.math.add(usize, group_bytes, name.len + 16) catch return error.MetadataTooLarge;
         };
+        for (writer.key_values.items) |pair| {
+            schema_bytes = std.math.add(usize, schema_bytes, pair.key.len + (if (pair.value) |value| value.len else 0) + 32) catch return error.MetadataTooLarge;
+        }
         const groups_bytes = std.math.mul(usize, group_bytes, writer.groups.items.len) catch return error.MetadataTooLarge;
         const footer_capacity = std.math.add(usize, schema_bytes, groups_bytes) catch return error.MetadataTooLarge;
         if (footer_capacity > writer.options.max_footer_bytes) return error.MetadataTooLarge;
@@ -1003,6 +1030,15 @@ pub const Writer = struct {
             try compact.long(3, @intCast(group.rows));
             try compact.stop();
             if (writer.header.written().len > writer.options.max_footer_bytes) return error.MetadataTooLarge;
+        }
+        if (writer.key_values.items.len > 0) {
+            try compact.field(5, 9);
+            try compact.list(writer.key_values.items.len, 12);
+            for (writer.key_values.items) |pair| {
+                try compact.binary(1, pair.key);
+                if (pair.value) |value| try compact.binary(2, value);
+                try compact.stop();
+            }
         }
         // `created_by`: readers parse "<name> version X.Y.Z" to recognise the writer's release.
         try compact.binary(6, "zparq version " ++ @import("build_options").version);

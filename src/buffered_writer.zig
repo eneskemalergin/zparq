@@ -109,6 +109,12 @@ pub const BufferedWriter = struct {
         }
     }
 
+    /// Sets a pair of the footer's key-value metadata, as `Writer.setKeyValue` does.
+    pub fn setKeyValue(buffered: *BufferedWriter, key: []const u8, value: ?[]const u8) WriteError!void {
+        if (buffered.state != .open) return error.InvalidState;
+        try buffered.writer.setKeyValue(key, value);
+    }
+
     /// Emits the buffered rows as one group and retains storage for later input.
     pub fn flush(buffered: *BufferedWriter) WriteError!void {
         if (buffered.state != .open) return error.InvalidState;

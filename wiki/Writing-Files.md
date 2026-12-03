@@ -146,6 +146,20 @@ These options change the bytes of the file. The size limits on pages, groups, an
 
   The delta encoders write blocks of 128 values in four miniblocks. `delta_byte_array` shares each value's prefix with the previous value, for fixed-width values too. A page with one of these encodings is collected as PLAIN bytes and encoded when the page ends.
 
+
+## Key-value metadata
+
+`setKeyValue(key, value)` stores a pair of strings in the footer, on every writer. Formats built on Parquet keep their own facts there, and `reader.metadata.key_value_metadata` gives them back:
+
+```zig
+try writer.setKeyValue("spectrum_count", count_text);
+try writer.finish();
+```
+
+- Call it any time before `finish`, so a value can be one that only the written rows give. A second value for a key replaces the first, and a null value stores the key alone.
+- Both strings are copied. They must be UTF-8, or the call fails with `error.InvalidSchema`, and they count toward `max_footer_bytes`.
+- zparq writes no pair of its own. PyArrow keeps an Arrow schema under `ARROW:schema`; copying that pair to a file with other columns misleads it.
+
 ## Statistics and the page index
 
 With the defaults, every column chunk carries its null count, for floats its NaN count, and its minimum and maximum when the column has an order and both bounds fit `max_bound_bytes`. Bounds follow the logical type. Integers compare as signed or unsigned. FLOAT, DOUBLE, and FLOAT16 columns use the IEEE 754 total order, so -0.0 sorts below +0.0: their bounds leave NaN out, and only when every value is NaN are they the smallest and largest NaN. Bytes compare unsigned, and decimals are signed big-endian numbers. INT96 columns carry null counts only, and their footer has no column orders.

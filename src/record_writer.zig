@@ -117,6 +117,12 @@ pub const RecordWriter = struct {
         }
     }
 
+    /// Sets a pair of the footer's key-value metadata, as `Writer.setKeyValue` does.
+    pub fn setKeyValue(self: *RecordWriter, key: []const u8, value: ?[]const u8) WriteError!void {
+        if (self.state != .open) return error.InvalidState;
+        try self.writer.setKeyValue(key, value);
+    }
+
     /// Writes the buffered rows as one row group, ending the group early. The
     /// buffers keep their capacity for the next group.
     pub fn flush(self: *RecordWriter) WriteError!void {

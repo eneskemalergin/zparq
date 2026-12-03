@@ -8,6 +8,147 @@ const gpa = std.testing.allocator;
 const Writer = zparq.writer.Writer;
 const Options = zparq.writer.WriterOptions;
 
+/// Two required flat columns of `rows` rows: `id` counts up, and `half` is half of it.
+const Pair = struct {
+    id: zparq.ColumnChunk,
+    half: zparq.ColumnChunk,
+
+    const fields = [_]zparq.writer.Field{
+        .{ .name = "id", .physical_type = .int64, .nullable = false },
+        .{ .name = "half", .physical_type = .double, .nullable = false },
+    };
+
+    fn init(rows: usize) !Pair {
+        var pair: Pair = .{ .id = .{ .physical_type = .int64 }, .half = .{ .physical_type = .double } };
+        errdefer pair.deinit();
+        for (0..rows) |i| {
+            try pair.id.value_bytes.appendSlice(gpa, std.mem.asBytes(&@as(i64, @intCast(i))));
+            try pair.half.value_bytes.appendSlice(gpa, std.mem.asBytes(&(@as(f64, @floatFromInt(i)) / 2)));
+        }
+        for ([_]*zparq.ColumnChunk{ &pair.id, &pair.half }) |batch| {
+            batch.len = rows;
+            batch.value_count = rows;
+            batch.row_count = rows;
+        }
+        return pair;
+    }
+
+    fn deinit(pair: *Pair) void {
+        pair.id.deinit(gpa);
+        pair.half.deinit(gpa);
+    }
+
+    fn views(pair: *const Pair) [2]zparq.ColumnView {
+        return .{ .{ .batch = &pair.id, .offset = 0, .len = pair.id.len }, .{ .batch = &pair.half, .offset = 0, .len = pair.half.len } };
+    }
+};
+
+fn expectPairs(expected: []const zparq.metadata.KeyValue, bytes: []const u8) !void {
+    var reader = try zparq.openBuffer(gpa, bytes, .{});
+    defer reader.deinit();
+    const actual = reader.metadata.key_value_metadata;
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |want, got| {
+        try std.testing.expectEqualStrings(want.key, got.key);
+        try std.testing.expectEqual(want.value == null, got.value == null);
+        if (want.value) |value| try std.testing.expectEqualStrings(value, got.value.?);
+    }
+}
+
+test "[unit] - [writer metadata]: pairs are written in the order they were first set, with their last value" {
+    var pair = try Pair.init(3);
+    defer pair.deinit();
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try Writer.init(gpa, &output.writer, &Pair.fields, .{});
+    defer writer.deinit();
+    // The text is copied, so the caller's buffer may change afterwards.
+    var text = "one".*;
+    try writer.setKeyValue("first", &text);
+    text = "???".*;
+    try writer.setKeyValue("alone", null);
+    try writer.beginRowGroup(3);
+    try writer.setKeyValue("é", "");
+    for (pair.views()) |view| {
+        try writer.appendColumn(view);
+        try writer.endColumn();
+    }
+    try writer.setKeyValue("rows", "3");
+    try writer.setKeyValue("alone", "no more");
+    try writer.setKeyValue("rows", null);
+    try writer.finish();
+    try expectPairs(&.{
+        .{ .key = "first", .value = "one" },
+        .{ .key = "alone", .value = "no more" },
+        .{ .key = "é", .value = "" },
+        .{ .key = "rows", .value = null },
+    }, output.written());
+    try std.testing.expectError(error.InvalidState, writer.setKeyValue("late", "x"));
+}
+
+test "[failure] - [writer metadata]: text that is not UTF-8 and text past the footer limit are refused" {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try Writer.init(gpa, &output.writer, &Pair.fields, .{ .max_footer_bytes = 2048 });
+    defer writer.deinit();
+    try std.testing.expectError(error.InvalidSchema, writer.setKeyValue("k", "\xff"));
+    try std.testing.expectError(error.InvalidSchema, writer.setKeyValue("\xc3", "v"));
+    try std.testing.expectError(error.MetadataTooLarge, writer.setKeyValue("k", comptime support.repeat("v", 2048)));
+    // A refused pair leaves the writer usable, and pairs that fit one by one count together.
+    try writer.setKeyValue("k", comptime support.repeat("v", 1200));
+    try writer.setKeyValue("l", comptime support.repeat("v", 1200));
+    try std.testing.expectError(error.MetadataTooLarge, writer.finish());
+}
+
+fn metadataOnce(allocator: std.mem.Allocator) !void {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try Writer.init(allocator, &output.writer, &Pair.fields, .{});
+    defer writer.deinit();
+    for ([_][]const u8{ "a", "b", "a", "c" }) |key| try writer.setKeyValue(key, "value");
+    try writer.finish();
+}
+
+test "[failure] - [writer metadata]: an allocation failure at any point leaks nothing" {
+    try std.testing.checkAllAllocationFailures(gpa, metadataOnce, .{});
+}
+
+test "[integration] - [writer metadata]: the buffered and the record writer pass pairs on" {
+    var pair = try Pair.init(5);
+    defer pair.deinit();
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    {
+        var writer = try zparq.writer.BufferedWriter.init(gpa, &output.writer, &Pair.fields, .{});
+        defer writer.deinit();
+        try writer.writeBatch(&pair.views());
+        try writer.setKeyValue("k", "buffered");
+        try writer.finish();
+        try std.testing.expectError(error.InvalidState, writer.setKeyValue("k", "late"));
+    }
+    try expectPairs(&.{.{ .key = "k", .value = "buffered" }}, output.written());
+
+    var source = try zparq.openBuffer(gpa, output.written(), .{});
+    defer source.deinit();
+    var records = try zparq.RecordBatchReader.init(gpa, &source, .{});
+    defer records.deinit();
+    var schema = try records.arrowSchema();
+    defer if (schema.release) |release| release(&schema);
+    var copy: std.Io.Writer.Allocating = .init(gpa);
+    defer copy.deinit();
+    var writer = try zparq.writer.RecordWriter.init(gpa, &copy.writer, &schema, .{});
+    defer writer.deinit();
+    while (try records.nextArray()) |next| {
+        var array = next;
+        defer if (array.release) |release| release(&array);
+        try writer.writeArray(&array);
+    }
+    try writer.setKeyValue("k", "records");
+    try writer.finish();
+    try std.testing.expectError(error.InvalidState, writer.setKeyValue("k", "late"));
+    try expectPairs(&.{.{ .key = "k", .value = "records" }}, copy.written());
+}
+
 /// `list`, an optional list of optional INT32 elements.
 const list_schema = [_]zparq.metadata.SchemaNode{
     .{ .name = "schema", .num_children = 1 },
