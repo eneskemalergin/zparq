@@ -171,7 +171,7 @@ write_shapes() {
 [[ " ${modes[*]} " == *" dev "* || " ${modes[*]} " == *" integration "* || " ${modes[*]} " == *" conformance "* || " ${modes[*]} " == *" mutate "* ]] && { write_shapes || exit 1; }
 
 # Stages that do not run zparq's binaries: they run whatever the build failed.
-build_free="selftest unit-budget tools-check tools-test coverage consumer bench-test"
+build_free="selftest unit-baseline unit-budget tools-check tools-test coverage consumer bench-test"
 build_failed=0
 last_state=""
 
@@ -268,6 +268,7 @@ execute() {
 # What the stages that build something read, beside their command.
 declare -A stage_trees=(
   [unit-budget]="src tests build.zig build.zig.zon validation/*.zig validation/build.zig.zon"
+  [unit-baseline]="src tests build.zig build.zig.zon"
   [coverage]="src tests build.zig build.zig.zon validation/*.zig validation/build.zig.zon"
   [selftest]="src tests validation"
   [consumer]="src tests docs build.zig build.zig.zon CHANGELOG.md LICENSE NOTICE README.md validation/consumer"
@@ -381,6 +382,11 @@ build() {
 # ReleaseFast: the build users run, so real-world timings compare like with like.
 build_fast() {
   (cd "$validation" && "$zig" build -j"$jobs" -Doptimize="$(zig_optimize ReleaseFast)" -p "$fast" --cache-dir "$validation/.zig-cache")
+}
+
+unit_baseline() {
+  (cd "$root" && "$zig" build test -Dcpu=baseline -j1 --cache-dir "$validation/.zig-cache" --summary all) 2>&1 | tee "$output/unit-baseline.txt" | grep "tests passed\|error:"
+  return "${PIPESTATUS[0]}"
 }
 
 unit_budget() {
@@ -617,6 +623,8 @@ for mode in "${modes[@]}"; do
       ;;
     integration)
       stage unit-budget "$validation/build.zig" -- unit_budget
+      # The vector code compiles to other instructions for a processor without AVX2.
+      parallel_stage unit-baseline "$root/build.zig" -- unit_baseline
       parallel_stage selftest "$python" -- bash -c "cd '$checks' && '$python' -B oracles_test.py && '$python' -B compare_test.py && '$python' -B features.py '$root' && '$python' -B prune_check.py --selftest && '$python' -B check_record_writer.py --selftest && '$python' -B stage_key.py --selftest && cd '$validation' && '$zig' build validate-test -j'$jobs' --cache-dir '$validation/.zig-cache'"
       parallel_stage values "$python" "$safe/bin/zparq-dump" -- "$python" -B "$checks/compare_pyarrow.py" --dump "$safe/bin/zparq-dump" "${fixtures[@]}" "${inputs[@]}"
       parallel_stage oracles "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-dump" -- "$python" -B "$checks/oracles.py" compare --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" "${fixtures[@]}" "${inputs[@]}"
