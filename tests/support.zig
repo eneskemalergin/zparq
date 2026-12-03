@@ -20,6 +20,7 @@ pub const fixtures = struct {
     pub const empty_row_group = @embedFile("data/empty_row_group.parquet");
     pub const duckdb_flat_plain = @embedFile("data/duckdb_flat_plain.parquet");
     pub const duckdb_nullable = @embedFile("data/duckdb_nullable.parquet");
+    pub const fastparquet = @embedFile("data/fastparquet.parquet");
     pub const flat_plain = @embedFile("data/flat_plain.parquet");
     pub const gzip_v1 = @embedFile("data/gzip_v1.parquet");
     pub const gzip_v2 = @embedFile("data/gzip_v2.parquet");

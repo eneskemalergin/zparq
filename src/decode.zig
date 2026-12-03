@@ -330,6 +330,9 @@ pub fn decodeEntries(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usiz
     decodeEntriesInner(inner, batch, cursor, n, previous) catch |err| return guard.map(err);
 }
 
+/// The bytes that fastparquet writes after the values of each page.
+const fastparquet_padding: [8]u8 = @splat(0);
+
 /// Checks that a page ended with all of its entries and values.
 pub fn finishDataPage(cursor: *Cursor) Error!void {
     if (cursor.left != 0) return error.CorruptPage;
@@ -345,7 +348,8 @@ pub fn finishDataPage(cursor: *Cursor) Error!void {
         // mean the levels or the column's nullability disagree with the page.
         .plain => {
             const used = if (cursor.plain_bits) (cursor.pos + 7) / 8 else cursor.pos;
-            if (used != cursor.body.len) return error.CorruptPage;
+            const rest = cursor.body[@min(used, cursor.body.len)..];
+            if (used > cursor.body.len or (rest.len != 0 and !std.mem.eql(u8, rest, &fastparquet_padding))) return error.CorruptPage;
         },
         else => {},
     }

@@ -753,12 +753,18 @@ pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, lim
     return columns;
 }
 
+/// Reads the header of a list of structs and returns its length. An empty list may
+/// name any element type: fastparquet writes a file without rows with none.
+fn structCount(r: *thrift.Reader) Error!u32 {
+    const list = try r.readListBegin();
+    if (list.len != 0 and list.elem != .@"struct") return error.InvalidThrift;
+    return list.len;
+}
+
 // --- Row groups and column chunks ---
 
 fn parseRowGroups(allocator: std.mem.Allocator, r: *thrift.Reader, columns: []const Column) Error![]RowGroup {
-    const list = try r.readListBegin();
-    if (list.elem != .@"struct") return error.InvalidThrift;
-    const groups = try allocator.alloc(RowGroup, list.len);
+    const groups = try allocator.alloc(RowGroup, try structCount(r));
     for (groups) |*group| group.* = try parseRowGroup(allocator, r, columns);
     return groups;
 }
@@ -967,9 +973,7 @@ pub fn parseStatistics(r: *thrift.Reader) thrift.Error!Statistics {
 }
 
 fn parseKeyValues(allocator: std.mem.Allocator, r: *thrift.Reader) Error![]KeyValue {
-    const list = try r.readListBegin();
-    if (list.elem != .@"struct") return error.InvalidThrift;
-    const pairs = try allocator.alloc(KeyValue, list.len);
+    const pairs = try allocator.alloc(KeyValue, try structCount(r));
     for (pairs) |*pair| {
         try r.enter();
         defer r.depth -= 1;
@@ -991,9 +995,7 @@ fn parseKeyValues(allocator: std.mem.Allocator, r: *thrift.Reader) Error![]KeyVa
 }
 
 fn parseColumnOrders(allocator: std.mem.Allocator, r: *thrift.Reader) Error![]ColumnOrder {
-    const list = try r.readListBegin();
-    if (list.elem != .@"struct") return error.InvalidThrift;
-    const orders = try allocator.alloc(ColumnOrder, list.len);
+    const orders = try allocator.alloc(ColumnOrder, try structCount(r));
     errdefer allocator.free(orders);
     for (orders) |*order| {
         try r.enter();
@@ -1162,6 +1164,20 @@ test "[unit] - [file metadata]: reads key-value pairs with and without a value" 
     try std.testing.expectEqualStrings("v", meta.key_value_metadata[0].value.?);
     try std.testing.expectEqualStrings("j", meta.key_value_metadata[1].key);
     try std.testing.expect(meta.key_value_metadata[1].value == null);
+}
+
+test "[edge] - [file metadata]: an empty list may name any element type" {
+    // Version 1, one INT32 leaf, and 0 rows. The row groups (field 4) and the key-value
+    // pairs (field 5) are lists of length 0 whose element type is 0, then i32 (5).
+    const untyped = [_]u8{ 0x19, 0x00, 0x19, 0x05, 0x00 };
+    const head = footer_prefix[0 .. footer_prefix.len - 2];
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const meta = try parse(arena.allocator(), head ++ untyped, .{});
+    try std.testing.expectEqual(@as(usize, 0), meta.row_groups.len);
+    try std.testing.expectEqual(@as(usize, 0), meta.key_value_metadata.len);
+    // One element of a type that is no struct is refused.
+    try std.testing.expectError(error.InvalidThrift, parse(arena.allocator(), head ++ [_]u8{ 0x19, 0x15, 0x02, 0x00 }, .{}));
 }
 
 test "[failure] - [file metadata]: rejects a key-value pair without a key" {

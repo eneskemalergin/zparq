@@ -803,6 +803,54 @@ test "[failure] - [data page]: a PLAIN value section with bytes past its values 
     try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{ .layout = .dense }));
 }
 
+test "[unit] - [data page]: eight zero bytes after the values are the padding of fastparquet" {
+    // A required INT32 v1 page of two values: type DATA_PAGE, sizes 8, num_values 2, PLAIN
+    // values, RLE levels. The two sizes count the bytes after the values too.
+    const page = [_]u8{ 0x15, 0x00, 0x15, 0x10, 0x15, 0x10, 0x2c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 1, 0, 0, 0, 2, 0, 0, 0 };
+    for (0..18) |extra| {
+        for ([_]u8{ 0, 1 }) |last| {
+            var bytes: [page.len + 18]u8 = @splat(0);
+            bytes[0..page.len].* = page;
+            bytes[3] += @intCast(extra * 2);
+            bytes[5] += @intCast(extra * 2);
+            if (extra > 0) bytes[page.len + extra - 1] = last;
+            var reader = try openChunk(gpa, bytes[0 .. page.len + extra], int32_column, 2, .uncompressed, .{});
+            defer reader.deinit();
+            if (extra == 0 or (extra == 8 and last == 0)) {
+                var batch = try reader.readColumn(gpa, 0, 0, .{});
+                defer batch.deinit(gpa);
+                try support.expectValues(i32, &.{ 1, 2 }, try batch.values(i32));
+            } else try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{}));
+        }
+    }
+}
+
+test "[unit] - [columns]: a file of fastparquet, which pads its pages, reads whole" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.fastparquet, .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(usize, 2), reader.metadata.row_groups.len);
+    var ids = try reader.readColumn(gpa, 0, 0, .{});
+    defer ids.deinit(gpa);
+    try support.expectValues(i64, &.{ 1, 2, 3 }, try ids.values(i64));
+    var counts = try reader.readColumn(gpa, 1, 1, .{ .layout = .dense });
+    defer counts.deinit(gpa);
+    try support.expectValues(i64, &.{ 50, 0 }, try counts.values(i64));
+    var ratios = try reader.readColumn(gpa, 1, 2, .{});
+    defer ratios.deinit(gpa);
+    try support.expectValues(f64, &.{ 3.5, 4.5, 0.0 }, try ratios.values(f64));
+    var names = try reader.readColumn(gpa, 0, 4, .{ .layout = .spaced });
+    defer names.deinit(gpa);
+    for ([_]?[]const u8{ "a", null, "ccc" }, 0..) |expected, row| {
+        try std.testing.expectEqual(expected == null, names.isNull(row));
+        if (expected) |text| try std.testing.expectEqualStrings(text, names.byteArray(row));
+    }
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{});
+    defer stream.deinit();
+    var rows: usize = 0;
+    while (try stream.next()) |batch| rows += batch.rows;
+    try std.testing.expectEqual(@as(usize, 6), rows);
+}
+
 test "[failure] - [data page]: a BYTE_STREAM_SPLIT section of another length than its values is corrupt" {
     // A required INT32 v1 page of three values: type DATA_PAGE, sizes 12, num_values 3,
     // BYTE_STREAM_SPLIT values, RLE levels. The value count is the byte at `count_at`.
