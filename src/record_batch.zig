@@ -77,7 +77,7 @@ pub const RecordBatchReaderOptions = struct {
     /// index lets each range start at the page that holds its first row.
     /// `RecordBatchReader.selectRows` moves an open stream to other rows.
     rows: ?[]const RowRange = null,
-    /// Conditions on top-level flat fields, combined with AND. Rows outside
+    /// Conditions on columns with one value per row, combined with AND. Rows outside
     /// the ranges that may match are not read; the rows that are read are
     /// returned unfiltered. Byte literals are borrowed until the stream is destroyed.
     filter: []const predicate.Term = &.{},
@@ -1160,13 +1160,18 @@ fn checkFilter(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, t
     const schema = reader.metadata.schema;
     for (terms, columns) |term, *column| {
         if (schema.len == 0) return error.InvalidSchema;
-        if (term.field >= schema[0].num_children) return error.ColumnOutOfRange;
-        const span = try topLevelLeaves(schema, term.field);
-        if (span.count != 1) return error.UnsupportedPredicate;
-        const leaf = reader.metadata.columns[span.first];
-        if (leaf.path.len != 1 or leaf.max_repetition_level != 0) return error.UnsupportedPredicate;
+        if ((term.field == null) == (term.column == null)) return error.InvalidPredicate;
+        if (term.field) |field| {
+            if (field >= schema[0].num_children) return error.ColumnOutOfRange;
+            const span = try topLevelLeaves(schema, field);
+            // A nested field has no value to compare, even when it has one leaf.
+            if (span.count != 1 or reader.metadata.columns[span.first].path.len != 1) return error.UnsupportedPredicate;
+            column.* = span.first;
+        } else column.* = term.column.?;
+        if (column.* >= reader.metadata.columns.len) return error.ColumnOutOfRange;
+        const leaf = reader.metadata.columns[column.*];
+        if (leaf.max_repetition_level != 0) return error.UnsupportedPredicate;
         try predicate.check(term, predicate.columnOf(leaf, schema[leaf.node]));
-        column.* = span.first;
     }
     return columns;
 }

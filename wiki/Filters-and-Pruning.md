@@ -54,10 +54,15 @@ Within a row group, a page that the page index excludes is skipped in every sele
 
 ## Terms
 
-A filter is a list of terms, all of which must hold. Each term is `predicate.Term{ .field, .op }` on a top-level flat field.
+A filter is a list of terms, all of which must hold. Each term names one column that has a single value per row:
+
+- `.field` takes the index of a flat top-level field (`reader.fieldIndex`).
+- `.column` takes the index of a leaf column (`reader.findColumn`), which may lie inside structs. `.{ .column = reader.findColumn("point.x").?, .op = .is_not_null }` tests `point.x`.
+
+A term with both or neither fails with `error.InvalidPredicate`, and a column inside a list with `error.UnsupportedPredicate`. The operations:
 
 - `eq`, `lt`, `le`, `gt`, and `ge` compare with one value. `between` takes an inclusive `lo` and `hi`.
-- `is_null` and `is_not_null` take no value and work on a top-level flat field of any type.
+- `is_null` and `is_not_null` take no value and work on a column of any type. A column inside a null struct is null.
 
 Values are physical. An integer compares exactly with an integer leaf: a non-negative `.signed` literal on an unsigned leaf, and an in-range `.unsigned` literal on a signed leaf, compare by value. A literal outside the leaf's range fails with `InvalidPredicate`. A float is rounded to the width of a FLOAT column before it is compared with a FLOAT or DOUBLE leaf. Bytes compare in unsigned byte order with a `BYTE_ARRAY` leaf, and their slice must outlive the stream.
 

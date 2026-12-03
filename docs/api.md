@@ -98,8 +98,10 @@ Filter terms, passed in `RecordBatchReaderOptions.filter`:
 ```zig
 predicate.Term{ .field = top_level_index, .op = .{ .eq = literal } }
 predicate.Term{ .field = top_level_index, .op = .{ .between = .{ .lo = lo, .hi = hi } } }
-predicate.Term{ .field = top_level_index, .op = .is_null }
+predicate.Term{ .column = leaf_index, .op = .is_null }
 ```
+
+- `.field` is a flat top-level field (`Reader.fieldIndex`), and `.column` a leaf that may lie inside structs (`Reader.findColumn`). A term sets one of the two.
 
 - `Op` also has `lt`, `le`, `gt`, and `ge`, each with a `Literal`. A `Literal` is `signed` (`i64`), `unsigned` (`u64`), `float` (`f64`), or `bytes` (`[]const u8`).
 - A term's errors are `predicate.Error`: `InvalidPredicate` and `UnsupportedPredicate`.

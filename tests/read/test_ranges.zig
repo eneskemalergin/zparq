@@ -334,3 +334,34 @@ test "[failure] - [row ranges]: an allocation failure at any point leaks nothing
     defer gpa.free(bytes);
     try std.testing.checkAllAllocationFailures(gpa, rangesOnce, .{bytes});
 }
+
+test "[integration] - [record batch]: a filter reads the pages of a column inside a struct" {
+    const bytes = try writeFile(.{ .max_page_rows = 10 });
+    defer gpa.free(bytes);
+    var reader = try zparq.openBuffer(gpa, bytes, .{});
+    defer reader.deinit();
+    const x = reader.findColumn("point.x").?;
+    // `x` is a quarter of the row, so 100.0 to 101.0 is in rows 400 to 404: pages 40 of 60.
+    const filter = [_]zparq.predicate.Term{.{ .column = x, .op = .{ .between = .{ .lo = .{ .float = 100 }, .hi = .{ .float = 101 } } } }};
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &filter });
+    defer stream.deinit();
+    const batch = (try stream.next()).?;
+    try std.testing.expectEqual(@as(usize, 10), batch.rows);
+    try expectRows(batch, 400);
+    try std.testing.expectEqual(null, try stream.next());
+}
+
+test "[failure] - [record batch]: a term names one column, and none inside a list" {
+    const bytes = try writeFile(.{});
+    defer gpa.free(bytes);
+    var reader = try zparq.openBuffer(gpa, bytes, .{});
+    defer reader.deinit();
+    const Case = struct { term: zparq.predicate.Term, err: anyerror };
+    for ([_]Case{
+        .{ .term = .{ .op = .is_null }, .err = error.InvalidPredicate },
+        .{ .term = .{ .field = 0, .column = 0, .op = .is_null }, .err = error.InvalidPredicate },
+        .{ .term = .{ .column = 4, .op = .is_null }, .err = error.ColumnOutOfRange },
+        .{ .term = .{ .column = reader.findColumn("list.list.element").?, .op = .is_null }, .err = error.UnsupportedPredicate },
+        .{ .term = .{ .field = 3, .op = .is_null }, .err = error.UnsupportedPredicate },
+    }) |case| try std.testing.expectError(case.err, zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &.{case.term} }));
+}

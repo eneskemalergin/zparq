@@ -1,4 +1,4 @@
-//! Predicates over top-level flat columns, and the rules that decide whether a
+//! Predicates over columns with one value per row, and the rules that decide whether a
 //! row group or a page can hold a row that matches them.
 //!
 //! A predicate is a conjunction of terms. A term compares one column with one
@@ -46,9 +46,13 @@ pub const Op = union(enum) {
     is_not_null,
 };
 
-/// One condition on the top-level field `field` (index among the root's children).
+/// One condition on one column, named by `field` or by `column`: one of the two is set.
 pub const Term = struct {
-    field: usize,
+    /// A flat top-level field, by its index among the root's children (`Reader.fieldIndex`).
+    field: ?usize = null,
+    /// A leaf column, by its index in the file (`Reader.findColumn`), which may be inside
+    /// structs. A column inside a list has no value of its own for a row, so it is refused.
+    column: ?usize = null,
     op: Op,
 };
 
