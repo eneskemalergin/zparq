@@ -251,6 +251,17 @@ pub const PageReader = struct {
         return row < @as(u64, @intCast(pages.locations[pages.next_page].first_row));
     }
 
+    /// Goes on with the page that holds row `row`, which `reaches` finds in none read so far,
+    /// and returns the first row of that page.
+    pub fn skipTo(pages: *PageReader, row: u64) u64 {
+        pages.next_page = countBelow(pages.locations, row + 1) - 1;
+        const first_row: u64 = @intCast(pages.locations[pages.next_page].first_row);
+        pages.cursor = .{};
+        pages.last_definition = null;
+        if (pages.column.max_repetition_level == 0) pages.remaining = pages.total - first_row;
+        return first_row;
+    }
+
     /// Moves the end of a seeked chunk's rows to `end`, which is not before the rows read last.
     pub fn extend(pages: *PageReader, end: u64) void {
         if (pages.locations.len > 0) pages.stop_page = countBelow(pages.locations, end);

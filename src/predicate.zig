@@ -341,7 +341,7 @@ pub fn intersect(allocator: std.mem.Allocator, a: []const Interval, b: []const I
     while (i < a.len and j < b.len) {
         const start = @max(a[i].start, b[j].start);
         const end = @min(a[i].end, b[j].end);
-        if (start < end) try appendInterval(allocator, &list, start, end);
+        if (start < end) try list.append(allocator, .{ .start = start, .end = end });
         if (a[i].end < b[j].end) i += 1 else j += 1;
     }
     return list.toOwnedSlice(allocator);

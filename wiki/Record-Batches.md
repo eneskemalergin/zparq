@@ -42,7 +42,7 @@ Each row group ends in a batch of 200, because a batch never spans two row group
 The rules:
 
 - A batch never splits a root record. A record of a repeated field that alone exceeds `max_output_bytes` fails with `error.OutputTooLarge`, and no fragment of it is returned.
-- A batch never spans two row groups, or two row ranges of one row group that a [filter](Filters-and-Pruning) selects.
+- A batch never spans two row groups. It never spans two row ranges of one row group that a [filter](Filters-and-Pruning) or `rows` selects either, unless [`gather`](#scattered-rows) is set.
 - A batch is shorter than `max_rows` only when the output limit, the end of a row group, or the end of a row range ends it. Page boundaries never end a batch: the stream decodes across them as the batch needs.
 - Every selected field returns the same rows, so `batch.columns` stay aligned.
 
@@ -74,7 +74,6 @@ for (places) |place| {
 - With an OffsetIndex, a range starts at the page that holds its first row. Without one, its column chunk is read from the start.
 - A range that starts later in a page that is open reads on in it, and a chunk's dictionary is kept while the ranges stay in the chunk. Ranges in rising order therefore unpack each page once.
 - The fields and the filter stay as they were given to `init`. A filter narrows the ranges.
-- Each range gives batches of its own, so ten thousand single rows are ten thousand batches. Where the wanted rows lie close together, one range over them all costs less, and the caller skips the rows between.
 - A range outside its row group fails with `error.RowOutOfRange` and leaves the stream as it was. After any other error, `selectRows` makes the stream usable again, as `rewind` does.
 
 ### Finding rows by one field
@@ -94,6 +93,19 @@ while (try keys.next()) |batch| {
 ```
 
 Join matches that follow each other into one range before you pass them to `rows` or `selectRows`.
+
+### Scattered rows
+
+Each range has batches of its own, so ten thousand single rows are ten thousand batches. With `gather` a batch is filled from as many ranges as fit:
+
+```zig
+var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .rows = matches.items, .gather = true });
+```
+
+- A batch holds the rows of ranges that follow each other in one row group, in order. A range that goes back, or one of another row group, starts a new batch.
+- With a filter, the ranges are those that the filter leaves.
+- `batchRange()` then gives the first and the last row of the batch, and other rows may lie between them.
+- Each column drops the unwanted rows as it decodes a page, and skips the pages without wanted rows when it has an OffsetIndex.
 
 ## What a batch holds
 

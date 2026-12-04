@@ -89,7 +89,7 @@ stream.rewind() void
 stream.deinit() void
 ```
 
-- `RowRange` is `{ group, start, end }`: the rows of one row group from `start` up to `end`, which is not included. `RecordBatchReaderOptions.rows` opens a stream over ranges, and `selectRows` moves it to others. It keeps the buffers, and it makes a failed stream usable again. `batchRange` gives the rows that the last batch holds.
+- `RowRange` is `{ group, start, end }`: the rows of one row group from `start` up to `end`, which is not included. `RecordBatchReaderOptions.rows` opens a stream over ranges, and `selectRows` moves it to others. It keeps the buffers, and it makes a failed stream usable again. `batchRange` gives the rows that the last batch holds. With `gather` set, a batch is filled from ranges that follow each other in a row group, and `batchRange` spans them.
 - **Copies** the option slices and the ranges. The byte literals of `filter` must outlive the stream.
 - **Borrows** the batch from `next` until the next call, `rewind`, or `deinit`.
 - **Owns** the arrays from `nextArray` and `nextArrow`, which outlive the stream.

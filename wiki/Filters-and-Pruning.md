@@ -85,5 +85,5 @@ Pruning only leaves out data that cannot match. Where the file says too little, 
 
 ## Where next
 
-- [Record batches](Record-Batches): the batch rules a filtered stream keeps, such as never spanning two row ranges.
+- [Record batches](Record-Batches): the batch rules a filtered stream keeps, such as never spanning two row ranges unless `gather` is set.
 - [Writing files](Writing-Files#statistics-and-the-page-index): the statistics and page index zparq writes, which make its own files prunable.

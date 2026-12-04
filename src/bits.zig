@@ -87,12 +87,12 @@ pub fn copy(dst: []u8, dst_start: usize, src: []const u8, src_start: usize, len:
     }
 }
 
-/// Moves the `len` bits from bit `from` on to the front of `bits`.
-pub fn moveDown(bits: []u8, from: usize, len: usize) void {
-    std.debug.assert(from + len <= bits.len * 8);
+/// Moves the `len` bits from bit `from` on to bit `to`, which is not after `from`.
+pub fn move(bits: []u8, to: usize, from: usize, len: usize) void {
+    std.debug.assert(to <= from and from + len <= bits.len * 8);
     var k: usize = 0;
-    // Each word is read before the bytes it covers are written.
-    while (k < len) : (k += 64) store(bits, k, load64(bits, from + k), @min(64, len - k));
+    // Each word is read before the bits it covers are written.
+    while (k < len) : (k += 64) store(bits, to + k, load64(bits, from + k), @min(64, len - k));
 }
 
 /// Writes the low `len` bits of `word` (at most 64) at bit `start`. Away from the end
