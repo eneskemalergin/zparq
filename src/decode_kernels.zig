@@ -38,7 +38,7 @@ pub fn splitStreams(comptime width: usize, region: []u8, body: []const u8, total
         // Slot by slot: each slot reads the next value of every lane, or
         // keeps none of them. The index stops at the last present value,
         // so a null slot reads a value it then clears.
-        if (present == 0) return @memset(region, 0);
+        if (present == 0) return bits.fillBytes(region, 0);
         var k: usize = 0;
         for (out, 0..) |*slot, i| {
             const bit: u8 = @intFromBool(range.get(i));
@@ -98,7 +98,7 @@ pub fn scatterWidth(comptime width: usize, region: []u8, dense: []const u8, vali
             @memcpy(out[i..][0..take], in[k..][0..take]);
             k += take;
         } else if (word == 0) {
-            @memset(out[i..][0..take], @as(Slot, @splat(0)));
+            bits.fillBytes(std.mem.sliceAsBytes(out[i..][0..take]), 0);
         } else {
             var w = word;
             for (out[i..][0..take]) |*slot| {
@@ -133,7 +133,6 @@ pub fn scatterAny(width: usize, region: []u8, dense: []const u8, validity: BitRa
 pub fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_count: usize, decoder: *rle.Decoder, present: usize, validity: ?BitRange) Error!void {
     const Slot = [width]u8;
     const Word = @Int(.unsigned, width * 8);
-    const zero: Slot = @splat(0);
     const out: []Slot = @as([*]Slot, @ptrCast(region.ptr))[0 .. region.len / width];
     const entries: [*]const Slot = @ptrCast(dict.ptr);
     // Decoded indices are buf[pos..have]. Every index stored in `buf` was
@@ -168,7 +167,7 @@ pub fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_
         if (mask == full) {
             for (chunk, buf[pos..][0..take]) |*slot, index| slot.* = entries[index];
         } else if (mask == 0) {
-            @memset(chunk, zero);
+            bits.fillBytes(std.mem.sliceAsBytes(chunk), 0);
         } else {
             // Branch-free: every slot reads its entry, and a null slot keeps
             // none of its bytes.

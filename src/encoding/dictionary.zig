@@ -6,6 +6,7 @@
 
 const std = @import("std");
 
+const bits = @import("../bits.zig");
 const plain = @import("plain.zig");
 const rle = @import("../rle.zig");
 const short_key = @import("../short_key.zig");
@@ -250,7 +251,7 @@ pub const Builder = struct {
             b.table = table;
         }
         const slots = b.table[0..size];
-        @memset(slots, 0);
+        bits.fillBytes(std.mem.sliceAsBytes(slots), 0);
         const mask: u64 = size - 1;
         for (b.entries.items, 0..) |entry, i| {
             var slot: usize = @intCast(entry.hash & mask);

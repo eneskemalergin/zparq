@@ -264,7 +264,7 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
     if (buffers[0]) |validity| {
         const bytes: [*]const u8 = @ptrCast(validity);
         try batch.validity_bits.resize(allocator, (count + 7) / 8);
-        @memset(batch.validity_bits.items, 0);
+        bits.fillBytes(batch.validity_bits.items, 0);
         bits.copy(batch.validity_bits.items, 0, bytes[0 .. (end + 7) / 8], offset, count);
         batch.null_slots = count - bits.count(batch.validity_bits.items, 0, count);
     } else if (array.null_count > 0) return error.InvalidArray;
@@ -302,7 +302,7 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
         }
     } else if (physical == .boolean) {
         try batch.value_bytes.resize(allocator, (count + 7) / 8);
-        @memset(batch.value_bytes.items, 0);
+        bits.fillBytes(batch.value_bytes.items, 0);
         if (count > 0) {
             const raw: [*]const u8 = @ptrCast(buffers[1] orelse return error.InvalidArray);
             bits.copy(batch.value_bytes.items, 0, raw[0 .. (end + 7) / 8], offset, count);

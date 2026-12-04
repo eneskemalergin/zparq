@@ -403,7 +403,7 @@ fn carve(allocator: std.mem.Allocator, plan: *const Plan, node: *Node, is_root: 
     const entries = entriesOf(plan, node, is_root, rows);
     if (!is_root) {
         node.validity = try allocator.alignedAlloc(u8, .@"64", (entries + 7) / 8);
-        @memset(node.validity, 0);
+        bits.fillBytes(node.validity, 0);
     }
     switch (node.kind) {
         .structure => {},
@@ -417,7 +417,7 @@ fn carve(allocator: std.mem.Allocator, plan: *const Plan, node: *Node, is_root: 
             node.values = try allocator.alignedAlloc(u8, .@"64", try valueBytes(plan, node));
         } else if (isBool(node)) {
             node.values = try allocator.alignedAlloc(u8, .@"64", (entries + 7) / 8);
-            @memset(node.values, 0);
+            bits.fillBytes(node.values, 0);
         } else {
             node.values = try allocator.alignedAlloc(u8, .@"64", entries * node.width);
         },

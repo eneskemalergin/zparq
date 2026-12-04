@@ -16,6 +16,25 @@ pub fn set(bits: []u8, index: usize, value: bool) void {
     if (value) bits[index >> 3] |= mask else bits[index >> 3] &= ~mask;
 }
 
+/// Writes `value` over `bytes` in blocks of up to 64, the last of which may overlap the one
+/// before it. A `@memset` of a length known only at run time calls the `memset` that Zig
+/// links, which writes one byte at a time.
+pub fn fillBytes(bytes: []u8, value: u8) void {
+    inline for (.{ 64, 16, 4, 1 }) |lanes| {
+        if (bytes.len >= lanes) {
+            const wide: [lanes]u8 = @splat(value);
+            var i: usize = 0;
+            while (i + lanes < bytes.len) : (i += lanes) {
+                bytes[i..][0..lanes].* = wide;
+                // Without this the compiler turns the loop back into a call of `memset`.
+                asm volatile ("");
+            }
+            bytes[bytes.len - lanes ..][0..lanes].* = wide;
+            return;
+        }
+    }
+}
+
 /// Sets `len` bits starting at `start` to `value`.
 pub fn fill(bits: []u8, start: usize, len: usize, value: bool) void {
     std.debug.assert(start + len <= bits.len * 8);
@@ -23,7 +42,7 @@ pub fn fill(bits: []u8, start: usize, len: usize, value: bool) void {
     const end = start + len;
     while (i < end and i & 7 != 0) : (i += 1) set(bits, i, value);
     const whole = (end - i) / 8;
-    @memset(bits[i / 8 ..][0..whole], if (value) 0xff else 0);
+    fillBytes(bits[i / 8 ..][0..whole], if (value) 0xff else 0);
     i += whole * 8;
     while (i < end) : (i += 1) set(bits, i, value);
 }
@@ -161,6 +180,15 @@ test "[property] - [bitmap]: copy, fill, and count match a bit-by-bit reference"
         for (0..len) |k| Oracle.set(&want, dst_start + k, value);
         fill(&dst, dst_start, len, value);
         try std.testing.expectEqualSlices(u8, &want, &dst);
+    }
+}
+
+test "[edge] - [bitmap]: fillBytes writes every byte of a range and none around it" {
+    var buffer: [300]u8 = undefined;
+    for (0..buffer.len - 2) |len| {
+        for (&buffer) |*byte| byte.* = 0xa5;
+        fillBytes(buffer[1..][0..len], 0x3c);
+        for (buffer, 0..) |byte, i| try std.testing.expectEqual(@as(u8, if (i >= 1 and i <= len) 0x3c else 0xa5), byte);
     }
 }
 

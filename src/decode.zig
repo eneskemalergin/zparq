@@ -855,7 +855,7 @@ fn booleanStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRange
     const bitmap_len = (slot_base + counts.slots + 7) / 8;
     if (bitmap_len > batch.value_bytes.items.len) {
         const grown = try addSlice(step.ctx.allocator, &batch.value_bytes, bitmap_len - batch.value_bytes.items.len);
-        @memset(grown, 0);
+        bits.fillBytes(grown, 0);
     }
     const values_bits = batch.value_bytes.items;
     switch (cursor.encoding) {
@@ -1101,7 +1101,7 @@ fn growBitmap(allocator: std.mem.Allocator, bitmap: anytype, len: usize) Error!v
 /// of `region`, which holds one slot of `width` bytes per value slot.
 fn gatherDictionary(step: Step, region: []u8, width: usize, present: usize, validity: ?BitRange) Error!void {
     const ctx = step.ctx;
-    if (present == 0) return @memset(region, 0);
+    if (present == 0) return bits.fillBytes(region, 0);
     if (ctx.scratch.dict_count == 0) return error.CorruptPage;
     // The gathers read up to `dictionary.copy_window` bytes past an entry's start, so they take the spare capacity too.
     try ctx.scratch.dict_values.ensureUnusedCapacity(ctx.scratch_allocator, dictionary.copy_window);

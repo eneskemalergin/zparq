@@ -115,7 +115,7 @@ pub const Decoder = struct {
     /// of 8 values decode with one load per group, when the run's position
     /// is at a group boundary; the values around them decode one at a time.
     fn readPackedRun(d: *Decoder, comptime T: type, dest: []T) void {
-        if (d.bit_width == 0) return @memset(dest, 0);
+        if (d.bit_width == 0) return bits.fillBytes(std.mem.sliceAsBytes(dest), 0);
         var i: usize = 0;
         while (i < dest.len and d.phase != 0) : (i += 1) dest[i] = @truncate(d.readPacked());
         switch (d.bit_width) {

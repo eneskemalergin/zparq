@@ -403,7 +403,7 @@ const Layout = struct {
         const end_bytes = (try checkedAdd(try checkedAdd(start, length), 7)) / 8;
         if (start % 8 == 0) return self.push(raw[start / 8 ..][0 .. end_bytes - start / 8]);
         const out = try self.scratch((length + 7) / 8);
-        @memset(out, 0);
+        bits.fillBytes(out, 0);
         bits.copy(out, 0, raw[0..end_bytes], start, length);
         return self.push(out);
     }

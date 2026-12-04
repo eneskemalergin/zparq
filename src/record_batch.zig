@@ -1488,7 +1488,7 @@ fn appendRange(allocator: std.mem.Allocator, dst: *ColumnChunk, src: *const Colu
     if (src.max_definition_level > 0) {
         const old_len = dst.validity_bits.items.len;
         try dst.validity_bits.resize(allocator, (first_slot + slots + 7) / 8);
-        @memset(dst.validity_bits.items[old_len..], 0);
+        bits.fillBytes(dst.validity_bits.items[old_len..], 0);
         if (src.null_slots == 0) {
             bits.fill(dst.validity_bits.items, first_slot, slots, true);
         } else {
@@ -1514,7 +1514,7 @@ fn appendRange(allocator: std.mem.Allocator, dst: *ColumnChunk, src: *const Colu
         .boolean => {
             const old_len = dst.value_bytes.items.len;
             try dst.value_bytes.resize(allocator, (first_slot + slots + 7) / 8);
-            @memset(dst.value_bytes.items[old_len..], 0);
+            bits.fillBytes(dst.value_bytes.items[old_len..], 0);
             bits.copy(dst.value_bytes.items, first_slot, src.value_bytes.items, slot_from, slots);
         },
         else => {

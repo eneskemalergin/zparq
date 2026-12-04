@@ -249,7 +249,7 @@ pub const ColumnChunk = struct {
         errdefer allocator.free(offsets);
         const row_bits = try allocator.alloc(u8, rows / 8 + 1);
         errdefer allocator.free(row_bits);
-        @memset(row_bits, 0);
+        bits.fillBytes(row_bits, 0);
 
         // A list is null when the entry stops above its repeated node; an
         // entry at the repeated node's level or deeper is an element slot.
