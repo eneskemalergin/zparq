@@ -126,6 +126,7 @@ These options change the bytes of the file. The size limits on pages, groups, an
 | `page_version`      | `.v1`           | data page format            |
 | `dictionary`        | `.byte_arrays`  | types with a dictionary     |
 | `encodings`         | PLAIN           | non-dictionary pages        |
+| `columns`           | none            | encoding of single columns  |
 | `sorting_columns`   | none            | declared row order          |
 | `coalesce_pages`    | `false`         | join small appends          |
 | `checksums`         | `true`          | page CRC-32                 |
@@ -147,6 +148,11 @@ These options change the bytes of the file. The size limits on pages, groups, an
 
   The delta encoders write blocks of 128 values in four miniblocks. `delta_byte_array` shares each value's prefix with the previous value, for fixed-width values too. A page with one of these encodings is collected as PLAIN bytes and encoded when the page ends.
 
+- **Single columns.** `columns` lists `ColumnOptions`, each with the `path` of a leaf, such as `point.mz`:
+  - `encoding` names the encoding of its values. It is used from the first page on, so the column's dictionary is off unless `dictionary` is true.
+  - `dictionary` turns the column's dictionary on or off.
+  - From Arrow, the elements of a list are `name.list.element`, or whatever name the Arrow child has in place of `element`, and the parts of a map are `name.key_value.key` and `name.key_value.value`.
+  - A path that names no leaf, or an encoding or a dictionary that the leaf's type does not have, fails at `init` with `error.InvalidSchema`.
 - **Row order.** `sorting_columns` declares in each row group the columns that your rows are sorted by, each by its leaf index, with `descending` and `nulls_first`. Readers may rely on it. The writer does not check it.
 
 ## Key-value metadata

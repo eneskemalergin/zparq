@@ -103,7 +103,7 @@ test "[failure] - [writer metadata]: text that is not UTF-8 and text past the fo
 fn metadataOnce(allocator: std.mem.Allocator) !void {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var writer = try Writer.init(allocator, &output.writer, &Pair.fields, .{});
+    var writer = try Writer.init(allocator, &output.writer, &Pair.fields, .{ .columns = &.{.{ .path = "id", .encoding = .delta_binary_packed }} });
     defer writer.deinit();
     for ([_][]const u8{ "a", "b", "a", "c" }) |key| try writer.setKeyValue(key, "value");
     try writer.finish();
@@ -164,6 +164,67 @@ test "[unit] - [writer order]: each row group declares the sorting columns" {
     try std.testing.expectEqual(@as(usize, 2), reader.metadata.row_groups.len);
     for (reader.metadata.row_groups) |group| try std.testing.expectEqualSlices(zparq.metadata.SortingColumn, &order, group.sorting_columns);
     try std.testing.expectError(error.InvalidSchema, Writer.init(gpa, &output.writer, &Pair.fields, .{ .sorting_columns = &.{.{ .column = 2 }} }));
+}
+
+test "[unit] - [writer columns]: a column's own encoding is used, with its dictionary only when asked for" {
+    var pair = try Pair.init(40);
+    defer pair.deinit();
+    const Case = struct { columns: []const zparq.writer.ColumnOptions, id: []const zparq.Encoding, half: []const zparq.Encoding };
+    const cases = [_]Case{
+        // The file asks for dictionaries everywhere.
+        .{ .columns = &.{}, .id = &.{.rle_dictionary}, .half = &.{.rle_dictionary} },
+        .{ .columns = &.{.{ .path = "id", .encoding = .delta_binary_packed }}, .id = &.{.delta_binary_packed}, .half = &.{.rle_dictionary} },
+        .{ .columns = &.{ .{ .path = "half", .encoding = .byte_stream_split }, .{ .path = "id", .dictionary = false } }, .id = &.{.plain}, .half = &.{.byte_stream_split} },
+        // The dictionary's bound is passed by the first page of eight values.
+        .{ .columns = &.{.{ .path = "id", .encoding = .delta_binary_packed, .dictionary = true }}, .id = &.{ .rle_dictionary, .delta_binary_packed }, .half = &.{.rle_dictionary} },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |coalesce| {
+            var output: std.Io.Writer.Allocating = .init(gpa);
+            defer output.deinit();
+            var writer = try Writer.init(gpa, &output.writer, &Pair.fields, .{ .dictionary = .all, .max_dictionary_page_bytes = if (case.id.len == 2) 32 else 4096, .max_page_rows = 8, .columns = case.columns, .coalesce_pages = coalesce });
+            defer writer.deinit();
+            try writer.writeBatch(&pair.views());
+            try writer.finish();
+            var reader = try zparq.openBuffer(gpa, output.written(), .{});
+            defer reader.deinit();
+            const chunks = reader.metadata.row_groups[0].columns;
+            for ([_][]const zparq.Encoding{ case.id, case.half }, 0..) |encodings, column| {
+                for (encodings) |encoding| try std.testing.expect(chunks[column].encodings.has(encoding));
+                if (encodings[0] != .rle_dictionary) try std.testing.expect(!chunks[column].encodings.has(.rle_dictionary));
+            }
+            for ([_]*const zparq.ColumnChunk{ &pair.id, &pair.half }, 0..) |expected, column| {
+                var actual = try reader.readColumn(gpa, 0, column, .{});
+                defer actual.deinit(gpa);
+                try support.expectSameBatch(expected, &actual);
+            }
+        }
+    }
+}
+
+test "[failure] - [writer columns]: settings that name no column or do not fit its type are refused" {
+    const fields = [_]zparq.writer.Field{
+        .{ .name = "n", .physical_type = .int32 },
+        .{ .name = "s", .physical_type = .byte_array },
+        .{ .name = "b", .physical_type = .boolean },
+    };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    const refused = [_][]const zparq.writer.ColumnOptions{
+        &.{.{ .path = "missing", .encoding = .plain }},
+        &.{.{ .path = "n.x" }},
+        &.{ .{ .path = "n", .encoding = .plain }, .{ .path = "n", .dictionary = true } },
+        &.{.{ .path = "n", .encoding = .delta_byte_array }},
+        &.{.{ .path = "n", .encoding = .rle }},
+        &.{.{ .path = "n", .encoding = .rle_dictionary }},
+        &.{.{ .path = "s", .encoding = .byte_stream_split }},
+        &.{.{ .path = "b", .encoding = .delta_binary_packed }},
+        &.{.{ .path = "b", .dictionary = true }},
+    };
+    for (refused) |columns| try std.testing.expectError(error.InvalidSchema, Writer.init(gpa, &output.writer, &fields, .{ .columns = columns }));
+    try std.testing.expectEqual(@as(usize, 0), output.written().len);
+    var writer = try Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{ .{ .path = "b", .encoding = .rle, .dictionary = false }, .{ .path = "s", .encoding = .delta_byte_array } } });
+    writer.deinit();
 }
 
 /// `list`, an optional list of optional INT32 elements.

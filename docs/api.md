@@ -142,6 +142,7 @@ writer.deinit() void
 - `beginRowGroup` takes a positive row count. `endColumn` follows exactly that many rows, for each column in schema order.
 - `writeBatch` with no rows writes no row group.
 - `setKeyValue` **copies** a pair into the footer's key-value metadata, replacing the value of a key set before. It fails with `InvalidSchema` for text that is not UTF-8. `BufferedWriter` and `RecordWriter` have it too.
+- `WriterOptions.columns` lists `ColumnOptions`, `{ path, encoding, dictionary }`, for leaves whose encoding differs from the file's. `init` fails with `InvalidSchema` when a path names no leaf or its type has no such encoding.
 - `WriterOptions.sorting_columns` lists `metadata.SortingColumn`, `{ column, descending, nulls_first }`: the order the caller's rows have. It is written and not checked, and `metadata.RowGroup.sorting_columns` gives it back.
 - `appendColumn` and `appendLeaf` check shape, nulls, row counts, and UTF-8 before writing, so a failed check leaves the writer usable.
 - `finish` rejects an incomplete group and cannot be repeated. `deinit` never fails. Flushing is not an fsync.

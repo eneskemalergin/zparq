@@ -95,6 +95,21 @@ pub const FixedLenEncoding = enum { plain, delta_byte_array, byte_stream_split }
 /// BOOLEAN values. RLE stores runs of equal values in the RLE/bit-packed hybrid.
 pub const BooleanEncoding = enum { plain, rle };
 
+/// Settings of one leaf column, in place of the file's.
+pub const ColumnOptions = struct {
+    /// The leaf's path in the schema, its names joined by dots, such as `point.mz`. From
+    /// Arrow, a list's elements are `name.list.X`, where X is the name of the Arrow child
+    /// (usually `element` or `item`), and a map's are `name.key_value.key` and `.value`.
+    path: []const u8,
+    /// The encoding of its values, which must be one that its physical type has in
+    /// `Encodings`. It is used from the first page on: naming one turns the column's
+    /// dictionary off unless `dictionary` is true. Null keeps the file's.
+    encoding: ?metadata.Encoding = null,
+    /// Whether its pages are dictionary encoded while the dictionary is within its bound.
+    /// BOOLEAN and INT96 have no dictionary. Null keeps the file's policy.
+    dictionary: ?bool = null,
+};
+
 /// Value encodings of the pages that are not dictionary encoded. Each option
 /// applies to the physical types named in its comment; other types stay PLAIN.
 pub const Encodings = struct {
@@ -121,6 +136,8 @@ pub const WriterOptions = struct {
     /// default for every type, so `all` matches them; this default covers byte
     /// arrays only.
     dictionary: DictionaryPolicy = .byte_arrays,
+    /// Columns whose encoding differs from `encodings` and `dictionary`. Read by `init`.
+    columns: []const ColumnOptions = &.{},
     /// The order that the caller's rows have in each row group, which readers may rely on.
     /// The writer declares it and does not check it. Borrowed until `finish`.
     sorting_columns: []const metadata.SortingColumn = &.{},
@@ -198,6 +215,10 @@ const Cut = struct {
     const empty_cost = 8;
 };
 
+/// The encoding of a leaf's pages that are not dictionary encoded, and whether its first
+/// pages are.
+const ColumnEncoding = struct { values: metadata.Encoding, dictionary: bool };
+
 /// One page of a column, for the OffsetIndex and ColumnIndex.
 const PageEntry = struct {
     offset: u64,
@@ -264,6 +285,8 @@ pub const Writer = struct {
     column: usize = 0,
     /// Sort order of each leaf, owned by the writer.
     orders: []Order = &.{},
+    /// How each leaf's values are encoded, owned by the writer.
+    encodings: []ColumnEncoding = &.{},
     /// Bounds of the page being encoded and of the column being written.
     page: Bounds = .{},
     column_bounds: Bounds = .{},
@@ -306,6 +329,11 @@ pub const Writer = struct {
     /// Borrows fields, their names, and sink until deinit. A successful init
     /// writes the leading magic. Failure may leave a partial destination.
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, options: WriterOptions) WriteError!Writer {
+        return open(allocator, sink, fields, null, options);
+    }
+
+    /// `init` for `fields`, whose paths in a nested schema are those of `leaves`.
+    fn open(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, leaves: ?[]const metadata.Column, options: WriterOptions) WriteError!Writer {
         if (!codec.isEncodable(options.compression)) return error.UnsupportedCompression;
         if (options.compression_level) |level| {
             const range = codec.levelRange(options.compression) orelse return error.UnsupportedCompression;
@@ -325,12 +353,14 @@ pub const Writer = struct {
             if (field.utf8 and field.physical_type != .byte_array) return error.InvalidSchema;
         }
         for (options.sorting_columns) |sorting| if (sorting.column >= fields.len) return error.InvalidSchema;
+        const encodings = try columnEncodings(allocator, fields, leaves, options);
+        errdefer allocator.free(encodings);
         const orders = try allocator.alloc(Order, fields.len);
         errdefer allocator.free(orders);
         for (orders, fields) |*order, field| order.* = fieldOrder(field.physical_type);
         try sink.writeAll("PAR1");
         const encoder: codec.Encoder = .{ .codec = options.compression, .level = options.compression_level };
-        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator), .staged = .init(allocator), .plain_values = .init(allocator), .encoder = encoder, .orders = orders, .tracks_bounds = options.statistics or options.page_index, .key_value_arena = .init(allocator) };
+        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator), .staged = .init(allocator), .plain_values = .init(allocator), .encoder = encoder, .orders = orders, .encodings = encodings, .tracks_bounds = options.statistics or options.page_index, .key_value_arena = .init(allocator) };
     }
 
     pub fn deinit(writer: *Writer) void {
@@ -345,6 +375,7 @@ pub const Writer = struct {
         writer.page.deinit(writer.allocator);
         writer.column_bounds.deinit(writer.allocator);
         writer.allocator.free(writer.orders);
+        writer.allocator.free(writer.encodings);
         writer.payload.deinit();
         writer.header.deinit();
         writer.compressed.deinit();
@@ -380,7 +411,7 @@ pub const Writer = struct {
             field.* = actual;
             field.name = try std.fmt.allocPrint(arena.allocator(), "{d}", .{i});
         }
-        var writer = try init(allocator, sink, names, options);
+        var writer = try open(allocator, sink, names, leaves, options);
         for (writer.orders, leaves) |*order, leaf| order.* = leafOrder(schema[leaf.node], leaf.physical_type);
         writer.fields = fields;
         writer.schema = schema;
@@ -538,7 +569,7 @@ pub const Writer = struct {
             const first_slot = slot;
             const use_dictionary = writer.dict_enabled;
             const field = writer.fields[writer.column];
-            const encoding = valueEncoding(writer.options, field);
+            const encoding = writer.encodings[writer.column].values;
             const staged = !use_dictionary and encoding != .plain;
             writer.indices.clearRetainingCapacity();
             writer.plain_values.clearRetainingCapacity();
@@ -663,7 +694,7 @@ pub const Writer = struct {
             const first_value = values;
             const use_dictionary = writer.dict_enabled;
             const field = writer.fields[writer.column];
-            const encoding = valueEncoding(writer.options, field);
+            const encoding = writer.encodings[writer.column].values;
             const staged = !use_dictionary and encoding != .plain;
             writer.indices.clearRetainingCapacity();
             writer.plain_values.clearRetainingCapacity();
@@ -844,7 +875,7 @@ pub const Writer = struct {
     /// Starts the dictionary and staging state of the current column.
     fn beginColumn(writer: *Writer) void {
         const field = writer.fields[writer.column];
-        writer.dict_enabled = dictionaryEnabled(writer.options, field);
+        writer.dict_enabled = writer.encodings[writer.column].dictionary;
         writer.staging = writer.dict_enabled;
         const width: usize = switch (field.physical_type) {
             .int32, .float => 4,
@@ -1100,7 +1131,7 @@ pub const Writer = struct {
         var boolean_byte: u8 = 0;
         var boolean_bits: u4 = 0;
         const use_dictionary = writer.dict_enabled and view.len > view.nullCount();
-        const encoding = valueEncoding(writer.options, field);
+        const encoding = writer.encodings[writer.column].values;
         // A value encoding other than PLAIN is applied to the page's PLAIN bytes.
         const staged = !use_dictionary and encoding != .plain;
         writer.indices.clearRetainingCapacity();
@@ -1385,7 +1416,7 @@ pub const Writer = struct {
         // a few headers; reserving that keeps allocation failures out of the sink.
         try writer.payload.ensureUnusedCapacity(2 * plain.len + 256);
         const out = &writer.payload.writer;
-        switch (valueEncoding(writer.options, field)) {
+        switch (writer.encodings[writer.column].values) {
             .delta_binary_packed => if (field.physical_type == .int64) {
                 const values = try writer.allocator.alloc(i64, count);
                 defer writer.allocator.free(values);
@@ -1644,10 +1675,57 @@ fn fixedValueBytes(field: Field) ?usize {
     return field.physical_type.fixedWidth(field.type_length);
 }
 
-/// Whether the option's dictionary policy covers the field's type. BOOLEAN
-/// has no dictionary form, and INT96 is left PLAIN.
-fn dictionaryEnabled(options: WriterOptions, field: Field) bool {
-    return switch (options.dictionary) {
+/// The encoding of each leaf: the file's options, and `options.columns` in their place for
+/// the leaves it names. Fails when a path names no leaf, more than one, or one that was
+/// named before, and when an encoding or a dictionary does not exist for the leaf's type.
+/// The caller frees the result.
+fn columnEncodings(allocator: std.mem.Allocator, fields: []const Field, leaves: ?[]const metadata.Column, options: WriterOptions) WriteError![]ColumnEncoding {
+    const encodings = try allocator.alloc(ColumnEncoding, fields.len);
+    errdefer allocator.free(encodings);
+    for (encodings, fields) |*encoding, field| encoding.* = .{ .values = valueEncoding(options, field), .dictionary = dictionaryEnabled(options.dictionary, field) };
+    for (options.columns, 0..) |column, k| {
+        for (options.columns[0..k]) |earlier| if (std.mem.eql(u8, earlier.path, column.path)) return error.InvalidSchema;
+        var found: ?usize = null;
+        for (fields, 0..) |field, i| {
+            const path: []const []const u8 = if (leaves) |known| known[i].path else &.{field.name};
+            if (!metadata.pathEquals(path, column.path)) continue;
+            if (found != null) return error.InvalidSchema;
+            found = i;
+        }
+        const index = found orelse return error.InvalidSchema;
+        const encoding = &encodings[index];
+        if (column.encoding) |values| {
+            if (!hasEncoding(fields[index].physical_type, values)) return error.InvalidSchema;
+            encoding.* = .{ .values = values, .dictionary = false };
+        }
+        if (column.dictionary) |wanted| {
+            if (wanted and !dictionaryEnabled(.all, fields[index])) return error.InvalidSchema;
+            encoding.dictionary = wanted;
+        }
+    }
+    return encodings;
+}
+
+/// Whether the writer encodes values of a physical type this way.
+fn hasEncoding(physical: metadata.PhysicalType, encoding: metadata.Encoding) bool {
+    return switch (encoding) {
+        .plain => true,
+        .delta_binary_packed => physical == .int32 or physical == .int64,
+        .delta_length_byte_array => physical == .byte_array,
+        .delta_byte_array => physical == .byte_array or physical == .fixed_len_byte_array,
+        .byte_stream_split => switch (physical) {
+            .int32, .int64, .float, .double, .fixed_len_byte_array => true,
+            else => false,
+        },
+        .rle => physical == .boolean,
+        else => false,
+    };
+}
+
+/// Whether a dictionary policy covers the field's type. BOOLEAN has no
+/// dictionary form, and INT96 is left PLAIN.
+fn dictionaryEnabled(policy: DictionaryPolicy, field: Field) bool {
+    return switch (policy) {
         .off => false,
         .byte_arrays => field.physical_type == .byte_array,
         .all => switch (field.physical_type) {

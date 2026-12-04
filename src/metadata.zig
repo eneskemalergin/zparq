@@ -432,7 +432,8 @@ pub fn findColumn(columns: []const Column, dotted_path: []const u8) ?usize {
     return null;
 }
 
-fn pathEquals(path: []const []const u8, dotted: []const u8) bool {
+/// Whether the names of a leaf's path, joined by dots, are `dotted`.
+pub fn pathEquals(path: []const []const u8, dotted: []const u8) bool {
     var rest = dotted;
     for (path, 0..) |name, i| {
         if (!std.mem.startsWith(u8, rest, name)) return false;
