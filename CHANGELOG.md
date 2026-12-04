@@ -9,6 +9,7 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 ### Added
 
 - **Reading rows by range:** `RecordBatchReader` takes `rows`, ranges of rows of a row group, and `selectRows` moves an open stream to others. A page index finds them, a page that is open is read on, and a chunk's dictionary is kept. `batchRange` gives the rows of the last batch, which a filter makes hard to count. `gather` fills batches from many ranges, so scattered rows come in full batches.
+- **Single columns inside structs and lists:** `RecordBatchReaderOptions.columns` lists the leaf columns to read, and the rest of their fields is left out.
 - **Key-value metadata:** `setKeyValue` on every writer stores a pair in the footer, at any time before `finish`.
 - **Encodings by column:** `WriterOptions.columns` sets the encoding and the dictionary of single leaves by their path.
 - **Page index for repeated columns:** every column with an order gets a ColumnIndex and an OffsetIndex. The pages of a repeated column then start at a record.

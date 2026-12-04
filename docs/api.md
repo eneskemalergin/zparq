@@ -90,10 +90,11 @@ stream.deinit() void
 ```
 
 - `RowRange` is `{ group, start, end }`: the rows of one row group from `start` up to `end`, which is not included. `RecordBatchReaderOptions.rows` opens a stream over ranges, and `selectRows` moves it to others. It keeps the buffers, and it makes a failed stream usable again. `batchRange` gives the rows that the last batch holds. With `gather` set, a batch is filled from ranges that follow each other in a row group, and `batchRange` spans them.
+- `RecordBatchReaderOptions.columns` lists leaf columns (`Reader.findColumn`) in place of `fields`. A struct or a list in the batch holds only the listed ones.
 - **Copies** the option slices and the ranges. The byte literals of `filter` must outlive the stream.
 - **Borrows** the batch from `next` until the next call, `rewind`, or `deinit`.
 - **Owns** the arrays from `nextArray` and `nextArrow`, which outlive the stream.
-- **Fails with** `InvalidOptions` for a zero `max_rows`, `max_output_bytes`, or `max_header_bytes`, for `rows` together with `row_groups`, and at `init` with `ColumnOutOfRange`, `RowGroupOutOfRange`, `RowOutOfRange`, `InvalidPredicate`, `UnsupportedPredicate`, `DictionaryUnsupported`, or `ViewUnsupported`.
+- **Fails with** `InvalidOptions` for a zero `max_rows`, `max_output_bytes`, or `max_header_bytes`, for `rows` together with `row_groups`, for `fields` together with `columns`, and at `init` with `ColumnOutOfRange`, `RowGroupOutOfRange`, `RowOutOfRange`, `InvalidPredicate`, `UnsupportedPredicate`, `DictionaryUnsupported`, or `ViewUnsupported`.
 
 Filter terms, passed in `RecordBatchReaderOptions.filter`:
 

@@ -49,6 +49,8 @@ The rules:
 ## Choosing fields and row groups
 
 - `fields` lists top-level field indices, in the order the batch returns them. An empty list selects every field. A field with several leaves, such as a struct, contributes all of them, in schema order.
+- `columns` lists leaf columns in place of fields, by the index that `reader.findColumn("point.x")` gives. The batch has the top-level fields they lie in, in the order they are first listed, and a struct or a list holds only the listed columns. The others are not read. Setting both `fields` and `columns` fails with `error.InvalidOptions`.
+- Arrow has no map without its keys or its values, so with only one of them listed `nextArray` and `arrowSchema` fail with `error.UnsupportedNesting`. `next` returns the column.
 - `row_groups` selects and orders row groups. `null` reads all of them.
 - `rows` selects ranges of rows instead, as below. Setting both fails with `error.InvalidOptions`.
 - `reader.fieldIndex(name)` returns the index of the top-level field with exactly that name, or null. A nested name such as `point.x` is not a top-level field.

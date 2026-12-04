@@ -64,6 +64,11 @@ pub const RowRange = struct { group: usize, start: u64, end: u64 };
 pub const RecordBatchReaderOptions = struct {
     /// Top-level field indices in output order. Empty selects every field.
     fields: []const usize = &.{},
+    /// Leaf columns to read in place of whole fields, by their index in the file
+    /// (`Reader.findColumn`): only one of `fields` and `columns` may be set. The batch has
+    /// the top-level fields these columns lie in, in the order they are first listed, and a
+    /// struct or a list in them holds only the listed columns.
+    columns: []const usize = &.{},
     /// Top-level flat BYTE_ARRAY fields exported as dictionary arrays with int32
     /// indices. Each must be selected. Empty keeps every field as plain values.
     dictionary_fields: []const usize = &.{},
@@ -297,6 +302,8 @@ pub const RecordBatchReader = struct {
     failed: bool = false,
     /// Top-level fields in output order, owned.
     fields: []usize = &.{},
+    /// Which leaf columns of the file are read, owned, or null for all those of `fields`.
+    columns: ?[]bool = null,
     /// Top-level fields exported in dictionary form, owned.
     dictionary: []usize = &.{},
     /// Top-level fields exported as view arrays, owned.
@@ -341,6 +348,7 @@ pub const RecordBatchReader = struct {
         stream_reader.index_bytes.deinit(stream_reader.reader.gpa);
         stream_reader.offset_bytes.deinit(stream_reader.reader.gpa);
         stream_reader.allocator.free(stream_reader.fields);
+        if (stream_reader.columns) |columns| stream_reader.allocator.free(columns);
         stream_reader.allocator.free(stream_reader.dictionary);
         stream_reader.allocator.free(stream_reader.view_fields);
         stream_reader.remap.deinit(stream_reader.allocator);
@@ -566,7 +574,7 @@ pub const RecordBatchReader = struct {
 
     fn ensurePlan(stream_reader: *RecordBatchReader) record.Error!*record.Plan {
         if (stream_reader.plan == null) {
-            var plan = try record.Plan.init(stream_reader.allocator, stream_reader.reader.metadata.schema, stream_reader.reader.metadata.columns.len, stream_reader.fields, stream_reader.dictionary, stream_reader.view_fields);
+            var plan = try record.Plan.init(stream_reader.allocator, stream_reader.reader.metadata.schema, stream_reader.reader.metadata.columns.len, stream_reader.fields, stream_reader.columns, stream_reader.dictionary, stream_reader.view_fields);
             errdefer plan.deinit();
             if (stream_reader.large_offsets) plan.useLargeOffsets();
             const taken = try stream_reader.allocator.alloc(ColumnChunk, plan.adopt_leaves.len);
@@ -1017,12 +1025,21 @@ pub const RecordBatchReader = struct {
         return total;
     }
 
-    fn allocate(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error!RecordBatchReader {
+    fn allocate(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, given: RecordBatchReaderOptions) Error!RecordBatchReader {
+        var options = given;
         if (options.max_rows == 0 or options.max_output_bytes == 0 or options.max_header_bytes == 0) return error.InvalidOptions;
         const schema = reader.metadata.schema;
         const column_count = reader.metadata.columns.len;
         var leaf_total: usize = column_count;
-        if (options.fields.len > 0) {
+        if (options.fields.len > 0 and options.columns.len > 0) return error.InvalidOptions;
+        const columns: ?[]bool = if (options.columns.len > 0) try markColumns(allocator, options.columns, column_count) else null;
+        errdefer if (columns) |marked| allocator.free(marked);
+        const column_fields = try fieldsOfColumns(allocator, schema, options.columns);
+        defer allocator.free(column_fields);
+        if (columns != null) {
+            options.fields = column_fields;
+            leaf_total = options.columns.len;
+        } else if (options.fields.len > 0) {
             leaf_total = 0;
             for (options.fields, 0..) |field, i| {
                 for (options.fields[0..i]) |previous| if (previous == field) return error.InvalidOptions;
@@ -1069,6 +1086,7 @@ pub const RecordBatchReader = struct {
             for (options.fields) |field| {
                 const span = try topLevelLeaves(schema, field);
                 for (span.first..span.first + span.count) |column| {
+                    if (columns) |marked| if (!marked[column]) continue;
                     leaves[n] = try newLeaf(allocator, reader, column);
                     n += 1;
                 }
@@ -1110,6 +1128,7 @@ pub const RecordBatchReader = struct {
             .filter = filter,
             .filter_columns = filter_columns,
             .fields = fields,
+            .columns = columns,
             .dictionary = dictionary,
             .view_fields = view_fields,
             .large_offsets = options.large_offsets,
@@ -1176,7 +1195,7 @@ fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: us
 /// every field. The descriptors release independently of the reader.
 fn readEmptyGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, selection: ?[]const usize) Error!arrow.Export {
     if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
-    var plan = try record.Plan.init(allocator, reader.metadata.schema, reader.metadata.columns.len, selection, &.{}, &.{});
+    var plan = try record.Plan.init(allocator, reader.metadata.schema, reader.metadata.columns.len, selection, null, &.{}, &.{});
     defer plan.deinit();
     const batches = try allocator.alloc(batch_mod.ColumnChunk, plan.leaf_columns.len);
     @memset(batches, .{});
@@ -1330,6 +1349,36 @@ fn checkViewFields(allocator: std.mem.Allocator, reader: *const reader_mod.Reade
         if (column.physical_type != .byte_array or column.max_repetition_level != 0) return error.ViewUnsupported;
     }
     return view_fields;
+}
+
+/// Marks the leaves in `columns` among the `count` of the file. Each may be listed once.
+fn markColumns(allocator: std.mem.Allocator, columns: []const usize, count: usize) Error![]bool {
+    const marked = try allocator.alloc(bool, count);
+    errdefer allocator.free(marked);
+    @memset(marked, false);
+    for (columns) |column| {
+        if (column >= count) return error.ColumnOutOfRange;
+        if (marked[column]) return error.InvalidOptions;
+        marked[column] = true;
+    }
+    return marked;
+}
+
+/// The top-level fields that the leaves in `columns` lie in, in the order they are first listed.
+fn fieldsOfColumns(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, columns: []const usize) Error![]usize {
+    var fields: std.ArrayList(usize) = .empty;
+    errdefer fields.deinit(allocator);
+    for (columns) |column| {
+        var index: usize = 1;
+        var leaves: usize = 0;
+        var field: usize = 0;
+        while (true) : (field += 1) {
+            index = skipSubtree(schema, index, &leaves) orelse return error.InvalidMetadata;
+            if (leaves > column) break;
+        }
+        if (std.mem.indexOfScalar(usize, fields.items, field) == null) try fields.append(allocator, field);
+    }
+    return fields.toOwnedSlice(allocator);
 }
 
 /// Leaves of one top-level field: the first leaf index and their count.

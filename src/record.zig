@@ -170,9 +170,11 @@ pub const Plan = struct {
     adopting: bool = false,
 
     /// `fields` lists top-level field indices in output order; null selects every field.
+    /// `selected` marks the leaves of the file that are read, or is null for all those of the
+    /// fields; a struct or a list keeps the children with such leaves, and a map must keep both.
     /// `dictionary` lists the selected top-level fields exported in dictionary form,
     /// and `views` those exported as view arrays.
-    pub fn init(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, column_count: usize, fields: ?[]const usize, dictionary: []const usize, views: []const usize) Error!Plan {
+    pub fn init(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, column_count: usize, fields: ?[]const usize, selected: ?[]const bool, dictionary: []const usize, views: []const usize) Error!Plan {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const nodes = arena.allocator();
@@ -181,15 +183,15 @@ pub const Plan = struct {
         const root = try parseNode(nodes, schema, &index, &column, 0, 0, true);
         if (index != schema.len or column != column_count) return error.InvalidSchema;
         var leaf_count = column;
-        if (fields) |selected| {
-            const children = try nodes.alloc(*Node, selected.len);
+        if (fields) |listed| {
+            const children = try nodes.alloc(*Node, listed.len);
             leaf_count = 0;
-            for (selected, 0..) |field, i| {
+            for (listed, 0..) |field, i| {
                 if (field >= root.children.len) return error.ColumnOutOfRange;
-                for (selected[0..i]) |previous| if (previous == field) return error.InvalidSchema;
+                for (listed[0..i]) |previous| if (previous == field) return error.InvalidSchema;
                 const child = root.children[field];
-                rebase(child, child.first_leaf, leaf_count);
-                leaf_count += child.leaf_end - child.first_leaf;
+                if (selected) |marked| try prune(child, marked);
+                numberLeaves(child, &leaf_count);
                 children[i] = child;
             }
             root.children = children;
@@ -1280,11 +1282,26 @@ fn checkColumn(column: Column) Error!void {
 
 // --- Plan construction ---
 
-/// Shifts the leaf range of `node`'s subtree so that it starts at `to`.
-fn rebase(node: *Node, from: usize, to: usize) void {
-    node.first_leaf = node.first_leaf - from + to;
-    node.leaf_end = node.leaf_end - from + to;
-    for (node.children) |child| rebase(child, from, to);
+/// Numbers the leaves of `node`'s subtree from `next` on, in order.
+fn numberLeaves(node: *Node, next: *usize) void {
+    node.first_leaf = next.*;
+    if (node.kind == .primitive) next.* += 1;
+    for (node.children) |child| numberLeaves(child, next);
+    node.leaf_end = next.*;
+}
+
+/// Drops the children of structs below `node` that have no leaf in `selected`.
+fn prune(node: *Node, selected: []const bool) Error!void {
+    var kept: usize = 0;
+    for (node.children) |child| {
+        if (std.mem.indexOfScalar(bool, selected[child.first_leaf..child.leaf_end], true) == null) continue;
+        try prune(child, selected);
+        node.children[kept] = child;
+        kept += 1;
+    }
+    // Arrow has no map without its keys or its values.
+    if (node.kind == .map and node.children[0].children.len != 2) return error.UnsupportedNesting;
+    node.children = node.children[0..kept];
 }
 
 fn collectLeaves(node: *const Node, columns: []usize, leaves: []*const Node) void {

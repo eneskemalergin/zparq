@@ -6,6 +6,7 @@ test {
     _ = @import("read/test_columns.zig");
     _ = @import("read/test_stream.zig");
     _ = @import("read/test_pruning.zig");
+    _ = @import("read/test_projection.zig");
     _ = @import("read/test_ranges.zig");
     _ = @import("read/test_records.zig");
     _ = @import("read/test_dictionary.zig");

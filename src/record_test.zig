@@ -224,7 +224,7 @@ test "[unit] - [record]: column copies match the per-record path on every flat l
     var batches: [test_leaves]batch_mod.ColumnChunk = @splat(.{});
     defer deinitTestLeaves(allocator, &batches);
     try buildTestLeaves(allocator, &batches);
-    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{}, &.{});
+    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, null, &.{}, &.{});
     defer plan.deinit();
     var exported = try plan.exportSchema(allocator);
     defer exported.release.?(&exported);
@@ -246,7 +246,7 @@ test "[failure] - [record]: the array comparison refuses a changed value" {
     var batches: [test_leaves]batch_mod.ColumnChunk = @splat(.{});
     defer deinitTestLeaves(allocator, &batches);
     try buildTestLeaves(allocator, &batches);
-    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{}, &.{});
+    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, null, &.{}, &.{});
     defer plan.deinit();
     var exported = try plan.exportSchema(allocator);
     defer exported.release.?(&exported);
@@ -288,7 +288,7 @@ test "[unit] - [record]: a flat struct's children are null where the struct is" 
     var batches: [test_leaves]batch_mod.ColumnChunk = @splat(.{});
     defer deinitTestLeaves(allocator, &batches);
     try buildTestLeaves(allocator, &batches);
-    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{}, &.{});
+    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, null, &.{}, &.{});
     defer plan.deinit();
     var array = try assembleRange(allocator, &plan, &batches, 0, test_rows);
     defer if (array.release) |release| release(&array);
@@ -318,7 +318,7 @@ test "[failure] - [record]: refuses invalid UTF-8 values on both paths" {
         defer batch.deinit(allocator);
         try appendTestStrings(allocator, &batch, &values);
         var batches = [_]batch_mod.ColumnChunk{batch};
-        var plan = try Plan.init(allocator, &text_schema, 1, null, &.{}, &.{});
+        var plan = try Plan.init(allocator, &text_schema, 1, null, null, &.{}, &.{});
         defer plan.deinit();
         for ([_]bool{ true, false }) |by_column| {
             plan.by_column = by_column;
@@ -344,7 +344,7 @@ test "[failure] - [record]: refuses a null struct whose child holds a value on b
     defer b.deinit(allocator);
     try appendTestValues(i32, allocator, &b, &.{ 5, 6, 0 });
     var batches = [_]batch_mod.ColumnChunk{ a, b };
-    var plan = try Plan.init(allocator, &group_schema, 2, null, &.{}, &.{});
+    var plan = try Plan.init(allocator, &group_schema, 2, null, null, &.{}, &.{});
     defer plan.deinit();
     for ([_]bool{ true, false }) |by_column| {
         plan.by_column = by_column;
@@ -354,7 +354,7 @@ test "[failure] - [record]: refuses a null struct whose child holds a value on b
 }
 
 fn assembleFixture(allocator: std.mem.Allocator, batches: *[test_leaves]batch_mod.ColumnChunk) !void {
-    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, &.{}, &.{});
+    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, null, &.{}, &.{});
     defer plan.deinit();
     var array = try assembleRange(allocator, &plan, batches, 2, 6);
     if (array.release) |release| release(&array);
@@ -426,7 +426,7 @@ fn recordColumn(batch: *const batch_mod.ColumnChunk, from: usize, to: usize) Col
 /// Assembles the record ranges of `batches` with the bulk path and with the
 /// per-record reference, and checks that both give the same arrays.
 fn expectBulkMatchesReference(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, batches: []batch_mod.ColumnChunk, records: usize) !void {
-    var plan = try Plan.init(allocator, schema, batches.len, null, &.{}, &.{});
+    var plan = try Plan.init(allocator, schema, batches.len, null, null, &.{}, &.{});
     defer plan.deinit();
     var exported = try plan.exportSchema(allocator);
     defer exported.release.?(&exported);
@@ -464,7 +464,7 @@ test "[unit] - [record]: a list's offsets and elements match the per-record path
     defer batches[0].deinit(allocator);
     try expectBulkMatchesReference(allocator, &schema, &batches, 6);
 
-    var plan = try Plan.init(allocator, &schema, 1, null, &.{}, &.{});
+    var plan = try Plan.init(allocator, &schema, 1, null, null, &.{}, &.{});
     defer plan.deinit();
     plan.columns[0] = recordColumn(&batches[0], 0, 6);
     var array = try assemble(allocator, &plan, 6, null, &.{});
@@ -493,7 +493,7 @@ test "[unit] - [record]: a list of nullable structs matches the per-record path"
     defer for (&batches) |*batch| batch.deinit(allocator);
     try expectBulkMatchesReference(allocator, &schema, &batches, 4);
 
-    var plan = try Plan.init(allocator, &schema, 2, null, &.{}, &.{});
+    var plan = try Plan.init(allocator, &schema, 2, null, null, &.{}, &.{});
     defer plan.deinit();
     for (plan.columns, &batches) |*column, *batch| column.* = recordColumn(batch, 0, 4);
     var array = try assemble(allocator, &plan, 4, null, &.{});
@@ -523,7 +523,7 @@ test "[failure] - [record]: a list of nullable structs refuses a null struct who
         try repeatedLeaf(allocator, 4, 1, 2, &.{ 0, 4, 3, 1, 4 }, &.{ 0, 0, 1, 0, 0 }, &.{ 2, 0, 5 }),
     };
     defer for (&batches) |*batch| batch.deinit(allocator);
-    var plan = try Plan.init(allocator, &schema, 2, null, &.{}, &.{});
+    var plan = try Plan.init(allocator, &schema, 2, null, null, &.{}, &.{});
     defer plan.deinit();
     for ([_]bool{ true, false }) |by_column| {
         plan.by_column = by_column;
@@ -547,7 +547,7 @@ test "[unit] - [record]: a list of lists matches the per-record path" {
     defer batches[0].deinit(allocator);
     try expectBulkMatchesReference(allocator, &schema, &batches, 5);
 
-    var plan = try Plan.init(allocator, &schema, 1, null, &.{}, &.{});
+    var plan = try Plan.init(allocator, &schema, 1, null, null, &.{}, &.{});
     defer plan.deinit();
     plan.columns[0] = recordColumn(&batches[0], 0, 5);
     var array = try assemble(allocator, &plan, 5, null, &.{});
