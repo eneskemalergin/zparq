@@ -3,7 +3,10 @@
 //! The destination must not exist. `--discard` writes to a counting sink and
 //! prints the rows and bytes, for timing. `--bare` turns off statistics, the
 //! page index, and the dictionary, the configuration of the Arrow C++ rewrite
-//! it is compared with.
+//! it is compared with. `--page-rows N`, `--v2`, `--zstd`, `--level N`, and
+//! `--dictionaries` set the pages, `--column PATH ENCODING` the encoding of one leaf,
+//! `--sorted LEAF` declares an ascending order, and `--keep-metadata` copies the source's
+//! key-value metadata.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -12,12 +15,37 @@ const zparq = @import("zparq");
 pub fn run(init: std.process.Init, args: []const []const u8) !void {
     if (args.len < 3) return error.InvalidArgument;
     var options: zparq.writer.RecordWriterOptions = .{};
+    var columns: std.ArrayList(zparq.writer.ColumnOptions) = .empty;
+    defer columns.deinit(init.gpa);
+    var sorting: std.ArrayList(zparq.metadata.SortingColumn) = .empty;
+    defer sorting.deinit(init.gpa);
+    var keep_metadata = false;
     var index: usize = 3;
     while (index < args.len) : (index += 1) {
         if (std.mem.eql(u8, args[index], "--bare")) {
             options.writer.statistics = false;
             options.writer.page_index = false;
             options.writer.dictionary = .off;
+        } else if (std.mem.eql(u8, args[index], "--v2")) {
+            options.writer.page_version = .v2;
+        } else if (std.mem.eql(u8, args[index], "--zstd")) {
+            options.writer.compression = .zstd;
+        } else if (std.mem.eql(u8, args[index], "--dictionaries")) {
+            options.writer.dictionary = .all;
+        } else if (std.mem.eql(u8, args[index], "--level") and index + 1 < args.len) {
+            index += 1;
+            options.writer.compression_level = try std.fmt.parseInt(i32, args[index], 10);
+        } else if (std.mem.eql(u8, args[index], "--keep-metadata")) {
+            keep_metadata = true;
+        } else if (std.mem.eql(u8, args[index], "--page-rows") and index + 1 < args.len) {
+            index += 1;
+            options.writer.max_page_rows = try std.fmt.parseInt(usize, args[index], 10);
+        } else if (std.mem.eql(u8, args[index], "--sorted") and index + 1 < args.len) {
+            index += 1;
+            try sorting.append(init.gpa, .{ .column = try std.fmt.parseInt(usize, args[index], 10) });
+        } else if (std.mem.eql(u8, args[index], "--column") and index + 2 < args.len) {
+            try columns.append(init.gpa, .{ .path = args[index + 1], .encoding = std.meta.stringToEnum(zparq.Encoding, args[index + 2]) orelse return error.InvalidArgument });
+            index += 2;
         } else if (std.mem.eql(u8, args[index], "--group-rows") and index + 1 < args.len) {
             index += 1;
             options.max_group_rows = try std.fmt.parseInt(usize, args[index], 10);
@@ -26,6 +54,8 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
             options.max_group_bytes = try std.fmt.parseInt(usize, args[index], 10);
         } else return error.InvalidArgument;
     }
+    options.writer.columns = columns.items;
+    options.writer.sorting_columns = sorting.items;
     const file = try std.Io.Dir.cwd().openFile(init.io, args[1], .{});
     defer file.close(init.io);
     var reader = try zparq.openFile(init.gpa, init.io, file, .{});
@@ -51,6 +81,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     var writer = try zparq.writer.RecordWriter.init(init.gpa, if (discard) &counting.writer else &sink.interface, &schema, options);
     defer writer.deinit();
     try writer.writeStream(&stream);
+    if (keep_metadata) for (reader.metadata.key_value_metadata) |pair| try writer.setKeyValue(pair.key, pair.value);
     try writer.finish();
     if (discard) {
         var text: [128]u8 = undefined;

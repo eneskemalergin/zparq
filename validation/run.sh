@@ -640,6 +640,7 @@ for mode in "${modes[@]}"; do
       parallel_stage writer "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zparq-rewrite" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/writer" --rows "$writer_rows"
       parallel_stage writer-2049 "$python" "$bin/parquet-rs-dump" "$safe/bin/zparq-rewrite" -- "$python" -B "$checks/verify_writer.py" --rewrite "$safe/bin/zparq-rewrite" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/writer-2049" --rows 2049
       parallel_stage records "$python" "$safe/lib/libzparq_interop.so" -- "$python" -B "$checks/record_check.py" --library "$safe/lib/libzparq_interop.so" --rewrite "$safe/bin/zparq-rewrite" --directory "$output/records"
+      parallel_stage layout "$python" "$safe/bin/zparq-record-write" -- "$python" -B "$checks/check_layout.py" --record-write "$safe/bin/zparq-record-write" --directory "$output/layout"
       parallel_stage ingestion "$python" "$safe/bin/zparq-ingest" "$bin/arrow-cpp-rewrite" -- "$python" -B "$checks/check_ingestion.py" --ingest "$safe/bin/zparq-ingest" --rewrite "$safe/bin/zparq-rewrite" --cpp "$bin/arrow-cpp-rewrite" --directory "$output/ingestion" "${flat_fixtures[@]}"
       ipc_stage "${fixtures[@]}" "${inputs[@]}"
       record_writer_stage
@@ -718,7 +719,7 @@ fi
 # writer, ingestion, and record checks wrote, and the consumer's archive, are kept only
 # so that a failed run can be diagnosed.
 if [[ $state == pass ]]; then
-  for file in "$output"/writer/*.parquet "$output"/writer-2049/*.parquet "$output"/ingestion/*.parquet "$output"/record-writer*/*.parquet "$output"/records/*.parquet "$output"/ipc/*.arrow "$output"/shapes-ipc/*.arrow "$output"/shapes-written/*.parquet; do
+  for file in "$output"/writer/*.parquet "$output"/writer-2049/*.parquet "$output"/ingestion/*.parquet "$output"/record-writer*/*.parquet "$output"/records/*.parquet "$output"/ipc/*.arrow "$output"/shapes-ipc/*.arrow "$output"/shapes-written/*.parquet "$output"/layout/*.parquet; do
     [[ -f $file ]] && rm -f -- "$file"
   done
   rm -f -- "$output/consumer/zparq.tar.gz"
