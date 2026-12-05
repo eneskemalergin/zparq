@@ -51,18 +51,18 @@ pub fn build(b: *std.Build) void {
                 .PROJECT_VERSION_PATCH = 2,
                 .HAVE_SYS_UIO_H_01 = 1,
             });
-            const flags: []const []const u8 = if (optimize == @TypeOf(optimize).Debug)
-                &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti", "-fno-semantic-interposition", "-DHAVE_BUILTIN_CTZ=1", "-DHAVE_BUILTIN_EXPECT=1", "-DHAVE_BUILTIN_PREFETCH=1", "-DHAVE_ATTRIBUTE_ALWAYS_INLINE=1" }
-            else
-                &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti", "-fno-semantic-interposition", "-DHAVE_BUILTIN_CTZ=1", "-DHAVE_BUILTIN_EXPECT=1", "-DHAVE_BUILTIN_PREFETCH=1", "-DHAVE_ATTRIBUTE_ALWAYS_INLINE=1", "-DNDEBUG" };
+            const common = [_][]const u8{ "-std=c++17", "-fno-exceptions", "-fno-rtti", "-fno-semantic-interposition", "-DHAVE_BUILTIN_CTZ=1", "-DHAVE_BUILTIN_EXPECT=1", "-DHAVE_BUILTIN_PREFETCH=1", "-DHAVE_ATTRIBUTE_ALWAYS_INLINE=1" };
+            const flags = b.dupeStrings(if (optimize == @TypeOf(optimize).Debug) &common else &(common ++ [_][]const u8{"-DNDEBUG"}));
             module.addConfigHeader(public_header);
             module.addIncludePath(upstream.path("."));
             module.addCSourceFiles(.{
                 .root = upstream.path("."),
-                .files = &.{ "snappy.cc", "snappy-sinksource.cc", "snappy-stubs-internal.cc", "snappy-c.cc" },
+                .files = &.{ "snappy-sinksource.cc", "snappy-stubs-internal.cc", "snappy-c.cc" },
                 .flags = flags,
                 .language = .cpp,
             });
+            // Takes the place of snappy.cc, which it includes.
+            module.addCSourceFiles(.{ .files = &.{"src/snappy_build.cc"}, .flags = flags, .language = .cpp });
         },
     }
     // Snappy reads a block in pieces only through its C++ interface.

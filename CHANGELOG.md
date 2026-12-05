@@ -25,6 +25,7 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 - **Dictionaries:** the writer looks up a block of values at a time in a table that holds numbers and short strings themselves. With a dictionary on every column, tables of numbers are written in about half the time, and the files are the same byte for byte.
 - **Writing nested rows:** `RecordWriter` splits up to 1,024 rows at a time into columns, not one. A file of a million nested events takes 44% less time to read and write again, and the files are the same byte for byte.
 - **Reading lists:** the buffers of a list column stay between batches, and an Arrow batch is built from them without a copy in between. A file of a million nested events reads in 21% less time and 30% less memory.
+- **Snappy compression:** the hash table of each block is cleared 64 bytes at a time, not one. Writes with Snappy take 4 to 10% less time on the measured tables.
 - **Clearing buffers:** null values and bitmaps are cleared 64 bytes at a time, not one. A table of mostly empty columns reads with 13% fewer instructions, and the benchmark files with up to 2.5% fewer.
 - **UTF-8 checks:** strings are checked 32 bytes at a time when they are read and written. A file of English text with some other characters reads 25% faster.
 - **Writer statistics:** the bounds of a page's numbers are taken over whole vectors, also where the column has nulls, and strings are compared by their first 16 bytes. Flat files are written 16 to 23% faster with statistics on, and the files are the same byte for byte.
