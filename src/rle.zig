@@ -317,23 +317,16 @@ pub fn encodeHybrid(comptime T: type, out: *std.Io.Writer, values: []const T, bi
     const threshold = minRleRun(bit_width);
     var i: usize = 0;
     while (i < values.len) {
-        const run = equalRun(T, values[i..], values.len);
-        if (run >= threshold) {
+        var end = runStart(T, values, i, threshold);
+        if (end == i) {
+            const run = equalRun(T, values[i..]);
             try writeRleRun(out, values[i], run, bit_width);
             i += run;
             continue;
         }
-        var end = i + run;
-        while (end < values.len) {
-            const next = equalRun(T, values[end..], threshold);
-            if (next < threshold) {
-                end += next;
-                continue;
-            }
-            const pad = (8 - (end - i) % 8) % 8;
-            if (pad == 0) break;
-            end += pad;
-        }
+        // The bit-packed run takes whole groups, so it ends where one does, or at a later
+        // run when too little is left of this one.
+        while (end < values.len and (end - i) % 8 != 0) end = runStart(T, values, std.mem.alignForward(usize, end - i, 8) + i, threshold);
         try writePackedRun(out, values[i..end], bit_width);
         i = end;
     }
@@ -358,12 +351,44 @@ fn minRleRun(bit_width: u8) usize {
     return @max(8, 24 / @max(1, @as(usize, bit_width)));
 }
 
-/// Returns how many leading values of `values` (not empty) are equal, counting
-/// at most `cap`.
-fn equalRun(comptime T: type, values: []const T, cap: usize) usize {
-    const limit = @min(values.len, cap);
+/// Values that are compared at once in the search for runs.
+const step = 64;
+
+/// The first position from `from` on where at least `length` values, two or more, are equal,
+/// or the end of `values`.
+fn runStart(comptime T: type, values: []const T, from: usize, length: usize) usize {
+    // As many comparisons of a value with the next one hold in a row.
+    const pairs = length - 1;
+    var at = from;
+    while (at + step < values.len) : (at += step - pairs + 1) {
+        const here: @Vector(step, T) = values[at..][0..step].*;
+        const next: @Vector(step, T) = values[at + 1 ..][0..step].*;
+        // Bit k stands for the first `held` comparisons from value k on, until that is all of them.
+        var equal: u64 = @bitCast(here == next);
+        var held: usize = 1;
+        while (held < pairs) {
+            const more = @min(held, pairs - held);
+            equal &= equal >> @intCast(more);
+            held += more;
+        }
+        if (equal != 0) return at + @ctz(equal);
+    }
+    while (at + length <= values.len) {
+        const run = equalRun(T, values[at..][0..length]);
+        if (run == length) return at;
+        at += run;
+    }
+    return values.len;
+}
+
+/// Returns how many leading values of `values` (not empty) are equal.
+fn equalRun(comptime T: type, values: []const T) usize {
     var n: usize = 1;
-    while (n < limit and values[n] == values[0]) n += 1;
+    while (n + step <= values.len) : (n += step) {
+        const equal: u64 = @bitCast(@as(@Vector(step, T), values[n..][0..step].*) == @as(@Vector(step, T), @splat(values[0])));
+        if (equal != std.math.maxInt(u64)) return n + @ctz(~equal);
+    }
+    while (n < values.len and values[n] == values[0]) n += 1;
     return n;
 }
 
@@ -424,6 +449,77 @@ test "[unit] - [rle encoder]: booleans round-trip behind a length prefix" {
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 1, 0, 0, 1, 0, 1, 1 }, &values);
 }
 
+/// Whether at least `length` values from `from` on are equal.
+fn repeats(values: []const u32, from: usize, length: usize) bool {
+    return from + length <= values.len and std.mem.allEqual(u32, values[from..][0..length], values[from]);
+}
+
+/// Writes the hybrid of `values` one value and one bit at a time and returns its length. An
+/// RLE run stands wherever enough values repeat, and a bit-packed run takes groups of eight
+/// until one begins where they do.
+fn hybridByBits(out: []u8, values: []const u32, bit_width: u8) usize {
+    const width: usize = bit_width;
+    const enough = minRleRun(bit_width);
+    var at: usize = 0;
+    var i: usize = 0;
+    while (i < values.len) {
+        var end = i;
+        const packs = !repeats(values, i, enough);
+        if (packs) {
+            while (end == i or (end < values.len and !repeats(values, end, enough))) end = @min(end + 8, values.len);
+        } else while (end < values.len and values[end] == values[i]) : (end += 1) {}
+        const groups = (end - i + 7) / 8;
+        var header = if (packs) groups << 1 | 1 else (end - i) << 1;
+        while (header > 0x7f) : (header >>= 7) {
+            out[at] = @as(u8, @truncate(header)) | 0x80;
+            at += 1;
+        }
+        out[at] = @intCast(header);
+        at += 1;
+        const body = out[at..][0..if (packs) groups * width else (width + 7) / 8];
+        @memset(body, 0);
+        for (if (packs) values[i..end] else values[i..][0..1], 0..) |value, k| for (0..width) |bit| {
+            const place = k * width + bit;
+            body[place / 8] |= @as(u8, @intCast(value >> @intCast(bit) & 1)) << @intCast(place % 8);
+        };
+        at += body.len;
+        i = end;
+    }
+    return at;
+}
+
+test "[property] - [rle encoder]: runs and packed groups follow their definition bit by bit" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    inline for (.{ u8, u16, u32 }) |T| for (0..70) |round| {
+        const width: u8 = @intCast(round % @min(33, @bitSizeOf(T) + 1));
+        const largest: u32 = @truncate((@as(u64, 1) << @intCast(width)) - 1);
+        var values: [420]u32 = undefined;
+        var narrow: [values.len]T = undefined;
+        const count = random.uintAtMost(usize, values.len);
+        var i: usize = 0;
+        while (i < count) {
+            // A run about as long as the shortest RLE run or much longer, or a stretch of two values.
+            const length = @min(count - i, 1 + random.uintAtMost(usize, if (random.uintLessThan(u8, 4) == 0) 150 else 26));
+            const one = random.uintAtMost(u32, largest);
+            const other = if (random.boolean()) one else random.uintAtMost(u32, largest);
+            for (values[i..][0..length]) |*value| value.* = if (random.boolean()) one else other;
+            i += length;
+        }
+        for (narrow[0..count], values[0..count]) |*value, wide| value.* = @intCast(wide);
+        var expected: [4096]u8 = undefined;
+        const length = hybridByBits(&expected, values[0..count], width);
+        // A sink with no byte to spare takes the last group in its own size.
+        for ([_]usize{ length, 4096 }) |room| {
+            var buffer: [4096]u8 = undefined;
+            var out = std.Io.Writer.fixed(buffer[0..room]);
+            try encodeHybrid(T, &out, narrow[0..count], width);
+            try std.testing.expectEqualSlices(u8, expected[0..length], out.buffered());
+        }
+    };
+}
+
 test "[property] - [rle encoder]: encoded values decode back at every width and run shape" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
@@ -449,25 +545,61 @@ test "[property] - [rle encoder]: encoded values decode back at every width and 
 /// Packs `values` least significant bit first, 8 values per group of
 /// `bit_width` bytes. The last group is zero-filled.
 fn writePackedRun(out: *std.Io.Writer, values: anytype, bit_width: u8) std.Io.Writer.Error!void {
-    const width: usize = bit_width;
     const groups = (values.len + 7) / 8;
     try writeUleb(out, (@as(u64, groups) << 1) | 1);
-    // Each value is at most 32 bits and at most 7 bits are held over, so the
-    // 64-bit accumulator never overflows.
-    var acc: u64 = 0;
-    var held: usize = 0;
-    for (0..groups * 8) |index| {
-        const value: u64 = if (index < values.len) @intCast(values[index]) else 0;
-        std.debug.assert(value >> @intCast(width) == 0);
-        acc |= value << @intCast(held);
-        held += width;
-        while (held >= 8) {
-            try out.writeByte(@truncate(acc));
-            acc >>= 8;
-            held -= 8;
-        }
+    const length = groups * bit_width;
+    const dst = try out.writableSliceGreedy(length);
+    switch (bit_width) {
+        0 => {},
+        1...8 => packGroups(u64, dst, values, bit_width),
+        9...16 => packGroups(u128, dst, values, bit_width),
+        else => packGroups(u256, dst, values, bit_width),
     }
-    std.debug.assert(held == 0);
+    out.advance(length);
+}
+
+/// Packs the groups of `values` one after another. A group is written as a `Packed` word,
+/// whose end the next group overlaps, as long as `dst` has room for a whole one.
+fn packGroups(comptime Packed: type, dst: []u8, values: anytype, width: usize) void {
+    const T = @typeInfo(@TypeOf(values)).pointer.child;
+    var at: usize = 0;
+    var i: usize = 0;
+    while (i < values.len) : (i += 8) {
+        var group: [8]T = @splat(0);
+        if (i + 8 <= values.len) group = values[i..][0..8].* else @memcpy(group[0 .. values.len - i], values[i..]);
+        std.debug.assert(@as(u64, @reduce(.Max, @as(@Vector(8, T), group))) >> @intCast(width) == 0);
+        const word = std.mem.toBytes(std.mem.nativeToLittle(Packed, packGroup(Packed, T, group, @intCast(width))));
+        if (at + word.len <= dst.len) dst[at..][0..word.len].* = word else @memcpy(dst[at..][0..width], word[0..width]);
+        at += width;
+    }
+}
+
+/// Eight values as the low `8 * width` bits of a word. Neighbours are joined three times, and
+/// each time the upper of two moves down to where the lower one ends.
+inline fn packGroup(comptime Packed: type, comptime T: type, group: [8]T, width: u6) Packed {
+    const values: @Vector(8, T) = group;
+    if (Packed == u64) {
+        const bytes: u64 = @bitCast(@as(@Vector(8, u8), @truncate(values)));
+        const pairs = (bytes & 0x00ff00ff00ff00ff) | (bytes & 0xff00ff00ff00ff00) >> (8 - width);
+        const fours = (pairs & 0x0000ffff0000ffff) | (pairs & 0xffff0000ffff0000) >> (16 - 2 * width);
+        return (fours & 0x00000000ffffffff) | (fours & 0xffffffff00000000) >> (32 - 4 * width);
+    }
+    // Words of 64 bits hold four values of up to 16 bits each, or two of up to 32.
+    if (Packed == u128) {
+        const halves: [2]u64 = @bitCast(@as(@Vector(8, u16), @intCast(values)));
+        var fours: [2]u64 = undefined;
+        for (halves, &fours) |half, *four| {
+            const pairs = (half & 0x0000ffff0000ffff) | (half & 0xffff0000ffff0000) >> (16 - width);
+            four.* = (pairs & 0x00000000ffffffff) | (pairs & 0xffffffff00000000) >> (32 - 2 * width);
+        }
+        return @as(u128, fours[0]) | @as(u128, fours[1]) << @as(u7, 4) * width;
+    }
+    const quarters: [4]u64 = @bitCast(@as(@Vector(8, u32), @intCast(values)));
+    var pairs: [4]u64 = undefined;
+    for (quarters, &pairs) |quarter, *pair| pair.* = (quarter & 0x00000000ffffffff) | (quarter & 0xffffffff00000000) >> (32 - width);
+    var word: Packed = 0;
+    for (pairs, 0..) |pair, k| word |= @as(Packed, pair) << @intCast(k * 2 * width);
+    return word;
 }
 
 fn readUleb32(bytes: []const u8, pos: *usize) Error!u32 {
