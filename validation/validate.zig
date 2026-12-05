@@ -31,6 +31,13 @@
 //!     `RecordBatchReader` at both batch sizes. A file the buffer input refuses
 //!     must be refused by the file input with the same error.
 //!
+//!   validate allocators FILE...
+//!     The allocators of the standard library that a program may use in place of libc's:
+//!     pages from the kernel, the multi-threaded allocator, and an arena. With each of them
+//!     a file must read as many columns as with libc's, through every public read path that
+//!     leaks reads, and its records must be written again as the same bytes. The records of a
+//!     table whose pages grow to several MiB are read and written with each of them first.
+//!
 //!   validate single-stream FILE...
 //!     One `RecordBatchReader` over every top-level field, at the default
 //!     limits, must read every row group of a file that every column reads on
@@ -114,6 +121,11 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
     }
     var failed = false;
     var skipped = false;
+    if (std.mem.eql(u8, args[0], "allocators")) {
+        const bytes = try growingPages(init.gpa);
+        defer init.gpa.free(bytes);
+        failed = !try allocators(w, init.gpa, io, null, bytes);
+    }
     for (args[first..]) |path| {
         const bytes = Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .unlimited) catch |err| {
             try w.print("FAIL\t{s}\tcannot read: {t}\n", .{ path, err });
@@ -127,6 +139,8 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
             try corrupt(w, init.gpa, io, path, bytes, max_failures, part)
         else if (std.mem.eql(u8, args[0], "sources"))
             verdict(try sources(w, init.gpa, io, path, bytes))
+        else if (std.mem.eql(u8, args[0], "allocators"))
+            verdict(try allocators(w, init.gpa, io, path, bytes))
         else if (std.mem.eql(u8, args[0], "single-stream"))
             verdict(try singleStream(w, init.gpa, path, bytes))
         else if (std.mem.eql(u8, args[0], "stats"))
@@ -153,7 +167,7 @@ fn verdict(ok: bool) Outcome {
 }
 
 pub fn usage() u8 {
-    std.debug.print("usage: validate leaks [--max-failures N] [--part K/N] [--forced-leak] FILE... | validate corrupt [--max-offsets N] [--part K/N] FILE... | validate sources FILE... | validate single-stream FILE... | validate stats FILE... | validate fuzz --seed N --seconds S [--part K/N] [--keep DIR] [--case I] FILE...\n", .{});
+    std.debug.print("usage: validate leaks [--max-failures N] [--part K/N] [--forced-leak] FILE... | validate corrupt [--max-offsets N] [--part K/N] FILE... | validate sources FILE... | validate allocators FILE... | validate single-stream FILE... | validate stats FILE... | validate fuzz --seed N --seconds S [--part K/N] [--keep DIR] [--case I] FILE...\n", .{});
     return 2;
 }
 
@@ -635,6 +649,102 @@ const Part = struct {
 fn skipFile(w: *Io.Writer, path: []const u8, reason: []const u8) !Outcome {
     try w.print("skip\t{s}\t{s}\n", .{ path, reason });
     return .skip;
+}
+
+/// Reads `bytes`, the file at `path`, with each allocator and requires what libc's gives. A
+/// table that is not a file has no path, and only its records are read.
+fn allocators(w: *Io.Writer, gpa: Allocator, io: Io, path: ?[]const u8, bytes: []const u8) !bool {
+    const name = path orelse "(pages that grow)";
+    const libc = std.heap.c_allocator;
+    const expected = try rewritten(libc, gpa, bytes);
+    defer if (expected) |written| gpa.free(written);
+    var columns: [2]usize = @splat(0);
+    if (path) |file| for (&columns, [_]bool{ false, true }) |*count, from_file| {
+        count.* = try readEverything(libc, .{ .bytes = bytes, .io = io, .path = file }, from_file, .{});
+    };
+    for ([_][]const u8{ "page", "multi-threaded", "arena" }, 0..) |kind, number| {
+        var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer arena.deinit();
+        const allocator = switch (number) {
+            0 => std.heap.page_allocator,
+            1 => std.heap.smp_allocator,
+            else => arena.allocator(),
+        };
+        const written = try rewritten(allocator, gpa, bytes);
+        defer if (written) |copy| gpa.free(copy);
+        if ((written == null) != (expected == null) or (written != null and !std.mem.eql(u8, written.?, expected.?))) {
+            try w.print("FAIL\t{s}\tthe records are not written as with libc: {s} allocator\n", .{ name, kind });
+            return false;
+        }
+        if (path) |file| for (columns, [_]bool{ false, true }) |count, from_file| {
+            const read = try readEverything(allocator, .{ .bytes = bytes, .io = io, .path = file }, from_file, .{});
+            if (read == count) continue;
+            try w.print("FAIL\t{s}\t{d} columns read from {s}, and {d} with libc: {s} allocator\n", .{ name, read, if (from_file) "file" else "buffer", count, kind });
+            return false;
+        };
+    }
+    try w.print("pass\t{s}\tcolumns={d} written={d}\n", .{ name, columns[0], if (expected) |written| written.len else 0 });
+    return true;
+}
+
+/// The records of a file read and written again with `allocator`, or null when the file or a
+/// column is refused. The caller frees the bytes with `gpa`.
+fn rewritten(allocator: Allocator, gpa: Allocator, bytes: []const u8) !?[]u8 {
+    var reader = zparq.openBuffer(allocator, bytes, .{}) catch |err| return refused(err);
+    defer reader.deinit();
+    var records = zparq.RecordBatchReader.init(allocator, &reader, .{}) catch |err| return refused(err);
+    defer records.deinit();
+    var schema = records.arrowSchema() catch |err| return refused(err);
+    defer schema.release.?(&schema);
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    var writer = zparq.writer.RecordWriter.init(allocator, &output.writer, &schema, .{ .writer = .{ .compression = .snappy, .dictionary = .all } }) catch |err| return refused(err);
+    defer writer.deinit();
+    while (records.nextArray() catch |err| return refused(err)) |array| {
+        var owned = array;
+        defer owned.release.?(&owned);
+        writer.writeArray(&owned) catch |err| return refused(err);
+    }
+    try writer.finish();
+    return try gpa.dupe(u8, output.written());
+}
+
+fn refused(err: anyerror) error{OutOfMemory}!?[]u8 {
+    try passOom(err);
+    return null;
+}
+
+/// A file of numbers and texts with one page in each column chunk, of 0.8 to 12 MB, so that the
+/// buffers a reader keeps for a page grow while it reads. The caller frees the bytes.
+fn growingPages(gpa: Allocator) ![]u8 {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    errdefer output.deinit();
+    const fields = [_]zparq.writer.Field{
+        .{ .name = "number", .physical_type = .int64, .nullable = false },
+        .{ .name = "text", .physical_type = .byte_array, .nullable = false },
+    };
+    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{ .compression = .snappy, .max_page_rows = 1 << 24, .max_page_bytes = 1 << 28 });
+    defer writer.deinit();
+    for ([_]usize{ 100_000, 600_000, 1_000_000 }) |rows| {
+        var numbers: zparq.ColumnChunk = .{ .physical_type = .int64, .len = rows, .value_count = rows, .row_count = rows };
+        defer numbers.deinit(gpa);
+        var texts: zparq.ColumnChunk = .{ .physical_type = .byte_array, .len = rows, .value_count = rows, .row_count = rows };
+        defer texts.deinit(gpa);
+        try texts.offsets.append(gpa, 0);
+        for (0..rows) |i| {
+            try numbers.value_bytes.appendSlice(gpa, std.mem.asBytes(&@as(i64, @intCast(i * i % 1_000_003))));
+            var text: [8]u8 = undefined;
+            try texts.bytes.appendSlice(gpa, std.fmt.bufPrint(&text, "row {d}", .{i % 1000}) catch unreachable);
+            try texts.offsets.append(gpa, @intCast(texts.bytes.items.len));
+        }
+        try writer.beginRowGroup(rows);
+        for ([_]*zparq.ColumnChunk{ &numbers, &texts }) |batch| {
+            try writer.appendColumn(.{ .batch = batch, .offset = 0, .len = rows });
+            try writer.endColumn();
+        }
+    }
+    try writer.finish();
+    return output.toOwnedSlice();
 }
 
 /// Whether the file input refuses a file the buffer input refused, with the same

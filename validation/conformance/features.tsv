@@ -36,6 +36,7 @@ read: byte budgets on chunks, pages, and decoding	unit:[failure] - [columns]: en
 read: column cursor (page slices, bounded output)	unit:[integration] - [column cursor]: page slices preserve values and null positions through both sources	unit:[failure] - [column cursor]: limits output, stored pages, and decode allocations	validation:stream
 read: complete repeated records, one per batch	unit:[integration] - [record batch reader]: one-record batches keep complete repeated records and null containers	unit:[failure] - [record batch reader]: bounds oversized records and cleans up partial output
 read: no leak and a clean error at every allocation failure	unit:[failure] - [columns]: frees partial state on every allocation failure	unit:[failure] - [footer]: frees partial state on every allocation failure	validation:leaks
+read and write: any allocator	unit:[regression] - [memory]: a buffer that was advised can grow, whichever allocator gave it	validation:allocators
 read: malformed input returns a value or an error, never a crash	unit:[failure] - [footer]: every truncation of the footer bytes returns an error	validation:corrupt	validation:mutate	validation:conformance
 Arrow: primitive C Data export and import	unit:[integration] - [Arrow exchange]: moves output and imports sliced primitive arrays	unit:[integration] - [Arrow import]: copies unaligned unsigned values and binary offsets	validation:interop
 Arrow: C Stream export	unit:[integration] - [Arrow stream]: returned arrays survive stream release and early termination	validation:interop

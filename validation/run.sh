@@ -648,6 +648,7 @@ for mode in "${modes[@]}"; do
       prune_stages prune quick written "${fixtures[@]}" "${shape_files[@]}" "${inputs[@]}"
       validate_shards leaks leaks --max-failures "$failures" -- "${fixtures[@]}" "${inputs[@]}"
       parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${shape_files[@]}" "${inputs[@]}"
+      parallel_stage allocators "$safe/bin/validate" -- "$safe/bin/validate" allocators "${fixtures[@]}" "${inputs[@]}"
       parallel_stage single-stream "$safe/bin/validate" -- "$safe/bin/validate" single-stream "${fixtures[@]}" "${shape_files[@]}" "${inputs[@]}"
       validate_shards corrupt corrupt --max-offsets "$offsets" -- "${fixtures[@]}" "${inputs[@]}"
       parallel_stage consumer "$validation/consumer/build.zig" -- consumer
