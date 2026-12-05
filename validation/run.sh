@@ -439,6 +439,20 @@ corpus_passing() {
   awk -F'\t' -v dir="$corpus" '!/^#/ && $2 == "pass" { print dir "/" $1 }' "$validation/conformance/expected.tsv"
 }
 
+# Removes the data of a suite's earlier builds from FOLDER. kcov names the folder of a
+# program after its checksum and merges all that it finds, so the lines of an old build
+# would count as well.
+forget_coverage() { # FOLDER
+  local old part file
+  for old in "$1"/*.????????/; do
+    [[ -d $old ]] || continue
+    for part in data/js data metadata ""; do
+      for file in "$old$part"/*; do [[ -f $file ]] && rm -f -- "$file"; done
+      rmdir -- "$old$part" || return 1
+    done
+  done
+}
+
 coverage() {
   (cd "$validation" && "$zig" build unit-coverage -j"$jobs" -p "$validation/zig-out/coverage" --cache-dir "$validation/.zig-cache") || return 1
   local suite
@@ -446,6 +460,7 @@ coverage() {
   # reset by each run, so the run record keeps the merged report alone.
   mkdir -p "$output/coverage" "$validation/zig-out/kcov"
   for suite in internal public; do
+    forget_coverage "$validation/zig-out/kcov/$suite" || return 1
     "$bin/kcov" --clean --include-path="$root/src" "$validation/zig-out/kcov/$suite" "$validation/zig-out/coverage/coverage/$suite" >/dev/null || return 1
   done
   "$bin/kcov" --merge "$output/coverage/merged" "$validation/zig-out/kcov/internal" "$validation/zig-out/kcov/public" >/dev/null || return 1
