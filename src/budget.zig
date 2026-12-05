@@ -32,8 +32,17 @@ pub const Allocator = struct {
     backing: std.mem.Allocator,
     budget: *Budget,
 
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
     pub fn allocator(owner: *Allocator) std.mem.Allocator {
-        return .{ .ptr = owner, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        return .{ .ptr = owner, .vtable = &vtable };
+    }
+
+    /// The allocator that `given` takes its memory from, without the budgets around it.
+    pub fn backingOf(given: std.mem.Allocator) std.mem.Allocator {
+        var inner = given;
+        while (inner.vtable == &vtable) inner = @as(*const Allocator, @ptrCast(@alignCast(inner.ptr))).backing;
+        return inner;
     }
 
     fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
