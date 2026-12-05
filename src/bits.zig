@@ -66,6 +66,18 @@ pub fn load64(bits: []const u8, start: usize) u64 {
     return (low >> shift) | (high << @intCast(@as(u7, 64) - shift));
 }
 
+/// The `width` bytes of `bytes` from `at` on, at most eight, as a little-endian integer.
+pub fn loadBytes(bytes: []const u8, at: usize, width: usize) u64 {
+    std.debug.assert(width > 0 and width <= 8 and at + width <= bytes.len);
+    const unused: u6 = @intCast(64 - 8 * width);
+    if (at + 8 <= bytes.len) return std.mem.readInt(u64, bytes[at..][0..8], .little) << unused >> unused;
+    // Near the end of `bytes`, the eight bytes that end where the value does.
+    if (at + width >= 8) return std.mem.readInt(u64, bytes[at + width - 8 ..][0..8], .little) >> unused;
+    var word: u64 = 0;
+    for (bytes[at..][0..width], 0..) |byte, i| word |= @as(u64, byte) << @intCast(8 * i);
+    return word;
+}
+
 /// Copies `len` bits from `src` at bit `src_start` to `dst` at bit
 /// `dst_start`. The ranges must not overlap.
 pub fn copy(dst: []u8, dst_start: usize, src: []const u8, src_start: usize, len: usize) void {
@@ -198,6 +210,16 @@ test "[edge] - [bitmap]: fillBytes writes every byte of a range and none around 
         fillBytes(buffer[1..][0..len], 0x3c);
         for (buffer, 0..) |byte, i| try std.testing.expectEqual(@as(u8, if (i >= 1 and i <= len) 0x3c else 0xa5), byte);
     }
+}
+
+test "[edge] - [short load]: bytes load from every place of a buffer, up to its end" {
+    var buffer: [20]u8 = undefined;
+    for (&buffer, 1..) |*byte, i| byte.* = @intCast(0x11 * (i % 15) + 3);
+    for (1..buffer.len + 1) |size| for (1..@min(size, 8) + 1) |width| for (0..size - width + 1) |at| {
+        var expected: u64 = 0;
+        for (0..width) |i| expected |= @as(u64, buffer[at + i]) << @intCast(8 * i);
+        try std.testing.expectEqual(expected, loadBytes(buffer[0..size], at, width));
+    };
 }
 
 test "[edge] - [bitmap]: isAscii sees a high bit at every byte position" {

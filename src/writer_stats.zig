@@ -4,6 +4,7 @@
 
 const std = @import("std");
 
+const loadBytes = @import("bits.zig").loadBytes;
 const metadata = @import("metadata.zig");
 const short_key = @import("short_key.zig");
 
@@ -124,6 +125,28 @@ pub const Bounds = struct {
         if (first or (if (keyed and key != bounds.hi_key) key > bounds.hi_key else compareBytes(order, value, bounds.hi_bytes.items) == .gt)) {
             try bounds.setHigh(allocator, order, value);
         }
+    }
+
+    /// `addBytes` for values of `width` bytes each, at most eight, that follow each other.
+    pub fn addBytesRun(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, width: usize, values: []const u8) error{OutOfMemory}!void {
+        if (values.len == 0) return;
+        const flip: u64 = if (order == .decimal_bytes) sign_bit else 0;
+        var lo: u64 = std.math.maxInt(u64);
+        var hi: u64 = 0;
+        var at: usize = 0;
+        while (at < values.len) : (at += width) {
+            // The value's first byte becomes the key's highest, as `leadingKey` has it.
+            const key = @byteSwap(loadBytes(values, at, width)) ^ flip;
+            lo = @min(lo, key);
+            hi = @max(hi, key);
+        }
+        const count = bounds.count + values.len / width;
+        for ([_]u64{ lo, hi }) |key| {
+            var value: [8]u8 = undefined;
+            std.mem.writeInt(u64, &value, key ^ flip, .big);
+            try bounds.addBytes(allocator, order, value[0..width]);
+        }
+        bounds.count = count;
     }
 
     fn setLow(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, value: []const u8) error{OutOfMemory}!void {
@@ -523,6 +546,32 @@ test "[property] - [bounds]: a run of numbers has the bounds of its values added
             if (each.nans > 0) try std.testing.expectEqual([2]u64{ each.nan_lo, each.nan_hi }, [2]u64{ run.nan_lo, run.nan_hi });
         }
     }
+}
+
+test "[property] - [bounds]: a run of short byte values has the bounds of its values added one by one" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    // Few distinct bytes make values that are equal or differ in their last byte common.
+    const alphabet = [_]u8{ 0x00, 0x7f, 0x80, 0xff };
+    for ([_]Order{ .bytes, .decimal_bytes }) |order| for (1..9) |width| for (0..60) |_| {
+        var run: Bounds = .{};
+        defer run.deinit(gpa);
+        var each: Bounds = .{};
+        defer each.deinit(gpa);
+        for (0..2) |_| {
+            var bytes: [8 * 12]u8 = undefined;
+            const values = bytes[0 .. width * random.uintAtMost(usize, 12)];
+            for (values) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+            try run.addBytesRun(gpa, order, width, values);
+            var at: usize = 0;
+            while (at < values.len) : (at += width) try each.addBytes(gpa, order, values[at..][0..width]);
+        }
+        try std.testing.expectEqual(each.count, run.count);
+        try std.testing.expectEqualSlices(u8, each.lo_bytes.items, run.lo_bytes.items);
+        try std.testing.expectEqualSlices(u8, each.hi_bytes.items, run.hi_bytes.items);
+    };
 }
 
 test "[property] - [bounds]: byte bounds are the least and greatest values, whatever their leading bytes" {
