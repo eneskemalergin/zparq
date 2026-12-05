@@ -185,6 +185,24 @@ pub const WriteError = std.Io.Writer.Error || error{
 
 const Group = struct { rows: u64, bytes: u64 };
 
+/// Values of the current column on their way into the dictionary, a block at a time.
+const Held = struct {
+    values: [dict_encoding.Builder.block][]const u8 = undefined,
+    len: usize = 0,
+
+    inline fn add(held: *Held, writer: *Writer, value: []const u8) WriteError!void {
+        held.values[held.len] = value;
+        held.len += 1;
+        if (held.len == held.values.len) try held.flush(writer);
+    }
+
+    fn flush(held: *Held, writer: *Writer) WriteError!void {
+        if (held.len == 0) return;
+        try writer.putIndices(writer.fields[writer.column].physical_type, writer.orders[writer.column], held.values[0..held.len]);
+        held.len = 0;
+    }
+};
+
 /// What the entries of a page are charged, and the most a page takes. It holds the writer's
 /// settings, which the loops over a page's entries would otherwise load for each one.
 const PageRoom = struct {
@@ -603,6 +621,7 @@ pub const Writer = struct {
                 sections.definition = try writeLevels(&writer.payload, def_levels, leaf.max_definition_level, prefixed);
             }
             var current_slot = first_slot;
+            var held: Held = .{};
             var boolean_byte: u8 = 0;
             var boolean_count: u4 = 0;
             const numbers = use_dictionary and isNumber(field.physical_type);
@@ -638,7 +657,7 @@ pub const Writer = struct {
                         const bytes = batch.byteArray(current_slot);
                         const order = writer.orders[writer.column];
                         if (use_dictionary) {
-                            try writer.putIndex(.byte_array, order, bytes);
+                            try held.add(writer, bytes);
                         } else {
                             try out.writeInt(u32, @intCast(bytes.len), .little);
                             try out.writeAll(bytes);
@@ -648,13 +667,18 @@ pub const Writer = struct {
                     else => {
                         const width = batch.physical_type.fixedWidth(batch.type_length).?;
                         const bytes = batch.valueBytes()[current_slot * width ..][0..width];
-                        if (numbers) try writer.putNumbers(batch.physical_type, bytes) else try writer.putFixed(out, use_dictionary, batch.physical_type, writer.orders[writer.column], bytes);
+                        if (numbers) {
+                            try writer.putNumbers(batch.physical_type, bytes);
+                        } else if (use_dictionary) {
+                            try held.add(writer, bytes);
+                        } else try writer.putFixed(out, batch.physical_type, writer.orders[writer.column], bytes);
                     },
                 };
                 current_slot += @intFromBool(definition >= leaf.element_definition_level);
                 writer.page_values += @intFromBool(definition == leaf.max_definition_level);
             }
             if (boolean_count != 0) try out.writeByte(boolean_byte);
+            try held.flush(writer);
             const used = writer.indices.items.len > 0;
             if (used) try dict_encoding.encodeIndices(out, writer.indices.items, writer.dictionary.len());
             if (staged) try writer.encodeValues(field);
@@ -730,16 +754,18 @@ pub const Writer = struct {
             if (use_dictionary and isNumber(field.physical_type)) {
                 try writer.putNumbers(field.physical_type, run);
             } else if (use_dictionary or order != .none) {
+                var held: Held = .{};
                 var k: usize = 0;
                 while (k < run.len) {
                     const start = if (fixed_width != 0) k else k + 4;
                     const len = if (fixed_width != 0) fixed_width else std.mem.readInt(u32, run[k..][0..4], .little);
                     const bytes = run[start..][0..len];
                     if (use_dictionary) {
-                        try writer.putIndex(field.physical_type, order, bytes);
+                        try held.add(writer, bytes);
                     } else try writer.observe(field.physical_type, order, bytes);
                     k = start + len;
                 }
+                try held.flush(writer);
             }
             // An uncompressed PLAIN page is written as its levels and then the run
             // where it lies; any other page takes the run into its payload.
@@ -1175,6 +1201,18 @@ pub const Writer = struct {
                 out.end += run.len;
                 try writer.observeRun(field.physical_type, order, width, run);
             }
+        } else if (use_dictionary and (field.physical_type == .byte_array or field.physical_type == .fixed_len_byte_array)) {
+            var held: Held = .{};
+            for (0..view.len) |i| {
+                if (view.isNull(i)) {
+                    writer.page.nulls += 1;
+                    continue;
+                }
+                const bytes = view.byteArray(i);
+                if (bytes.len > std.math.maxInt(i32)) return error.PageTooLarge;
+                try held.add(writer, bytes);
+            }
+            try held.flush(writer);
         } else if (field.physical_type == .byte_array and !use_dictionary and view.nullCount() == 0) {
             try writer.writePlainByteArrays(out, view);
         } else for (0..view.len) |i| {
@@ -1198,12 +1236,12 @@ pub const Writer = struct {
                 .int32, .float => {
                     const value: u32 = if (field.physical_type == .int32) @bitCast((view.values(i32) catch return error.InvalidBatch)[i]) else @bitCast((view.values(f32) catch return error.InvalidBatch)[i]);
                     std.mem.writeInt(u32, number[0..4], value, .little);
-                    try writer.putFixed(out, use_dictionary, field.physical_type, order, number[0..4]);
+                    try writer.putFixed(out, field.physical_type, order, number[0..4]);
                 },
                 .int64, .double => {
                     const value: u64 = if (field.physical_type == .int64) @bitCast((view.values(i64) catch return error.InvalidBatch)[i]) else @bitCast((view.values(f64) catch return error.InvalidBatch)[i]);
                     std.mem.writeInt(u64, &number, value, .little);
-                    try writer.putFixed(out, use_dictionary, field.physical_type, order, &number);
+                    try writer.putFixed(out, field.physical_type, order, &number);
                 },
                 .int96 => {
                     const bytes = &(view.values([12]u8) catch return error.InvalidBatch)[i];
@@ -1213,18 +1251,14 @@ pub const Writer = struct {
                 .byte_array => {
                     const bytes = view.byteArray(i);
                     if (bytes.len > std.math.maxInt(i32)) return error.PageTooLarge;
-                    if (use_dictionary) {
-                        try writer.putIndex(field.physical_type, order, bytes);
-                    } else {
-                        std.mem.writeInt(u32, number[0..4], @intCast(bytes.len), .little);
-                        try out.writeAll(number[0..4]);
-                        try out.writeAll(bytes);
-                        try writer.observe(field.physical_type, order, bytes);
-                    }
+                    std.mem.writeInt(u32, number[0..4], @intCast(bytes.len), .little);
+                    try out.writeAll(number[0..4]);
+                    try out.writeAll(bytes);
+                    try writer.observe(field.physical_type, order, bytes);
                 },
                 .fixed_len_byte_array => {
                     const bytes = view.byteArray(i);
-                    try writer.putFixed(out, use_dictionary, field.physical_type, order, bytes);
+                    try writer.putFixed(out, field.physical_type, order, bytes);
                 },
                 else => return error.UnsupportedType,
             }
@@ -1458,10 +1492,8 @@ pub const Writer = struct {
         writer.plain_values.clearRetainingCapacity();
     }
 
-    /// Adds one non-null value to the page's bounds, and writes it as PLAIN bytes or
-    /// records its dictionary index when the page is dictionary encoded.
-    fn putFixed(writer: *Writer, out: *std.Io.Writer, use_dictionary: bool, physical: metadata.PhysicalType, order: Order, bytes: []const u8) WriteError!void {
-        if (use_dictionary) return writer.putIndex(physical, order, bytes);
+    /// Adds one non-null value to the page's bounds, and writes it as PLAIN bytes.
+    fn putFixed(writer: *Writer, out: *std.Io.Writer, physical: metadata.PhysicalType, order: Order, bytes: []const u8) WriteError!void {
         try writer.observe(physical, order, bytes);
         try out.writeAll(bytes);
     }
@@ -1479,13 +1511,18 @@ pub const Writer = struct {
         }
     }
 
-    /// Adds one non-null value to the page's bounds and records its dictionary index.
-    fn putIndex(writer: *Writer, physical: metadata.PhysicalType, order: Order, bytes: []const u8) WriteError!void {
-        const found = try writer.dictionary.find(writer.allocator, bytes);
-        try writer.indices.append(writer.allocator, found.index);
-        // A value that the page holds already moves no bound; it only counts.
-        const counted = found.on_page and writer.tracks_bounds and (order == .bytes or order == .decimal_bytes);
-        if (counted) writer.page.count += 1 else try writer.observe(physical, order, bytes);
+    /// Adds up to `Builder.block` non-null values to the page's bounds and records their
+    /// dictionary indices.
+    fn putIndices(writer: *Writer, physical: metadata.PhysicalType, order: Order, values: []const []const u8) WriteError!void {
+        var found: [dict_encoding.Builder.block]dict_encoding.Builder.Found = undefined;
+        try writer.dictionary.find(writer.allocator, values, found[0..values.len]);
+        const indices = try writer.indices.addManyAsSlice(writer.allocator, values.len);
+        for (values, found[0..values.len], indices) |value, one, *index| {
+            index.* = one.index;
+            // A value that the page holds already moves no bound; it only counts.
+            const counted = one.on_page and writer.tracks_bounds and (order == .bytes or order == .decimal_bytes);
+            if (counted) writer.page.count += 1 else try writer.observe(physical, order, value);
+        }
     }
 
     /// Folds the finished page into the column and, for an indexed column,

@@ -1580,7 +1580,7 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
     if (nulls > 0 and !node.nullable) return error.InvalidArray;
     if (nullable) {
         const bytes = (first_value + count + 7) / 8;
-        if (bytes > batch.validity_bits.items.len) try batch.validity_bits.appendNTimes(allocator, 0, bytes - batch.validity_bits.items.len);
+        if (bytes > batch.validity_bits.items.len) bits.fillBytes(try batch.validity_bits.addManyAsSlice(allocator, bytes - batch.validity_bits.items.len), 0);
         if (nulls == 0) {
             bits.fill(batch.validity_bits.items, first_value, count, true);
         } else for (0..count) |k| {

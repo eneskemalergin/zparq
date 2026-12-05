@@ -133,14 +133,15 @@ pub const Builder = struct {
     /// Dictionary page bytes: a byte-array entry is its 4-byte length and its
     /// bytes; a fixed-width entry is its bytes.
     plain: std.ArrayList(u8) = .empty,
-    entries: std.ArrayList(Entry) = .empty,
-    /// Open-addressing table holding entry index plus one; zero is empty. Its
-    /// length is zero or a power of two, and at most half of it is used. It is the
-    /// front of `table`, whose rest an earlier, larger dictionary left.
-    slots: []u32 = &.{},
-    table: []u32 = &.{},
-    /// The table for numbers, used in place of `entries` and `slots`: each slot holds a value
-    /// and its index, so a lookup reads one place in memory. `number_table` is its whole storage.
+    /// Where each value of `slots` begins in `plain`.
+    starts: std.ArrayList(u32) = .empty,
+    /// Open-addressing table of the values that are not numbers. Its length is zero or a
+    /// power of two, and at most half of it is used. It is the front of `table`, whose rest
+    /// an earlier, larger dictionary left.
+    slots: []Slot = &.{},
+    table: []Slot = &.{},
+    /// The table for numbers, in place of `slots`: each slot holds a value and its index, so
+    /// a lookup reads one place in memory. It is the front of `number_table`.
     numbers: []Number = &.{},
     number_table: []Number = &.{},
     takes_numbers: bool = false,
@@ -149,11 +150,15 @@ pub const Builder = struct {
     byte_array: bool = true,
     width: usize = 0,
 
-    /// `key` stands for a value of at most `short_key.width` bytes whole. `page` is the
-    /// last page that held the value.
-    const Entry = struct { start: usize, len: usize, hash: u64, page: u32, key: u128 };
+    /// Values that a call of `find` takes.
+    pub const block = 32;
 
-    /// `entry` is the value's index plus one; zero is an empty slot.
+    /// `key` stands for a value of at most `short_key.width` bytes whole. A longer one has its
+    /// hash there, and its bytes are compared in `plain`. `entry` is the value's index plus
+    /// one, and zero in an empty slot. `page` is the last page that held the value.
+    const Slot = struct { key: u128, len: u32, entry: u32, page: u32 };
+
+    /// `entry` is as in `Slot`.
     const Number = struct { key: u64, entry: u32 };
 
     pub const Found = struct {
@@ -164,7 +169,7 @@ pub const Builder = struct {
 
     pub fn deinit(b: *Builder, allocator: std.mem.Allocator) void {
         b.plain.deinit(allocator);
-        b.entries.deinit(allocator);
+        b.starts.deinit(allocator);
         allocator.free(b.table);
         allocator.free(b.number_table);
         b.* = undefined;
@@ -178,7 +183,7 @@ pub const Builder = struct {
         b.takes_numbers = takes_numbers;
         b.numbers = b.number_table[0..0];
         b.plain.clearRetainingCapacity();
-        b.entries.clearRetainingCapacity();
+        b.starts.clearRetainingCapacity();
         // The next value starts a small table, so a column pays for its own values only.
         b.slots = b.table[0..0];
         b.page = 1;
@@ -190,13 +195,13 @@ pub const Builder = struct {
     pub fn newPage(b: *Builder) void {
         b.page +%= 1;
         if (b.page != 0) return;
-        for (b.entries.items) |*entry| entry.page = 0;
+        for (b.slots) |*slot| slot.page = 0;
         b.page = 1;
     }
 
     /// Number of distinct values.
     pub fn len(b: *const Builder) usize {
-        return if (b.takes_numbers) b.plain.items.len / b.width else b.entries.items.len;
+        return if (b.takes_numbers) b.plain.items.len / b.width else b.starts.items.len;
     }
 
     /// Bytes of the dictionary page, which the writer bounds.
@@ -208,7 +213,6 @@ pub const Builder = struct {
     /// failed call leaves a part of them added.
     pub fn addNumbers(b: *Builder, comptime Word: type, allocator: std.mem.Allocator, values: []align(1) const Word, indices: []u32) BuildError!void {
         std.debug.assert(b.takes_numbers and @sizeOf(Word) == b.width and values.len == indices.len);
-        const block = 32;
         var at: usize = 0;
         while (at < values.len) {
             const part = values[at..@min(at + block, values.len)];
@@ -264,72 +268,96 @@ pub const Builder = struct {
         b.numbers = table;
     }
 
-    /// Returns the index of `value`, adding the value when it is new. A failed
-    /// call leaves the dictionary as it was.
+    /// Returns the index of `value`, adding the value when it is new.
     pub fn index(b: *Builder, allocator: std.mem.Allocator, value: []const u8) BuildError!u32 {
-        return (try b.find(allocator, value)).index;
+        var found: [1]Found = undefined;
+        try b.find(allocator, &.{value}, &found);
+        return found[0].index;
     }
 
-    /// `index`, and whether the page already held the value.
-    pub fn find(b: *Builder, allocator: std.mem.Allocator, value: []const u8) BuildError!Found {
-        std.debug.assert(!b.takes_numbers and (b.byte_array or value.len == b.width));
-        if ((b.entries.items.len + 1) * 2 > b.slots.len) try b.grow(allocator);
-        const short = value.len <= short_key.width;
-        const key: u128 = if (short) short_key.of(value) else 0;
-        const hash = if (short) hashShort(key, value.len) else std.hash.Wyhash.hash(0, value);
-        const mask: u64 = b.slots.len - 1;
-        var slot: usize = @intCast(hash & mask);
-        while (b.slots[slot] != 0) : (slot = (slot + 1) & @as(usize, @intCast(mask))) {
-            const entry = &b.entries.items[b.slots[slot] - 1];
-            if (entry.hash != hash or entry.len != value.len or entry.key != key) continue;
-            if (!short and !std.mem.eql(u8, b.plain.items[entry.start..][0..entry.len], value)) continue;
-            defer entry.page = b.page;
-            return .{ .index = b.slots[slot] - 1, .on_page = entry.page == b.page };
+    /// Finds the index of each of up to `block` values, adding the values that are new, and
+    /// whether the page held it already. A failed call leaves a part of them added.
+    pub fn find(b: *Builder, allocator: std.mem.Allocator, values: []const []const u8, found: []Found) BuildError!void {
+        std.debug.assert(!b.takes_numbers and values.len <= block and values.len == found.len);
+        const count = b.starts.items.len;
+        if (count + values.len > std.math.maxInt(i32)) return error.PageTooLarge;
+        if ((count + values.len) * 2 > b.slots.len) try b.grow(allocator, count + values.len);
+        try b.starts.ensureUnusedCapacity(allocator, values.len);
+        const table = b.slots;
+        const mask = table.len - 1;
+        const far = table.len * @sizeOf(Slot) > 256 * 1024;
+        var keys: [block]u128 = undefined;
+        var places: [block]usize = undefined;
+        for (values, keys[0..values.len], places[0..values.len]) |value, *key, *place| {
+            std.debug.assert(b.byte_array or value.len == b.width);
+            if (value.len > std.math.maxInt(i32)) return error.PageTooLarge;
+            key.* = keyOf(value);
+            place.* = @as(usize, @truncate(hashOf(key.*, value.len))) & mask;
+            if (far) @prefetch(&table[place.*], .{});
         }
-        const position = b.entries.items.len;
-        if (position >= std.math.maxInt(i32)) return error.PageTooLarge;
+        for (values, keys[0..values.len], places[0..values.len], found) |value, key, place, *result| {
+            var slot = &table[place];
+            var at = place;
+            while (slot.entry != 0) {
+                if (slot.key == key and slot.len == value.len and (value.len <= short_key.width or std.mem.eql(u8, b.plain.items[b.starts.items[slot.entry - 1]..][0..value.len], value))) break;
+                at = (at + 1) & mask;
+                slot = &table[at];
+            }
+            if (slot.entry == 0) {
+                const start = try b.append(allocator, value);
+                slot.* = .{ .key = key, .len = @intCast(value.len), .entry = @intCast(b.starts.items.len + 1), .page = b.page };
+                b.starts.appendAssumeCapacity(start);
+                result.* = .{ .index = slot.entry - 1, .on_page = false };
+            } else {
+                result.* = .{ .index = slot.entry - 1, .on_page = slot.page == b.page };
+                slot.page = b.page;
+            }
+        }
+    }
+
+    /// Adds `value` to the dictionary page and returns where its bytes begin.
+    fn append(b: *Builder, allocator: std.mem.Allocator, value: []const u8) BuildError!u32 {
         const prefix: usize = if (b.byte_array) 4 else 0;
-        if (b.byte_array and value.len > std.math.maxInt(i32)) return error.PageTooLarge;
+        const start = std.math.cast(u32, b.plain.items.len + prefix) orelse return error.PageTooLarge;
         try b.plain.ensureUnusedCapacity(allocator, prefix + value.len);
-        try b.entries.ensureUnusedCapacity(allocator, 1);
-        const start = b.plain.items.len;
-        if (b.byte_array) {
-            var length: [4]u8 = undefined;
-            std.mem.writeInt(u32, &length, @intCast(value.len), .little);
-            b.plain.appendSliceAssumeCapacity(&length);
-        }
-        b.plain.appendSliceAssumeCapacity(value);
-        b.entries.appendAssumeCapacity(.{ .start = start + prefix, .len = value.len, .hash = hash, .page = b.page, .key = key });
-        b.slots[slot] = @intCast(position + 1);
-        return .{ .index = @intCast(position), .on_page = false };
+        const dst = b.plain.addManyAsSliceAssumeCapacity(prefix + value.len);
+        if (b.byte_array) std.mem.writeInt(u32, dst[0..4], @intCast(value.len), .little);
+        plain.copyBytes(dst[prefix..], value);
+        return start;
     }
 
-    /// The hash of a short value from its key: the two halves multiplied, each mixed
+    /// The key of a value: a short one whole, and of a longer one its hash.
+    fn keyOf(value: []const u8) u128 {
+        return if (value.len <= short_key.width) short_key.of(value) else std.hash.Wyhash.hash(0, value);
+    }
+
+    /// The hash of a value from its key: the two halves multiplied, each mixed
     /// with a constant first, and the halves of the product folded together.
-    fn hashShort(key: u128, length: usize) u64 {
+    fn hashOf(key: u128, length: usize) u64 {
         const high = @as(u64, @truncate(key >> 64)) ^ 0xa0761d6478bd642f;
         const low = @as(u64, @truncate(key)) ^ 0xe7037ed1a0b428db ^ length;
         const product = @as(u128, high) * low;
         return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
     }
 
-    /// Doubles the table, or sizes it for the first entries, and reinserts the
-    /// entries. Allocates before changing anything.
-    fn grow(b: *Builder, allocator: std.mem.Allocator) BuildError!void {
-        const needed = std.math.mul(usize, b.entries.items.len + 1, 2) catch return error.PageTooLarge;
-        const size = @max(16, std.math.ceilPowerOfTwo(usize, needed) catch return error.PageTooLarge);
+    /// Gives the table room for `count` values, and puts back those it has. Their pages are
+    /// forgotten: a value counts as new on the page once more. Allocates before changing
+    /// anything.
+    fn grow(b: *Builder, allocator: std.mem.Allocator, count: usize) BuildError!void {
+        const size = @max(64, std.math.ceilPowerOfTwo(usize, 2 * count) catch return error.PageTooLarge);
         if (b.table.len < size) {
-            const table = try allocator.alloc(u32, size);
+            const table = try allocator.alloc(Slot, size);
             allocator.free(b.table);
             b.table = table;
         }
         const slots = b.table[0..size];
         bits.fillBytes(std.mem.sliceAsBytes(slots), 0);
-        const mask: u64 = size - 1;
-        for (b.entries.items, 0..) |entry, i| {
-            var slot: usize = @intCast(entry.hash & mask);
-            while (slots[slot] != 0) slot = (slot + 1) & @as(usize, @intCast(mask));
-            slots[slot] = @intCast(i + 1);
+        for (b.starts.items, 1..) |start, entry| {
+            const length = if (b.byte_array) std.mem.readInt(u32, b.plain.items[start - 4 ..][0..4], .little) else b.width;
+            const key = keyOf(b.plain.items[start..][0..length]);
+            var slot = @as(usize, @truncate(hashOf(key, length))) & (size - 1);
+            while (slots[slot].entry != 0) slot = (slot + 1) & (size - 1);
+            slots[slot] = .{ .key = key, .len = @intCast(length), .entry = @intCast(entry), .page = 0 };
         }
         b.slots = slots;
     }
