@@ -139,6 +139,11 @@ pub const Builder = struct {
     /// front of `table`, whose rest an earlier, larger dictionary left.
     slots: []u32 = &.{},
     table: []u32 = &.{},
+    /// The table for numbers, used in place of `entries` and `slots`: each slot holds a value
+    /// and its index, so a lookup reads one place in memory. `number_table` is its whole storage.
+    numbers: []Number = &.{},
+    number_table: []Number = &.{},
+    takes_numbers: bool = false,
     /// Number of the page whose values are being added, from 1.
     page: u32 = 1,
     byte_array: bool = true,
@@ -147,6 +152,9 @@ pub const Builder = struct {
     /// `key` stands for a value of at most `short_key.width` bytes whole. `page` is the
     /// last page that held the value.
     const Entry = struct { start: usize, len: usize, hash: u64, page: u32, key: u128 };
+
+    /// `entry` is the value's index plus one; zero is an empty slot.
+    const Number = struct { key: u64, entry: u32 };
 
     pub const Found = struct {
         index: u32,
@@ -158,12 +166,17 @@ pub const Builder = struct {
         b.plain.deinit(allocator);
         b.entries.deinit(allocator);
         allocator.free(b.table);
+        allocator.free(b.number_table);
         b.* = undefined;
     }
 
     /// Empties the dictionary for values of one kind, keeping its capacity.
-    /// A fixed-width kind takes `width` bytes per value.
-    pub fn reset(b: *Builder, byte_array: bool, width: usize) void {
+    /// A fixed-width kind takes `width` bytes per value. With `takes_numbers` the values are
+    /// 4 or 8 bytes wide and are added with `addNumbers` alone.
+    pub fn reset(b: *Builder, byte_array: bool, width: usize, takes_numbers: bool) void {
+        std.debug.assert(!takes_numbers or (!byte_array and (width == 4 or width == 8)));
+        b.takes_numbers = takes_numbers;
+        b.numbers = b.number_table[0..0];
         b.plain.clearRetainingCapacity();
         b.entries.clearRetainingCapacity();
         // The next value starts a small table, so a column pays for its own values only.
@@ -183,12 +196,72 @@ pub const Builder = struct {
 
     /// Number of distinct values.
     pub fn len(b: *const Builder) usize {
-        return b.entries.items.len;
+        return if (b.takes_numbers) b.plain.items.len / b.width else b.entries.items.len;
     }
 
     /// Bytes of the dictionary page, which the writer bounds.
     pub fn bytes(b: *const Builder) usize {
         return b.plain.items.len;
+    }
+
+    /// Writes the index of each of `values` to `indices`, adding the values that are new. A
+    /// failed call leaves a part of them added.
+    pub fn addNumbers(b: *Builder, comptime Word: type, allocator: std.mem.Allocator, values: []align(1) const Word, indices: []u32) BuildError!void {
+        std.debug.assert(b.takes_numbers and @sizeOf(Word) == b.width and values.len == indices.len);
+        const block = 32;
+        var at: usize = 0;
+        while (at < values.len) {
+            const part = values[at..@min(at + block, values.len)];
+            const count = b.len();
+            if (count + part.len > std.math.maxInt(i32)) return error.PageTooLarge;
+            if ((count + part.len) * 2 > b.numbers.len) try b.growNumbers(Word, allocator, count + part.len);
+            try b.plain.ensureUnusedCapacity(allocator, part.len * @sizeOf(Word));
+            const table = b.numbers;
+            const mask = table.len - 1;
+            const shift: u6 = @intCast(64 - @as(u7, @ctz(table.len)));
+            // Most lookups in a large table miss the cache, so a block's slots are asked for
+            // before the first of them is read.
+            const far = table.len * @sizeOf(Number) > 256 * 1024;
+            var places: [block]usize = undefined;
+            for (part, places[0..part.len]) |value, *place| {
+                place.* = spread(value) >> shift;
+                if (far) @prefetch(&table[place.*], .{});
+            }
+            for (part, places[0..part.len], indices[at..][0..part.len]) |value, place, *found| {
+                var slot = place;
+                while (table[slot].entry != 0 and table[slot].key != value) slot = (slot + 1) & mask;
+                if (table[slot].entry == 0) {
+                    table[slot] = .{ .key = value, .entry = @intCast(b.len() + 1) };
+                    b.plain.appendSliceAssumeCapacity(std.mem.asBytes(&value));
+                }
+                found.* = table[slot].entry - 1;
+            }
+            at += part.len;
+        }
+    }
+
+    /// Spreads a number over 64 bits, the highest of which depend on all of its bits.
+    fn spread(value: u64) u64 {
+        return (value ^ value >> 32) *% 0x9e3779b97f4a7c15;
+    }
+
+    /// Gives the table of numbers room for `count` of them, and puts back those it has.
+    fn growNumbers(b: *Builder, comptime Word: type, allocator: std.mem.Allocator, count: usize) BuildError!void {
+        const size = @max(256, std.math.ceilPowerOfTwo(usize, 2 * count) catch return error.PageTooLarge);
+        if (b.number_table.len < size) {
+            const table = try allocator.alloc(Number, size);
+            allocator.free(b.number_table);
+            b.number_table = table;
+        }
+        const table = b.number_table[0..size];
+        bits.fillBytes(std.mem.sliceAsBytes(table), 0);
+        const shift: u6 = @intCast(64 - @as(u7, @ctz(size)));
+        for (@as([]align(1) const Word, @ptrCast(b.plain.items)), 1..) |value, entry| {
+            var slot: usize = spread(value) >> shift;
+            while (table[slot].entry != 0) slot = (slot + 1) & (size - 1);
+            table[slot] = .{ .key = value, .entry = @intCast(entry) };
+        }
+        b.numbers = table;
     }
 
     /// Returns the index of `value`, adding the value when it is new. A failed
@@ -199,7 +272,7 @@ pub const Builder = struct {
 
     /// `index`, and whether the page already held the value.
     pub fn find(b: *Builder, allocator: std.mem.Allocator, value: []const u8) BuildError!Found {
-        std.debug.assert(b.byte_array or value.len == b.width);
+        std.debug.assert(!b.takes_numbers and (b.byte_array or value.len == b.width));
         if ((b.entries.items.len + 1) * 2 > b.slots.len) try b.grow(allocator);
         const short = value.len <= short_key.width;
         const key: u128 = if (short) short_key.of(value) else 0;
@@ -275,7 +348,7 @@ pub fn encodeIndices(out: *std.Io.Writer, indices: []const u32, entries: usize) 
 test "[unit] - [dictionary encoder]: entries follow first use and repeats share an index" {
     var b: Builder = .{};
     defer b.deinit(std.testing.allocator);
-    b.reset(true, 0);
+    b.reset(true, 0, false);
     try std.testing.expectEqual(@as(u32, 0), try b.index(std.testing.allocator, "ab"));
     try std.testing.expectEqual(@as(u32, 1), try b.index(std.testing.allocator, ""));
     try std.testing.expectEqual(@as(u32, 0), try b.index(std.testing.allocator, "ab"));
@@ -285,10 +358,40 @@ test "[unit] - [dictionary encoder]: entries follow first use and repeats share 
     try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 'a', 'b', 0, 0, 0, 0, 3, 0, 0, 0, 'c', 'd', 'e' }, b.plain.items);
 }
 
+test "[property] - [dictionary encoder]: numbers get the indices that single values get" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    var numbers: Builder = .{};
+    defer numbers.deinit(gpa);
+    var single: Builder = .{};
+    defer single.deinit(gpa);
+    inline for (.{ u32, u64, u32, u64 }, 0..) |Word, round| {
+        numbers.reset(false, @sizeOf(Word), true);
+        single.reset(false, @sizeOf(Word), false);
+        // Few distinct values, then many, some of which share their low or high half.
+        const distinct: u64 = if (round < 2) 40 else 9000;
+        for (0..12) |_| {
+            var values: [700]Word = undefined;
+            const count = random.uintAtMost(usize, values.len);
+            for (values[0..count]) |*value| {
+                const pick = random.uintLessThan(u64, distinct);
+                value.* = @truncate(if (random.boolean()) pick else pick << (@bitSizeOf(Word) / 2) | 1);
+            }
+            var indices: [700]u32 = undefined;
+            try numbers.addNumbers(Word, gpa, values[0..count], indices[0..count]);
+            for (values[0..count], indices[0..count]) |value, found| try std.testing.expectEqual(try single.index(gpa, std.mem.asBytes(&value)), found);
+        }
+        try std.testing.expectEqual(single.len(), numbers.len());
+        try std.testing.expectEqualSlices(u8, single.plain.items, numbers.plain.items);
+    }
+}
+
 test "[unit] - [dictionary encoder]: the table grows and every value keeps its index" {
     var b: Builder = .{};
     defer b.deinit(std.testing.allocator);
-    b.reset(true, 0);
+    b.reset(true, 0, false);
     for (0..2000) |i| {
         var text: [16]u8 = undefined;
         const value = try std.fmt.bufPrint(&text, "value-{d}", .{i});
@@ -305,7 +408,7 @@ test "[unit] - [dictionary encoder]: the table grows and every value keeps its i
 test "[edge] - [dictionary encoder]: fixed-width values compare by bit pattern" {
     var b: Builder = .{};
     defer b.deinit(std.testing.allocator);
-    b.reset(false, 8);
+    b.reset(false, 8, false);
     const zero: [8]u8 = @bitCast(@as(f64, 0.0));
     const negative_zero: [8]u8 = @bitCast(@as(f64, -0.0));
     const nan_a: [8]u8 = @bitCast(@as(u64, 0x7ff8_0000_0000_0001));

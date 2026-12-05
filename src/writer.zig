@@ -605,15 +605,19 @@ pub const Writer = struct {
             var current_slot = first_slot;
             var boolean_byte: u8 = 0;
             var boolean_count: u4 = 0;
-            const bulk = !use_dictionary and page_nulls == 0 and field.physical_type != .boolean and fixedValueBytes(field) != null;
+            const numbers = use_dictionary and isNumber(field.physical_type);
+            const bulk = (!use_dictionary or numbers) and page_nulls == 0 and field.physical_type != .boolean and fixedValueBytes(field) != null;
             if (bulk) {
                 // Every entry holds a value, so the PLAIN values are one run of value slots.
                 const width = fixedValueBytes(field).?;
                 const count = entry - first;
                 const values = batch.valueBytes()[first_slot * width ..][0 .. count * width];
-                const order = writer.orders[writer.column];
-                try writer.observeRun(batch.physical_type, order, width, values);
-                try out.writeAll(values);
+                if (numbers) {
+                    try writer.putNumbers(batch.physical_type, values);
+                } else {
+                    try writer.observeRun(batch.physical_type, writer.orders[writer.column], width, values);
+                    try out.writeAll(values);
+                }
                 writer.page_values = count;
                 current_slot = first_slot + count;
             } else for (first..entry) |i| {
@@ -644,7 +648,7 @@ pub const Writer = struct {
                     else => {
                         const width = batch.physical_type.fixedWidth(batch.type_length).?;
                         const bytes = batch.valueBytes()[current_slot * width ..][0..width];
-                        try writer.putFixed(out, use_dictionary, batch.physical_type, writer.orders[writer.column], bytes);
+                        if (numbers) try writer.putNumbers(batch.physical_type, bytes) else try writer.putFixed(out, use_dictionary, batch.physical_type, writer.orders[writer.column], bytes);
                     },
                 };
                 current_slot += @intFromBool(definition >= leaf.element_definition_level);
@@ -723,7 +727,9 @@ pub const Writer = struct {
             writer.page.nulls += page_nulls;
             const run = plain[first_at..at];
             const order = writer.orders[writer.column];
-            if (use_dictionary or order != .none) {
+            if (use_dictionary and isNumber(field.physical_type)) {
+                try writer.putNumbers(field.physical_type, run);
+            } else if (use_dictionary or order != .none) {
                 var k: usize = 0;
                 while (k < run.len) {
                     const start = if (fixed_width != 0) k else k + 4;
@@ -883,7 +889,7 @@ pub const Writer = struct {
             .fixed_len_byte_array => field.type_length,
             else => 0,
         };
-        writer.dictionary.reset(field.physical_type == .byte_array, width);
+        writer.dictionary.reset(field.physical_type == .byte_array, width, isNumber(field.physical_type));
         writer.staged.clearRetainingCapacity();
         writer.staged_first_page = writer.pages.items.len;
         writer.column_encodings = .{};
@@ -1142,7 +1148,19 @@ pub const Writer = struct {
         if (staged) try writer.plain_values.ensureUnusedCapacity(capacity);
         const out = if (staged) &writer.plain_values.writer else &writer.payload.writer;
         const bulk = builtin.cpu.arch.endian() == .little and field.physical_type != .boolean and field.physical_type != .byte_array and !use_dictionary;
-        if (bulk) {
+        if (use_dictionary and isNumber(field.physical_type)) {
+            const width = field.physical_type.fixedWidth(field.type_length).?;
+            const slots = view.batch.valueBytes()[view.offset * width ..][0 .. view.len * width];
+            if (writer.page_values == view.len) {
+                try writer.putNumbers(field.physical_type, slots);
+            } else {
+                writer.page.nulls += view.len - writer.page_values;
+                try writer.plain_values.ensureUnusedCapacity(writer.page_values * width);
+                const run = (try writer.plain_values.writer.writableSliceGreedy(writer.page_values * width))[0 .. writer.page_values * width];
+                packPresent(run, slots, width, view.batch.validity().?, view.offset, view.len);
+                try writer.putNumbers(field.physical_type, run);
+            }
+        } else if (bulk) {
             const width = field.physical_type.fixedWidth(field.type_length).?;
             const order = writer.orders[writer.column];
             const slots = view.batch.valueBytes()[view.offset * width ..][0 .. view.len * width];
@@ -1448,6 +1466,19 @@ pub const Writer = struct {
         try out.writeAll(bytes);
     }
 
+    /// Adds the PLAIN bytes of numbers that follow each other to the page's bounds, and records
+    /// their dictionary indices.
+    fn putNumbers(writer: *Writer, physical: metadata.PhysicalType, values: []const u8) WriteError!void {
+        const width = physical.fixedWidth(0).?;
+        try writer.observeRun(physical, writer.orders[writer.column], width, values);
+        const indices = try writer.indices.addManyAsSlice(writer.allocator, values.len / width);
+        switch (width) {
+            4 => try writer.dictionary.addNumbers(u32, writer.allocator, @ptrCast(values), indices),
+            8 => try writer.dictionary.addNumbers(u64, writer.allocator, @ptrCast(values), indices),
+            else => unreachable,
+        }
+    }
+
     /// Adds one non-null value to the page's bounds and records its dictionary index.
     fn putIndex(writer: *Writer, physical: metadata.PhysicalType, order: Order, bytes: []const u8) WriteError!void {
         const found = try writer.dictionary.find(writer.allocator, bytes);
@@ -1718,6 +1749,14 @@ fn hasEncoding(physical: metadata.PhysicalType, encoding: metadata.Encoding) boo
             else => false,
         },
         .rle => physical == .boolean,
+        else => false,
+    };
+}
+
+/// Whether values of a physical type are integers or floats, which a dictionary takes in runs.
+fn isNumber(physical: metadata.PhysicalType) bool {
+    return switch (physical) {
+        .int32, .int64, .float, .double => true,
         else => false,
     };
 }
