@@ -43,6 +43,7 @@ const compat = @import("compat.zig");
 const stream = @import("stream.zig");
 const batch_mod = @import("batch.zig");
 const bits = @import("bits.zig");
+const level_bits = @import("levels.zig");
 const rle = @import("rle.zig");
 const dict_encoding = @import("encoding/dictionary.zig");
 const delta = @import("encoding/delta.zig");
@@ -727,7 +728,7 @@ pub const Writer = struct {
             writer.indices.clearRetainingCapacity();
             writer.plain_values.clearRetainingCapacity();
             writer.page_values = 0;
-            var cut = try writer.cutEntries(entries, leaf, fixed_width, first, first_at, entries.len, true);
+            var cut = try writer.cutAtRows(entries, leaf, fixed_width, first, first_at) orelse try writer.cutEntries(entries, leaf, fixed_width, first, first_at, entries.len, true);
             if (writer.recordAt(leaf, rep_levels, first, cut.entry)) |end| {
                 cut = try writer.cutEntries(entries, leaf, fixed_width, first, first_at, end, false);
             }
@@ -813,6 +814,43 @@ pub const Writer = struct {
             entry += 1;
         }
         return .{ .entry = entry, .place = place, .cost = cost, .rows = rows, .nulls = nulls };
+    }
+
+    /// The page from entry `first` on when `max_page_rows` ends it, or null when its bytes may
+    /// reach `max_page_bytes` first, which `cutEntries` finds out entry by entry. Both give the
+    /// same page.
+    fn cutAtRows(writer: *const Writer, entries: *const batch_mod.LeafEntries, leaf: metadata.Column, fixed_width: usize, first: usize, at: usize) WriteError!?Cut {
+        const last = @min(entries.len, first +| writer.options.max_page_rows);
+        const count = last - first;
+        const definitions = entries.def_levels.items[first..last];
+        const present = level_bits.countAtLeast(definitions, leaf.max_definition_level);
+        if (level_bits.countAtLeast(definitions, leaf.max_definition_level + 1) != 0) return error.InvalidBatch;
+        var rows = count;
+        if (leaf.max_repetition_level > 0) {
+            const repetitions = entries.rep_levels.items[first..last];
+            if (level_bits.countAtLeast(repetitions, leaf.max_repetition_level + 1) != 0) return error.InvalidBatch;
+            rows = level_bits.countZero(repetitions);
+        }
+        const room: PageRoom = .init(writer);
+        const plain = entries.plain.items;
+        var place = at;
+        var values: usize = 0;
+        if (fixed_width != 0) {
+            if (present > (plain.len - at) / fixed_width) return error.InvalidBatch;
+            place += present * fixed_width;
+            values = present *| @max(fixed_width, room.least);
+        } else {
+            for (0..present) |_| {
+                if (plain.len - place < 4) return error.InvalidBatch;
+                const width = @as(usize, std.mem.readInt(u32, plain[place..][0..4], .little)) + 4;
+                if (width > plain.len - place) return error.InvalidBatch;
+                place += width;
+            }
+            values = place - at;
+        }
+        const cost = Cut.empty_cost +| count *| 6 +| values;
+        if (cost > room.bytes) return null;
+        return .{ .entry = last, .place = place, .cost = cost, .rows = rows, .nulls = count - present };
     }
 
     /// `cutSlots` for the entries of a nested leaf, whose next value is at byte `at` of the
@@ -2016,6 +2054,46 @@ fn expectHybrid(levels: []const u16, bit_width: u8, expected: []const u8) !void 
     var decoded: [256]u16 = undefined;
     try decoder.decode(u16, decoded[0..levels.len]);
     try std.testing.expectEqualSlices(u16, levels, decoded[0..levels.len]);
+}
+
+test "[property] - [page cuts]: a page that the row limit ends is the one its entries add up to" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    var by_rows: usize = 0;
+    for (0..200) |round| {
+        const fixed_width: usize = ([_]usize{ 0, 1, 4, 8 })[round % 4];
+        const leaf: metadata.Column = .{ .path = &.{}, .node = 0, .physical_type = .byte_array, .type_length = 0, .max_definition_level = 3, .max_repetition_level = @intCast(round / 4 % 2), .element_definition_level = 0, .list_definition_levels = &.{} };
+        var entries: batch_mod.LeafEntries = .{};
+        defer entries.deinit(allocator);
+        for (0..random.uintAtMost(usize, 300)) |i| {
+            const definition = random.uintAtMost(u16, 3);
+            try entries.def_levels.append(allocator, definition);
+            if (leaf.max_repetition_level > 0) try entries.rep_levels.append(allocator, if (i == 0) 0 else random.uintAtMost(u16, 1));
+            entries.len += 1;
+            if (definition < 3) continue;
+            const length: u32 = if (fixed_width == 0) random.uintAtMost(u32, 20) else @intCast(fixed_width);
+            if (fixed_width == 0) try entries.plain.appendSlice(allocator, std.mem.asBytes(&std.mem.nativeToLittle(u32, length)));
+            try entries.plain.appendNTimes(allocator, 7, length);
+        }
+        var writer = try Writer.init(allocator, &sink.writer, &.{.{ .name = "x", .physical_type = .byte_array, .nullable = true }}, .{ .max_page_rows = random.intRangeAtMost(usize, 1, 200), .max_page_bytes = random.intRangeAtMost(usize, 100, 6000) });
+        defer writer.deinit();
+        writer.dict_enabled = random.boolean();
+        var first: usize = 0;
+        var at: usize = 0;
+        while (first < entries.len) {
+            const cut = try writer.cutEntries(&entries, leaf, fixed_width, first, at, entries.len, true);
+            if (try writer.cutAtRows(&entries, leaf, fixed_width, first, at)) |page| {
+                by_rows += 1;
+                try std.testing.expectEqual(cut, page);
+            } else try std.testing.expect(cut.entry < @min(entries.len, first + writer.options.max_page_rows));
+            first = cut.entry;
+            at = cut.place;
+        }
+    }
+    try std.testing.expect(by_rows > 100);
 }
 
 /// Copies the values of the slots that `validity` marks, from bit `start` on, to `dst`
