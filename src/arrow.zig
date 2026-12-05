@@ -9,7 +9,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const batch_mod = @import("batch.zig");
 const bits = @import("bits.zig");
+const level_bits = @import("levels.zig");
 const metadata = @import("metadata.zig");
+const plain = @import("encoding/plain.zig");
 const record_batch = @import("record_batch.zig");
 const utf8 = @import("utf8.zig");
 
@@ -953,6 +955,299 @@ const Source = struct {
     array: *const Array,
     index: usize,
 };
+
+/// Rows that a block holds at most, and the entries a node may have in it. The entries bound
+/// the memory of the lanes: rows with long lists take smaller blocks.
+pub const block_rows = 1024;
+pub const block_entries = 64 * 1024;
+
+/// An entry without a place in its array: its row, or a list or struct above it, is null, or
+/// the list above it is empty.
+const absent = std.math.maxInt(u32);
+
+/// The entries of one node over the rows of a block, side by side.
+const Lanes = struct {
+    /// Where each entry lies in the node's parent, counted from the parent's first element, or `absent`.
+    index: []const u32,
+    /// The definition level it has if nothing below its parent is present.
+    def: []const u16,
+    /// Null while every entry starts a record.
+    rep: ?[]const u16,
+    /// A bound on `index`, above every place in it.
+    limit: usize,
+};
+
+/// Storage of the lanes of nodes at one depth, kept from block to block.
+pub const LaneBuffers = struct {
+    index: std.ArrayList(u32) = .empty,
+    def: std.ArrayList(u16) = .empty,
+    rep: std.ArrayList(u16) = .empty,
+
+    pub fn deinit(buffers: *LaneBuffers, allocator: std.mem.Allocator) void {
+        buffers.index.deinit(allocator);
+        buffers.def.deinit(allocator);
+        buffers.rep.deinit(allocator);
+    }
+};
+
+/// State of one block's shredding.
+const Block = struct {
+    shred: Shred,
+    rows: usize,
+    /// One set of buffers for each depth.
+    buffers: *std.ArrayList(LaneBuffers),
+
+    fn at(block: *Block, depth: usize) error{OutOfMemory}!*LaneBuffers {
+        while (block.buffers.items.len <= depth) try block.buffers.append(block.shred.allocator, .{});
+        return &block.buffers.items[depth];
+    }
+};
+
+/// Shreds the `count` rows of `array` from `row` on into the leaf buffers, as `shredRow` does
+/// one row after the other, and returns the logical bytes they add. A block that fails may
+/// leave partial entries, to undo with `rollback`. It fails where a row would, and for more
+/// entries than a block holds, so the caller goes through its rows one by one then.
+pub fn shredBlock(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.ColumnChunk, entries: []batch_mod.LeafEntries, buffers: *std.ArrayList(LaneBuffers), array: *const Array, row: usize, count: usize) (Error || error{BlockTooLarge})!usize {
+    std.debug.assert(count > 0 and count <= block_rows);
+    var block: Block = .{ .shred = .{ .allocator = allocator, .records = records, .leaves = leaves, .entries = entries }, .rows = count, .buffers = buffers };
+    if (row + count >= absent) return error.BlockTooLarge;
+    var index: [block_rows]u32 = undefined;
+    for (index[0..count], row..) |*place, k| place.* = @intCast(k);
+    const def: [block_rows]u16 = @splat(0);
+    try shredLanes(&block, records.root, array, .{ .index = index[0..count], .def = def[0..count], .rep = null, .limit = row + count }, 0);
+    return block.shred.cost;
+}
+
+/// `shredNode` for the entries `given` of `node`'s parent, all at once.
+fn shredLanes(block: *Block, node: *const Node, array: *const Array, given: Lanes, depth: usize) (Error || error{BlockTooLarge})!void {
+    if (array.dictionary != null) return error.UnsupportedFormat;
+    const base = try offsetOf(array);
+    if (base >= absent or given.limit >= absent - base) return error.BlockTooLarge;
+    const records = block.shred.records;
+    const bitmap = validityBitmap(array);
+    if (node.kind == .primitive and !records.direct[node.first_leaf]) {
+        const column = records.columns[node.first_leaf];
+        if (column.max_definition_level <= 1 and column.max_repetition_level == 0 and follows(given.index)) {
+            block.shred.cost += try shredFlatLeaf(records, block.shred.allocator, &block.shred.leaves[node.first_leaf], node.first_leaf, array, base + given.index[0], given.index.len);
+            return;
+        }
+    }
+    var lanes = given;
+    if (base != 0 or bitmap != null or node.nullable) {
+        const buffers = try block.at(depth);
+        const count = given.index.len;
+        try buffers.index.resize(block.shred.allocator, count);
+        try buffers.def.resize(block.shred.allocator, count);
+        const index = buffers.index.items;
+        const def = buffers.def.items;
+        const step: u16 = @intFromBool(node.nullable);
+        const shift: u32 = @intCast(base);
+        if (bitmap) |bits_of| {
+            var nulls: u32 = 0;
+            for (index, def, given.index, given.def) |*place, *level, from, outer| {
+                const there = from != absent;
+                const at = if (there) from + shift else 0;
+                const valid = there and bitAt(bits_of, at);
+                nulls |= @intFromBool(there and !valid);
+                place.* = if (valid) at else absent;
+                level.* = outer + (step & @intFromBool(valid));
+            }
+            if (nulls != 0 and !node.nullable) return error.InvalidArray;
+        } else for (index, def, given.index, given.def) |*place, *level, from, outer| {
+            const there = from != absent;
+            place.* = if (there) from +% shift else absent;
+            level.* = outer + (step & @intFromBool(there));
+        }
+        lanes = .{ .index = index, .def = def, .rep = given.rep, .limit = given.limit + base };
+    }
+    switch (node.kind) {
+        .primitive => try appendLanes(block, node, array, lanes),
+        .structure => {
+            if (!childrenMatch(array, node.children.len)) return error.InvalidArray;
+            const children = array.children orelse return error.InvalidArray;
+            for (node.children, children[0..node.children.len]) |child, child_array| try shredLanes(block, child, child_array, lanes, depth + 1);
+        },
+        .list, .map => {
+            if (!childrenMatch(array, 1)) return error.InvalidArray;
+            const elements = (array.children orelse return error.InvalidArray)[0];
+            const buffers = try block.at(depth + 1);
+            const limit = if (node.wide_offsets) try elementLanes(true, block, buffers, node, array, lanes) else try elementLanes(false, block, buffers, node, array, lanes);
+            try shredLanes(block, node.children[0], elements, .{ .index = buffers.index.items, .def = buffers.def.items, .rep = buffers.rep.items, .limit = limit }, depth + 2);
+        },
+    }
+}
+
+/// Fills `buffers` with the entries of a list's elements: one for each element, and one
+/// `absent` for a null or empty list. Returns a bound on the elements' places.
+fn elementLanes(comptime wide: bool, block: *Block, buffers: *LaneBuffers, node: *const Node, array: *const Array, lanes: Lanes) (Error || error{BlockTooLarge})!usize {
+    const allocator = block.shred.allocator;
+    const offsets = try bufferOf(array, 1);
+    inline for (.{ "index", "def", "rep" }) |name| {
+        @field(buffers, name).clearRetainingCapacity();
+        try @field(buffers, name).ensureTotalCapacity(allocator, 2 * lanes.index.len);
+    }
+    var limit: usize = 0;
+    for (lanes.index, lanes.def, 0..) |place, def, i| {
+        const rep = if (lanes.rep) |levels| levels[i] else 0;
+        const begin, const end = if (place == absent) .{ 0, 0 } else .{ try offsetAt(offsets, place, wide), try offsetAt(offsets, place + 1, wide) };
+        if (end < begin) return error.InvalidArray;
+        const count = @max(end - begin, 1);
+        if (count > block_entries - buffers.index.items.len) return error.BlockTooLarge;
+        if (end >= absent) return error.BlockTooLarge;
+        inline for (.{ "index", "def", "rep" }) |name| try @field(buffers, name).ensureUnusedCapacity(allocator, count);
+        buffers.rep.appendAssumeCapacity(rep);
+        if (begin == end) {
+            buffers.index.appendAssumeCapacity(absent);
+            buffers.def.appendAssumeCapacity(def);
+            continue;
+        }
+        limit = @max(limit, end);
+        for (begin..end) |element| {
+            buffers.index.appendAssumeCapacity(@intCast(element));
+            buffers.def.appendAssumeCapacity(def + 1);
+        }
+        for (1..count) |_| buffers.rep.appendAssumeCapacity(node.element_rep);
+    }
+    return limit;
+}
+
+/// Whether the places follow each other without a gap, so that they are one run of the array.
+fn follows(index: []const u32) bool {
+    const first = index[0];
+    var gaps: u32 = 0;
+    for (index, 0..) |place, k| gaps |= place ^ (first +% @as(u32, @intCast(k)));
+    return gaps == 0 and first != absent;
+}
+
+/// Appends the entries `lanes` of the leaf `node`, whose places are those in `array`'s buffers.
+fn appendLanes(block: *Block, node: *const Node, array: *const Array, lanes: Lanes) Error!void {
+    const leaf = node.first_leaf;
+    const shred = &block.shred;
+    const column = &shred.records.columns[leaf];
+    if (!shred.records.direct[leaf]) {
+        for (lanes.index, lanes.def, 0..) |place, def, i| {
+            try appendEntry(shred, leaf, def, if (lanes.rep) |levels| levels[i] else 0, if (place == absent) null else .{ .node = node, .array = array, .index = place });
+        }
+        return;
+    }
+    const entries = &shred.entries[leaf];
+    const allocator = shred.allocator;
+    const count = lanes.index.len;
+    try entries.def_levels.appendSlice(allocator, lanes.def);
+    if (column.max_repetition_level > 0) {
+        if (lanes.rep) |levels| try entries.rep_levels.appendSlice(allocator, levels) else try entries.rep_levels.appendNTimes(allocator, 0, count);
+    }
+    const slots = level_bits.countAtLeast(lanes.def, column.element_definition_level);
+    shred.cost += count * 2 * (@as(usize, @intFromBool(column.max_definition_level > 0)) + @intFromBool(column.max_repetition_level > 0));
+    if (column.max_definition_level > 0) shred.cost += slots;
+    entries.len += count;
+    entries.row_count += block.rows;
+    var present: usize = 0;
+    for (lanes.index) |place| present += @intFromBool(place != absent);
+    entries.values += present;
+    switch (node.store) {
+        .boolean => unreachable,
+        .var32, .var64, .view => {
+            shred.cost += 4 * slots;
+            if (present == 0) return;
+            const stored = try appendByteArrays(allocator, entries, node, array, lanes.index, present);
+            shred.cost += stored;
+            entries.value_bytes += stored;
+            if (entries.value_bytes > std.math.maxInt(u32)) return error.OffsetOverflow;
+        },
+        else => {
+            shred.cost += node.width * slots;
+            if (present == 0) return;
+            const dst = try entries.plain.addManyAsSlice(allocator, present * node.width);
+            if (node.store == .fixed) {
+                const raw = try bufferOf(array, 1);
+                if (follows(lanes.index)) {
+                    const from = try checkedMul(lanes.index[0], node.width);
+                    @memcpy(dst, raw[from..][0..dst.len]);
+                    return;
+                }
+                switch (node.width) {
+                    inline 1, 2, 4, 8, 12, 16 => |width| return gatherFixed(width, dst, raw, lanes.index),
+                    else => {},
+                }
+            }
+            var k: usize = 0;
+            for (lanes.index) |place| {
+                if (place == absent) continue;
+                try copyFixed(node, .{ .node = node, .array = array, .index = place }, dst[k * node.width ..][0..node.width]);
+                k += 1;
+            }
+        },
+    }
+}
+
+/// Copies the present values of `width` bytes to `dst`, which has exactly their room.
+fn gatherFixed(comptime width: usize, dst: []u8, raw: [*]const u8, index: []const u32) void {
+    var k: usize = 0;
+    for (index) |place| {
+        if (place == absent) continue;
+        dst[k * width ..][0..width].* = raw[@as(usize, place) * width ..][0..width].*;
+        k += 1;
+    }
+}
+
+/// Appends the present byte arrays with their lengths before them, and returns their bytes.
+fn appendByteArrays(allocator: std.mem.Allocator, entries: *batch_mod.LeafEntries, node: *const Node, array: *const Array, index: []const u32, present: usize) Error!usize {
+    return switch (node.store) {
+        .var32 => appendOffsetArrays(false, allocator, entries, node, array, index, present),
+        .var64 => appendOffsetArrays(true, allocator, entries, node, array, index, present),
+        else => {
+            var stored: usize = 0;
+            for (index) |place| {
+                if (place == absent) continue;
+                const bytes = try viewBytes(array, place);
+                if (node.utf8 and !bits.isAscii(bytes) and !utf8.isValid(bytes)) return error.InvalidArray;
+                try entries.plain.ensureUnusedCapacity(allocator, 4 + bytes.len);
+                appendPrefixed(&entries.plain, bytes);
+                stored += bytes.len;
+            }
+            return stored;
+        },
+    };
+}
+
+/// `appendByteArrays` for arrays with offsets. The first pass checks the offsets and sums the
+/// lengths, so the second one copies into room that is there.
+fn appendOffsetArrays(comptime wide: bool, allocator: std.mem.Allocator, entries: *batch_mod.LeafEntries, node: *const Node, array: *const Array, index: []const u32, present: usize) Error!usize {
+    const offsets = try bufferOf(array, 1);
+    var total: usize = 0;
+    var first: usize = std.math.maxInt(usize);
+    var last: usize = 0;
+    for (index) |place| {
+        if (place == absent) continue;
+        const begin = try offsetAt(offsets, place, wide);
+        const end = try offsetAt(offsets, @as(usize, place) + 1, wide);
+        if (end < begin) return error.InvalidArray;
+        total = try checkedAdd(total, end - begin);
+        first = @min(first, begin);
+        last = @max(last, end);
+    }
+    if (total > std.math.maxInt(u32)) return error.OffsetOverflow;
+    const data = try bufferOf(array, 2);
+    // ASCII values are valid UTF-8. The values mostly lie side by side, so one scan of their
+    // part of the data usually settles them all.
+    const ascii = !node.utf8 or (last - first <= 2 * total and bits.isAscii(data[first..last]));
+    try entries.plain.ensureUnusedCapacity(allocator, try checkedAdd(total, 4 * present));
+    for (index) |place| {
+        if (place == absent) continue;
+        const bytes = data[offsetAt(offsets, place, wide) catch unreachable .. offsetAt(offsets, @as(usize, place) + 1, wide) catch unreachable];
+        if (!ascii and !bits.isAscii(bytes) and !utf8.isValid(bytes)) return error.InvalidArray;
+        appendPrefixed(&entries.plain, bytes);
+    }
+    return total;
+}
+
+/// Appends the length of `bytes` and then `bytes` to `list`, which has the room.
+inline fn appendPrefixed(list: *std.ArrayList(u8), bytes: []const u8) void {
+    const dst = list.addManyAsSliceAssumeCapacity(4 + bytes.len);
+    std.mem.writeInt(u32, dst[0..4], @intCast(bytes.len), .little);
+    plain.copyBytes(dst[4..], bytes);
+}
 
 /// Writes the entries of `node` for row `row` of `array`. `def` is the
 /// definition level of the parent when it is present, and `rep` the repetition

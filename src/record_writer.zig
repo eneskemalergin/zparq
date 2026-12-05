@@ -36,6 +36,11 @@ pub const RecordWriter = struct {
     leaves: []batch_mod.ColumnChunk,
     entries: []batch_mod.LeafEntries,
     marks: []arrow.Mark,
+    /// Rows are shredded in blocks of up to `block_rows`, which grows and shrinks with the
+    /// length of the lists. False shreds them one by one; both write the same file.
+    by_block: bool = true,
+    block_rows: usize = arrow.block_rows,
+    lanes: std.ArrayList(arrow.LaneBuffers) = .empty,
     options: RecordWriterOptions,
     rows: usize = 0,
     bytes: usize = 0,
@@ -75,6 +80,8 @@ pub const RecordWriter = struct {
         self.allocator.free(self.leaves);
         self.allocator.free(self.entries);
         self.allocator.free(self.marks);
+        for (self.lanes.items) |*lanes| lanes.deinit(self.allocator);
+        self.lanes.deinit(self.allocator);
         self.writer.deinit();
         self.records.deinit();
         self.* = undefined;
@@ -88,7 +95,26 @@ pub const RecordWriter = struct {
         errdefer self.state = .failed;
         try arrow.checkArray(&self.records, array);
         if (arrow.canShredFlat(&self.records, array)) return self.appendFlat(array);
-        for (0..@intCast(array.length)) |row| try self.appendRow(array, row);
+        const total: usize = @intCast(array.length);
+        var row: usize = 0;
+        while (row < total) {
+            const count = @min(total - row, self.block_rows, self.options.max_group_rows - self.rows);
+            if (self.by_block and count > 1) switch (try self.appendBlock(array, row, count)) {
+                .done => {
+                    row += count;
+                    continue;
+                },
+                .too_large => {
+                    self.block_rows = count / 2;
+                    continue;
+                },
+                .by_row => {},
+            };
+            // Row by row the group ends where it is full, and an error is that of the first row
+            // that has one.
+            const stop = row + @max(count, 1);
+            while (row < stop) : (row += 1) try self.appendRow(array, row);
+        }
     }
 
     /// Writes every batch of an Arrow C stream whose schema has the shape of
@@ -175,6 +201,28 @@ pub const RecordWriter = struct {
             self.bytes += cost;
             row += fit.count;
         }
+    }
+
+    /// Buffers `count` rows at once. Nothing is buffered when they have too many entries for a
+    /// block, and when they do not fit the open group or one has an error, which their rows
+    /// find one by one.
+    fn appendBlock(self: *RecordWriter, array: *const arrow.Array, row: usize, count: usize) WriteError!enum { done, too_large, by_row } {
+        arrow.mark(&self.records, self.leaves, self.entries, self.marks);
+        const cost = arrow.shredBlock(&self.records, self.allocator, self.leaves, self.entries, &self.lanes, array, row, count) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            arrow.rollback(&self.records, self.leaves, self.entries, self.marks);
+            return if (err == error.BlockTooLarge) .too_large else .by_row;
+        };
+        if (cost > self.options.max_group_bytes - self.bytes) {
+            arrow.rollback(&self.records, self.leaves, self.entries, self.marks);
+            return .by_row;
+        }
+        self.rows += count;
+        self.bytes += cost;
+        var most: usize = 0;
+        for (self.lanes.items) |lanes| most = @max(most, lanes.index.items.len);
+        if (count == self.block_rows and most <= arrow.block_entries / 4) self.block_rows = @min(2 * count, arrow.block_rows);
+        return .done;
     }
 
     fn appendRow(self: *RecordWriter, array: *const arrow.Array, row: usize) WriteError!void {
