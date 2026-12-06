@@ -37,6 +37,8 @@ pub const Scratch = struct {
     }
 };
 
+/// Whether zparq reads and writes pages of `codec`. LZ4 (codec 5) is written in its Hadoop
+/// framing, one frame per page; LZ4_RAW is the format's own successor.
 pub fn isSupported(codec: metadata.Codec) bool {
     return switch (codec) {
         .uncompressed, .snappy, .gzip, .zstd, .lz4, .lz4_raw, .brotli => true,
@@ -136,15 +138,6 @@ fn decodeGzip(scratch: *Scratch, src: []const u8, dst: []u8) Error!void {
 pub const default_zstd_level = 3;
 /// Brotli quality used when the writer sets none.
 pub const default_brotli_quality = 4;
-
-/// Whether the writer encodes `codec`. LZ4 (codec 5) is written in its Hadoop
-/// framing, one frame per page; LZ4_RAW is the format's own successor.
-pub fn isEncodable(codec: metadata.Codec) bool {
-    return switch (codec) {
-        .uncompressed, .snappy, .gzip, .zstd, .lz4, .lz4_raw, .brotli => true,
-        else => false,
-    };
-}
 
 /// The level options of a codec: the accepted range and the default.
 pub const LevelRange = struct { min: i32, max: i32, default: i32 };
@@ -462,8 +455,6 @@ test "[edge] - [encoder]: every level bound of a codec decodes to its input" {
     }
     try std.testing.expectEqual(@as(?LevelRange, null), levelRange(.snappy));
     try std.testing.expectEqual(@as(?LevelRange, null), levelRange(.gzip));
-    try std.testing.expect(isEncodable(.lz4));
-    try std.testing.expect(isEncodable(.lz4_raw));
 }
 
 test "[unit] - [snappy]: decodes literals and every copy tag" {

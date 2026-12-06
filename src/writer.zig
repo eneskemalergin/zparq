@@ -150,6 +150,8 @@ pub const WriterOptions = struct {
     /// and retained page storage for fewer page headers and compressor resets.
     coalesce_pages: bool = false,
     max_page_rows: usize = 8192,
+    /// At least the size of one value of each column, or of the length of a byte array, and
+    /// 14 bytes for its levels.
     max_page_bytes: usize = 1024 * 1024,
     max_row_groups: usize = 65_536,
     max_footer_bytes: usize = 64 * 1024 * 1024,
@@ -165,8 +167,8 @@ pub const WriterOptions = struct {
     /// keeps every bound whole. Decimal bounds are never truncated: a prefix of
     /// a signed big-endian number is not a bound on it.
     truncate_bounds: ?usize = null,
-    /// Bounds longer than this many bytes after truncation are not written.
-    /// The page index is then omitted for the chunk.
+    /// Bounds longer than this many bytes after truncation are not written, and a chunk with
+    /// a page that has none has no ColumnIndex.
     max_bound_bytes: usize = 4096,
 };
 
@@ -352,7 +354,6 @@ pub const Writer = struct {
     state: enum { ready, ahead, group, failed, finished } = .ready,
     group_rows: u64 = 0,
     column_start: u64 = 4,
-    group_start: u64 = 4,
     column: usize = 0,
     /// The chunk of the current column.
     current: OpenChunk = .{},
@@ -396,12 +397,12 @@ pub const Writer = struct {
 
     /// `init` for `fields`, whose paths in a nested schema are those of `leaves`.
     fn open(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, leaves: ?[]const metadata.Column, options: WriterOptions) WriteError!Writer {
-        if (!codec.isEncodable(options.compression)) return error.UnsupportedCompression;
+        if (!codec.isSupported(options.compression)) return error.UnsupportedCompression;
         if (options.compression_level) |level| {
             const range = codec.levelRange(options.compression) orelse return error.UnsupportedCompression;
             if (level < range.min or level > range.max) return error.InvalidSchema;
         }
-        if (fields.len == 0 or fields.len > std.math.maxInt(i32) or options.max_page_rows == 0 or options.max_page_rows > std.math.maxInt(i32) or options.max_page_bytes < 8 or options.max_page_bytes > std.math.maxInt(i32)) return error.InvalidSchema;
+        if (fields.len == 0 or fields.len > std.math.maxInt(i32) or options.max_page_rows == 0 or options.max_page_rows > std.math.maxInt(i32) or options.max_page_bytes > std.math.maxInt(i32)) return error.InvalidSchema;
         if (options.truncate_bounds == 0) return error.InvalidSchema;
         if (options.max_dictionary_page_bytes == 0 or options.max_dictionary_page_bytes > std.math.maxInt(i32)) return error.InvalidSchema;
         for (fields, 0..) |field, i| {
@@ -413,6 +414,7 @@ pub const Writer = struct {
                 else => return error.UnsupportedType,
             }
             if (field.utf8 and field.physical_type != .byte_array) return error.InvalidSchema;
+            if (options.max_page_bytes < 14 + @max(4, fixedValueBytes(field) orelse 4)) return error.InvalidSchema;
         }
         for (options.sorting_columns) |sorting| if (sorting.column >= fields.len) return error.InvalidSchema;
         const encodings = try columnEncodings(allocator, fields, leaves, options);
@@ -513,7 +515,6 @@ pub const Writer = struct {
         writer.group_rows = rows;
         writer.group_raw = 0;
         writer.column = 0;
-        writer.group_start = writer.position;
         writer.column_start = writer.position;
         writer.beginColumn();
         writer.state = .group;
@@ -539,6 +540,7 @@ pub const Writer = struct {
         if (batch.layout != .spaced or batch.physical_type != field.physical_type or view.offset > batch.value_count or view.len > batch.value_count - view.offset) return error.InvalidBatch;
         if (field.physical_type == .fixed_len_byte_array and field.type_length != batch.type_length) return error.InvalidBatch;
         if (view.len > writer.group_rows - writer.current.rows) return error.RowCountMismatch;
+        if (!holdsCounts(batch)) return error.InvalidBatch;
         if (!field.nullable and view.nullCount() != 0) return error.InvalidBatch;
         if (field.utf8) for (0..view.len) |i| {
             if (!view.isNull(i) and !utf8.isValid(view.byteArray(i))) return error.InvalidBatch;
@@ -612,8 +614,7 @@ pub const Writer = struct {
         if (batch.physical_type == .fixed_len_byte_array and batch.type_length != leaf.type_length) return error.InvalidBatch;
         if (batch.rowCount() > writer.group_rows - writer.current.rows) return error.RowCountMismatch;
         if (batch.len == 0) return;
-        if (leaf.max_repetition_level > 0 and batch.rep_levels.items.len != batch.len) return error.InvalidBatch;
-        if ((leaf.max_definition_level > 1 or leaf.max_repetition_level > 0) and batch.def_levels.items.len != batch.len) return error.InvalidBatch;
+        if (!holdsCounts(batch) or batch.row_count != (if (leaf.max_repetition_level > 0) level_bits.countZero(batch.rep_levels.items) else batch.len)) return error.InvalidBatch;
         if (leaf.max_repetition_level > 0 and !batch_mod.levelsFormLists(leaf.list_definition_levels, batch.rep_levels.items, batch.def_levels.items, null)) return error.InvalidBatch;
         const node = writer.schema.?[leaf.node];
         if (holdsUtf8(node)) {
@@ -1923,8 +1924,28 @@ pub const Writer = struct {
     }
 };
 
-/// The PLAIN size of one value of a fixed-width field, or null for a byte array
-/// or a type the writer does not take.
+/// Whether the buffers of a batch hold what it counts, so that each of its entries and slots
+/// can be read. The offsets of a byte array are the caller's, but for the last one.
+fn holdsCounts(batch: *const batch_mod.ColumnChunk) bool {
+    const slots = batch.value_count;
+    if (batch.layout != .spaced or batch.null_slots > slots) return false;
+    if (batch.null_slots > 0 and batch.validity_bits.items.len < (slots +| 7) / 8) return false;
+    if (batch.definitionLevels()) |levels| {
+        if (levels.len != batch.len or level_bits.countAtLeast(levels, batch.element_definition_level) != slots) return false;
+    } else if (batch.len != slots) return false;
+    if (batch.repetitionLevels()) |levels| if (levels.len != batch.len) return false;
+    if (batch.dictionary) {
+        const ends = batch.dict_offsets.items;
+        if (batch.physical_type != .byte_array or batch.value_bytes.items.len / 4 < slots or ends.len == 0) return false;
+        return batch.dictionaryLen(slots) < ends.len and ends[ends.len - 1] <= batch.bytes.items.len;
+    }
+    return slots == 0 or switch (batch.physical_type) {
+        .boolean => batch.value_bytes.items.len >= (slots +| 7) / 8,
+        .byte_array => batch.offsets.items.len > slots and batch.offsets.items[slots] <= batch.bytes.items.len,
+        else => |physical| batch.valueBytes().len / @max(1, physical.fixedWidth(batch.type_length) orelse return false) >= slots,
+    };
+}
+
 /// Bytes of the values of a flat view from row `start` on.
 fn flatBytes(view: stream.ColumnView, start: usize) usize {
     const batch = view.batch;
@@ -1936,6 +1957,8 @@ fn flatBytes(view: stream.ColumnView, start: usize) usize {
     return (view.len - start) * (batch.physical_type.fixedWidth(batch.type_length) orelse 1);
 }
 
+/// The PLAIN size of one value of a fixed-width field, or null for a byte array
+/// or a type the writer does not take.
 fn fixedValueBytes(field: Field) ?usize {
     if (field.physical_type == .boolean) return 1;
     return field.physical_type.fixedWidth(field.type_length);

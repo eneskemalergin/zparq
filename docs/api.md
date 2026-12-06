@@ -260,7 +260,7 @@ IPC (`ipc.ReaderOptions`): `max_message_metadata_bytes` is 64 MiB and fails with
 - Record-batch limits apply to each selected leaf, and the default `max_decode_bytes` is 64 MiB plus 4 MiB per leaf.
 - With `dictionary_fields` set, `max_rows` must be at most 2^31 - 1.
 - A record of a repeated column that alone exceeds the page limits gets a page of its own, unless `page_index` is off and the pages are version 1.
-- `max_page_rows` and `max_dictionary_page_bytes` must be between 1 and 2^31 - 1, and `max_page_bytes` between 8 and 2^31 - 1. `init` fails with `InvalidSchema` otherwise.
+- `max_page_rows` and `max_dictionary_page_bytes` must be between 1 and 2^31 - 1. `max_page_bytes` is at most 2^31 - 1, and at least 14 more than the size of a value of each column, or 18 for a byte array. `init` fails with `InvalidSchema` otherwise.
 - `BufferedWriterOptions` and `RecordWriterOptions` hold the writer options under `.writer`.
 - A whole-column read checks `max_decode_bytes` against the footer's count before it reads any page. From a file it also holds one stored page outside that budget, bounded by `max_uncompressed_page_bytes`.
 

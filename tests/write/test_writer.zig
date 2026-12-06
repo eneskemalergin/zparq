@@ -476,6 +476,9 @@ test "[failure] - [writer init]: rejects invalid schemas and options before writ
         .{ .fields = &.{.{ .name = "f", .physical_type = .fixed_len_byte_array }}, .options = .{}, .expected = error.InvalidSchema },
         .{ .fields = &.{.{ .name = "x", .physical_type = .int32, .utf8 = true }}, .options = .{}, .expected = error.InvalidSchema },
         .{ .fields = &.{int32}, .options = .{ .max_page_rows = 0 }, .expected = error.InvalidSchema },
+        // A page holds a value of every column: its bytes, and 14 for its levels.
+        .{ .fields = &.{int32}, .options = .{ .max_page_bytes = 17 }, .expected = error.InvalidSchema },
+        .{ .fields = &.{ int32, .{ .name = "f", .physical_type = .fixed_len_byte_array, .type_length = 40 } }, .options = .{ .max_page_bytes = 53 }, .expected = error.InvalidSchema },
         .{ .fields = &.{int32}, .options = .{ .compression = .lz4, .compression_level = 1 }, .expected = error.UnsupportedCompression },
         .{ .fields = &.{int32}, .options = .{ .compression = .lzo }, .expected = error.UnsupportedCompression },
         .{ .fields = &.{int32}, .options = .{ .compression = .gzip, .compression_level = 1 }, .expected = error.UnsupportedCompression },
@@ -490,6 +493,86 @@ test "[failure] - [writer init]: rejects invalid schemas and options before writ
         try std.testing.expectError(case.expected, zparq.writer.Writer.init(gpa, &sink, case.fields, case.options));
         try std.testing.expectEqual(@as(usize, 0), sink.buffered().len);
     }
+}
+
+test "[edge] - [writer]: the smallest page limit takes a value of every type, with and without a dictionary" {
+    const fields = [_]zparq.writer.Field{ .{ .name = "a", .physical_type = .int64 }, .{ .name = "b", .physical_type = .int32, .nullable = false }, .{ .name = "c", .physical_type = .byte_array } };
+    var words: zparq.ColumnChunk = .{ .physical_type = .int64, .max_definition_level = 1, .len = 2, .row_count = 2, .value_count = 2 };
+    defer words.deinit(gpa);
+    try words.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&[_]i64{ 5, -6 }));
+    try words.validity_bits.append(gpa, 3);
+    var halves: zparq.ColumnChunk = .{ .physical_type = .int32, .len = 2, .row_count = 2, .value_count = 2 };
+    defer halves.deinit(gpa);
+    try halves.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&[_]i32{ 7, 8 }));
+    var texts: zparq.ColumnChunk = .{ .physical_type = .byte_array, .max_definition_level = 1, .len = 2, .row_count = 2, .value_count = 2 };
+    defer texts.deinit(gpa);
+    try texts.offsets.appendSlice(gpa, &.{ 0, 0, 4 });
+    try texts.bytes.appendSlice(gpa, "text");
+    try texts.validity_bits.append(gpa, 3);
+    for ([_]zparq.writer.DictionaryPolicy{ .off, .all }) |dictionary| {
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{ .max_page_bytes = 22, .dictionary = dictionary });
+        defer writer.deinit();
+        const batches = [_]*zparq.ColumnChunk{ &words, &halves, &texts };
+        var views: [3]zparq.ColumnView = undefined;
+        for (&views, batches) |*view, batch| view.* = .{ .batch = batch, .offset = 0, .len = 2 };
+        try writer.writeBatch(&views);
+        try writer.finish();
+        var reader = try zparq.openBuffer(gpa, output.written(), .{});
+        defer reader.deinit();
+        for (batches, 0..) |batch, column| {
+            var read = try reader.readColumn(gpa, 0, column, .{});
+            defer read.deinit(gpa);
+            try support.expectSameBatch(batch, &read);
+        }
+    }
+}
+
+test "[failure] - [writer]: a batch whose buffers do not hold what it counts is refused, and the writer goes on" {
+    const schema = [_]zparq.metadata.SchemaNode{ .{ .name = "schema", .num_children = 2 }, .{ .name = "x", .physical_type = .int32, .repetition = .optional }, .{ .name = "s", .physical_type = .byte_array, .repetition = .optional } };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{ .dictionary = .off });
+    defer writer.deinit();
+    try writer.beginRowGroup(10);
+    var number: zparq.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = 1, .len = 10, .row_count = 10, .value_count = 10 };
+    defer number.deinit(gpa);
+    try number.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&@as([10]i32, @splat(3))));
+    try number.validity_bits.appendSlice(gpa, &.{ 0xfe, 0x03 });
+    const Change = enum { fewer_slots, short_values, short_validity, more_nulls };
+    for (std.enums.values(Change)) |change| {
+        var broken = number;
+        switch (change) {
+            .fewer_slots => broken.value_count = 4,
+            .short_values => broken.value_bytes.items.len = 36,
+            .short_validity => {
+                broken.null_slots = 1;
+                broken.validity_bits.items.len = 1;
+            },
+            .more_nulls => broken.null_slots = 11,
+        }
+        try std.testing.expectError(error.InvalidBatch, writer.appendLeaf(&broken));
+        try std.testing.expectError(error.InvalidBatch, writer.appendColumn(.{ .batch = &broken, .offset = 0, .len = 10 }));
+    }
+    try writer.appendLeaf(&number);
+    try writer.endColumn();
+    var text: zparq.ColumnChunk = .{ .physical_type = .byte_array, .max_definition_level = 1, .len = 10, .row_count = 10, .value_count = 10 };
+    defer text.deinit(gpa);
+    try text.bytes.appendSlice(gpa, "0123456789");
+    for (0..11) |end| try text.offsets.append(gpa, @intCast(end));
+    for ([_]bool{ false, true }) |past_data| {
+        var broken = text;
+        if (past_data) broken.bytes.items.len = 9 else broken.offsets.items.len = 10;
+        try std.testing.expectError(error.InvalidBatch, writer.appendLeaf(&broken));
+        try std.testing.expectError(error.InvalidBatch, writer.appendColumn(.{ .batch = &broken, .offset = 0, .len = 10 }));
+    }
+    try writer.appendColumn(.{ .batch = &text, .offset = 0, .len = 10 });
+    try writer.endColumn();
+    try writer.finish();
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(i64, 10), reader.metadata.num_rows);
 }
 
 test "[edge] - [writer]: writeBatch adds no row group for empty views" {
