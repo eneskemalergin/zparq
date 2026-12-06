@@ -1396,7 +1396,7 @@ pub const Writer = struct {
                 try held.add(writer, bytes);
             }
             try held.flush(writer);
-        } else if (field.physical_type == .byte_array and !use_dictionary and view.nullCount() == 0) {
+        } else if (field.physical_type == .byte_array and !use_dictionary and !view.batch.dictionary and view.nullCount() == 0) {
             try writer.writePlainByteArrays(out, view);
         } else for (0..view.len) |i| {
             if (view.isNull(i)) {

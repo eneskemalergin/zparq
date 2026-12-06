@@ -43,6 +43,7 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 - **Filters on FLOAT columns:** `lt` and `gt` keep every row that matches the literal in double precision. A literal such as 0.1 was rounded to a FLOAT first, which dropped rows that PyArrow and DataFusion keep.
 - **Damaged runs:** a run of a value that is wider than its bit width fails with `CorruptPage`. In a page of booleans it read as values.
 - **Checks before writing:** `appendColumn` and `appendLeaf` refuse a batch whose buffers hold less than it counts with `InvalidBatch`, and leave the writer usable. A page limit that a value of some column would never fit is refused by `init`, not by the first row.
+- **Dictionary views written by `Writer`:** a view of `dictionary_fields` without nulls was written from the wrong buffers where the writer's own dictionary is off or has ended, which gave wrong values or a crash. It is written as its values.
 - **Memory of footer metadata:** `setKeyValue` frees the value it replaces. An allocation that fails while a page index is written is reported as `OutOfMemory`, not as `WriteFailed`.
 - **Data page v2 of repeated columns:** a page no longer splits a row, which the format forbids for version 2 pages.
 - **Names inside maps:** `RecordWriter` names the parts of a map `key_value`, `key`, and `value`, as the format does, and not as the Arrow schema names them.

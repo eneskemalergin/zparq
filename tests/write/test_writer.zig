@@ -590,6 +590,42 @@ test "[failure] - [writer]: a batch whose buffers do not hold what it counts is 
     try std.testing.expectEqual(@as(i64, 10), reader.metadata.num_rows);
 }
 
+test "[integration] - [writer]: a dictionary view is written as its values" {
+    var source = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    defer source.deinit();
+    const field: zparq.writer.Field = .{ .name = "s", .physical_type = .byte_array };
+    for ([_]zparq.writer.DictionaryPolicy{ .off, .all }) |dictionary| {
+        var files: [3]std.Io.Writer.Allocating = undefined;
+        for (&files, 0..) |*file, way| {
+            file.* = .init(gpa);
+            errdefer for (files[0 .. way + 1]) |*made| made.deinit();
+            // The plain views of the column, its dictionary views, and those through the buffered writer.
+            var stream = try zparq.RecordBatchReader.init(gpa, &source, .{ .fields = &.{0}, .dictionary_fields = if (way == 0) &.{} else &.{0}, .max_rows = 7 });
+            defer stream.deinit();
+            const options: zparq.writer.WriterOptions = .{ .dictionary = dictionary, .max_page_rows = 5 };
+            if (way == 2) {
+                var writer = try zparq.writer.BufferedWriter.init(gpa, &file.writer, &.{field}, .{ .writer = options });
+                defer writer.deinit();
+                while (try stream.next()) |batch| {
+                    try writer.writeBatch(batch.columns);
+                    try writer.flush();
+                }
+                try writer.finish();
+                continue;
+            }
+            var writer = try zparq.writer.Writer.init(gpa, &file.writer, &.{field}, options);
+            defer writer.deinit();
+            while (try stream.next()) |batch| {
+                try std.testing.expectEqual(way == 1, batch.columns[0].batch.dictionary);
+                try writer.writeBatch(batch.columns);
+            }
+            try writer.finish();
+        }
+        defer for (&files) |*file| file.deinit();
+        for (files[1..]) |*file| try std.testing.expectEqualSlices(u8, files[0].written(), file.written());
+    }
+}
+
 test "[edge] - [writer]: writeBatch adds no row group for empty views" {
     var source = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer source.deinit();
