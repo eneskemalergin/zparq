@@ -5,6 +5,7 @@
 //! status is 1 when any test fails, leaks, or logs an error. `--seed=N` sets
 //! the seed of the property tests' generators, as the default runner does for
 //! `zig build test`; without it the seed is 0, which the budget stage uses.
+//! `--only=TEXT` leaves out the tests whose names do not contain the text.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -19,10 +20,13 @@ const runner_io: Io = Io.Threaded.global_single_threaded.io();
 pub fn main(init: std.process.Init.Minimal) void {
     var args = init.args.iterate();
     _ = args.next();
+    var only: []const u8 = "";
     while (args.next()) |arg| {
         if (std.mem.startsWith(u8, arg, "--seed=")) {
             testing.random_seed = std.fmt.parseUnsigned(u32, arg["--seed=".len..], 0) catch
                 @panic("unable to parse --seed command line argument");
+        } else if (std.mem.startsWith(u8, arg, "--only=")) {
+            only = arg["--only=".len..];
         } else {
             @panic("unrecognized command line argument");
         }
@@ -31,6 +35,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     var line: [1024]u8 = undefined;
     const stdout = Io.File.stdout();
     for (builtin.test_functions) |test_fn| {
+        if (std.mem.indexOf(u8, test_fn.name, only) == null) continue;
         // Zig 0.17 replaced the testing allocator's struct literal with a
         // `SafeAllocator` that takes its backing allocator in `init`.
         if (comptime builtin.zig_version.minor >= 17) {

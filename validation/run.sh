@@ -171,7 +171,7 @@ write_shapes() {
 [[ " ${modes[*]} " == *" dev "* || " ${modes[*]} " == *" integration "* || " ${modes[*]} " == *" conformance "* || " ${modes[*]} " == *" mutate "* ]] && { write_shapes || exit 1; }
 
 # Stages that do not run zparq's binaries: they run whatever the build failed.
-build_free="selftest unit-baseline unit-budget tools-check tools-test coverage consumer bench-test"
+build_free="selftest unit-baseline unit-budget unit-seeds tools-check tools-test coverage consumer bench-test"
 build_failed=0
 last_state=""
 
@@ -269,6 +269,7 @@ execute() {
 declare -A stage_trees=(
   [unit-budget]="src tests build.zig build.zig.zon validation/*.zig validation/build.zig.zon"
   [unit-baseline]="src tests build.zig build.zig.zon"
+  [unit-seeds]="src tests build.zig build.zig.zon validation/*.zig validation/build.zig.zon"
   [coverage]="src tests build.zig build.zig.zon validation/*.zig validation/build.zig.zon"
   [selftest]="src tests validation"
   [consumer]="src tests docs build.zig build.zig.zon CHANGELOG.md LICENSE NOTICE README.md validation/consumer"
@@ -389,8 +390,29 @@ unit_baseline() {
   return "${PIPESTATUS[0]}"
 }
 
+build_timing() {
+  (cd "$validation" && "$zig" build unit-timing -j"$jobs" -p "$validation/zig-out/timing" --cache-dir "$validation/.zig-cache")
+}
+
+# The property tests with a hundred seeds. A normal run draws one, which finds a fault that
+# one seed in ten shows only one time in ten. The seeds come from the programs, so each
+# version of the code meets other cases.
+unit_seeds() {
+  build_timing || return 1
+  local tests="$validation/zig-out/timing/timing" first failed
+  first=$(( $(cat "$tests/internal" "$tests/public" | cksum | cut -d' ' -f1) % 1000000 ))
+  failed=$(seq "$first" $(( first + 99 )) | xargs -P "$jobs" -I{} bash -c '
+    for suite in internal public; do
+      out=$("$1/$suite" --seed="$2" --only="[property]" 2>&1) && grep -q "^pass" <<<"$out" && continue
+      printf "FAIL\tseed %s\t%s\n" "$2" "$(grep -v "^pass\|^skip" <<<"$out" | head -4 | tr "\n\t" "  " | cut -c1-300)"
+    done' _ "$tests" {})
+  [[ -z $failed ]] || printf '%s\n' "$failed"
+  echo "seeds=100 from $first failures=$(grep -c '^FAIL' <<<"$failed")"
+  [[ -z $failed ]]
+}
+
 unit_budget() {
-  (cd "$validation" && "$zig" build unit-timing -j"$jobs" -p "$validation/zig-out/timing" --cache-dir "$validation/.zig-cache") || return 1
+  build_timing || return 1
   local suite status=0
   for suite in internal public; do
     "$validation/zig-out/timing/timing/$suite" >"$output/timing-$suite.tsv" || status=1
@@ -638,6 +660,7 @@ for mode in "${modes[@]}"; do
       ;;
     integration)
       stage unit-budget "$validation/build.zig" -- unit_budget
+      stage unit-seeds "$validation/build.zig" -- unit_seeds
       # The vector code compiles to other instructions for a processor without AVX2.
       parallel_stage unit-baseline "$root/build.zig" -- unit_baseline
       parallel_stage selftest "$python" -- bash -c "cd '$checks' && '$python' -B oracles_test.py && '$python' -B compare_test.py && '$python' -B features.py '$root' && '$python' -B prune_check.py --selftest && '$python' -B check_record_writer.py --selftest && '$python' -B stage_key.py --selftest && cd '$validation' && '$zig' build validate-test -j'$jobs' --cache-dir '$validation/.zig-cache'"

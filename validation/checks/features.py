@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import sys
 
-STAGES = {"selftest", "tools-check", "tools-test", "unit-budget", "unit-baseline", "values", "oracles", "stream", "rows", "interop", "writer",
+STAGES = {"selftest", "tools-check", "tools-test", "unit-budget", "unit-seeds", "unit-baseline", "values", "oracles", "stream", "rows", "interop", "writer",
           "records", "layout", "ingestion", "leaks", "sources", "allocators", "corrupt", "consumer", "conformance", "corpus-leaks",
           "corpus-corrupt", "corpus-sources", "mutate", "coverage", "record-values", "record-tiny", "record-identity",
           "record-oracles", "record-oracles-tiny", "leak-control", "conformance-record", "shapes", "shapes-record", "shapes-values", "shapes-ipc", "shapes-written",
