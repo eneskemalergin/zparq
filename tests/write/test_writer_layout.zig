@@ -86,6 +86,18 @@ test "[unit] - [writer metadata]: pairs are written in the order they were first
     try std.testing.expectError(error.InvalidState, writer.setKeyValue("late", "x"));
 }
 
+test "[unit] - [writer metadata]: a new value takes the place of the one before it in memory" {
+    var counting = std.testing.FailingAllocator.init(gpa, .{});
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try Writer.init(counting.allocator(), &output.writer, &Pair.fields, .{});
+    defer writer.deinit();
+    try writer.setKeyValue("rows", comptime support.repeat("1", 1000));
+    const held = counting.allocated_bytes - counting.freed_bytes;
+    for (0..100) |_| try writer.setKeyValue("rows", comptime support.repeat("2", 1000));
+    try std.testing.expectEqual(held, counting.allocated_bytes - counting.freed_bytes);
+}
+
 test "[failure] - [writer metadata]: text that is not UTF-8 and text past the footer limit are refused" {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();

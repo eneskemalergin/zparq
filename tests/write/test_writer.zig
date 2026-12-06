@@ -298,6 +298,21 @@ test "[failure] - [writer]: frees partial state on allocation failure" {
     for (options) |case| try std.testing.checkAllAllocationFailures(gpa, roundtrip, .{ case, @as(usize, 1) });
 }
 
+fn manyPages(allocator: std.mem.Allocator) !void {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.init(allocator, &output.writer, &.{.{ .name = "x", .physical_type = .int32 }}, .{ .max_page_rows = 1 });
+    defer writer.deinit();
+    var batch = try nullableInt32(gpa, &@as([40]i32, @splat(5)), &@as([40]bool, @splat(true)));
+    defer batch.deinit(gpa);
+    try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 40 }});
+    try writer.finish();
+}
+
+test "[failure] - [writer]: an allocation that fails under a page index of many pages is out of memory" {
+    try std.testing.checkAllAllocationFailures(gpa, manyPages, .{});
+}
+
 test "[unit] - [writer]: keeps one zstd context for every page of a column" {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();

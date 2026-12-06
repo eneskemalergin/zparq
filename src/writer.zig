@@ -384,10 +384,9 @@ pub const Writer = struct {
     /// The most bytes the values of the page being written may take: `max_page_bytes`, or
     /// more for a page that holds one long record.
     page_limit: usize = 0,
-    /// Pairs of the footer's key-value metadata, in the order they were first set, with
-    /// their text in `key_value_arena`.
+    /// Pairs of the footer's key-value metadata, in the order they were first set. The writer
+    /// owns their text.
     key_values: std.ArrayList(metadata.KeyValue) = .empty,
-    key_value_arena: std.heap.ArenaAllocator,
 
     /// Borrows fields, their names, and sink until deinit. A successful init
     /// writes the leading magic. Failure may leave a partial destination.
@@ -424,7 +423,7 @@ pub const Writer = struct {
         for (orders, fields) |*order, field| order.* = fieldOrder(field.physical_type);
         try sink.writeAll("PAR1");
         const encoder: codec.Encoder = .{ .codec = options.compression, .level = options.compression_level };
-        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator), .staged = .init(allocator), .plain_values = .init(allocator), .encoder = encoder, .orders = orders, .encodings = encodings, .tracks_bounds = options.statistics or options.page_index, .key_value_arena = .init(allocator) };
+        return .{ .allocator = allocator, .sink = sink, .fields = fields, .options = options, .payload = .init(allocator), .header = .init(allocator), .compressed = .init(allocator), .staged = .init(allocator), .plain_values = .init(allocator), .encoder = encoder, .orders = orders, .encodings = encodings, .tracks_bounds = options.statistics or options.page_index };
     }
 
     pub fn deinit(writer: *Writer) void {
@@ -447,8 +446,11 @@ pub const Writer = struct {
         writer.encoder.deinit();
         writer.pending.deinit(writer.allocator);
         if (writer.schema_arena) |*arena| arena.deinit();
+        for (writer.key_values.items) |pair| {
+            writer.allocator.free(pair.key);
+            if (pair.value) |value| writer.allocator.free(value);
+        }
         writer.key_values.deinit(writer.allocator);
-        writer.key_value_arena.deinit();
         writer.* = undefined;
     }
 
@@ -493,13 +495,16 @@ pub const Writer = struct {
         const text: []const u8 = value orelse "";
         if (!utf8.isValid(key) or !utf8.isValid(text)) return error.InvalidSchema;
         if (key.len +| text.len > writer.options.max_footer_bytes) return error.MetadataTooLarge;
-        const arena = writer.key_value_arena.allocator();
-        const copied: ?[]const u8 = if (value != null) try arena.dupe(u8, text) else null;
+        const copied: ?[]const u8 = if (value != null) try writer.allocator.dupe(u8, text) else null;
+        errdefer if (copied) |bytes| writer.allocator.free(bytes);
         for (writer.key_values.items) |*pair| if (std.mem.eql(u8, pair.key, key)) {
+            if (pair.value) |old| writer.allocator.free(old);
             pair.value = copied;
             return;
         };
-        try writer.key_values.append(writer.allocator, .{ .key = try arena.dupe(u8, key), .value = copied });
+        const name = try writer.allocator.dupe(u8, key);
+        errdefer writer.allocator.free(name);
+        try writer.key_values.append(writer.allocator, .{ .key = name, .value = copied });
     }
 
     /// Starts one row group. Every column must receive exactly rows values.
@@ -1878,8 +1883,8 @@ pub const Writer = struct {
     }
 
     fn writeOffsetIndex(writer: *Writer, pages: []const PageEntry) WriteError!Location {
-        writer.header.clearRetainingCapacity();
-        var compact: Compact = .{ .out = &writer.header.writer };
+        // An entry has two numbers of at most ten bytes, one of five, and four bytes around them.
+        var compact = try writer.beginIndex(pages.len *| 29);
         try compact.field(1, 9);
         try compact.list(pages.len, 12);
         for (pages) |page| {
@@ -1893,8 +1898,10 @@ pub const Writer = struct {
     }
 
     fn writeColumnIndex(writer: *Writer, pages: []const PageEntry, order: Order) WriteError!Location {
-        writer.header.clearRetainingCapacity();
-        var compact: Compact = .{ .out = &writer.header.writer };
+        // An entry has a flag, a count of at most ten bytes, and two bounds behind their lengths.
+        var room = pages.len *| 21;
+        for (pages) |page| room +|= page.lo.len + page.hi.len;
+        var compact = try writer.beginIndex(room);
         try compact.field(1, 9);
         try compact.list(pages.len, 1);
         for (pages) |page| try compact.out.writeByte(if (page.null_page) 1 else 2);
@@ -1910,6 +1917,14 @@ pub const Writer = struct {
         for (pages) |page| try compact.signed(@intCast(page.nulls));
         try compact.stop();
         return writer.emitIndex();
+    }
+
+    /// Empties `header` for an index whose entries take at most `room` bytes. Without the room
+    /// a failed allocation would reach the caller as `WriteFailed`.
+    fn beginIndex(writer: *Writer, room: usize) WriteError!Compact {
+        writer.header.clearRetainingCapacity();
+        try writer.header.ensureTotalCapacityPrecise(room +| 64);
+        return .{ .out = &writer.header.writer };
     }
 
     /// Writes the serialized index held in `header` before the footer and
