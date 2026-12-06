@@ -4,8 +4,9 @@
 //!
 //! A decoder borrows its input. Run headers are checked against the bytes
 //! that remain; asking for more values than the input holds returns
-//! `error.CorruptPage`. A zero run header ends the data, as it does in
-//! parquet-rs and Arrow C++, so asking for more values after it is corrupt.
+//! `error.CorruptPage`, and so does a run of a value wider than the bit width.
+//! A zero run header ends the data, as it does in parquet-rs and Arrow C++, so
+//! asking for more values after it is corrupt.
 
 const std = @import("std");
 const thrift = @import("thrift.zig");
@@ -104,6 +105,7 @@ pub const Decoder = struct {
             if (value_bytes > d.bytes.len - d.pos) return error.CorruptPage;
             var value: u32 = 0;
             for (d.bytes[d.pos..][0..value_bytes], 0..) |byte, i| value |= @as(u32, byte) << @intCast(i * 8);
+            if (@as(u64, value) >> d.bit_width != 0) return error.CorruptPage;
             d.pos += value_bytes;
             d.bit_packed = false;
             d.rle_value = value;
@@ -214,7 +216,6 @@ pub fn decodeBitsFrom(d: *Decoder, out: []u8, start: usize, count: usize) Error!
             d.bit_pos += n;
             d.phase +%= @truncate(n);
         } else {
-            if (d.rle_value > 1) return error.CorruptPage;
             bits.fill(out, start + done, n, d.rle_value == 1);
             if (d.rle_value == 1) ones += n;
         }
@@ -663,6 +664,19 @@ test "[failure] - [rle hybrid]: rejects data that ends before the requested coun
     try std.testing.expectError(error.CorruptPage, Decoder.init(&.{}, 33));
     var no_header = try Decoder.init(&.{}, 1);
     try std.testing.expectError(error.CorruptPage, no_header.decode(u32, out[0..1]));
+}
+
+test "[failure] - [rle hybrid]: a run's value must fit the bit width" {
+    // Runs of eight values: 20 at one bit, 4 at two, and 4096 at twelve.
+    for ([_]struct { width: u8, bytes: []const u8 }{ .{ .width = 1, .bytes = &.{ 16, 20 } }, .{ .width = 2, .bytes = &.{ 16, 4 } }, .{ .width = 12, .bytes = &.{ 16, 0, 0x10 } } }) |case| {
+        var d = try Decoder.init(case.bytes, case.width);
+        var out: [8]u32 = undefined;
+        try std.testing.expectError(error.CorruptPage, d.decode(u32, &out));
+        d = try Decoder.init(case.bytes, case.width);
+        try std.testing.expectError(error.CorruptPage, d.takeRepeated(8));
+    }
+    var widest = try Decoder.init(&.{ 16, 0xff, 0xff, 0xff, 0xff }, 32);
+    try std.testing.expectEqual(@as(u32, 0xffff_ffff), (try widest.takeRepeated(8)).?.value);
 }
 
 test "[failure] - [level runs]: runs must hold exactly the page's value count" {

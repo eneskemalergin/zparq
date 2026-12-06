@@ -41,6 +41,7 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 ### Fixed
 
 - **Filters on FLOAT columns:** `lt` and `gt` keep every row that matches the literal in double precision. A literal such as 0.1 was rounded to a FLOAT first, which dropped rows that PyArrow and DataFusion keep.
+- **Damaged runs:** a run of a value that is wider than its bit width fails with `CorruptPage`. In a page of booleans it read as values.
 - **Data page v2 of repeated columns:** a page no longer splits a row, which the format forbids for version 2 pages.
 - **Names inside maps:** `RecordWriter` names the parts of a map `key_value`, `key`, and `value`, as the format does, and not as the Arrow schema names them.
 - **Long text in page headers:** the default of `max_header_bytes` is 16 MiB instead of 64 KiB, as in Arrow C++. Polars stores the smallest and largest text of each page whole in its header, so a file it wrote with texts over 32 KiB failed with `HeaderTooLarge`.
