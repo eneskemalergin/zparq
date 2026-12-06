@@ -188,6 +188,14 @@ pub const Builder = struct {
         b.width = width;
     }
 
+    /// Fills the empty dictionary with the `count` values whose PLAIN bytes are `page`, in
+    /// their order there. The table is built when the next value comes.
+    pub fn restore(b: *Builder, allocator: std.mem.Allocator, page: []const u8, count: usize) std.mem.Allocator.Error!void {
+        std.debug.assert(b.count == 0);
+        try b.plain.appendSlice(allocator, page);
+        b.count = count;
+    }
+
     /// Whether the values have a fixed width of at most `short_width` bytes. Those are added
     /// in runs with `addShort`, and others with `find`.
     pub fn isShort(b: *const Builder) bool {
@@ -367,6 +375,7 @@ pub const Builder = struct {
         const count = b.count + more;
         if (count * 2 <= b.slots.len) return;
         if (count > std.math.maxInt(i32)) return error.PageTooLarge;
+        if (!b.isShort() and b.entries.items.len < b.count) try b.findEntries(allocator);
         const size = @max(256, std.math.ceilPowerOfTwo(usize, 2 * count) catch return error.PageTooLarge);
         if (b.table.len < size) b.table = allocator.remap(b.table, size) orelse blk: {
             const table = try allocator.alloc(Slot, size);
@@ -381,6 +390,18 @@ pub const Builder = struct {
             for (0..b.count) |i| b.place(tagOfWord(u32, @truncate(bits.loadBytes(b.plain.items, i * b.width, b.width))), i + 1);
         } else {
             for (0..b.count) |i| b.place(tagOfWord(u64, bits.loadBytes(b.plain.items, i * b.width, b.width)), i + 1);
+        }
+    }
+
+    /// Finds the entries of a restored dictionary in its bytes. No page has held them yet.
+    fn findEntries(b: *Builder, allocator: std.mem.Allocator) std.mem.Allocator.Error!void {
+        try b.entries.ensureTotalCapacity(allocator, b.count);
+        var at: usize = 0;
+        while (b.entries.items.len < b.count) {
+            const length = if (b.byte_array) std.mem.readInt(u32, b.plain.items[at..][0..4], .little) else b.width;
+            const start = if (b.byte_array) at + 4 else at;
+            b.entries.appendAssumeCapacity(.{ .key = keyOf(b.plain.items[start..][0..length]), .len = @intCast(length), .start = @intCast(start), .page = 0 });
+            at = start + length;
         }
     }
 
@@ -466,10 +487,19 @@ fn expectFirstUse(b: *Builder, random: std.Random, width: ?usize, values: []cons
             }
             try std.testing.expectEqual(entry.value_ptr.*, index);
         }
-        if (random.uintLessThan(u8, 8) == 0) {
-            b.newPage();
-            page.clearRetainingCapacity();
+        switch (random.uintLessThan(u8, 12)) {
+            0 => b.newPage(),
+            // The dictionary's bytes hold all that the values after them need.
+            1 => {
+                const stored = try gpa.dupe(u8, b.plain.items);
+                defer gpa.free(stored);
+                const count = b.len();
+                b.reset(width == null, width orelse 0);
+                try b.restore(gpa, stored, count);
+            },
+            else => continue,
         }
+        page.clearRetainingCapacity();
     }
     try std.testing.expectEqual(@as(usize, seen.count()), b.len());
     try std.testing.expectEqualSlices(u8, expected.items, b.plain.items);

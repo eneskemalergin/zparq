@@ -218,7 +218,7 @@ const PageRoom = struct {
     least: usize,
 
     fn init(writer: *const Writer) PageRoom {
-        return .{ .bytes = writer.options.max_page_bytes, .least = if (writer.dict_enabled) 4 else 0 };
+        return .{ .bytes = writer.options.max_page_bytes, .least = if (writer.current.dict_enabled) 4 else 0 };
     }
 
     /// The bytes of an entry whose value takes `width`: the value, and up to six for its levels.
@@ -277,6 +277,54 @@ const Chunk = struct {
     offset_index: ?Location = null,
 };
 
+/// The state of a column chunk whose pages are being written.
+pub const OpenChunk = struct {
+    rows: u64 = 0,
+    /// Level entries of its pages, or rows of a flat column.
+    values: u64 = 0,
+    /// Its pages with their headers, before compression.
+    raw: u64 = 0,
+    encodings: metadata.EncodingSet = .{},
+    bounds: Bounds = .{},
+    /// Its pages in file order, and the rows before the next one.
+    pages: std.ArrayList(PageEntry) = .empty,
+    page_first_row: u64 = 0,
+    /// Whether its values are dictionary encoded: the type is eligible and the dictionary
+    /// is within its bound.
+    dict_enabled: bool = false,
+    /// While `staging`, pages wait until the dictionary page can be written ahead of them.
+    /// The offsets in `pages` count from the first of them until then.
+    staging: bool = false,
+    /// Whether the file has its dictionary page, and where its first data page is.
+    has_dictionary: bool = false,
+    data_offset: ?u64 = null,
+    /// What `encodeAhead` has made of it before its row group began: whether that is
+    /// anything, where the chunk begins in the file if that is known, the pages that wait,
+    /// and the values of its dictionary as PLAIN bytes.
+    ahead: bool = false,
+    start: ?u64 = null,
+    ahead_pages: std.ArrayList(u8) = .empty,
+    ahead_values: std.ArrayList(u8) = .empty,
+    ahead_count: usize = 0,
+
+    pub fn deinit(chunk: *OpenChunk, allocator: std.mem.Allocator) void {
+        chunk.bounds.deinit(allocator);
+        chunk.pages.deinit(allocator);
+        chunk.ahead_pages.deinit(allocator);
+        chunk.ahead_values.deinit(allocator);
+        chunk.* = undefined;
+    }
+
+    /// Empties the chunk and keeps its buffers.
+    fn clear(chunk: *OpenChunk) void {
+        chunk.bounds.reset();
+        chunk.pages.clearRetainingCapacity();
+        chunk.ahead_pages.clearRetainingCapacity();
+        chunk.ahead_values.clearRetainingCapacity();
+        chunk.* = .{ .bounds = chunk.bounds, .pages = chunk.pages, .ahead_pages = chunk.ahead_pages, .ahead_values = chunk.ahead_values };
+    }
+};
+
 pub const Writer = struct {
     allocator: std.mem.Allocator,
     sink: *std.Io.Writer,
@@ -294,49 +342,38 @@ pub const Writer = struct {
     encoder: codec.Encoder,
     /// Definition levels of the page being written, when the batch carries none.
     levels: std.ArrayList(u16) = .empty,
-    column_raw: u64 = 0,
     group_raw: u64 = 0,
     pending: batch_mod.ColumnChunk = .{},
     pending_bytes: usize = 0,
     /// PLAIN bytes of the pending run's present values, which is what the run
     /// can add to a dictionary.
     pending_plain: usize = 0,
-    state: enum { ready, group, failed, finished } = .ready,
+    /// `ahead` holds inside `encodeAhead` alone.
+    state: enum { ready, ahead, group, failed, finished } = .ready,
     group_rows: u64 = 0,
-    column_rows: u64 = 0,
-    column_values: u64 = 0,
     column_start: u64 = 4,
     group_start: u64 = 4,
     column: usize = 0,
+    /// The chunk of the current column.
+    current: OpenChunk = .{},
     /// Sort order of each leaf, owned by the writer.
     orders: []Order = &.{},
     /// How each leaf's values are encoded, owned by the writer.
     encodings: []ColumnEncoding = &.{},
-    /// Bounds of the page being encoded and of the column being written.
+    /// Bounds of the page being encoded.
     page: Bounds = .{},
-    column_bounds: Bounds = .{},
     /// Whether values feed the bounds at all: statistics or a page index use
     /// them. Without either, the per-value work is skipped.
     tracks_bounds: bool = true,
-    page_first_row: u64 = 0,
     /// Pages of finished columns, in file order; a chunk names its range.
     pages: std.ArrayList(PageEntry) = .empty,
-    /// Bound bytes referenced by `pages` and by chunk statistics.
+    /// Pages with an index entry, in `pages` or in an open chunk.
+    indexed_pages: usize = 0,
+    /// Bound bytes referenced by page entries and by chunk statistics.
     bound_bytes: std.ArrayList(u8) = .empty,
-    column_pages: usize = 0,
-    /// Dictionary of the chunk being written. `dict_enabled` means the column's
-    /// values are dictionary encoded: the type is eligible and the dictionary
-    /// is within its bound. While `staging`, pages wait in `staged` until the
-    /// dictionary page can be written ahead of them. Their offsets are relative
-    /// to `staged` until then.
+    /// Dictionary of the current chunk, and its pages that wait for it.
     dictionary: dict_encoding.Builder = .{},
-    dict_enabled: bool = false,
-    staging: bool = false,
     staged: std.Io.Writer.Allocating,
-    staged_first_page: usize = 0,
-    column_encodings: metadata.EncodingSet = .{},
-    column_dictionary: bool = false,
-    column_data_offset: ?u64 = null,
     /// Dictionary indices of the non-null values of the page being encoded.
     indices: std.ArrayList(u32) = .empty,
     /// PLAIN bytes of the page's present values, before a value encoding that
@@ -398,7 +435,7 @@ pub const Writer = struct {
         writer.pages.deinit(writer.allocator);
         writer.bound_bytes.deinit(writer.allocator);
         writer.page.deinit(writer.allocator);
-        writer.column_bounds.deinit(writer.allocator);
+        writer.current.deinit(writer.allocator);
         writer.allocator.free(writer.orders);
         writer.allocator.free(writer.encodings);
         writer.payload.deinit();
@@ -475,9 +512,6 @@ pub const Writer = struct {
         try writer.groups.ensureTotalCapacityPrecise(writer.allocator, writer.groups.items.len + 1);
         writer.group_rows = rows;
         writer.group_raw = 0;
-        writer.column_raw = 0;
-        writer.column_rows = 0;
-        writer.column_values = 0;
         writer.column = 0;
         writer.group_start = writer.position;
         writer.column_start = writer.position;
@@ -490,6 +524,12 @@ pub const Writer = struct {
     /// emission starts leaves it failed; no footer may then be written.
     pub fn appendColumn(writer: *Writer, view: stream.ColumnView) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
+        _ = try writer.columnPages(view, false);
+    }
+
+    /// `appendColumn`, or with `whole` only the pages that a limit ends whatever rows follow.
+    /// Returns the rows of the pages.
+    fn columnPages(writer: *Writer, view: stream.ColumnView, whole: bool) WriteError!usize {
         const batch = view.batch;
         const field = writer.fields[writer.column];
         if (writer.leaves) |leaves| {
@@ -498,7 +538,7 @@ pub const Writer = struct {
         if (batch.max_repetition_level != 0 or batch.max_definition_level > 1) return error.UnsupportedNesting;
         if (batch.layout != .spaced or batch.physical_type != field.physical_type or view.offset > batch.value_count or view.len > batch.value_count - view.offset) return error.InvalidBatch;
         if (field.physical_type == .fixed_len_byte_array and field.type_length != batch.type_length) return error.InvalidBatch;
-        if (view.len > writer.group_rows - writer.column_rows) return error.RowCountMismatch;
+        if (view.len > writer.group_rows - writer.current.rows) return error.RowCountMismatch;
         if (!field.nullable and view.nullCount() != 0) return error.InvalidBatch;
         if (field.utf8) for (0..view.len) |i| {
             if (!view.isNull(i) and !utf8.isValid(view.byteArray(i))) return error.InvalidBatch;
@@ -506,16 +546,17 @@ pub const Writer = struct {
         errdefer writer.state = .failed;
         if (writer.options.coalesce_pages) {
             try writer.appendBuffered(view, field);
-            writer.column_values += view.len;
-            return;
+            writer.current.values += view.len;
+            return view.len;
         }
         var start: usize = 0;
         while (start < view.len) {
+            if (whole and writer.fitsPage(view.len - start, flatBytes(view, start))) break;
             var count = @min(view.len - start, writer.options.max_page_rows);
             // One byte per optional definition is a conservative encoding bound.
             var bytes: usize = if (field.nullable) 9 else 0;
             // A dictionary index takes up to four bytes, more than a narrow PLAIN value.
-            const index_minimum: usize = if (writer.dict_enabled) 4 else 0;
+            const index_minimum: usize = if (writer.current.dict_enabled) 4 else 0;
             var accepted: usize = 0;
             if (fixedValueBytes(field) != null and view.nullCount() == 0) {
                 // Every value has one size, so the budget gives the count directly.
@@ -550,11 +591,13 @@ pub const Writer = struct {
             }
             count = accepted;
             if (count == 0) return error.PageTooLarge;
+            if (whole and start + count == view.len and count < writer.options.max_page_rows) break;
             try writer.writePage(.{ .batch = batch, .offset = view.offset + start, .len = count }, field, bytes);
             start += count;
-            writer.column_rows += count;
+            writer.current.rows += count;
         }
-        writer.column_values += view.len;
+        writer.current.values += start;
+        return start;
     }
 
     /// Appends complete root records of the current leaf. A batch must be spaced
@@ -567,7 +610,7 @@ pub const Writer = struct {
         const leaf = leaves[writer.column];
         if (batch.layout != .spaced or batch.physical_type != leaf.physical_type or batch.max_definition_level != leaf.max_definition_level or batch.max_repetition_level != leaf.max_repetition_level or batch.element_definition_level != leaf.element_definition_level) return error.InvalidBatch;
         if (batch.physical_type == .fixed_len_byte_array and batch.type_length != leaf.type_length) return error.InvalidBatch;
-        if (batch.rowCount() > writer.group_rows - writer.column_rows) return error.RowCountMismatch;
+        if (batch.rowCount() > writer.group_rows - writer.current.rows) return error.RowCountMismatch;
         if (batch.len == 0) return;
         if (leaf.max_repetition_level > 0 and batch.rep_levels.items.len != batch.len) return error.InvalidBatch;
         if ((leaf.max_definition_level > 1 or leaf.max_repetition_level > 0) and batch.def_levels.items.len != batch.len) return error.InvalidBatch;
@@ -592,7 +635,7 @@ pub const Writer = struct {
         while (entry < batch.len) {
             const first = entry;
             const first_slot = slot;
-            const use_dictionary = writer.dict_enabled;
+            const use_dictionary = writer.current.dict_enabled;
             const field = writer.fields[writer.column];
             const encoding = writer.encodings[writer.column].values;
             const staged = !use_dictionary and encoding != .plain;
@@ -691,8 +734,8 @@ pub const Writer = struct {
             try writer.afterDataPage(used);
         }
         if (slot != batch.value_count) return error.InvalidBatch;
-        writer.column_rows += batch.rowCount();
-        writer.column_values += batch.len;
+        writer.current.rows += batch.rowCount();
+        writer.current.values += batch.len;
     }
 
     /// Appends the entries of the current leaf as the record writer buffers a
@@ -704,13 +747,26 @@ pub const Writer = struct {
     /// bytes. The leaf must be nested and not BOOLEAN.
     pub fn appendEntries(writer: *Writer, entries: *const batch_mod.LeafEntries) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
+        const front = try writer.entryPages(entries, false);
+        if (front.plain == entries.plain.items.len and front.values == entries.values) return;
+        writer.state = .failed;
+        return error.InvalidBatch;
+    }
+
+    /// `appendEntries`, or with `whole` only the pages that a limit ends whatever entries
+    /// follow. Returns the entries of the pages.
+    fn entryPages(writer: *Writer, entries: *const batch_mod.LeafEntries, whole: bool) WriteError!batch_mod.LeafEntries.Front {
         const leaves = writer.leaves orelse return error.InvalidSchema;
         const leaf = leaves[writer.column];
         if (leaf.physical_type == .boolean or (leaf.max_definition_level <= 1 and leaf.max_repetition_level == 0)) return error.InvalidBatch;
-        if (entries.row_count > writer.group_rows - writer.column_rows) return error.RowCountMismatch;
-        if (entries.len == 0) return;
+        if (entries.row_count > writer.group_rows - writer.current.rows) return error.RowCountMismatch;
+        if (entries.len == 0) return .{};
         if (entries.def_levels.items.len != entries.len) return error.InvalidBatch;
-        if (leaf.max_repetition_level > 0 and (entries.rep_levels.items.len != entries.len or entries.rep_levels.items[0] != 0)) return error.InvalidBatch;
+        if (leaf.max_repetition_level > 0) {
+            const levels = entries.rep_levels.items;
+            // Entries begin with a record, unless a page made ahead of them ended inside it.
+            if (levels.len != entries.len or (levels[0] != 0 and !writer.current.ahead)) return error.InvalidBatch;
+        }
         errdefer writer.state = .failed;
         // A byte array's width is its length prefix plus its bytes; every other type has one width.
         const fixed_width: usize = leaf.physical_type.fixedWidth(std.math.cast(usize, leaf.type_length) orelse return error.InvalidSchema) orelse 0;
@@ -718,14 +774,16 @@ pub const Writer = struct {
         const def_levels = entries.def_levels.items;
         const rep_levels = entries.rep_levels.items;
         var entry: usize = 0;
-        // Byte offset in `plain` of the next present value, and the values before it.
+        // Byte offset in `plain` of the next present value, and the values and rows before it.
         var at: usize = 0;
         var values: usize = 0;
+        var rows: usize = 0;
         while (entry < entries.len) {
+            if (whole and writer.fitsPage(entries.len - entry, plain.len - at)) break;
             const first = entry;
             const first_at = at;
             const first_value = values;
-            const use_dictionary = writer.dict_enabled;
+            const use_dictionary = writer.current.dict_enabled;
             const field = writer.fields[writer.column];
             const encoding = writer.encodings[writer.column].values;
             const staged = !use_dictionary and encoding != .plain;
@@ -737,6 +795,7 @@ pub const Writer = struct {
                 cut = try writer.cutEntries(entries, leaf, fixed_width, first, first_at, end, false);
             }
             if (cut.entry == first) return error.PageTooLarge;
+            if (whole and cut.entry == entries.len and cut.entry - first < writer.options.max_page_rows) break;
             entry = cut.entry;
             at = cut.place;
             const cost = cut.cost;
@@ -774,7 +833,7 @@ pub const Writer = struct {
             }
             // An uncompressed PLAIN page is written as its levels and then the run
             // where it lies; any other page takes the run into its payload.
-            const tail = !use_dictionary and !staged and writer.options.compression == .uncompressed and !writer.staging;
+            const tail = !use_dictionary and !staged and writer.options.compression == .uncompressed and !writer.current.staging;
             if (!use_dictionary and !tail) try out.writeAll(run);
             writer.page_values = values - first_value;
             const used = writer.indices.items.len > 0;
@@ -782,10 +841,87 @@ pub const Writer = struct {
             if (staged) try writer.encodeValues(field);
             try writer.emitPageTail(entry - first, page_rows, if (used) .rle_dictionary else if (staged) encoding else .plain, sections, if (tail) run else &.{});
             try writer.afterDataPage(used);
+            rows += @intCast(page_rows);
         }
-        if (at != plain.len or values != entries.values) return error.InvalidBatch;
-        writer.column_rows += entries.row_count;
-        writer.column_values += entries.len;
+        writer.current.rows += rows;
+        writer.current.values += entry;
+        return .{ .len = entry, .rows = rows, .values = values, .plain = at };
+    }
+
+    /// Whether a page surely holds `entries` more entries with `bytes` bytes of values, and
+    /// could hold another one. An entry is charged at most six bytes besides its value, or
+    /// ten when a dictionary index takes the value's place.
+    fn fitsPage(writer: *const Writer, entries: usize, bytes: usize) bool {
+        return entries < writer.options.max_page_rows and bytes +| entries *| 10 +| 9 <= writer.options.max_page_bytes;
+    }
+
+    /// The buffered rows of a leaf that `encodeAhead` takes pages from.
+    pub const Rows = union(enum) { flat: *batch_mod.ColumnChunk, entries: *batch_mod.LeafEntries };
+
+    /// `encodeAhead` goes on with a chunk when this many entries wait for each value in its
+    /// dictionary, since the table of those values is built again first.
+    const ahead_share = 16;
+
+    /// Encodes the pages that `rows` fill, and removes the rows of those pages. They are the
+    /// next rows of leaf `column` in a row group that has not begun. A page that no limit has
+    /// ended stays in `rows`, so the pages are those that all rows of the group at once would
+    /// give. `chunk` keeps them until `resumeChunk`, but for those of the first column: its
+    /// place in the file is known, so they are written once no dictionary holds them back.
+    pub fn encodeAhead(writer: *Writer, column: usize, chunk: *OpenChunk, rows: Rows) WriteError!void {
+        if (writer.state != .ready) return error.InvalidState;
+        const waiting, const bytes = switch (rows) {
+            .flat => |batch| .{ batch.len, flatBytes(.{ .batch = batch, .offset = 0, .len = batch.len }, 0) },
+            .entries => |entries| .{ entries.len, entries.plain.items.len },
+        };
+        if (writer.fitsPage(waiting, bytes) or (chunk.dict_enabled and waiting / ahead_share < chunk.ahead_count)) return;
+        std.mem.swap(OpenChunk, &writer.current, chunk);
+        defer std.mem.swap(OpenChunk, &writer.current, chunk);
+        writer.column = column;
+        writer.group_rows = std.math.maxInt(i64);
+        writer.group_raw = 0;
+        writer.state = .ahead;
+        errdefer writer.state = .failed;
+        const current = &writer.current;
+        if (!current.ahead) {
+            writer.beginColumn();
+            current.ahead = true;
+            if (column == 0) current.start = writer.position else current.staging = true;
+        } else if (current.dict_enabled) try writer.restoreDictionary();
+        const adds = current.dict_enabled;
+        switch (rows) {
+            .flat => |batch| batch.dropRows(try writer.columnPages(.{ .batch = batch, .offset = 0, .len = batch.len }, true)),
+            .entries => |entries| entries.drop(try writer.entryPages(entries, true), writer.fields[column].physical_type == .byte_array),
+        }
+        if (adds and current.staging) {
+            try current.ahead_values.appendSlice(writer.allocator, writer.dictionary.plain.items[current.ahead_values.items.len..]);
+            current.ahead_count = writer.dictionary.len();
+        }
+        writer.state = .ready;
+    }
+
+    /// Goes on with the current column where `encodeAhead` left it: `chunk` becomes its chunk,
+    /// until `returnChunk`.
+    pub fn resumeChunk(writer: *Writer, chunk: *OpenChunk) WriteError!void {
+        if (writer.state != .group) return error.InvalidState;
+        errdefer writer.state = .failed;
+        std.mem.swap(OpenChunk, &writer.current, chunk);
+        if (writer.current.start) |start| writer.column_start = start;
+        if (!writer.current.staging) return;
+        try writer.restoreDictionary();
+        // Without a dictionary to add to, nothing holds the pages back.
+        if (!writer.current.dict_enabled) try writer.flushStaged();
+    }
+
+    /// Hands the memory that `resumeChunk` took back to `chunk`, after `endColumn`.
+    pub fn returnChunk(writer: *Writer, chunk: *OpenChunk) void {
+        std.mem.swap(OpenChunk, &writer.current, chunk);
+        if (writer.state == .group) writer.beginColumn();
+    }
+
+    /// Fills the dictionary with the values that the current chunk had ahead of its group.
+    fn restoreDictionary(writer: *Writer) WriteError!void {
+        writer.resetDictionary();
+        try writer.dictionary.restore(writer.allocator, writer.current.ahead_values.items, writer.current.ahead_count);
     }
 
     /// The entries of one page of `batch`, from entry `first` and value slot `slot`: as many
@@ -914,43 +1050,49 @@ pub const Writer = struct {
     /// Ends the current column; ending the last column commits its row group.
     pub fn endColumn(writer: *Writer) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
-        if (writer.column_rows != writer.group_rows) return error.RowCountMismatch;
+        if (writer.current.rows != writer.group_rows) return error.RowCountMismatch;
         errdefer writer.state = .failed;
         try writer.flushPending(writer.fields[writer.column]);
-        if (writer.staging) try writer.flushStaged();
+        if (writer.current.staging) try writer.flushStaged();
         const stats: ?ChunkStats = if (writer.options.statistics) try writer.chunkStats() else null;
+        const first_page = writer.pages.items.len;
+        try writer.pages.appendSlice(writer.allocator, writer.current.pages.items);
         writer.chunks.appendAssumeCapacity(.{
             .offset = writer.column_start,
-            .data_offset = writer.column_data_offset orelse writer.column_start,
-            .dictionary_offset = if (writer.column_dictionary) writer.column_start else null,
-            .encodings = writer.column_encodings,
+            .data_offset = writer.current.data_offset orelse writer.column_start,
+            .dictionary_offset = if (writer.current.has_dictionary) writer.column_start else null,
+            .encodings = writer.current.encodings,
             .size = writer.position - writer.column_start,
-            .raw_size = writer.column_raw,
-            .values = writer.column_values,
+            .raw_size = writer.current.raw,
+            .values = writer.current.values,
             .stats = stats,
-            .first_page = writer.column_pages,
-            .page_count = writer.pages.items.len - writer.column_pages,
+            .first_page = first_page,
+            .page_count = writer.current.pages.items.len,
         });
-        writer.column_pages = writer.pages.items.len;
-        writer.column_bounds.reset();
-        writer.page_first_row = 0;
-        writer.group_raw += writer.column_raw;
-        writer.column_raw = 0;
+        writer.group_raw += writer.current.raw;
+        writer.current.clear();
         writer.column += 1;
         writer.column_start = writer.position;
-        writer.column_rows = 0;
-        writer.column_values = 0;
         if (writer.column == writer.fields.len) {
             writer.groups.appendAssumeCapacity(.{ .rows = writer.group_rows, .bytes = writer.group_raw });
             writer.state = .ready;
         } else writer.beginColumn();
     }
 
-    /// Starts the dictionary and staging state of the current column.
+    /// Starts the chunk of the current column, with an empty dictionary.
     fn beginColumn(writer: *Writer) void {
+        writer.current.clear();
+        writer.current.dict_enabled = writer.encodings[writer.column].dictionary;
+        writer.current.staging = writer.current.dict_enabled;
+        writer.current.encodings.add(.plain);
+        writer.current.encodings.add(.rle);
+        writer.staged.clearRetainingCapacity();
+        writer.resetDictionary();
+    }
+
+    /// Empties the dictionary for the values of the current column.
+    fn resetDictionary(writer: *Writer) void {
         const field = writer.fields[writer.column];
-        writer.dict_enabled = writer.encodings[writer.column].dictionary;
-        writer.staging = writer.dict_enabled;
         const width: usize = switch (field.physical_type) {
             .int32, .float => 4,
             .int64, .double => 8,
@@ -958,13 +1100,6 @@ pub const Writer = struct {
             else => 0,
         };
         writer.dictionary.reset(field.physical_type == .byte_array, width);
-        writer.staged.clearRetainingCapacity();
-        writer.staged_first_page = writer.pages.items.len;
-        writer.column_encodings = .{};
-        writer.column_encodings.add(.plain);
-        writer.column_encodings.add(.rle);
-        writer.column_dictionary = false;
-        writer.column_data_offset = null;
     }
 
     fn appendBuffered(writer: *Writer, view: stream.ColumnView, field: Field) WriteError!void {
@@ -984,7 +1119,7 @@ pub const Writer = struct {
             // The PLAIN bytes of a run's present values bound what the run adds to the
             // dictionary, so a run is cut before those bytes would pass the room left.
             const plain: usize = if (absent) 0 else length;
-            const dictionary_room: usize = if (writer.dict_enabled) writer.options.max_dictionary_page_bytes -| writer.dictionary.bytes() else std.math.maxInt(usize);
+            const dictionary_room: usize = if (writer.current.dict_enabled) writer.options.max_dictionary_page_bytes -| writer.dictionary.bytes() else std.math.maxInt(usize);
             if (pending.len == writer.options.max_page_rows or (pending.len != 0 and (cost > writer.options.max_page_bytes - writer.pending_bytes or writer.pending_plain + plain > dictionary_room))) try writer.flushPending(field);
             if (pending.len == 0) {
                 pending.physical_type = field.physical_type;
@@ -1013,7 +1148,7 @@ pub const Writer = struct {
             pending.null_entries = pending.null_slots;
             writer.pending_bytes += cost;
             writer.pending_plain += plain;
-            writer.column_rows += 1;
+            writer.current.rows += 1;
         }
     }
 
@@ -1204,7 +1339,7 @@ pub const Writer = struct {
         }
         var boolean_byte: u8 = 0;
         var boolean_bits: u4 = 0;
-        const use_dictionary = writer.dict_enabled and view.len > view.nullCount();
+        const use_dictionary = writer.current.dict_enabled and view.len > view.nullCount();
         const encoding = writer.encodings[writer.column].values;
         // A value encoding other than PLAIN is applied to the page's PLAIN bytes.
         const staged = !use_dictionary and encoding != .plain;
@@ -1347,7 +1482,7 @@ pub const Writer = struct {
     /// written from where it lies instead of copied into the payload. Only an
     /// uncompressed page of a column that is not staging takes a tail.
     fn emitPageTail(writer: *Writer, entries: usize, rows: u64, encoding: metadata.Encoding, sections: Levels, tail: []const u8) WriteError!void {
-        std.debug.assert(tail.len == 0 or (writer.options.compression == .uncompressed and !writer.staging));
+        std.debug.assert(tail.len == 0 or (writer.options.compression == .uncompressed and !writer.current.staging));
         const payload = writer.payload.written();
         const payload_len = payload.len + tail.len;
         // The page limit counts the PLAIN size of the values, which the callers
@@ -1361,21 +1496,29 @@ pub const Writer = struct {
         if (stored_len > std.math.maxInt(i32)) return error.PageTooLarge;
         const checksum: ?u32 = if (writer.options.checksums) crc32.update(crc32.hash(stored), tail) else null;
         const header = try writer.pageHeader(.data, .{ .entries = entries, .rows = rows, .encoding = encoding, .sections = sections }, payload_len, stored_len, checksum);
-        writer.column_raw = std.math.add(u64, writer.column_raw, header.len + payload_len) catch return error.MetadataTooLarge;
-        if (writer.column_raw > std.math.maxInt(i64) - writer.group_raw) return error.MetadataTooLarge;
-        writer.column_encodings.add(encoding);
-        if (writer.staging) {
+        writer.current.raw = std.math.add(u64, writer.current.raw, header.len + payload_len) catch return error.MetadataTooLarge;
+        if (writer.current.raw > std.math.maxInt(i64) - writer.group_raw) return error.MetadataTooLarge;
+        writer.current.encodings.add(encoding);
+        if (writer.current.staging) {
+            const ahead = &writer.current.ahead_pages;
+            if (writer.state == .ahead) {
+                try ahead.ensureUnusedCapacity(writer.allocator, header.len + stored.len);
+                try writer.recordPage(ahead.items.len, header.len + stored.len, rows);
+                ahead.appendSliceAssumeCapacity(header);
+                ahead.appendSliceAssumeCapacity(stored);
+                return;
+            }
             // Reserve first: an allocation failure must not reach the sink writer,
             // which reports it as WriteFailed.
             try writer.staged.ensureUnusedCapacity(header.len + stored.len);
-            try writer.recordPage(writer.staged.written().len, header.len + stored.len, rows);
+            try writer.recordPage(ahead.items.len + writer.staged.written().len, header.len + stored.len, rows);
             try writer.staged.writer.writeAll(header);
             try writer.staged.writer.writeAll(stored);
             return;
         }
         const next = std.math.add(u64, writer.position, header.len + stored_len) catch return error.MetadataTooLarge;
         if (next > std.math.maxInt(i64)) return error.MetadataTooLarge;
-        if (writer.column_data_offset == null) writer.column_data_offset = writer.position;
+        if (writer.current.data_offset == null) writer.current.data_offset = writer.position;
         try writer.recordPage(writer.position, header.len + stored_len, rows);
         try writer.sink.writeAll(header);
         try writer.sink.writeAll(stored);
@@ -1462,32 +1605,34 @@ pub const Writer = struct {
     /// refers to the dictionary after this point, so the rest of the chunk
     /// streams. Staged offsets become file offsets.
     fn flushStaged(writer: *Writer) WriteError!void {
-        writer.staging = false;
+        writer.current.staging = false;
         if (writer.dictionary.len() > 0) {
             const payload = writer.dictionary.plain.items;
             if (payload.len > std.math.maxInt(i32)) return error.PageTooLarge;
             const stored = try writer.storePayload(payload, 0);
             const checksum: ?u32 = if (writer.options.checksums) crc32.hash(stored) else null;
             const header = try writer.pageHeader(.dictionary, .{ .entries = writer.dictionary.len() }, payload.len, stored.len, checksum);
-            writer.column_raw = std.math.add(u64, writer.column_raw, header.len + payload.len) catch return error.MetadataTooLarge;
-            if (writer.column_raw > std.math.maxInt(i64) - writer.group_raw) return error.MetadataTooLarge;
+            writer.current.raw = std.math.add(u64, writer.current.raw, header.len + payload.len) catch return error.MetadataTooLarge;
+            if (writer.current.raw > std.math.maxInt(i64) - writer.group_raw) return error.MetadataTooLarge;
             const next = std.math.add(u64, writer.position, header.len + stored.len) catch return error.MetadataTooLarge;
             if (next > std.math.maxInt(i64)) return error.MetadataTooLarge;
             try writer.sink.writeAll(header);
             try writer.sink.writeAll(stored);
             writer.position = next;
-            writer.column_dictionary = true;
+            writer.current.has_dictionary = true;
         }
-        if (writer.column_data_offset == null) writer.column_data_offset = writer.position;
+        if (writer.current.data_offset == null) writer.current.data_offset = writer.position;
         const base = writer.position;
-        for (writer.pages.items[writer.staged_first_page..]) |*entry| {
+        for (writer.current.pages.items) |*entry| {
             entry.offset = std.math.add(u64, entry.offset, base) catch return error.MetadataTooLarge;
         }
-        const staged = writer.staged.written();
-        const next = std.math.add(u64, writer.position, staged.len) catch return error.MetadataTooLarge;
-        if (next > std.math.maxInt(i64)) return error.MetadataTooLarge;
-        try writer.sink.writeAll(staged);
-        writer.position = next;
+        for ([_][]const u8{ writer.current.ahead_pages.items, writer.staged.written() }) |staged| {
+            const next = std.math.add(u64, writer.position, staged.len) catch return error.MetadataTooLarge;
+            if (next > std.math.maxInt(i64)) return error.MetadataTooLarge;
+            try writer.sink.writeAll(staged);
+            writer.position = next;
+        }
+        writer.current.ahead_pages.clearRetainingCapacity();
         writer.staged.clearRetainingCapacity();
     }
 
@@ -1497,8 +1642,9 @@ pub const Writer = struct {
     /// values of that one page.
     fn afterDataPage(writer: *Writer, used_dictionary: bool) WriteError!void {
         if (!used_dictionary or writer.dictionary.bytes() <= writer.options.max_dictionary_page_bytes) return;
-        writer.dict_enabled = false;
-        try writer.flushStaged();
+        writer.current.dict_enabled = false;
+        // Ahead of its row group only the first chunk has a place in the file.
+        if (writer.state != .ahead or writer.current.start != null) try writer.flushStaged();
     }
 
     /// Encodes the PLAIN bytes staged for a page, which hold `page_values`
@@ -1573,7 +1719,7 @@ pub const Writer = struct {
             var entry: PageEntry = .{
                 .offset = offset,
                 .size = size,
-                .first_row = writer.page_first_row,
+                .first_row = writer.current.page_first_row,
                 .nulls = page.nulls,
                 .null_page = page.count == 0 and page.nans == 0,
                 .valid = true,
@@ -1587,11 +1733,12 @@ pub const Writer = struct {
                 entry.lo_key = boundKey(page, false);
                 entry.hi_key = boundKey(page, true);
             }
-            if (writer.pages.items.len * @sizeOf(PageEntry) + writer.bound_bytes.items.len >= writer.options.max_footer_bytes) return error.MetadataTooLarge;
-            try writer.pages.append(writer.allocator, entry);
+            if (writer.indexed_pages * @sizeOf(PageEntry) + writer.bound_bytes.items.len >= writer.options.max_footer_bytes) return error.MetadataTooLarge;
+            try writer.current.pages.append(writer.allocator, entry);
+            writer.indexed_pages += 1;
         }
-        writer.page_first_row += rows;
-        try writer.column_bounds.merge(writer.allocator, writer.orders[writer.column], page);
+        writer.current.page_first_row += rows;
+        try writer.current.bounds.merge(writer.allocator, writer.orders[writer.column], page);
         page.reset();
         writer.dictionary.newPage();
     }
@@ -1644,7 +1791,7 @@ pub const Writer = struct {
 
     /// Chunk statistics of the column just written. Its pages are already merged.
     fn chunkStats(writer: *Writer) WriteError!ChunkStats {
-        const column = &writer.column_bounds;
+        const column = &writer.current.bounds;
         var stats: ChunkStats = .{ .nulls = column.nulls, .nans = column.nans, .min = null, .max = null };
         if (column.count > 0 or column.nans > 0) {
             stats.min = try writer.storeBoundOf(column, false);
@@ -1778,6 +1925,17 @@ pub const Writer = struct {
 
 /// The PLAIN size of one value of a fixed-width field, or null for a byte array
 /// or a type the writer does not take.
+/// Bytes of the values of a flat view from row `start` on.
+fn flatBytes(view: stream.ColumnView, start: usize) usize {
+    const batch = view.batch;
+    if (batch.physical_type == .byte_array) {
+        if (batch.offsets.items.len == 0) return 0;
+        const offsets = batch.byteArrayOffsets()[view.offset..][0 .. view.len + 1];
+        return offsets[view.len] - offsets[start];
+    }
+    return (view.len - start) * (batch.physical_type.fixedWidth(batch.type_length) orelse 1);
+}
+
 fn fixedValueBytes(field: Field) ?usize {
     if (field.physical_type == .boolean) return 1;
     return field.physical_type.fixedWidth(field.type_length);
@@ -2074,7 +2232,7 @@ test "[property] - [page cuts]: a page that the row limit ends is the one its en
         }
         var writer = try Writer.init(allocator, &sink.writer, &.{.{ .name = "x", .physical_type = .byte_array, .nullable = true }}, .{ .max_page_rows = random.intRangeAtMost(usize, 1, 200), .max_page_bytes = random.intRangeAtMost(usize, 100, 6000) });
         defer writer.deinit();
-        writer.dict_enabled = random.boolean();
+        writer.current.dict_enabled = random.boolean();
         var first: usize = 0;
         var at: usize = 0;
         while (first < entries.len) {

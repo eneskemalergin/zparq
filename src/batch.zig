@@ -95,6 +95,36 @@ pub const ColumnChunk = struct {
         batch.rep_levels.clearRetainingCapacity();
     }
 
+    /// Removes the first `rows` rows of a flat batch that owns its values.
+    pub fn dropRows(batch: *ColumnChunk, rows: usize) void {
+        std.debug.assert(batch.layout == .spaced and batch.max_repetition_level == 0 and batch.max_definition_level <= 1 and !batch.dictionary and batch.borrowed_values == null and rows <= batch.len);
+        if (rows == batch.len) return batch.clear();
+        const left = batch.len - rows;
+        if (batch.validity_bits.items.len > 0) {
+            if (batch.null_slots > 0) batch.null_slots -= rows - bits.count(batch.validity_bits.items, 0, rows);
+            bits.move(batch.validity_bits.items, 0, rows, left);
+            batch.validity_bits.shrinkRetainingCapacity((left + 7) / 8);
+        }
+        batch.null_entries = batch.null_slots;
+        if (batch.physical_type == .boolean) {
+            bits.move(batch.value_bytes.items, 0, rows, left);
+            batch.value_bytes.shrinkRetainingCapacity((left + 7) / 8);
+        } else if (batch.physical_type == .byte_array) {
+            const offsets = batch.offsets.items;
+            const base = offsets[rows];
+            dropFront(u8, &batch.bytes, base);
+            for (offsets[0 .. left + 1], offsets[rows..]) |*offset, old| offset.* = old - base;
+            batch.offsets.shrinkRetainingCapacity(left + 1);
+        } else {
+            const width = batch.value_bytes.items.len / batch.len;
+            @memmove(batch.value_bytes.items[0 .. left * width], batch.value_bytes.items[rows * width ..]);
+            batch.value_bytes.shrinkRetainingCapacity(left * width);
+        }
+        batch.len = left;
+        batch.value_count = left;
+        batch.row_count = left;
+    }
+
     /// The indices of a dictionary batch, one per value slot.
     pub fn dictionaryIndices(batch: *const ColumnChunk) []const u32 {
         std.debug.assert(batch.dictionary);
@@ -348,7 +378,28 @@ pub const LeafEntries = struct {
         entries.values = 0;
         entries.value_bytes = 0;
     }
+
+    /// Entries at the front, with the rows, the values, and the bytes in `plain` that are theirs.
+    pub const Front = struct { len: usize = 0, rows: usize = 0, values: usize = 0, plain: usize = 0 };
+
+    /// Removes the entries of `front`.
+    pub fn drop(entries: *LeafEntries, front: Front, byte_array: bool) void {
+        if (front.len == entries.len) return entries.clear();
+        dropFront(u16, &entries.def_levels, front.len);
+        if (entries.rep_levels.items.len > 0) dropFront(u16, &entries.rep_levels, front.len);
+        dropFront(u8, &entries.plain, front.plain);
+        entries.len -= front.len;
+        entries.row_count -= front.rows;
+        entries.values -= front.values;
+        if (byte_array) entries.value_bytes -= front.plain - 4 * front.values;
+    }
 };
+
+fn dropFront(comptime T: type, list: *std.ArrayList(T), count: usize) void {
+    const left = list.items.len - count;
+    @memmove(list.items[0..left], list.items[count..]);
+    list.shrinkRetainingCapacity(left);
+}
 
 fn largestIndex(indices: []const u32) u32 {
     var largest: u32 = 0;
@@ -412,4 +463,58 @@ test "[property] - [levels]: an entry short of its list is found at every positi
             try std.testing.expectEqual(alone, levelsFormLists(&.{1}, repetition[0..len], definition[0..len], null));
         }
     }
+}
+
+test "[property] - [batch]: rows dropped from the front leave the batch that the other rows make" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    for ([_]PhysicalType{ .boolean, .int32, .fixed_len_byte_array, .byte_array }) |physical| for (0..60) |round| {
+        const width: usize = if (physical == .int32) 4 else 3;
+        const count = random.intRangeAtMost(usize, 1, 40);
+        const dropped = random.uintAtMost(usize, count);
+        // The rows from `dropped` on, put in a batch of their own.
+        var whole: ColumnChunk = .{ .physical_type = physical, .max_definition_level = 1 };
+        defer whole.deinit(gpa);
+        var rest: ColumnChunk = .{ .physical_type = physical, .max_definition_level = 1 };
+        defer rest.deinit(gpa);
+        for (0..count) |row| {
+            const present = round % 3 == 0 or random.boolean();
+            const value: [6]u8 = if (present) @splat(random.int(u8)) else @splat(0);
+            const length = if (present) random.uintAtMost(usize, value.len) else 0;
+            for ([_]*ColumnChunk{ &whole, &rest }) |batch| {
+                if (batch == &rest and row < dropped) continue;
+                const at = batch.len;
+                if (at % 8 == 0) try batch.validity_bits.append(gpa, 0);
+                bits.set(batch.validity_bits.items, at, present);
+                switch (physical) {
+                    .boolean => {
+                        if (at % 8 == 0) try batch.value_bytes.append(gpa, 0);
+                        bits.set(batch.value_bytes.items, at, present and value[0] & 1 != 0);
+                    },
+                    .byte_array => {
+                        if (at == 0) try batch.offsets.append(gpa, 0);
+                        try batch.bytes.appendSlice(gpa, value[0..length]);
+                        try batch.offsets.append(gpa, @intCast(batch.bytes.items.len));
+                    },
+                    else => try batch.value_bytes.appendSlice(gpa, value[0..width]),
+                }
+                batch.len += 1;
+                batch.value_count += 1;
+                batch.row_count += 1;
+                batch.null_slots += @intFromBool(!present);
+                batch.null_entries = batch.null_slots;
+            }
+        }
+        whole.dropRows(dropped);
+        try std.testing.expectEqual([5]usize{ rest.len, rest.value_count, rest.row_count, rest.null_slots, rest.null_entries }, [5]usize{ whole.len, whole.value_count, whole.row_count, whole.null_slots, whole.null_entries });
+        for (0..rest.len) |i| {
+            try std.testing.expectEqual(rest.isNull(i), whole.isNull(i));
+            if (physical == .boolean) try std.testing.expectEqual(rest.boolean(i), whole.boolean(i));
+        }
+        if (physical != .boolean) try std.testing.expectEqualSlices(u8, rest.value_bytes.items, whole.value_bytes.items);
+        try std.testing.expectEqualSlices(u8, rest.bytes.items, whole.bytes.items);
+        try std.testing.expectEqualSlices(u32, rest.offsets.items, whole.offsets.items);
+    };
 }

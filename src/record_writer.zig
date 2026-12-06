@@ -3,11 +3,13 @@
 //! Each root record is shredded into the leaves of the file's Parquet schema.
 //! A flat or BOOLEAN leaf buffers a `ColumnChunk`; any other nested leaf
 //! buffers its levels and the PLAIN bytes of its values (`batch.LeafEntries`),
-//! which become its pages with no second pass over the values. The leaves hold
-//! rows until a row group is full, by rows or by logical bytes, and then one
-//! group is written through `writer.Writer`. A group ends on a root record
-//! boundary, and the writer's page limits apply to each group's pages. Input
-//! arrays are borrowed for the call only.
+//! which become its pages with no second pass over the values. A row group is
+//! written through `writer.Writer` when it is full, by rows or by logical bytes.
+//! Until then the leaves hold its rows. With a codec they hold only the last ones:
+//! the pages that the rows fill are encoded and compressed as they arrive, and wait
+//! until the leaves before theirs are written. Those of the first leaf wait for its
+//! dictionary only. A group ends on a root record boundary, and the writer's page limits
+//! apply to each group's pages. Input arrays are borrowed for the call only.
 
 const std = @import("std");
 const arrow = @import("arrow.zig");
@@ -41,6 +43,14 @@ pub const RecordWriter = struct {
     by_block: bool = true,
     block_rows: usize = arrow.block_rows,
     lanes: std.ArrayList(arrow.LaneBuffers) = .empty,
+    /// The chunk of each leaf in the open group, whose pages are encoded and compressed as
+    /// the rows that fill them arrive. Empty when the rows wait for the end of the group.
+    chunks: []writer_mod.OpenChunk = &.{},
+    /// Logical bytes of the rows added since pages were last encoded, and how many of them
+    /// make the next time. A column then has several pages at once, whose lookups share a
+    /// dictionary in the cache.
+    waiting: usize = 0,
+    window_bytes: usize = 8 * 1024 * 1024,
     options: RecordWriterOptions,
     rows: usize = 0,
     bytes: usize = 0,
@@ -69,7 +79,12 @@ pub const RecordWriter = struct {
         errdefer allocator.free(entries);
         @memset(entries, .{});
         const marks = try allocator.alloc(arrow.Mark, leaves.len);
-        return .{ .allocator = allocator, .records = records, .writer = writer, .leaves = leaves, .entries = entries, .marks = marks, .options = options };
+        errdefer allocator.free(marks);
+        // Pages that are not compressed take as much memory as the rows in them.
+        const ahead = options.writer.compression != .uncompressed and !options.writer.coalesce_pages;
+        const chunks = try allocator.alloc(writer_mod.OpenChunk, if (ahead) leaves.len else 0);
+        @memset(chunks, .{});
+        return .{ .allocator = allocator, .records = records, .writer = writer, .leaves = leaves, .entries = entries, .marks = marks, .chunks = chunks, .options = options };
     }
 
     /// Frees the buffers and the writer. Rows not yet flushed are dropped; an
@@ -77,6 +92,8 @@ pub const RecordWriter = struct {
     pub fn deinit(self: *RecordWriter) void {
         for (self.leaves) |*leaf| leaf.deinit(self.allocator);
         for (self.entries) |*entries| entries.deinit(self.allocator);
+        for (self.chunks) |*chunk| chunk.deinit(self.allocator);
+        self.allocator.free(self.chunks);
         self.allocator.free(self.leaves);
         self.allocator.free(self.entries);
         self.allocator.free(self.marks);
@@ -102,6 +119,7 @@ pub const RecordWriter = struct {
             if (self.by_block and count > 1) switch (try self.appendBlock(array, row, count)) {
                 .done => {
                     row += count;
+                    try self.encodeAhead();
                     continue;
                 },
                 .too_large => {
@@ -114,6 +132,7 @@ pub const RecordWriter = struct {
             // that has one.
             const stop = row + @max(count, 1);
             while (row < stop) : (row += 1) try self.appendRow(array, row);
+            try self.encodeAhead();
         }
     }
 
@@ -156,7 +175,9 @@ pub const RecordWriter = struct {
         if (self.rows == 0) return;
         errdefer self.state = .failed;
         try self.writer.beginRowGroup(self.rows);
-        for (self.leaves, self.entries, self.records.columns, self.records.direct) |*leaf, *entries, column, direct| {
+        for (self.leaves, self.entries, self.records.columns, self.records.direct, 0..) |*leaf, *entries, column, direct, index| {
+            const ahead: ?*writer_mod.OpenChunk = if (self.chunks.len > 0 and self.chunks[index].ahead) &self.chunks[index] else null;
+            if (ahead) |chunk| try self.writer.resumeChunk(chunk);
             // A flat leaf has one entry per row, and its values are copied as a column.
             if (direct) {
                 try self.writer.appendEntries(entries);
@@ -166,11 +187,13 @@ pub const RecordWriter = struct {
                 try self.writer.appendLeaf(leaf);
             }
             try self.writer.endColumn();
+            if (ahead) |chunk| self.writer.returnChunk(chunk);
         }
         for (self.leaves) |*leaf| leaf.clear();
         for (self.entries) |*entries| entries.clear();
         self.rows = 0;
         self.bytes = 0;
+        self.waiting = 0;
     }
 
     /// Writes the last group and the footer, then flushes the sink. The writer
@@ -196,10 +219,31 @@ pub const RecordWriter = struct {
                 try self.flush();
                 continue;
             }
-            const cost = try arrow.shredFlat(&self.records, self.allocator, self.leaves, array, row, fit.count);
-            self.rows += fit.count;
-            self.bytes += cost;
-            row += fit.count;
+            const stop = row + fit.count;
+            while (row < stop) {
+                // Rows of about the same size as these fill the window.
+                const window = if (self.chunks.len == 0) stop - row else (self.window_bytes -| self.waiting) / @max(1, fit.cost / fit.count) +| 1;
+                const count = @min(stop - row, window);
+                const cost = try arrow.shredFlat(&self.records, self.allocator, self.leaves, array, row, count);
+                self.rows += count;
+                self.bytes += cost;
+                self.waiting += cost;
+                row += count;
+                try self.encodeAhead();
+            }
+        }
+    }
+
+    /// Encodes the pages that the buffered rows fill, once enough rows wait.
+    fn encodeAhead(self: *RecordWriter) WriteError!void {
+        if (self.chunks.len == 0 or self.waiting < self.window_bytes) return;
+        self.waiting = 0;
+        for (self.chunks, self.leaves, self.entries, self.records.columns, self.records.direct, 0..) |*chunk, *leaf, *entries, column, direct, index| {
+            if (direct) {
+                try self.writer.encodeAhead(index, chunk, .{ .entries = entries });
+            } else if (column.max_definition_level <= 1 and column.max_repetition_level == 0) {
+                try self.writer.encodeAhead(index, chunk, .{ .flat = leaf });
+            }
         }
     }
 
@@ -219,6 +263,7 @@ pub const RecordWriter = struct {
         }
         self.rows += count;
         self.bytes += cost;
+        self.waiting += cost;
         var most: usize = 0;
         for (self.lanes.items) |lanes| most = @max(most, lanes.index.items.len);
         if (count == self.block_rows and most <= arrow.block_entries / 4) self.block_rows = @min(2 * count, arrow.block_rows);
@@ -237,5 +282,6 @@ pub const RecordWriter = struct {
         if (cost > self.options.max_group_bytes) return error.GroupTooLarge;
         self.rows += 1;
         self.bytes += cost;
+        self.waiting += cost;
     }
 };

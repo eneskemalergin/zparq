@@ -1,5 +1,6 @@
 //! `RecordWriter` shreds rows in blocks, and one by one where a block does not do. Both write
-//! the same file and refuse the same input, for any nested Arrow data.
+//! the same file and refuse the same input, for any nested Arrow data. So do pages that are
+//! encoded as their rows arrive, and pages of rows that wait for the end of their group.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -13,6 +14,8 @@ const Maker = struct {
     /// Longest list, and whether to break one array.
     longest: usize,
     breaks: bool,
+    /// Whether values repeat, so that a dictionary stays small.
+    repeats: bool = false,
 
     const Field = struct { schema: *Arrow.Schema, array: *Arrow.Array };
     const Leaf = enum { boolean, int8, uint16, int32, int64, bytes3, decimal, string, large_string, view };
@@ -93,7 +96,7 @@ const Maker = struct {
             try buffers.append(arena, offsets.ptr);
             if (text) {
                 const bytes = try arena.alloc(u8, end + 1);
-                for (bytes) |*byte| byte.* = random.intRangeAtMost(u8, ' ', '~');
+                for (bytes) |*byte| byte.* = if (maker.repeats) 'a' else random.intRangeAtMost(u8, ' ', '~');
                 if (broken) bytes[random.uintLessThan(usize, bytes.len)] = 0xff;
                 try buffers.append(arena, bytes.ptr);
             } else {
@@ -124,6 +127,9 @@ const Maker = struct {
             const values = try arena.alignedAlloc(u8, .@"16", count * width + 1);
             random.bytes(values);
             if (width == 16) for (0..count) |i| std.mem.writeInt(i128, values[i * 16 ..][0..16], random.int(i64), .little);
+            if (maker.repeats) for (values, 0..) |*byte, i| {
+                byte.* &= if (i % width == 0) 3 else 0;
+            };
             try buffers.append(arena, values.ptr);
         }
         return maker.copy(Arrow.Array{ .length = @intCast(length), .offset = @intCast(offset), .null_count = nulls, .n_buffers = @intCast(buffers.items.len), .buffers = buffers.items.ptr, .n_children = @intCast(children.len), .children = if (children.len > 0) children.ptr else null });
@@ -140,6 +146,24 @@ fn write(schema: *const Arrow.Schema, arrays: []const *Arrow.Array, options: zpa
     for (arrays) |array| try writer.writeArray(array);
     try writer.finish();
     return output;
+}
+
+/// What was encoded before the row group of its rows ended: the chunks that had pages, and the
+/// bytes in the sink, summed up after each array.
+const Ahead = struct { chunks: usize = 0, bytes: u64 = 0 };
+
+/// `write` with the pages encoded each time that `window` logical bytes of rows wait. Adds what
+/// was ahead to `ahead`.
+fn writeAhead(allocator: std.mem.Allocator, output: *std.Io.Writer, schema: *const Arrow.Schema, arrays: []const *Arrow.Array, options: zparq.writer.RecordWriterOptions, window: usize, ahead: *Ahead) !void {
+    var writer = try zparq.writer.RecordWriter.init(allocator, output, schema, options);
+    defer writer.deinit();
+    writer.window_bytes = window;
+    for (arrays) |array| {
+        try writer.writeArray(array);
+        for (writer.chunks) |chunk| ahead.chunks += @intFromBool(chunk.ahead);
+        if (writer.writer.groups.items.len == 0) ahead.bytes += writer.writer.position - 4;
+    }
+    try writer.finish();
 }
 
 test "[property] - [record blocks]: blocks of rows write the file that single rows write, or fail as they do" {
@@ -177,6 +201,113 @@ test "[property] - [record blocks]: blocks of rows write the file that single ro
     }
     // Neither all nor none of the broken input is refused.
     try std.testing.expect(refused < 24);
+}
+
+/// Random arrays of a random schema: flat rows in every second round.
+fn randomArrays(maker: Maker, round: usize, arrays: []*Arrow.Array, most_rows: usize) !Arrow.Schema {
+    const random = maker.random;
+    const fields = try maker.arena.alloc(*Arrow.Schema, random.intRangeAtMost(usize, 1, 3));
+    for (fields, 0..) |*field, i| field.* = try maker.schema(([_][*:0]const u8{ "x", "y", "z" })[i], if (round % 2 == 0) 0 else 2);
+    for (arrays) |*array| {
+        const rows = random.uintAtMost(usize, most_rows);
+        const children = try maker.arena.alloc(*Arrow.Array, fields.len);
+        for (children, fields) |*child, field| child.* = try maker.array(field, rows);
+        array.* = try maker.copy(Arrow.Array{ .length = @intCast(rows), .n_buffers = 1, .buffers = &.{null}, .n_children = @intCast(children.len), .children = children.ptr });
+    }
+    return .{ .format = "+s", .name = "", .n_children = @intCast(fields.len), .children = fields.ptr };
+}
+
+test "[property] - [record pages]: pages encoded as their rows arrive make the file that waiting rows make" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    var ahead: Ahead = .{};
+    for (0..40) |round| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const maker: Maker = .{ .arena = arena.allocator(), .random = random, .longest = 3, .breaks = false, .repeats = round % 4 < 2 };
+        var arrays: [3]*Arrow.Array = undefined;
+        const schema = try randomArrays(maker, round, &arrays, 150);
+        const options: zparq.writer.RecordWriterOptions = .{
+            .max_group_rows = if (random.boolean()) 1 << 20 else random.intRangeAtMost(usize, 1, 300),
+            .writer = .{
+                .compression = ([_]zparq.metadata.Codec{ .snappy, .snappy, .zstd, .lz4_raw, .uncompressed })[random.uintLessThan(usize, 5)],
+                .coalesce_pages = random.uintLessThan(u8, 8) == 0,
+                .page_version = random.enumValue(zparq.writer.PageVersion),
+                .dictionary = random.enumValue(zparq.writer.DictionaryPolicy),
+                .max_dictionary_page_bytes = random.intRangeAtMost(usize, 8, 400),
+                .encodings = .{ .integer = random.enumValue(zparq.writer.IntegerEncoding), .byte_array = random.enumValue(zparq.writer.ByteArrayEncoding) },
+                .max_page_rows = random.intRangeAtMost(usize, 1, 60),
+                .max_page_bytes = random.intRangeAtMost(usize, 80, 900),
+                .page_index = random.boolean(),
+                .statistics = random.boolean(),
+            },
+        };
+        var expected: std.Io.Writer.Allocating = .init(gpa);
+        defer expected.deinit();
+        try writeAhead(gpa, &expected.writer, &schema, &arrays, options, std.math.maxInt(usize), &ahead);
+        const waited = ahead;
+        var actual: std.Io.Writer.Allocating = .init(gpa);
+        defer actual.deinit();
+        try writeAhead(gpa, &actual.writer, &schema, &arrays, options, random.intRangeAtMost(usize, 1, 4000), &ahead);
+        try std.testing.expectEqualSlices(u8, expected.written(), actual.written());
+        if (round == 0) try std.testing.expectEqual(Ahead{}, waited);
+    }
+    // Most rounds had pages before the end of a group, and some wrote those of the first column.
+    try std.testing.expect(ahead.chunks > 40 and ahead.bytes > 0);
+}
+
+test "[unit] - [record pages]: the first column is written while rows arrive, and the next one waits" {
+    var values: [400]i64 = undefined;
+    for (&values, 0..) |*value, i| value.* = @intCast(i * 7919);
+    var x: Arrow.Schema = .{ .format = "l", .name = "x" };
+    var y: Arrow.Schema = .{ .format = "l", .name = "y" };
+    var fields = [_]*Arrow.Schema{ &x, &y };
+    const schema: Arrow.Schema = .{ .format = "+s", .name = "", .n_children = 2, .children = &fields };
+    var buffers = [_]?*const anyopaque{ null, &values };
+    var column: Arrow.Array = .{ .length = values.len, .n_buffers = 2, .buffers = &buffers };
+    var columns = [_]*Arrow.Array{ &column, &column };
+    var array: Arrow.Array = .{ .length = values.len, .n_buffers = 1, .buffers = &.{null}, .n_children = 2, .children = &columns };
+
+    // The dictionary has room for four values, so it ends with the first page of a column.
+    const options: zparq.writer.RecordWriterOptions = .{ .writer = .{ .compression = .snappy, .dictionary = .all, .max_dictionary_page_bytes = 32, .max_page_rows = 50 } };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.RecordWriter.init(gpa, &output.writer, &schema, options);
+    defer writer.deinit();
+    writer.window_bytes = 1600;
+    try writer.writeArray(&array);
+    // Two such columns have pages of the same size.
+    const waiting = writer.chunks[1].ahead_pages.items.len;
+    try std.testing.expectEqual(@as(usize, 0), writer.chunks[0].ahead_pages.items.len);
+    try std.testing.expect(waiting > 0 and output.written().len >= 4 + waiting);
+    try writer.finish();
+
+    var expected: std.Io.Writer.Allocating = .init(gpa);
+    defer expected.deinit();
+    var ahead: Ahead = .{};
+    try writeAhead(gpa, &expected.writer, &schema, &.{&array}, options, std.math.maxInt(usize), &ahead);
+    try std.testing.expectEqualSlices(u8, expected.written(), output.written());
+}
+
+test "[failure] - [record pages]: an allocation failure while pages are encoded ahead leaves no leak" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(7);
+    for (0..2) |round| {
+        const maker: Maker = .{ .arena = arena.allocator(), .random = prng.random(), .longest = 2, .breaks = false, .repeats = true };
+        var arrays: [2]*Arrow.Array = undefined;
+        const schema = try randomArrays(maker, round, &arrays, 40);
+        var ahead: Ahead = .{};
+        try std.testing.checkAllAllocationFailures(gpa, discardAhead, .{ &schema, @as([]const *Arrow.Array, &arrays), &ahead });
+        try std.testing.expect(ahead.chunks > 0);
+    }
+}
+
+fn discardAhead(allocator: std.mem.Allocator, schema: *const Arrow.Schema, arrays: []const *Arrow.Array, ahead: *Ahead) !void {
+    var buffer: [256]u8 = undefined;
+    var sink: std.Io.Writer.Discarding = .init(&buffer);
+    try writeAhead(allocator, &sink.writer, schema, arrays, .{ .writer = .{ .compression = .snappy, .dictionary = .all, .max_page_rows = 8, .max_dictionary_page_bytes = 24 } }, 200, ahead);
 }
 
 test "[edge] - [record blocks]: rows with long lists are shredded in smaller blocks" {
