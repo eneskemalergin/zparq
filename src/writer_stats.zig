@@ -461,6 +461,21 @@ test "[unit] - [decimal order]: compares two's complement values of different le
     try std.testing.expectEqual(std.math.Order.eq, compareSignedBigEndian(&.{}, &.{0x00}));
 }
 
+test "[property] - [decimal order]: values compare as their numbers, however many bytes each has" {
+    const numbers = [_]i32{ -40000, -32768, -300, -129, -128, -5, -1, 0, 1, 5, 127, 128, 255, 300, 32767, 40000 };
+    for (numbers) |a| for (numbers) |b| {
+        var wide_a: [4]u8 = undefined;
+        var wide_b: [4]u8 = undefined;
+        std.mem.writeInt(i32, &wide_a, a, .big);
+        std.mem.writeInt(i32, &wide_b, b, .big);
+        for ([_]u5{ 0, 1, 2, 3 }) |skip_a| for ([_]u5{ 0, 1, 2, 3 }) |skip_b| {
+            // Only the lengths whose first bit is the number's sign.
+            if (a << 8 * skip_a >> 8 * skip_a != a or b << 8 * skip_b >> 8 * skip_b != b) continue;
+            try std.testing.expectEqual(std.math.order(a, b), compareSignedBigEndian(wide_a[skip_a..], wide_b[skip_b..]));
+        };
+    };
+}
+
 test "[unit] - [float order]: total keys follow IEEE 754 totalOrder, with -0.0 below +0.0" {
     const values = [_]f64{ -std.math.nan(f64), -std.math.inf(f64), -2.0, -0.5, -0.0, 0.0, 0.5, 2.0, std.math.inf(f64), std.math.nan(f64) };
     for (values[0 .. values.len - 1], values[1..]) |low, high| {

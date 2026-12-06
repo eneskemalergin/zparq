@@ -111,3 +111,13 @@ test "[failure] - [budget]: an in-place resize counts its growth against the lim
     gpa.free(grown);
     try std.testing.expectEqual(@as(usize, 0), budget.used);
 }
+
+test "[edge] - [budget]: an allocation may fill the budget to its last byte" {
+    var budget: Budget = .{ .used = 0, .limit = 32 };
+    var charged: Allocator = .{ .backing = std.testing.allocator, .budget = &budget };
+    const gpa = charged.allocator();
+    try std.testing.expectError(error.OutOfMemory, gpa.alloc(u8, 33));
+    const bytes = try gpa.alloc(u8, 32);
+    defer gpa.free(bytes);
+    try std.testing.expectError(error.OutOfMemory, gpa.alloc(u8, 1));
+}

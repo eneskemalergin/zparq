@@ -161,3 +161,19 @@ pub fn releaseArray(array: *arrow.Array) callconv(.c) void {
     array.private_data = null;
     owner.release();
 }
+
+test "[edge] - [record pool]: a released block stays only while the pool is open and has room for it" {
+    const gpa = std.testing.allocator;
+    const pool = try Pool.create(gpa, 1);
+    pool.byte_limit = 128;
+    pool.give(try gpa.alignedAlloc(u8, .@"64", 192));
+    try std.testing.expectEqual(@as(u128, 0), pool.retainedBytes());
+    pool.give(try gpa.alignedAlloc(u8, .@"64", 128));
+    try std.testing.expectEqual(@as(u128, 128), pool.retainedBytes());
+    const block = try pool.take(100);
+    try std.testing.expectEqual(@as(usize, 128), block.len);
+    pool.close();
+    pool.give(block);
+    try std.testing.expectEqual(@as(u128, 0), pool.retainedBytes());
+    pool.release();
+}

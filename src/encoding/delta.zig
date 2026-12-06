@@ -432,6 +432,31 @@ test "[edge] - [delta integers]: wraps physical values and rejects truncated min
     try std.testing.expectEqualSlices(i32, &.{ std.math.maxInt(i32), std.math.minInt(i32) }, &pair);
 }
 
+test "[failure] - [delta integers]: a header whose blocks do not divide into miniblocks of 32 is corrupt" {
+    var out: [1]i64 = undefined;
+    // The size of a block and the number of miniblocks in it.
+    for ([_]struct { block: u64, minis: u64, valid: bool }{
+        .{ .block = 128, .minis = 4, .valid = true },
+        .{ .block = 128, .minis = 1, .valid = true },
+        .{ .block = 0, .minis = 1, .valid = false },
+        .{ .block = 64, .minis = 2, .valid = false },
+        .{ .block = 1 << 32, .minis = 4, .valid = false },
+        .{ .block = 128, .minis = 0, .valid = false },
+        .{ .block = 4224, .minis = 130, .valid = false },
+        .{ .block = 128, .minis = 8, .valid = false },
+    }) |case| {
+        var bytes: [32]u8 = undefined;
+        var header = std.Io.Writer.fixed(&bytes);
+        // One value, 7 as a zigzag number, needs no block after the header.
+        for ([_]u64{ case.block, case.minis, 1, 14 }) |number| try header.writeUleb128(number);
+        const result = decode(i64, header.buffered(), &out);
+        if (case.valid) {
+            try std.testing.expectEqual(header.buffered().len, try result);
+            try std.testing.expectEqual(@as(i64, 7), out[0]);
+        } else try std.testing.expectError(error.CorruptPage, result);
+    }
+}
+
 test "[property] - [delta stepping]: steps and skips agree with one-shot decoding" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});

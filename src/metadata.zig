@@ -1294,6 +1294,18 @@ test "[failure] - [row group]: rejects a row group field with the wrong wire typ
     }
 }
 
+test "[failure] - [row group]: rejects a row group without its columns or its row count" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // An empty list of columns (1), the byte size 0 (2), and three rows (3).
+    var r = thrift.Reader.init(&.{ 0x1c, 0x19, 0x0c, 0x16, 0x00, 0x16, 0x06, 0x00 });
+    try std.testing.expectEqual(@as(i64, 3), (try parseRowGroups(arena.allocator(), &r, &.{}))[0].num_rows);
+    for ([_][]const u8{ &.{ 0x1c, 0x26, 0x00, 0x16, 0x06, 0x00 }, &.{ 0x1c, 0x19, 0x0c, 0x16, 0x00, 0x00 } }) |bytes| {
+        r = thrift.Reader.init(bytes);
+        try std.testing.expectError(error.InvalidMetadata, parseRowGroups(arena.allocator(), &r, &.{}));
+    }
+}
+
 test "[unit] - [logical type]: reads the UUID, JSON, BSON, VARIANT, GEOMETRY, and GEOGRAPHY members" {
     // Each union member is one field of the LogicalType struct.
     var r = thrift.Reader.init(&.{ 0xec, 0x00, 0x00 });

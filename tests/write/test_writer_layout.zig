@@ -403,6 +403,43 @@ test "[edge] - [writer pages]: a value larger than a page is refused inside a lo
     try std.testing.expectError(error.PageTooLarge, writer.appendLeaf(&batch));
 }
 
+test "[edge] - [writer pages]: a value that fills a page to its last byte fits, inside a long row too" {
+    const schema = [_]zparq.metadata.SchemaNode{ list_schema[0], list_schema[1], list_schema[2], .{ .name = "element", .repetition = .optional, .physical_type = .byte_array } };
+    // A page of 64 bytes has eight for its two level sections, and an entry takes six for its
+    // levels and four for its length, which leaves 46.
+    for ([_]usize{ 46, 47 }) |longest| {
+        var batch: zparq.ColumnChunk = .{ .physical_type = .byte_array, .max_definition_level = 3, .max_repetition_level = 1, .element_definition_level = 2 };
+        defer batch.deinit(gpa);
+        try batch.offsets.append(gpa, 0);
+        for ([_]usize{ 30, longest }, 0..) |length, i| {
+            try batch.rep_levels.append(gpa, @intFromBool(i > 0));
+            try batch.def_levels.append(gpa, 3);
+            try batch.bytes.appendNTimes(gpa, 'x', length);
+            try batch.offsets.append(gpa, @intCast(batch.bytes.items.len));
+        }
+        batch.len = 2;
+        batch.value_count = 2;
+        batch.row_count = 1;
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        var writer = try Writer.initSchema(gpa, &output.writer, &schema, .{ .max_page_bytes = 64, .dictionary = .off });
+        defer writer.deinit();
+        try writer.beginRowGroup(1);
+        if (longest == 47) {
+            try std.testing.expectError(error.PageTooLarge, writer.appendLeaf(&batch));
+            continue;
+        }
+        try writer.appendLeaf(&batch);
+        try writer.endColumn();
+        try writer.finish();
+        var reader = try zparq.openBuffer(gpa, output.written(), .{});
+        defer reader.deinit();
+        var read = try reader.readColumn(gpa, 0, 0, .{});
+        defer read.deinit(gpa);
+        try std.testing.expectEqualStrings(batch.byteArray(1), read.byteArray(1));
+    }
+}
+
 test "[property] - [writer pages]: lists of any lengths read back, and each page holds what fits it" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     const random = prng.random();

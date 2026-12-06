@@ -1314,26 +1314,6 @@ test "[unit] - [validity]: a grown bitmap keeps no bits past its last slot" {
     try std.testing.expectEqual(@as(u8, 0x49), batch.validity_bits.items[0]);
 }
 
-fn packGroupsForTest(gpa: std.mem.Allocator, out: *std.ArrayList(u8), values: []const u32, width: u8) !void {
-    if (values.len == 0) return;
-    const groups = (values.len + 7) / 8;
-    var header: u64 = (@as(u64, groups) << 1) | 1;
-    while (header >= 0x80) : (header >>= 7) try out.append(gpa, @as(u8, @truncate(header)) | 0x80);
-    try out.append(gpa, @truncate(header));
-    var acc: u64 = 0;
-    var nbits: u6 = 0;
-    for (0..groups * 8) |index| {
-        const value: u64 = if (index < values.len) values[index] else 0;
-        acc |= (value & ((@as(u64, 1) << @intCast(width)) - 1)) << nbits;
-        nbits += @intCast(width);
-        while (nbits >= 8) {
-            try out.append(gpa, @truncate(acc));
-            acc >>= 8;
-            nbits -= 8;
-        }
-    }
-}
-
 test "[property] - [dictionary gather]: block gather matches a per-slot reference" {
     const gpa = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
@@ -1477,6 +1457,23 @@ test "[unit] - [decode]: dense dictionary gather fills runs and decodes packed b
     // The run's index 2 is past a two-entry dictionary.
     var short = try rle.Decoder.init(&body, 2);
     try std.testing.expectError(error.CorruptPage, gatherDense(4, &region, std.mem.sliceAsBytes(dict[0..2]), 2, &short, expected.len));
+}
+
+test "[failure] - [decode]: an index equal to the dictionary's size is corrupt in a run and in a packed group" {
+    const dict = [_]i32{ 10, 20, 30 };
+    var out: [8]i32 = undefined;
+    // A run of eight, and one group of eight packed at two bits, each with the largest index 2
+    // and then with 3.
+    for ([_]struct { bytes: []const u8, valid: bool }{
+        .{ .bytes = &.{ 16, 2 }, .valid = true },
+        .{ .bytes = &.{ 16, 3 }, .valid = false },
+        .{ .bytes = &.{ 3, 0b10_01_00_10, 0b00_10_01_00 }, .valid = true },
+        .{ .bytes = &.{ 3, 0b10_01_00_10, 0b11_10_01_00 }, .valid = false },
+    }) |case| {
+        var decoder = try rle.Decoder.init(case.bytes, 2);
+        const result = gatherDense(4, std.mem.sliceAsBytes(&out), std.mem.sliceAsBytes(&dict), dict.len, &decoder, out.len);
+        if (case.valid) try result else try std.testing.expectError(error.CorruptPage, result);
+    }
 }
 
 test "[unit] - [decode]: seven-byte dictionary gather moves whole entries" {

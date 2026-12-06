@@ -347,6 +347,18 @@ test "[unit] - [record writer]: the byte limit cuts groups between records" {
     try std.testing.expectEqualSlices(usize, &.{ 2, 1, 1 }, groups.items);
 }
 
+test "[failure] - [record writer]: a group limit of zero is refused before the magic is written" {
+    var input: Input = .{};
+    var built: Built = .{};
+    built.build(&input);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    for ([_]zparq.writer.RecordWriterOptions{ .{ .max_group_rows = 0 }, .{ .max_group_bytes = 0 }, .{ .max_group_rows = std.math.maxInt(usize) } }) |options| {
+        try std.testing.expectError(error.InvalidOptions, zparq.writer.RecordWriter.init(gpa, &output.writer, &built.root, options));
+    }
+    try std.testing.expectEqual(@as(usize, 0), output.written().len);
+}
+
 test "[failure] - [record writer]: a record larger than the group limit fails the writer" {
     var input: Input = .{};
     var built: Built = .{};
