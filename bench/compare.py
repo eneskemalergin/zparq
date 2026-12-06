@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares two versions of zparq on real files in about a minute.
 
-    python3 bench/compare.py [BASE] [--seconds N] [--reads FILE...] [--writes FILE...]
+    python3 bench/compare.py [BASE] [--seconds N] [--reads FILE...] [--writes FILE...] [--snappy FILE...]
 
 BASE is a git revision, `main` by default, and the working tree is the other version. Both
 are built as validation/run.sh builds its timed adapters. A build of a revision is kept
@@ -12,7 +12,9 @@ of the machine falls on both alike. A row gives the median time of each, their r
 ratio of the instructions they execute, and their peak memory. Instructions do not vary
 with the load, so they settle a small difference that the times leave open: under about
 3% a time ratio alone says nothing. Reads stream every column, and writes read a file and
-write it to a counting sink. Both run with the allocator's default settings.
+write it to a counting sink: with the writer's defaults, which do not compress, and with
+Snappy and a dictionary on every column. All run with the allocator's default settings. A
+BASE whose writer adapter has no Snappy is compared without those rows.
 
 The comparison holds the lock that the timed stages of validation hold.
 """
@@ -34,6 +36,7 @@ LOCK = "/var/tmp/zparq-real-time.lock"
 # columns, and one page per column.
 READS = ["yellow_tripdata_2024-01", "lineitem_sf0_1_duckdb", "orders_sf1_duckdb", "hits_1", "events-nested-1m", "imdb_train", "columns-1000", "timeseries-1m"]
 WRITES = ["yellow_tripdata_2024-01", "lineitem_sf0_1_duckdb", "events-nested-200k", "timeseries-1m"]
+SNAPPY = ["yellow_tripdata_2024-01", "lineitem_sf0_1_duckdb", "events-nested-200k", "timeseries-1m", "imdb_train"]
 MIN_ROUNDS = 3
 
 
@@ -64,6 +67,10 @@ def base_build(revision: str) -> tuple[str, Path]:
     return commit[:8], prefix / "bin"
 
 
+class Failed(Exception):
+    """A run that did not exit with 0."""
+
+
 def once(argv) -> tuple[float, float]:
     """The seconds and the peak MiB of one run. GNU time starts it, since a child of this
     process would report this process's own size when its peak is smaller."""
@@ -72,7 +79,7 @@ def once(argv) -> tuple[float, float]:
     done = subprocess.run(["/usr/bin/time", "-f", "%M", *argv], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=environment)
     seconds = time.perf_counter() - start
     if done.returncode:
-        raise SystemExit(f"exit {done.returncode}: {' '.join(argv)}")
+        raise Failed(f"exit {done.returncode}: {' '.join(argv)}")
     return seconds, int(done.stderr.split()[-1]) / 1024
 
 
@@ -90,9 +97,10 @@ def main() -> int:
     parser.add_argument("base", nargs="?", default="main", help="the git revision to compare with")
     parser.add_argument("--seconds", type=float, default=45, help="time for the runs, builds apart")
     parser.add_argument("--reads", nargs="*", default=READS, metavar="FILE", help="corpus files to read")
-    parser.add_argument("--writes", nargs="*", default=WRITES, metavar="FILE", help="corpus files to write")
+    parser.add_argument("--writes", nargs="*", default=WRITES, metavar="FILE", help="corpus files to write uncompressed")
+    parser.add_argument("--snappy", nargs="*", default=SNAPPY, metavar="FILE", help="corpus files to write with Snappy and dictionaries")
     args = parser.parse_args()
-    cases = [("read", name) for name in args.reads] + [("write", name) for name in args.writes]
+    cases = [("read", name) for name in args.reads] + [("write", name) for name in args.writes] + [("snappy", name) for name in args.snappy]
     missing = [name for _, name in cases if not (REAL / f"{name}.parquet").exists()]
     if missing:
         parser.error(f"not in the corpus ({REAL}): {', '.join(missing)}")
@@ -102,14 +110,25 @@ def main() -> int:
     def command(binaries: Path, case) -> list[str]:
         kind, file = case
         path = str(REAL / f"{file}.parquet")
-        return [str(binaries / "zparq-stream"), path] if kind == "read" else [str(binaries / "zparq-record-write"), path, "--discard"]
+        if kind == "read":
+            return [str(binaries / "zparq-stream"), path]
+        return [str(binaries / "zparq-record-write"), path, "--discard", *(["--snappy", "--dictionaries"] if kind == "snappy" else [])]
 
     with open(LOCK, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        samples = {case: ([], []) for case in cases}
         # The first runs fill the page cache and are not counted.
-        for case in cases:
-            once(command(base, case))
+        for case in list(cases):
+            try:
+                once(command(base, case))
+            except Failed:
+                if case[0] != "snappy":
+                    raise
+                cases.remove(case)
+        if args.snappy and not any(kind == "snappy" for kind, _ in cases):
+            print(f"{name} cannot write with Snappy from its adapter; its rows are left out")
+        if not cases:
+            raise Failed("no row is left to compare")
+        samples = {case: ([], []) for case in cases}
         end = time.monotonic() + args.seconds
         rounds = 0
         while rounds < MIN_ROUNDS or time.monotonic() < end:
@@ -132,4 +151,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Failed as failure:
+        sys.exit(str(failure))

@@ -14,7 +14,9 @@ work does. The counts belong to one compiler and one processor, which the table 
 another, nothing is compared.
 
 Modes: read (every field as Arrow arrays), dictionary and views (the byte-array fields in
-that form), and write (the file's records written by the record writer to a counting sink).
+that form), and the file's records written by the record writer to a counting sink, with its
+defaults (write) and with Snappy and a dictionary on every column (write-snappy), which is
+how PyArrow writes unless it is told otherwise.
 """
 
 import argparse
@@ -34,15 +36,16 @@ READ = ["yellow_tripdata_2024-01", "green_tripdata_2024-01", "hits_1", "imdb_tra
         "lineitem_sf0_1_duckdb", "orders_sf1_duckdb"]
 STRINGS = ["yellow_tripdata_2024-01", "hits_1", "imdb_train", "matrix-snappy-v1"]
 WRITE = ["yellow_tripdata_2024-01", "imdb_train", "events-nested-200k", "timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb", "matrix-none-v1"]
-CASES = [("read", name) for name in READ] + [(mode, name) for mode in ("dictionary", "views") for name in STRINGS] + [("write", name) for name in WRITE]
+SNAPPY = ["yellow_tripdata_2024-01", "hits_1", "imdb_train", "events-nested-1m", "timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb", "orders_sf1_duckdb"]
+CASES = [("read", name) for name in READ] + [(mode, name) for mode in ("dictionary", "views") for name in STRINGS] + [("write", name) for name in WRITE] + [("write-snappy", name) for name in SNAPPY]
 MORE_WORK = 1.02
 MORE_MEMORY = 1.05
 
 
 def command(args, mode, name):
     path = args.real / f"{name}.parquet"
-    if mode == "write":
-        return [args.bin / "zparq-record-write", path, "--discard"]
+    if mode.startswith("write"):
+        return [args.bin / "zparq-record-write", path, "--discard", *(["--snappy", "--dictionaries"] if mode == "write-snappy" else [])]
     if mode == "read":
         return [args.bin / "zparq-stream", path]
     return [args.bin / "zparq-stream", f"--{mode}", ",".join(map(str, byte_array_fields(path))), path]

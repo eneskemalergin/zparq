@@ -58,10 +58,10 @@ Settings come from the environment for `run`, and from the options of the same n
 ```bash
 python3 bench/compare.py                 # the working tree against main
 python3 bench/compare.py v0.2.0          # against any revision
-python3 bench/compare.py HEAD~1 --seconds 20 --reads hits_1 --writes
+python3 bench/compare.py HEAD~1 --seconds 20 --reads hits_1 --writes --snappy
 ```
 
-It builds both versions, runs them in turns on eight files read and four written, and prints for each the times, their ratio, the ratio of the instructions, and the peak memory. Instructions do not vary with the load of the machine, so they settle a difference of a few percent that the times leave open. It times no other reader; `run` does.
+It builds both versions, runs them in turns on eight files read, four written with the writer's defaults, and five written with Snappy and a dictionary on every column, and prints for each the times, their ratio, the ratio of the instructions, and the peak memory. Instructions do not vary with the load of the machine, so they settle a difference of a few percent that the times leave open. It times no other reader; `run` does.
 
 ## Readers
 

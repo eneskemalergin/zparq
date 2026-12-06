@@ -3,7 +3,7 @@
 //! The destination must not exist. `--discard` writes to a counting sink and
 //! prints the rows and bytes, for timing. `--bare` turns off statistics, the
 //! page index, and the dictionary, the configuration of the Arrow C++ rewrite
-//! it is compared with. `--page-rows N`, `--v2`, `--zstd`, `--level N`, and
+//! it is compared with. `--page-rows N`, `--v2`, `--snappy`, `--zstd`, `--level N`, and
 //! `--dictionaries` set the pages, `--column PATH ENCODING` the encoding of one leaf,
 //! `--sorted LEAF` declares an ascending order, and `--keep-metadata` copies the source's
 //! key-value metadata.
@@ -28,6 +28,8 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
             options.writer.dictionary = .off;
         } else if (std.mem.eql(u8, args[index], "--v2")) {
             options.writer.page_version = .v2;
+        } else if (std.mem.eql(u8, args[index], "--snappy")) {
+            options.writer.compression = .snappy;
         } else if (std.mem.eql(u8, args[index], "--zstd")) {
             options.writer.compression = .zstd;
         } else if (std.mem.eql(u8, args[index], "--dictionaries")) {
