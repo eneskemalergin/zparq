@@ -25,7 +25,37 @@ const all_fixtures = .{
     support.fixtures.plain_crc,
     support.fixtures.nested,
     support.fixtures.nested_strings,
+    support.fixtures.null_parents,
 };
+
+/// The offsets of a list array's `length` rows.
+fn listOffsets(array: *const zparq.arrow.Array) []const i32 {
+    return @as([*]const i32, @ptrCast(@alignCast(array.buffers.?[1].?)))[0 .. @as(usize, @intCast(array.length)) + 1];
+}
+
+test "[regression] - [records]: required children of a null struct are absent with it" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.null_parents, .{});
+    defer reader.deinit();
+    var records = try zparq.RecordBatchReader.init(gpa, &reader, .{});
+    defer records.deinit();
+    var root = (try records.nextArray()).?;
+    defer root.release.?(&root);
+    // Rows 1 and 3 of `s` are null, and items 1, 2, 3, and 4 of the six in `items`.
+    const s = root.children.?[0];
+    const items = root.children.?[1].children.?[0];
+    try std.testing.expectEqualSlices(i32, &.{ 0, 2, 2, 2, 4, 6 }, listOffsets(root.children.?[1]));
+    for ([_]*zparq.arrow.Array{ s, items }, [_][]const bool{ &.{ true, false, true, false, true }, &.{ true, false, false, false, false, true } }, [_][3][]const i32{
+        .{ &.{ 0, 2, 2, 2, 2, 3 }, &.{ 0, 1, 1, 1, 1, 3 }, &.{ 0, 2, 2, 2, 2, 3 } },
+        .{ &.{ 0, 1, 1, 1, 1, 1, 1 }, &.{ 0, 0, 0, 0, 0, 0, 1 }, &.{ 0, 0, 0, 0, 0, 0, 1 } },
+    }) |array, valid, offsets| {
+        try std.testing.expectEqual(@as(i64, @intCast(valid.len)), array.length);
+        for (valid, 0..) |present, i| try std.testing.expectEqual(present, support.validAt(array, i));
+        const inner = array.children.?[2];
+        for ([_]*zparq.arrow.Array{ array.children.?[0], array.children.?[1], inner.children.?[1] }, offsets) |list, expected| {
+            try std.testing.expectEqualSlices(i32, expected, listOffsets(list));
+        }
+    }
+}
 
 /// Appends a canonical encoding of entries `[entry_from, entry_to)` of `batch`,
 /// whose first slot is `slot_from`. Two batches with equal encodings hold the

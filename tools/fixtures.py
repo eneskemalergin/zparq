@@ -176,6 +176,22 @@ def main() -> None:
             {"a": 6, "l": [8]},
         ], pa.struct([("a", pa.int64()), ("l", pa.list_(pa.int32()))])),
     }), use_dictionary=False, store_schema=False)
+    # Required children of structs that may be null, so a child is absent with its parent alone.
+    required = lambda name, kind: pa.field(name, kind, nullable=False)  # noqa: E731
+    child = pa.struct([required("a", pa.list_(required("element", pa.int32()))),
+                       required("m", pa.map_(pa.string(), required("value", pa.int64()))),
+                       required("t", pa.struct([required("x", pa.int32()), required("l", pa.list_(pa.int32()))]))])
+    write("null_parents.parquet", pa.table({
+        "s": pa.array([
+            {"a": [1, 2], "m": [("k", 3)], "t": {"x": 4, "l": [None, 5]}},
+            None,
+            {"a": [], "m": [], "t": {"x": 6, "l": []}},
+            None,
+            {"a": [7], "m": [("p", 8), ("q", 9)], "t": {"x": 10, "l": [11]}},
+        ], child),
+        "items": pa.array([[{"a": [1], "m": [], "t": {"x": 2, "l": []}}, None], None, [], [None, None],
+                           [None, {"a": [], "m": [("r", 3)], "t": {"x": 4, "l": [5]}}]], pa.list_(child)),
+    }), use_dictionary=False, store_schema=False)
     write("nested_strings.parquet", pa.table({
         "items": pa.array([None, [], [None], ["a", None, "bb"]], pa.list_(pa.string())),
     }), compression="zstd", use_dictionary=False, store_schema=False)

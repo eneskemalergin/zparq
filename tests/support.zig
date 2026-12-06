@@ -29,6 +29,7 @@ pub const fixtures = struct {
     pub const timestamp_units = @embedFile("data/timestamp_units.parquet");
     pub const nested = @embedFile("data/nested.parquet");
     pub const nested_strings = @embedFile("data/nested_strings.parquet");
+    pub const null_parents = @embedFile("data/null_parents.parquet");
     pub const struct_list = @embedFile("data/struct_list.parquet");
     pub const plain_crc = @embedFile("data/plain_crc.parquet");
     pub const snappy_v1 = @embedFile("data/snappy_v1.parquet");

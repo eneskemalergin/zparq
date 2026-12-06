@@ -607,6 +607,9 @@ fn fill(plan: *Plan, root: *Node, rows: usize) Error!void {
 /// least `context_def`. Entries below that definition level belong to a null
 /// ancestor and start no instance.
 ///
+/// An instance is null where its level is below the node's. That of a node that is not
+/// nullable is so only inside a null struct, whose level the node shares.
+///
 /// A struct's validity and a list's offsets come from the entries of its first
 /// leaf, one pass each. A list's element count is the number of entries that
 /// start an element, so its element instances are the next context. A primitive
@@ -655,7 +658,7 @@ fn structRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows
         const valid = level_bits.atLeast(step.definitions, node.definition);
         const missing = @popCount(step.starts & ~valid);
         const count = @popCount(step.starts);
-        if (count > rows - row or (missing != 0 and !node.nullable)) return error.InvalidMetadata;
+        if (count > rows - row) return error.InvalidMetadata;
         bits.store(node.validity, row, level_bits.pack(valid, step.starts), count);
         nulls += missing;
         row += count;
@@ -724,7 +727,6 @@ fn structRowsBySlot(plan: *Plan, node: *Node, context_rep: u16, context_def: u16
         if (level.repetition <= context_rep and level.definition >= context_def) {
             if (row == rows) return error.InvalidMetadata;
             const valid = level.definition >= node.definition;
-            if (!valid and !node.nullable) return error.InvalidMetadata;
             bits.set(node.validity, row, valid);
             nulls += @intFromBool(!valid);
             row += 1;
@@ -787,7 +789,7 @@ fn listRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: 
         const starts_element = level_bits.atMost(repetitions, context_rep + 1) & level_bits.atLeast(step.definitions, element_def);
         const missing = @popCount(step.starts & ~valid);
         const count = @popCount(step.starts);
-        if (count > rows - row or (missing != 0 and !node.nullable)) return error.InvalidMetadata;
+        if (count > rows - row) return error.InvalidMetadata;
         const total = elements + @popCount(starts_element);
         if (total > std.math.maxInt(i32)) return error.OffsetOverflow;
         bits.store(node.validity, row, level_bits.pack(valid, step.starts), count);
