@@ -64,7 +64,7 @@ A term with both or neither fails with `error.InvalidPredicate`, and a column in
 - `eq`, `lt`, `le`, `gt`, and `ge` compare with one value. `between` takes an inclusive `lo` and `hi`.
 - `is_null` and `is_not_null` take no value and work on a column of any type. A column inside a null struct is null.
 
-Values are physical. An integer compares exactly with an integer leaf: a non-negative `.signed` literal on an unsigned leaf, and an in-range `.unsigned` literal on a signed leaf, compare by value. A literal outside the leaf's range fails with `InvalidPredicate`. A float is rounded to the width of a FLOAT column before it is compared with a FLOAT or DOUBLE leaf. Bytes compare in unsigned byte order with a `BYTE_ARRAY` leaf, and their slice must outlive the stream.
+Values are physical. An integer compares exactly with an integer leaf: a non-negative `.signed` literal on an unsigned leaf, and an in-range `.unsigned` literal on a signed leaf, compare by value. A literal outside the leaf's range fails with `InvalidPredicate`. A float compares with a FLOAT or DOUBLE leaf. On a FLOAT leaf the filter keeps the rows that match the literal in double precision, and those that match it rounded to single precision, because query engines differ in which of the two they test. Bytes compare in unsigned byte order with a `BYTE_ARRAY` leaf, and their slice must outlive the stream.
 
 `init` refuses a term it cannot use:
 

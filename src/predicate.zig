@@ -9,10 +9,10 @@
 //! a superset of the matching rows.
 //!
 //! Literals are physical values. An integer literal is compared exactly with
-//! the column's integers, a float literal is rounded to the column's width
-//! first (as Arrow casts a literal to its column's type), and a byte literal is
-//! compared in unsigned byte order. Decimals stored as bytes are not ordered
-//! that way, so they are not supported.
+//! the column's integers, and a byte literal in unsigned byte order. Decimals
+//! stored as bytes are not ordered that way, so they are not supported. A float
+//! literal keeps the rows of a FLOAT column that match it in DOUBLE, and those
+//! that match it once it is rounded to FLOAT: query engines do one or the other.
 //!
 //! Bounds are used as bounds. A truncated bound is inexact but still a bound:
 //! the writer keeps a prefix of the minimum and increments the last byte of a
@@ -186,10 +186,10 @@ fn compareBound(column: Column, bytes: []const u8, value: Literal) ?std.math.Ord
             const stored: f32 = @bitCast(std.mem.readInt(u32, bytes[0..4], .little));
             if (std.math.isNan(stored)) return null;
             const literal = switch (value) {
-                .float => |f| @as(f32, @floatCast(f)),
+                .float => |f| f,
                 else => return null,
             };
-            return std.math.order(stored, literal);
+            return std.math.order(@as(f64, stored), literal);
         },
         .double => {
             if (bytes.len != 8) return null;
@@ -226,11 +226,18 @@ fn isNanBound(column: Column, bytes: []const u8) bool {
     };
 }
 
+/// The literal rounded to the width of a FLOAT column. A comparison that allows equality
+/// keeps every row with it that it keeps in DOUBLE. One that does not would lose the rows that
+/// lie between the two, so it takes the literal as it is.
+fn rounded(column: Column, value: Literal) Literal {
+    return if (column.physical == .float and value == .float) .{ .float = @as(f32, @floatCast(value.float)) } else value;
+}
+
 // Each helper answers "may this bound allow the comparison"; an unknown bound allows it.
 
 fn minAtMost(column: Column, min: ?[]const u8, value: Literal) bool {
     const bound = min orelse return true;
-    const order = compareBound(column, bound, value) orelse return true;
+    const order = compareBound(column, bound, rounded(column, value)) orelse return true;
     return order != .gt;
 }
 
@@ -242,7 +249,7 @@ fn minBelow(column: Column, min: ?[]const u8, value: Literal) bool {
 
 fn maxAtLeast(column: Column, max: ?[]const u8, value: Literal) bool {
     const bound = max orelse return true;
-    const order = compareBound(column, bound, value) orelse return true;
+    const order = compareBound(column, bound, rounded(column, value)) orelse return true;
     return order != .lt;
 }
 
@@ -416,13 +423,24 @@ test "[unit] - [predicate]: NaN and malformed bounds never prune" {
     try std.testing.expect(mayMatch(.{ .eq = .{ .float = 5.0 } }, column, short));
 }
 
-test "[unit] - [predicate]: float literals round to a FLOAT column's width" {
+test "[unit] - [predicate]: a FLOAT row stays when either width of the literal matches it" {
     const column: Column = .{ .physical = .float };
-    var stored: [4]u8 = undefined;
-    std.mem.writeInt(u32, &stored, @bitCast(@as(f32, 0.1)), .little);
-    const bounds: Bounds = .{ .rows = 1, .nulls = 0, .min = &stored, .max = &stored };
-    try std.testing.expect(mayMatch(.{ .eq = .{ .float = 0.1 } }, column, bounds));
-    try std.testing.expect(!mayMatch(.{ .eq = .{ .float = 0.2 } }, column, bounds));
+    // The FLOAT nearest 0.1 lies above it, and the one nearest 0.3 above it too; the one nearest
+    // 0.7 lies below it.
+    for ([_]f64{ 0.1, 0.3, 0.7, 0.5 }) |literal| {
+        const value: f32 = @floatCast(literal);
+        var stored: [4]u8 = undefined;
+        std.mem.writeInt(u32, &stored, @bitCast(value), .little);
+        const bounds: Bounds = .{ .rows = 1, .nulls = 0, .min = &stored, .max = &stored };
+        const wide: f64 = value;
+        try std.testing.expect(mayMatch(.{ .eq = .{ .float = literal } }, column, bounds));
+        try std.testing.expect(mayMatch(.{ .le = .{ .float = literal } }, column, bounds));
+        try std.testing.expect(mayMatch(.{ .ge = .{ .float = literal } }, column, bounds));
+        try std.testing.expect(mayMatch(.{ .between = .{ .lo = .{ .float = literal }, .hi = .{ .float = literal } } }, column, bounds));
+        try std.testing.expectEqual(wide < literal, mayMatch(.{ .lt = .{ .float = literal } }, column, bounds));
+        try std.testing.expectEqual(wide > literal, mayMatch(.{ .gt = .{ .float = literal } }, column, bounds));
+        try std.testing.expect(!mayMatch(.{ .eq = .{ .float = literal + 0.1 } }, column, bounds));
+    }
 }
 
 test "[unit] - [predicate]: byte bounds compare in unsigned byte order" {
