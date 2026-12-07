@@ -217,13 +217,12 @@ const Leaf = struct {
     }
 };
 
-/// The capacity of each buffer of a flat leaf's window, in elements.
+/// The capacity of each buffer of a leaf's window that an Arrow array takes, in elements.
 const Capacity = struct {
     validity_bits: usize,
     value_bytes: usize,
     offsets: usize,
     bytes: usize,
-    def_levels: usize,
 
     fn of(batch: *const ColumnChunk) Capacity {
         return .{
@@ -231,7 +230,6 @@ const Capacity = struct {
             .value_bytes = batch.value_bytes.capacity,
             .offsets = batch.offsets.capacity,
             .bytes = batch.bytes.capacity,
-            .def_levels = batch.def_levels.capacity,
         };
     }
 };
@@ -451,7 +449,7 @@ pub const RecordBatchReader = struct {
     /// reader, and its allocator is the one given to `init`. End of stream is
     /// null. After an error the stream must be rewound or destroyed.
     ///
-    /// Flat leaves are adopted: the array takes the leaf's window, and the stream
+    /// Leaves are adopted: the array takes the leaf's window, and the stream
     /// keeps only the records the batch did not take. The next batch decodes into
     /// the storage of a released array, so a caller that releases each array before
     /// it asks for the next one keeps one window per leaf alive. A batch of the smaller
@@ -473,21 +471,38 @@ pub const RecordBatchReader = struct {
         while (i > 0) {
             i -= 1;
             const index = plan.adopt_leaves[i];
-            try stream_reader.takeRows(index, rows, &taken[i]);
-            plan.columns[index] = .{ .batch = &taken[i], .entry = 0, .entry_end = rows, .slot = 0, .slot_end = rows };
+            const leaf = &stream_reader.leaves[index];
+            const entries = leaf.entry - leaf.batch_entry;
+            const slots = leaf.slot - leaf.batch_slot;
+            try stream_reader.takeRecords(index, rows, &taken[i]);
+            plan.columns[index] = .{ .batch = &taken[i], .entry = 0, .entry_end = entries, .slot = 0, .slot_end = slots };
         }
         stream_reader.totalFootprint();
         stream_reader.limitPool();
-        return try record.assemble(stream_reader.allocator, plan, rows, pool, taken);
+        const array = try record.assemble(stream_reader.allocator, plan, rows, pool, taken);
+        // The levels stay with the stream, whose next window takes as many.
+        for (taken, plan.adopt_leaves) |*rest, index| {
+            const window = &stream_reader.leaves[index].pages.batch;
+            for ([_]*std.ArrayList(u16){ &rest.def_levels, &rest.rep_levels }, [_]*std.ArrayList(u16){ &window.def_levels, &window.rep_levels }) |levels, held| {
+                if (levels.capacity <= held.capacity) continue;
+                levels.clearRetainingCapacity();
+                levels.appendSliceAssumeCapacity(held.items);
+                std.mem.swap(std.ArrayList(u16), levels, held);
+            }
+            rest.deinit(stream_reader.allocator);
+            rest.* = .{};
+        }
+        return array;
     }
 
-    /// Gives `out` the `rows` rows of leaf `index` that the last batch holds: the window
-    /// itself, or a copy of the rows when that copies less than what the window keeps.
-    fn takeRows(stream_reader: *RecordBatchReader, index: usize, rows: usize, out: *ColumnChunk) Error!void {
+    /// Gives `out` the `rows` records of leaf `index` that the last batch holds: the window
+    /// itself, or a copy of the records when that copies less than what the window keeps.
+    fn takeRecords(stream_reader: *RecordBatchReader, index: usize, rows: usize, out: *ColumnChunk) Error!void {
         const leaf = &stream_reader.leaves[index];
         const window = &leaf.pages.batch;
-        if (leaf.batch_slot == 0 and window.len - rows <= rows) {
-            out.* = try stream_reader.detachWindow(index, rows);
+        if (leaf.batch_entry == 0 and window.len - leaf.entry <= leaf.entry) {
+            out.* = try stream_reader.detachWindow(index);
+            out.row_count = rows;
             return;
         }
         out.* = stream_reader.pool.?.takeBatch() orelse .{};
@@ -495,10 +510,10 @@ pub const RecordBatchReader = struct {
         out.row_count = rows;
     }
 
-    /// Moves the window of leaf `index` out for an export, which adopts its
-    /// first `rows` entries. The window continues in a new batch that holds only
-    /// the entries after them, so the adopted buffers never change again.
-    fn detachWindow(stream_reader: *RecordBatchReader, index: usize, rows: usize) Error!ColumnChunk {
+    /// Moves the window of leaf `index` out for an export, which adopts the
+    /// entries that the last batch took. The window continues in a new batch that holds
+    /// only the entries after them, so the adopted buffers never change again.
+    fn detachWindow(stream_reader: *RecordBatchReader, index: usize) Error!ColumnChunk {
         const leaf = &stream_reader.leaves[index];
         var old = leaf.pages.batch;
         var fresh: ColumnChunk = .{
@@ -511,9 +526,9 @@ pub const RecordBatchReader = struct {
             .dictionary = old.dictionary,
         };
         errdefer fresh.deinit(stream_reader.allocator);
-        if (old.len > rows) try appendRange(stream_reader.allocator, &fresh, &old, rows, old.len, rows, old.value_count, &stream_reader.remap);
+        if (old.len > leaf.entry) try appendRange(stream_reader.allocator, &fresh, &old, leaf.entry, old.len, leaf.slot, old.value_count, &stream_reader.remap);
         fresh.row_count = rowCountOf(&fresh);
-        maskPadding(&old, rows);
+        maskPadding(&old, leaf.slot);
         leaf.pages.batch = fresh;
         leaf.entry = 0;
         leaf.slot = 0;
@@ -538,7 +553,7 @@ pub const RecordBatchReader = struct {
             const capacity = leaf.taken orelse continue;
             var storage = pool.takeBatch() orelse ColumnChunk{};
             defer storage.deinit(stream_reader.allocator);
-            inline for (.{ "validity_bits", "value_bytes", "offsets", "bytes", "def_levels" }) |name| {
+            inline for (.{ "validity_bits", "value_bytes", "offsets", "bytes" }) |name| {
                 try moveInto(stream_reader.allocator, &@field(leaf.pages.batch, name), &@field(storage, name), @field(capacity, name));
             }
             leaf.taken = null;

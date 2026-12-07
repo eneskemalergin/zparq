@@ -482,3 +482,42 @@ test "[integration] - [reader]: a file inside another file reads as it does alon
     try std.testing.expectError(error.Truncated, zparq.openFileRegion(gpa, io, outer, std.math.maxInt(u64), bytes.len, .{}));
     try std.testing.expectError(error.Truncated, zparq.openFileRegion(gpa, io, outer, before.len, 3, .{}));
 }
+
+test "[unit] - [record batch reader]: an array takes a list's elements from its window, and the levels stay" {
+    const bytes = try writeFile(.{ .max_page_rows = 50 });
+    defer gpa.free(bytes);
+    var reader = try zparq.openBuffer(gpa, bytes, .{});
+    defer reader.deinit();
+    for ([_]usize{ 1, 37, groups * group_rows }) |max_rows| {
+        var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_rows = max_rows });
+        defer stream.deinit();
+        var row: usize = 0;
+        while (try stream.nextArray()) |next| {
+            var array = next;
+            defer array.release.?(&array);
+            const list = array.children.?[2];
+            const elements = list.children.?[0];
+            const offsets: [*]const i32 = @ptrCast(@alignCast(list.buffers.?[1].?));
+            const values: [*]const i32 = @ptrCast(@alignCast(elements.buffers.?[1].?));
+            var at: usize = 0;
+            var nulls: i64 = 0;
+            for (0..@intCast(array.length)) |i| {
+                try std.testing.expectEqual(lengthOf(row + i) != null, support.validAt(list, i));
+                try std.testing.expectEqual(@as(i32, @intCast(at)), offsets[i]);
+                for (0..lengthOf(row + i) orelse 0) |k| {
+                    const element = elementOf(row + i, k);
+                    try std.testing.expectEqual(element != null, support.validAt(elements, at));
+                    try std.testing.expectEqual(element orelse 0, values[at]);
+                    nulls += @intFromBool(element == null);
+                    at += 1;
+                }
+            }
+            try std.testing.expectEqual(@as(i64, @intCast(at)), elements.length);
+            try std.testing.expectEqual(nulls, elements.null_count);
+            // The stream keeps the level buffers for the entries that come next.
+            try std.testing.expect(stream.leaves[2].pages.batch.def_levels.capacity >= at);
+            row += @intCast(array.length);
+        }
+        try std.testing.expectEqual(@as(usize, groups * group_rows), row);
+    }
+}

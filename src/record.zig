@@ -114,8 +114,8 @@ const Node = struct {
     /// No node of this subtree repeats, so every leaf has one entry per row
     /// and the subtree is copied by column.
     flat: bool = false,
-    /// Position among the plan's adopted leaves, for a flat leaf that an
-    /// export can adopt; null otherwise.
+    /// Position among the plan's adopted leaves, for a leaf that an export can
+    /// adopt; null otherwise.
     adopt: ?usize = null,
     /// A flat BYTE_ARRAY leaf exported as a dictionary array: its values are
     /// the int32 indices in the leaf's batch, and the dictionary is `dict_*`.
@@ -150,6 +150,9 @@ const Node = struct {
 /// Bytes of a dictionary with no entries: the one empty entry that keeps index 0 in range.
 const empty_dictionary_bytes = [1]u8{0};
 
+/// What an adopted leaf without any value points at, since its batch may have no buffer.
+const no_values: [1]u8 align(64) = .{0};
+
 /// Schema tree of the selected fields, built once per reader and selection.
 pub const Plan = struct {
     arena: std.heap.ArenaAllocator,
@@ -163,7 +166,7 @@ pub const Plan = struct {
     /// Whether flat fields are copied by column. False builds every field one
     /// record at a time, the path of repeated fields; both give the same arrays.
     by_column: bool = true,
-    /// Leaf indices of the flat leaves an export can adopt, in output order.
+    /// Leaf indices of the leaves an export can adopt, in output order.
     adopt_leaves: []usize,
     /// Set by `assemble` for the call in progress: the adopted leaves take their
     /// buffers from the batches it is given.
@@ -283,10 +286,10 @@ fn selectedChild(root: *const Node, fields: ?[]const usize, field: usize) Error!
 /// must outlive every descriptor of the array, which `allocator` and `pool` ensure.
 ///
 /// `taken` is empty, or holds one batch per entry of `plan.adopt_leaves`: the
-/// window of that flat leaf. Its column must cover the batch's first `rows`
-/// entries from slot 0. The array adopts those batches, and on success `taken`
-/// is left empty. On error `taken` is unchanged and the caller keeps it. On
-/// error, the block is returned to where it came from.
+/// window of that leaf. Its column must cover the batch's first `rows` records
+/// from slot 0. The array adopts those batches but for their levels, which no array
+/// needs: on success `taken` is left with those alone. On error `taken` is unchanged
+/// and the caller keeps it, and the block is returned to where it came from.
 pub fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*Pool, taken: []batch_mod.ColumnChunk) Error!arrow.Array {
     const adopting = taken.len != 0;
     if (adopting and (!plan.by_column or taken.len != plan.adopt_leaves.len)) return error.InvalidMetadata;
@@ -319,7 +322,9 @@ pub fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*
     // Nothing below can fail: the array now owns the adopted batches.
     for (owner.kept, taken) |*kept, *source| {
         kept.* = source.*;
-        source.* = .{};
+        kept.def_levels = .empty;
+        kept.rep_levels = .empty;
+        source.* = .{ .def_levels = source.def_levels, .rep_levels = source.rep_levels };
     }
     if (pool) |shared| shared.references += 1;
     return array.*;
@@ -353,7 +358,7 @@ fn measureNode(plan: *const Plan, node: *const Node, is_root: bool, rows: usize,
             try measure.add(1, try viewBytes(rows));
             try measure.add(1, @sizeOf(i64));
         }
-        if (node.wide) try measure.add(1, try wideOffsetBytes(rows));
+        if (node.wide) try measure.add(1, try wideOffsetBytes(plan.columns[node.first_leaf].slot_end));
         return;
     }
     const entries = entriesOf(plan, node, is_root, rows);
@@ -449,13 +454,14 @@ fn adopts(plan: *const Plan, node: *const Node) bool {
     return plan.adopting and node.adopt != null;
 }
 
-/// Points an adopted leaf at the first `rows` entries of its batch. The batch's
-/// validity bits and values are the bits and bytes the copy would write, and
-/// its byte-array offsets start at zero, so nothing is rebased. The nulls are
-/// counted over the rows the array takes.
-fn adoptLeaf(node: *Node, column: Column, rows: usize) Error!void {
-    if (column.entry != 0 or column.slot != 0 or column.entry_end != rows or column.slot_end != rows) return error.InvalidMetadata;
+/// Points an adopted leaf at the slots of the first `records` records of its batch: one for
+/// each record, or for each element of a repeated leaf. The batch's validity bits and values
+/// are the bits and bytes the copy would write, and its byte-array offsets start at zero, so
+/// nothing is rebased. The nulls are counted over the slots the array takes.
+fn adoptLeaf(node: *Node, column: Column, records: usize) Error!void {
+    if (column.entry != 0 or column.slot != 0 or (node.flat and (column.entry_end != records or column.slot_end != records))) return error.InvalidMetadata;
     const batch = column.batch;
+    const rows = column.slot_end;
     node.len = rows;
     node.nulls = 0;
     node.used = 0;
@@ -487,6 +493,7 @@ fn adoptLeaf(node: *Node, column: Column, rows: usize) Error!void {
         },
         else => return error.InvalidMetadata,
     }
+    if (node.values.len == 0) node.values = @constCast(no_values[0..0]);
 }
 
 /// Points a dictionary node at the first `rows` indices of its batch and at the
@@ -1238,14 +1245,14 @@ fn markFlat(node: *Node) bool {
     return flat;
 }
 
-/// Numbers the flat leaves whose values an export can adopt, storing each one's
+/// Numbers the leaves whose values an export can adopt, storing each one's
 /// position on its node and its leaf index in `list`.
 fn markAdoptable(node: *Node, list: []usize, count: *usize) void {
     if (node.kind != .primitive) {
         for (node.children) |child| markAdoptable(child, list, count);
         return;
     }
-    if (node.first_leaf == node.leaf_end or !node.flat) return;
+    if (node.first_leaf == node.leaf_end) return;
     switch (node.value) {
         .boolean, .binary, .utf8, .fixed => {
             node.adopt = count.*;
