@@ -359,26 +359,24 @@ pub fn finishDataPage(cursor: *Cursor) Error!void {
 fn decodeDictionaryInner(ctx: Context, header: page.Header, payload: []const u8, dictionary_output: bool) Error!void {
     const info = header.dictionary orelse return error.CorruptPage;
     if (info.encoding != .plain and info.encoding != .plain_dictionary) return error.UnsupportedEncoding;
-    const body = try decompress(ctx, payload, header.uncompressed_size);
     const count: usize = info.num_values;
     const scratch = ctx.scratch;
+    // The last dictionary is over, so the new one takes its place at once. A gather reads
+    // `dictionary.copy_window` bytes past the start of an entry.
+    scratch.dict_count = 0;
     scratch.dict_values.clearRetainingCapacity();
-    scratch.dict_ends.clearRetainingCapacity();
+    const body = try decompress(ctx, payload, header.uncompressed_size, &scratch.dict_values, dictionary.copy_window);
     switch (ctx.column.physical_type) {
         .boolean => return error.UnsupportedEncoding,
         .byte_array => {
             if (count > body.len / 4) return error.CorruptPage;
-            try scratch.dict_ends.resize(ctx.scratch_allocator, count);
+            try takeRoom(ctx.scratch_allocator, &scratch.dict_ends, count);
+            scratch.dict_ends.items.len = count;
             if (ctx.compression == .uncompressed) {
                 try decodeDictionaryByteArrays(ctx.scratch_allocator, body, scratch);
             } else {
-                // The decompressed body is owned by the decoder, so its entries move
-                // to the front of it, without their length prefixes, and it becomes the
-                // dictionary as a fixed-width dictionary's body does. The old dictionary
-                // buffer serves as the next page's body, so no second page-sized copy is kept.
-                const total = try compactByteArrays(scratch.decompressed.items, scratch.dict_ends.items);
-                std.mem.swap(DecodeBuffer, &scratch.dict_values, &scratch.decompressed);
-                scratch.dict_values.shrinkAndFree(ctx.scratch_allocator, total);
+                // The entries move to the front of the page's body, without their length prefixes.
+                scratch.dict_values.items.len = try compactByteArrays(scratch.dict_values.items, scratch.dict_ends.items);
             }
             if (dictionary_output) {
                 // A new chunk dictionary starts with no entry mapped.
@@ -391,19 +389,11 @@ fn decodeDictionaryInner(ctx: Context, header: page.Header, payload: []const u8,
             const width = columnWidth(ctx.column);
             const len = std.math.mul(usize, count, width) catch return error.CorruptPage;
             if (len > body.len) return error.CorruptPage;
+            // A decompressed body holds the values where they stay.
             if (ctx.compression == .uncompressed) {
-                try scratch.dict_values.resize(ctx.scratch_allocator, len);
-                @memcpy(scratch.dict_values.items, body[0..len]);
-            } else {
-                // The decompressed body already holds the values, so it becomes
-                // the dictionary, and the old dictionary buffer serves as the
-                // next page's body.
-                std.mem.swap(DecodeBuffer, &scratch.dict_values, &scratch.decompressed);
-                // The buffer came from the page body it was swapped with, so it is
-                // trimmed to the dictionary; the next page body reuses the old
-                // dictionary buffer.
-                scratch.dict_values.shrinkAndFree(ctx.scratch_allocator, len);
-            }
+                try takeRoom(ctx.scratch_allocator, &scratch.dict_values, len + dictionary.copy_window);
+                scratch.dict_values.appendSliceAssumeCapacity(body[0..len]);
+            } else scratch.dict_values.items.len = len;
         },
         _ => return error.UnsupportedPhysicalType,
     }
@@ -422,7 +412,7 @@ fn startDataPageInner(ctx: Context, cursor: *Cursor, current: page.Page) Error!u
             const n: usize = info.num_values;
             count = n;
             try checkEncoding(column.physical_type, info.encoding);
-            const body = try decompress(ctx, current.payload, header.uncompressed_size);
+            const body = try decompress(ctx, current.payload, header.uncompressed_size, &ctx.scratch.decompressed, 0);
             var pos: usize = 0;
             if (column.max_repetition_level > 0) cursor.rep = try levelsSection(body, &pos, info.repetition_level_encoding, column.max_repetition_level, n);
             if (column.max_definition_level > 0) cursor.def = try levelsSection(body, &pos, info.definition_level_encoding, column.max_definition_level, n);
@@ -453,7 +443,7 @@ fn startDataPageInner(ctx: Context, cursor: *Cursor, current: page.Page) Error!u
             const body: []const u8 = if (values_size == 0)
                 &.{}
             else if (info.is_compressed)
-                try decompress(ctx, stored, values_size)
+                try decompress(ctx, stored, values_size, &ctx.scratch.decompressed, 0)
             else if (stored.len == values_size)
                 stored
             else
@@ -480,23 +470,31 @@ fn checkEncoding(physical: metadata.PhysicalType, encoding: metadata.Encoding) E
     if (!supported) return error.UnsupportedEncoding;
 }
 
-fn decompress(ctx: Context, payload: []const u8, uncompressed_size: usize) Error![]const u8 {
+/// The body of a page: `payload` itself when it is not compressed, and otherwise what it
+/// decompresses to, in `buffer`, which then has room for `spare` more bytes.
+fn decompress(ctx: Context, payload: []const u8, uncompressed_size: usize, buffer: *DecodeBuffer, spare: usize) Error![]const u8 {
     // An uncompressed body is read in place; its header must still give its size.
     if (ctx.compression == .uncompressed) return if (payload.len == uncompressed_size) payload else error.CorruptPage;
     if (!codec.isSupported(ctx.compression)) return error.UnsupportedCompression;
-    // A page body is sized to its page. `resize` alone keeps up to half again
-    // as much capacity, and the leaf holds that until its next page.
-    if (uncompressed_size > ctx.scratch.decompressed.capacity) {
-        try ctx.scratch.decompressed.ensureTotalCapacityPrecise(ctx.scratch_allocator, uncompressed_size);
-        memory.adviseHugePages(ctx.scratch_allocator, ctx.scratch.decompressed.allocatedSlice());
-    }
-    try ctx.scratch.decompressed.resize(ctx.scratch_allocator, uncompressed_size);
+    try takeRoom(ctx.scratch_allocator, buffer, uncompressed_size + spare);
+    buffer.items.len = uncompressed_size;
     if (ctx.pieces) |pieces| {
-        try codec.decompressPieces(ctx.compression, pieces, ctx.scratch.decompressed.items);
+        try codec.decompressPieces(ctx.compression, pieces, buffer.items);
     } else {
-        try codec.decompress(&ctx.scratch.codec, ctx.compression, payload, ctx.scratch.decompressed.items);
+        try codec.decompress(&ctx.scratch.codec, ctx.compression, payload, buffer.items);
     }
-    return ctx.scratch.decompressed.items;
+    return buffer.items;
+}
+
+/// Empties `buffer` and gives it room for `count` elements, and no more: a leaf holds its page
+/// buffers as long as it is read.
+fn takeRoom(allocator: std.mem.Allocator, buffer: anytype, count: usize) Error!void {
+    buffer.clearRetainingCapacity();
+    if (count <= buffer.capacity) return;
+    // A buffer in huge pages is copied when it grows, so it goes before the larger one comes.
+    if (memory.mayHoldHugePages(std.mem.sliceAsBytes(buffer.allocatedSlice()))) buffer.clearAndFree(allocator);
+    try buffer.ensureTotalCapacityPrecise(allocator, count);
+    memory.adviseHugePages(allocator, std.mem.sliceAsBytes(buffer.allocatedSlice()));
 }
 
 /// Byte width of one fixed-width value of `column`, or 0 for byte arrays and booleans.
@@ -1151,7 +1149,7 @@ fn decodeDictionaryByteArrays(allocator: std.mem.Allocator, body: []const u8, sc
         total += len;
         scan += len;
     }
-    try scratch.dict_values.ensureTotalCapacityPrecise(allocator, total);
+    try takeRoom(allocator, &scratch.dict_values, total + dictionary.copy_window);
     var pos: usize = 0;
     for (ends) |*end| {
         if (body.len - pos < 4) return error.CorruptPage;
@@ -1705,7 +1703,7 @@ test "[failure] - [dictionary output]: the window survives every allocation fail
     try std.testing.checkAllAllocationFailures(std.testing.allocator, decodeDictionaryWindowFixture, .{});
 }
 
-test "[unit] - [dictionary page]: a compressed byte-array dictionary keeps its entries, not the page body" {
+test "[unit] - [dictionary page]: a compressed dictionary is decompressed where it stays, not in the page body" {
     const gpa = std.testing.allocator;
     var scratch: Scratch = .{};
     defer scratch.deinit(gpa);
@@ -1718,10 +1716,11 @@ test "[unit] - [dictionary page]: a compressed byte-array dictionary keeps its e
     try decodeDictionary(ctx, &batch, dictionary_test_dict_header, &stream);
     try std.testing.expectEqualStrings("abcde", scratch.dict_values.items);
     try std.testing.expectEqualSlices(u32, &.{ 2, 2, 5 }, scratch.dict_ends.items);
-    try std.testing.expect(scratch.dict_values.capacity < dictionary_test_dict_body.len);
+    try std.testing.expectEqual(dictionary_test_dict_body.len + dictionary.copy_window, scratch.dict_values.capacity);
+    try std.testing.expectEqual(@as(usize, 0), scratch.decompressed.capacity);
 }
 
-test "[unit] - [dictionary page]: an uncompressed byte-array dictionary is copied to its own size" {
+test "[unit] - [dictionary page]: an uncompressed byte-array dictionary is copied to its own size and a gather's window" {
     const gpa = std.testing.allocator;
     var scratch: Scratch = .{};
     defer scratch.deinit(gpa);
@@ -1731,5 +1730,5 @@ test "[unit] - [dictionary page]: an uncompressed byte-array dictionary is copie
     const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_required, .compression = .uncompressed, .options = .{} };
     try decodeDictionary(ctx, &batch, dictionary_test_dict_header, &dictionary_test_dict_body);
     try std.testing.expectEqualStrings("abcde", scratch.dict_values.items);
-    try std.testing.expectEqual(@as(usize, 5), scratch.dict_values.capacity);
+    try std.testing.expectEqual(@as(usize, 5 + dictionary.copy_window), scratch.dict_values.capacity);
 }

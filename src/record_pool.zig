@@ -113,7 +113,9 @@ pub const Pool = struct {
             pool.allocator.free(spare);
             pool.spare = null;
         }
-        return pool.allocator.alignedAlloc(u8, .@"64", size);
+        // Batches differ by a few rows. The eighth over keeps the block from being replaced
+        // for each that is a little larger, and memory that is never written costs nothing.
+        return pool.allocator.alignedAlloc(u8, .@"64", size + size / 8);
     }
 
     /// Keeps `block` as the spare when the pool is open and the block, with the

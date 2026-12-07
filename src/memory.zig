@@ -5,9 +5,12 @@ const builtin = @import("builtin");
 
 const budget = @import("budget.zig");
 
-/// Buffers from this size on are worth huge pages: the last one, which may be used in
-/// part, is at most half of the buffer.
-const huge_from = 4 * 1024 * 1024;
+const huge_page = 2 * 1024 * 1024;
+
+/// Whether `buffer` is so large that `adviseHugePages` may have found a huge page in it.
+pub fn mayHoldHugePages(buffer: []const u8) bool {
+    return buffer.len >= huge_page;
+}
 
 /// Whether `allocator` is that of libc, whose `realloc` copies a buffer when the kernel will
 /// not move it. Advice about a part of a mapping splits the mapping, and other allocators
@@ -22,9 +25,8 @@ fn takesAdvice(allocator: std.mem.Allocator) bool {
 /// kernel that ignores or refuses the advice leaves the buffer as it was.
 pub fn adviseHugePages(allocator: std.mem.Allocator, buffer: []u8) void {
     if (!takesAdvice(allocator)) return;
-    const size = 2 * 1024 * 1024;
-    const start = std.mem.alignForward(usize, @intFromPtr(buffer.ptr), size);
-    const end = std.mem.alignBackward(usize, @intFromPtr(buffer.ptr) + buffer.len, size);
+    const start = std.mem.alignForward(usize, @intFromPtr(buffer.ptr), huge_page);
+    const end = std.mem.alignBackward(usize, @intFromPtr(buffer.ptr) + buffer.len, huge_page);
     if (end <= start) return;
     _ = std.os.linux.madvise(@ptrFromInt(start), end - start, std.os.linux.MADV.HUGEPAGE);
 }
