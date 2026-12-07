@@ -365,7 +365,8 @@ fn stream(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, options: 
     defer schema.release.?(&schema);
 
     const count: usize = @intCast(schema.n_children);
-    const fields = try allocator.alloc(Field, count);
+    // A digest takes 12 KiB for each field, which a timed run must not hold.
+    const fields = try allocator.alloc(Field, if (digest) count else 0);
     defer allocator.free(fields);
     for (fields) |*field| field.* = .{};
     var summary: Summary = .{};
