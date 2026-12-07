@@ -417,16 +417,27 @@ test "[edge] - [Arrow IPC]: a stream with no batches reads as an empty stream" {
     try std.testing.expectEqual(@as(usize, 0), try readRows(gpa, output.written()));
 }
 
-test "[failure] - [Arrow IPC]: every damaged byte is read or refused without a crash" {
-    const bytes = try fixtureIpc(gpa, support.fixtures.nested, .{});
-    defer gpa.free(bytes);
-    const damaged = try gpa.dupe(u8, bytes);
+/// Flips each byte of `stream[start..end]` in turn and reads the stream.
+fn damageStream(stream: []const u8, start: usize, end: usize) !void {
+    const damaged = try gpa.dupe(u8, stream);
     defer gpa.free(damaged);
-    for (0..bytes.len) |offset| {
+    for (start..end) |offset| {
         damaged[offset] ^= 0x5a;
         _ = readRows(gpa, damaged) catch {};
-        damaged[offset] = bytes[offset];
+        damaged[offset] = stream[offset];
     }
+}
+
+test "[failure] - [Arrow IPC]: every damaged byte of the first half is read or refused without a crash" {
+    const bytes = try fixtureIpc(gpa, support.fixtures.nested, .{});
+    defer gpa.free(bytes);
+    try damageStream(bytes, 0, bytes.len / 2);
+}
+
+test "[failure] - [Arrow IPC]: every damaged byte of the second half is read or refused without a crash" {
+    const bytes = try fixtureIpc(gpa, support.fixtures.nested, .{});
+    defer gpa.free(bytes);
+    try damageStream(bytes, bytes.len / 2, bytes.len);
 }
 
 test "[failure] - [Arrow IPC]: every truncation reads a prefix of the stream or is refused" {
