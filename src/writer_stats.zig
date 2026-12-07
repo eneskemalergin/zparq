@@ -95,6 +95,11 @@ pub const Bounds = struct {
         }
     }
 
+    /// Adds `count` booleans, of which `ones` are true.
+    pub fn addBooleans(bounds: *Bounds, ones: usize, count: usize) void {
+        if (count > 0) bounds.addRange(@intFromBool(ones == count), @intFromBool(ones > 0), count);
+    }
+
     fn addRange(bounds: *Bounds, lo: u64, hi: u64, count: u64) void {
         bounds.lo = if (bounds.count == 0) lo else @min(bounds.lo, lo);
         bounds.hi = if (bounds.count == 0) hi else @max(bounds.hi, hi);

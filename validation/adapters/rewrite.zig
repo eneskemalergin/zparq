@@ -38,11 +38,11 @@ fn parseSwitch(value: []const u8) !bool {
 }
 
 /// Applies one `--name=value` option. `dictionary` takes off, byte_arrays, or
-/// all; `dictionary-bytes` takes the dictionary page bound in bytes; `integer`,
-/// `byte-array`, `float`, `fixed-len`, and `boolean` take the value encodings of
-/// the writer's `Encodings`, spelled as their enum names; `truncate-bounds` and
-/// `max-bound-bytes` take the writer's byte-array bound limits in bytes, and
-/// `statistics` and `page-index` take `on` or `off`.
+/// all; `dictionary-bytes` takes the dictionary page bound in bytes, and `page-rows`
+/// the most rows of a page; `integer`, `byte-array`, `float`, `fixed-len`, and
+/// `boolean` take the value encodings of the writer's `Encodings`, spelled as their
+/// enum names; `truncate-bounds` and `max-bound-bytes` take the writer's byte-array
+/// bound limits in bytes, and `statistics` and `page-index` take `on` or `off`.
 fn parseOption(options: *zparq.writer.WriterOptions, arg: []const u8) !void {
     const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return error.InvalidArgument;
     const name = arg[2..eq];
@@ -51,6 +51,8 @@ fn parseOption(options: *zparq.writer.WriterOptions, arg: []const u8) !void {
         options.dictionary = std.meta.stringToEnum(zparq.writer.DictionaryPolicy, value) orelse return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "dictionary-bytes")) {
         options.max_dictionary_page_bytes = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArgument;
+    } else if (std.mem.eql(u8, name, "page-rows")) {
+        options.max_page_rows = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArgument;
     } else if (std.mem.eql(u8, name, "statistics")) {
         options.statistics = try parseSwitch(value);
     } else if (std.mem.eql(u8, name, "page-index")) {

@@ -407,16 +407,16 @@ pub const Records = struct {
     /// The primitive node of each leaf.
     leaf_nodes: []*Node,
     /// Every top-level field is a primitive, so leaf `i` is field `i`, and rows
-    /// can be shredded a range at a time (`shredFlat`).
+    /// can be taken a range at a time (`flatRows`).
     flat: bool = false,
     /// Logical bytes that every row adds, whatever its values: the level and
     /// validity bytes, the width of fixed-size values, and the four-byte length
     /// of each byte-array slot. A byte array adds its bytes on top, see `flatFit`.
     flat_row_cost: usize = 0,
     flat_has_bytes: bool = false,
-    /// Leaf `i` is nested and not BOOLEAN: its entries go to a
-    /// `batch.LeafEntries` instead of a `ColumnChunk` (see `appendDirect`).
-    direct: []const bool,
+    /// Leaf `i` has levels of its own: its entries go to a `batch.LeafEntries` (see
+    /// `appendNested`), and those of a flat leaf to a `ColumnChunk`.
+    nested: []const bool,
 
     /// Derives the Parquet shape of `schema`, a struct whose children are the
     /// top-level fields. The schema is only read; its names are copied.
@@ -450,11 +450,9 @@ pub const Records = struct {
                 else => row_cost += node.width,
             }
         };
-        const direct = try gpa.alloc(bool, columns.len);
-        for (direct, builder.leaves.items, columns) |*value, node, column| {
-            value.* = (column.max_definition_level > 1 or column.max_repetition_level > 0) and node.store != .boolean;
-        }
-        return .{ .arena = arena, .root = root, .nodes = schema_nodes, .columns = columns, .leaf_nodes = try builder.leaves.toOwnedSlice(gpa), .flat = flat, .flat_row_cost = row_cost, .flat_has_bytes = has_bytes, .direct = direct };
+        const nested = try gpa.alloc(bool, columns.len);
+        for (nested, columns) |*value, column| value.* = column.max_definition_level > 1 or column.max_repetition_level > 0;
+        return .{ .arena = arena, .root = root, .nodes = schema_nodes, .columns = columns, .leaf_nodes = try builder.leaves.toOwnedSlice(gpa), .flat = flat, .flat_row_cost = row_cost, .flat_has_bytes = has_bytes, .nested = nested };
     }
 
     pub fn deinit(records: *Records) void {
@@ -464,11 +462,10 @@ pub const Records = struct {
 
     /// Shreds row `row` of the struct array `array` into the leaf buffers, one
     /// root record: the entries of leaf `i` go to `entries[i]` when
-    /// `direct[i]`, and to `leaves[i]` otherwise. Returns the logical bytes the
+    /// `nested[i]`, and to `leaves[i]` otherwise. Returns the logical bytes the
     /// record adds, by the cost rule of `writer.BufferedWriter`: level bytes,
     /// value bytes, and one validity byte per nullable slot, whichever buffer
-    /// holds them. A failed record may leave partial entries; undo them with
-    /// `rollback`.
+    /// holds them. A failed record may leave partial entries.
     pub fn shredRow(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.ColumnChunk, entries: []batch_mod.LeafEntries, array: *const Array, row: usize) Error!usize {
         var context: Shred = .{ .allocator = allocator, .records = records, .leaves = leaves, .entries = entries };
         try shredNode(&context, records.root, array, row, 0, 0);
@@ -481,25 +478,6 @@ pub const FlatFit = struct { count: usize = 0, cost: usize = 0 };
 
 /// Rows that `flatFit` prices together before it looks at them one by one.
 const fit_chunk_rows: usize = 1024;
-
-/// Lengths of a leaf's buffers, to undo the rows of a record that does not fit.
-/// A direct leaf sets the counts and level lengths of its `batch.LeafEntries`
-/// and the three fields after `bytes`; the other leaves leave those at zero.
-pub const Mark = struct {
-    len: usize = 0,
-    row_count: usize = 0,
-    value_count: usize = 0,
-    null_slots: usize = 0,
-    def_levels: usize = 0,
-    rep_levels: usize = 0,
-    validity: usize = 0,
-    value_bytes: usize = 0,
-    offsets: usize = 0,
-    bytes: usize = 0,
-    plain: usize = 0,
-    values: usize = 0,
-    value_total: usize = 0,
-};
 
 /// Whether `other` has the same Parquet schema, names included.
 pub fn sameShape(records: *const Records, other: *const Records) bool {
@@ -523,15 +501,15 @@ pub fn checkArray(records: *const Records, array: *const Array) Error!void {
     }
 }
 
-/// Whether `shredFlat` may take this checked struct array: flat records, and
-/// no validity buffer on the struct itself.
-pub fn canShredFlat(records: *const Records, array: *const Array) bool {
+/// Whether the rows of this checked struct array are those of its fields, for `flatRows`:
+/// flat records, and no validity buffer on the struct itself.
+pub fn isFlat(records: *const Records, array: *const Array) bool {
     return records.flat and validityBitmap(array) == null;
 }
 
 /// How many rows from `row` of a flat struct array fit a group with `room`
 /// logical bytes, at most `max_rows` of them, and their cost. The checks on
-/// values, such as nulls in required fields, are left to `shredFlat`. The
+/// values, such as nulls in required fields, are left to `flatRows`. The
 /// search costs no more than the rows it accepts plus one chunk.
 pub fn flatFit(records: *const Records, array: *const Array, row: usize, available: usize, max_rows: usize, room: usize) Error!FlatFit {
     const limit = @min(available, max_rows);
@@ -560,7 +538,7 @@ pub fn flatFit(records: *const Records, array: *const Array, row: usize, availab
 }
 
 /// The logical bytes of `count` rows from physical row `row` of a flat struct
-/// array, by the cost rule of `shredFlat`.
+/// array, by the cost rule of `shredRow`.
 fn rangeCost(records: *const Records, array: *const Array, row: usize, count: usize) Error!usize {
     var cost = try checkedMul(count, records.flat_row_cost);
     const root_index = try checkedAdd(try offsetOf(array), row);
@@ -592,78 +570,59 @@ fn rangeCost(records: *const Records, array: *const Array, row: usize, count: us
     return cost;
 }
 
-/// Shreds rows `row..row + count` of a flat struct array into the leaves, one
-/// entry per row, in one pass per leaf. The caller checked `canShredFlat`
-/// and `flatFit`. Returns the logical bytes the rows add, by the cost rule of
-/// `shredRow`. A failed call may leave partial entries; the writer then fails.
-pub fn shredFlat(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.ColumnChunk, array: *const Array, row: usize, count: usize) Error!usize {
-    const root_index = try checkedAdd(try offsetOf(array), row);
-    var cost: usize = 0;
-    for (leaves, 0..) |*batch, leaf| {
-        const child = (array.children orelse return error.InvalidArray)[leaf];
-        cost += try shredFlatLeaf(records, allocator, batch, leaf, child, try checkedAdd(try offsetOf(child), root_index), count);
-    }
-    return cost;
-}
-
-/// Records the current lengths of every leaf in `marks`, from `entries` for a
-/// direct leaf and from `leaves` for the others.
-pub fn mark(records: *const Records, leaves: []const batch_mod.ColumnChunk, entries: []const batch_mod.LeafEntries, marks: []Mark) void {
-    for (leaves, entries, marks, records.direct) |leaf, entry, *value, direct| value.* = if (direct) .{
-        .len = entry.len,
-        .row_count = entry.row_count,
-        .def_levels = entry.def_levels.items.len,
-        .rep_levels = entry.rep_levels.items.len,
-        .plain = entry.plain.items.len,
-        .values = entry.values,
-        .value_total = entry.value_bytes,
-    } else .{
-        .len = leaf.len,
-        .row_count = leaf.row_count,
-        .value_count = leaf.value_count,
-        .null_slots = leaf.null_slots,
-        .def_levels = leaf.def_levels.items.len,
-        .rep_levels = leaf.rep_levels.items.len,
-        .validity = leaf.validity_bits.items.len,
-        .value_bytes = leaf.value_bytes.items.len,
-        .offsets = leaf.offsets.items.len,
-        .bytes = leaf.bytes.items.len,
+/// Whether `flatRows` takes the rows of a leaf where they lie, however many. It converts
+/// others into a batch, so its caller asks for some at a time.
+pub fn lendsRows(records: *const Records, leaf: usize) bool {
+    return switch (records.leaf_nodes[leaf].store) {
+        .boolean, .fixed, .var32 => true,
+        else => false,
     };
 }
 
-/// Restores every leaf to the lengths recorded by `mark`.
-pub fn rollback(records: *const Records, leaves: []batch_mod.ColumnChunk, entries: []batch_mod.LeafEntries, marks: []const Mark) void {
-    for (leaves, entries, marks, records.direct) |*leaf, *entry, value, direct| {
-        if (direct) {
-            entry.len = value.len;
-            entry.row_count = value.row_count;
-            entry.values = value.values;
-            entry.value_bytes = value.value_total;
-            entry.def_levels.shrinkRetainingCapacity(value.def_levels);
-            entry.rep_levels.shrinkRetainingCapacity(value.rep_levels);
-            entry.plain.shrinkRetainingCapacity(value.plain);
-            continue;
-        }
-        leaf.len = value.len;
-        leaf.row_count = value.row_count;
-        leaf.value_count = value.value_count;
-        leaf.null_slots = value.null_slots;
-        leaf.null_entries = value.null_slots;
-        leaf.def_levels.shrinkRetainingCapacity(value.def_levels);
-        leaf.rep_levels.shrinkRetainingCapacity(value.rep_levels);
-        leaf.validity_bits.shrinkRetainingCapacity(value.validity);
-        leaf.value_bytes.shrinkRetainingCapacity(value.value_bytes);
-        leaf.offsets.shrinkRetainingCapacity(value.offsets);
-        leaf.bytes.shrinkRetainingCapacity(value.bytes);
-        maskTail(leaf.validity_bits.items, leaf.value_count);
-        if (leaf.physical_type == .boolean) maskTail(leaf.value_bytes.items, leaf.value_count);
+/// Rows `row..row + count` of leaf `leaf` of a flat struct array (see `isFlat`), one or
+/// more. They lie in the array, or in `batch` when Arrow has another form for them than
+/// Parquet; `batch` is emptied first. Values that are refused may be found late, so the
+/// writer fails with them.
+pub fn flatRows(records: *const Records, allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, leaf: usize, array: *const Array, row: usize, count: usize) Error!batch_mod.FlatRows {
+    const child = (array.children orelse return error.InvalidArray)[leaf];
+    const first = try checkedAdd(try offsetOf(child), try checkedAdd(try offsetOf(array), row));
+    const stop = try checkedAdd(first, count);
+    const node = records.leaf_nodes[leaf];
+    if (!lendsRows(records, leaf)) {
+        batch.clear();
+        batch.physical_type = node.physical;
+        batch.type_length = @intCast(node.type_length);
+        batch.max_definition_level = records.columns[leaf].max_definition_level;
+        _ = try shredFlatLeaf(records, allocator, batch, leaf, child, first, count);
+        return .of(batch, 0, count);
     }
-}
-
-/// Clears the bits after the first `count` in a bitmap's last byte.
-fn maskTail(bitmap: []u8, count: usize) void {
-    const rest = count % 8;
-    if (rest != 0 and count / 8 < bitmap.len) bitmap[count / 8] &= (@as(u8, 1) << @intCast(rest)) - 1;
+    if (child.dictionary != null) return error.UnsupportedFormat;
+    const bitmap: []const u8 = if (validityBitmap(child)) |raw| raw[0 .. (try checkedAdd(stop, 7)) / 8] else &.{};
+    const nulls = if (bitmap.len == 0) 0 else count - bits.count(bitmap, first, count);
+    if (nulls > 0 and !node.nullable) return error.InvalidArray;
+    const raw = try bufferOf(child, 1);
+    return .{
+        .len = count,
+        .nulls = nulls,
+        .validity = bitmap,
+        .validity_start = first,
+        .values = switch (node.store) {
+            .boolean => .{ .boolean = .{ .bitmap = raw[0 .. (try checkedAdd(stop, 7)) / 8], .start = first } },
+            .fixed => .{ .fixed = raw[try checkedMul(first, node.width)..try checkedMul(stop, node.width)] },
+            .var32 => blk: {
+                const offsets = @as([*]align(1) const u32, @ptrCast(raw + try checkedMul(first, 4)))[0 .. count + 1];
+                // Offsets that ascend to one of 31 bits are not negative either.
+                if (!batch_mod.ascends(offsets) or offsets[count] > std.math.maxInt(i32)) return error.InvalidArray;
+                const data = (try bufferOf(child, 2))[0..offsets[count]];
+                // ASCII values are valid UTF-8, so one scan of the run usually settles them all.
+                if (node.utf8 and !bits.isAscii(data[offsets[0]..])) for (0..count) |k| {
+                    if (validAt(child, first + k) and !utf8.isValid(data[offsets[k]..offsets[k + 1]])) return error.InvalidArray;
+                };
+                break :blk .{ .bytes = .{ .offsets = offsets, .data = data } };
+            },
+            else => unreachable,
+        },
+    };
 }
 
 /// How a primitive node's Arrow buffers become its Parquet values.
@@ -1005,8 +964,8 @@ const Block = struct {
 
 /// Shreds the `count` rows of `array` from `row` on into the leaf buffers, as `shredRow` does
 /// one row after the other, and returns the logical bytes they add. A block that fails may
-/// leave partial entries, to undo with `rollback`. It fails where a row would, and for more
-/// entries than a block holds, so the caller goes through its rows one by one then.
+/// leave partial entries. It fails where a row would, and for more entries than a block holds,
+/// so the caller goes through its rows one by one then.
 pub fn shredBlock(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.ColumnChunk, entries: []batch_mod.LeafEntries, buffers: *std.ArrayList(LaneBuffers), array: *const Array, row: usize, count: usize) (Error || error{BlockTooLarge})!usize {
     std.debug.assert(count > 0 and count <= block_rows);
     var block: Block = .{ .shred = .{ .allocator = allocator, .records = records, .leaves = leaves, .entries = entries }, .rows = count, .buffers = buffers };
@@ -1025,9 +984,8 @@ fn shredLanes(block: *Block, node: *const Node, array: *const Array, given: Lane
     if (base >= absent or given.limit >= absent - base) return error.BlockTooLarge;
     const records = block.shred.records;
     const bitmap = validityBitmap(array);
-    if (node.kind == .primitive and !records.direct[node.first_leaf]) {
-        const column = records.columns[node.first_leaf];
-        if (column.max_definition_level <= 1 and column.max_repetition_level == 0 and follows(given.index)) {
+    if (node.kind == .primitive and !records.nested[node.first_leaf]) {
+        if (follows(given.index)) {
             block.shred.cost += try shredFlatLeaf(records, block.shred.allocator, &block.shred.leaves[node.first_leaf], node.first_leaf, array, base + given.index[0], given.index.len);
             return;
         }
@@ -1124,10 +1082,8 @@ fn appendLanes(block: *Block, node: *const Node, array: *const Array, lanes: Lan
     const leaf = node.first_leaf;
     const shred = &block.shred;
     const column = &shred.records.columns[leaf];
-    if (!shred.records.direct[leaf]) {
-        for (lanes.index, lanes.def, 0..) |place, def, i| {
-            try appendEntry(shred, leaf, def, if (lanes.rep) |levels| levels[i] else 0, if (place == absent) null else .{ .node = node, .array = array, .index = place });
-        }
+    if (!shred.records.nested[leaf]) {
+        for (lanes.index, lanes.def) |place, def| try appendFlat(shred, leaf, def, if (place == absent) null else .{ .node = node, .array = array, .index = place });
         return;
     }
     const entries = &shred.entries[leaf];
@@ -1146,7 +1102,13 @@ fn appendLanes(block: *Block, node: *const Node, array: *const Array, lanes: Lan
     for (lanes.index) |place| present += @intFromBool(place != absent);
     entries.values += present;
     switch (node.store) {
-        .boolean => unreachable,
+        .boolean => {
+            shred.cost += slots;
+            if (present == 0) return;
+            const bitmap = try bufferOf(array, 1);
+            try entries.plain.ensureUnusedCapacity(allocator, present);
+            for (lanes.index) |place| if (place != absent) entries.plain.appendAssumeCapacity(@intFromBool(bitAt(bitmap, place)));
+        },
         .var32, .var64, .view => {
             shred.cost += 4 * slots;
             if (present == 0) return;
@@ -1288,28 +1250,25 @@ fn emitEmpty(ctx: *Shred, node: *const Node, def: u16, rep: u16) Error!void {
     for (node.first_leaf..node.leaf_end) |leaf| try appendEntry(ctx, leaf, def, rep, null);
 }
 
-/// Appends one entry of a leaf, and its value slot when the entry has one.
-/// `source` is null for an entry with no value.
+/// Appends one entry of a leaf. `source` is null for an entry with no value.
 fn appendEntry(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) Error!void {
-    if (ctx.records.direct[leaf]) return appendDirect(ctx, leaf, def, rep, source);
-    const column = ctx.records.columns[leaf];
+    return if (ctx.records.nested[leaf]) appendNested(ctx, leaf, def, rep, source) else appendFlat(ctx, leaf, def, source);
+}
+
+/// Appends one row of a flat leaf to its batch.
+fn appendFlat(ctx: *Shred, leaf: usize, def: u16, source: ?Source) Error!void {
+    const nullable = ctx.records.columns[leaf].max_definition_level > 0;
     const batch = &ctx.leaves[leaf];
     const allocator = ctx.allocator;
-    if (column.max_definition_level > 1 or column.max_repetition_level > 0) try batch.def_levels.append(allocator, def);
-    if (column.max_repetition_level > 0) try batch.rep_levels.append(allocator, rep);
-    batch.len += 1;
-    if (rep == 0) batch.row_count += 1;
-    ctx.cost += 2 * (@as(usize, @intFromBool(column.max_definition_level > 0)) + @intFromBool(column.max_repetition_level > 0));
-    if (def < column.element_definition_level) return;
     const index = batch.value_count;
-    const valid = source != null and def == column.max_definition_level;
-    if (column.max_definition_level > 0) {
+    const valid = source != null and def == @intFromBool(nullable);
+    if (nullable) {
         if (index % 8 == 0) try batch.validity_bits.append(allocator, 0);
         // Written without a branch: validity varies from entry to entry.
         const mask = @as(u8, 1) << @intCast(index & 7);
         const byte = &batch.validity_bits.items[index >> 3];
         byte.* = (byte.* & ~mask) | (@as(u8, @intFromBool(valid)) * mask);
-        ctx.cost += 1;
+        ctx.cost += 3;
     }
     const node = ctx.records.leaf_nodes[leaf];
     switch (node.store) {
@@ -1336,18 +1295,17 @@ fn appendEntry(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) Er
             ctx.cost += node.width;
         },
     }
+    batch.len += 1;
+    batch.row_count += 1;
     batch.value_count += 1;
-    if (!valid) {
-        batch.null_slots += 1;
-        batch.null_entries = batch.null_slots;
-    }
+    batch.null_slots += @intFromBool(!valid);
+    batch.null_entries = batch.null_slots;
 }
 
-/// Appends one entry of a direct leaf to its `batch.LeafEntries`: its levels,
-/// and its value's PLAIN bytes when it holds one. The logical bytes it adds
-/// follow the rule of `appendEntry`, null and empty slots included, so groups
-/// end where they would for a `ColumnChunk`.
-fn appendDirect(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) Error!void {
+/// Appends one entry of a nested leaf: its levels, and its value's PLAIN bytes
+/// when it holds one. The logical bytes it adds count null and empty slots as
+/// `appendFlat` counts them.
+fn appendNested(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) Error!void {
     const column = &ctx.records.columns[leaf];
     const entries = &ctx.entries[leaf];
     const allocator = ctx.allocator;
@@ -1361,7 +1319,6 @@ fn appendDirect(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) E
     const valid = source != null and def == column.max_definition_level;
     const node = ctx.records.leaf_nodes[leaf];
     switch (node.store) {
-        .boolean => unreachable,
         .var32, .var64, .view => {
             ctx.cost += 4;
             if (!valid) return;
@@ -1370,12 +1327,10 @@ fn appendDirect(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) E
             entries.value_bytes += bytes.len;
             if (entries.value_bytes > std.math.maxInt(u32)) return error.OffsetOverflow;
             try entries.plain.ensureUnusedCapacity(allocator, 4 + bytes.len);
-            const dst = entries.plain.addManyAsSliceAssumeCapacity(4 + bytes.len);
-            std.mem.writeInt(u32, dst[0..4], @intCast(bytes.len), .little);
-            @memcpy(dst[4..], bytes);
+            appendPrefixed(&entries.plain, bytes);
             ctx.cost += bytes.len;
         },
-        .fixed, .decimal, .widen_i8, .widen_u8, .widen_i16, .widen_u16 => {
+        else => {
             ctx.cost += node.width;
             if (!valid) return;
             try entries.plain.ensureUnusedCapacity(allocator, node.width);
@@ -1389,6 +1344,7 @@ fn appendDirect(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) E
 fn copyFixed(node: *const Node, value: Source, dst: []u8) Error!void {
     const raw = try bufferOf(value.array, 1);
     switch (node.store) {
+        .boolean => dst[0] = @intFromBool(bitAt(raw, value.index)),
         // Comptime-sized copies for the common 4- and 8-byte widths. The index is
         // the producer's, so each byte position is a checked product.
         .fixed => {
@@ -1565,9 +1521,8 @@ fn decimalRun(comptime width: usize, dst: []u8, source: []const u8, present: ?[*
     }
 }
 
-/// Shreds rows `first..first + count` of one flat leaf (see `Records.shredFlat`)
-/// and returns the logical bytes they add. `first` is the physical index of the
-/// first row in `child`.
+/// Appends rows `first..first + count` of one flat leaf to `batch` and returns the
+/// logical bytes they add. `first` is the physical index of the first row in `child`.
 fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, leaf: usize, child: *const Array, first: usize, count: usize) Error!usize {
     const column = records.columns[leaf];
     const node = records.leaf_nodes[leaf];

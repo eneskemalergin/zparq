@@ -227,7 +227,7 @@ test "[integration] - [buffered writer]: oversized rows fail and empty input fin
     defer writer.deinit();
     try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{}));
     try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 1 }});
-    try std.testing.expectEqual(@as(usize, 1), writer.rows);
+    try std.testing.expectEqual(@as(u64, 1), writer.group.rows);
     try std.testing.expectError(error.GroupTooLarge, writer.writeBatch(&.{.{ .batch = &batch, .offset = 7, .len = 1 }}));
     try std.testing.expectError(error.InvalidState, writer.finish());
 
@@ -254,7 +254,7 @@ test "[integration] - [buffered writer]: copies borrowed input and preserves row
     batch.bytes.items[0] = 0xff;
     try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 1 }}));
     try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{.{ .batch = &batch, .offset = 1, .len = 1 }}));
-    try std.testing.expectEqual(@as(usize, 1), writer.rows);
+    try std.testing.expectEqual(@as(u64, 1), writer.group.rows);
     try writer.finish();
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
@@ -322,10 +322,10 @@ test "[unit] - [writer]: keeps one zstd context for every page of a column" {
     defer batch.deinit(gpa);
     try writer.beginRowGroup(8);
     try writer.appendColumn(.{ .batch = &batch, .offset = 0, .len = 4 });
-    const context = writer.encoder.zstd;
+    const context = writer.output.encoder.zstd;
     try std.testing.expect(context != null);
     try writer.appendColumn(.{ .batch = &batch, .offset = 4, .len = 4 });
-    try std.testing.expectEqual(context, writer.encoder.zstd);
+    try std.testing.expectEqual(context, writer.output.encoder.zstd);
     try writer.endColumn();
     try writer.finish();
 }
@@ -713,7 +713,7 @@ test "[failure] - [buffered writer]: rejects zero group limits, nested and dense
     defer writer.deinit();
     try std.testing.expectError(error.UnsupportedNesting, writer.writeBatch(&.{.{ .batch = &repeated, .offset = 0, .len = 4 }}));
     try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{.{ .batch = &dense, .offset = 0, .len = 8 }}));
-    try std.testing.expectEqual(@as(usize, 0), writer.rows);
+    try std.testing.expectEqual(@as(u64, 0), writer.group.rows);
 }
 
 test "[unit] - [writer]: writes the PLAIN V1 bytes of three int32 values without statistics" {

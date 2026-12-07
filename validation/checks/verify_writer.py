@@ -384,7 +384,8 @@ def rewrite(command):
 
 # Each value encoding the writer can choose, as rewrite options, with the
 # encodings its column chunks must name in the footer. The dictionary bound
-# of 4 KiB makes the dictionary fall back partway through a chunk.
+# of 4 KiB makes the dictionary fall back partway through a chunk. A dictionary
+# of numbers ends with the page that passes its bound, so that case has short pages.
 ENCODINGS = (
     ("dictionary-off", ["--dictionary=off"],
      {"string": ["PLAIN"]}, {"string": ["RLE_DICTIONARY"]}),
@@ -406,7 +407,7 @@ ENCODINGS = (
      {"int32": ["BYTE_STREAM_SPLIT"], "int64": ["BYTE_STREAM_SPLIT"], "fixed": ["BYTE_STREAM_SPLIT"]}, {}),
     ("delta-fixed", ["--dictionary=off", "--fixed-len=delta_byte_array"],
      {"fixed": ["DELTA_BYTE_ARRAY"]}, {}),
-    ("all-encodings", ["--dictionary=all", "--dictionary-bytes=4096", "--integer=delta_binary_packed", "--byte-array=delta_byte_array", "--float=byte_stream_split", "--boolean=rle"],
+    ("all-encodings", ["--dictionary=all", "--dictionary-bytes=4096", "--page-rows=1000", "--integer=delta_binary_packed", "--byte-array=delta_byte_array", "--float=byte_stream_split", "--boolean=rle"],
      {"int64": ["RLE_DICTIONARY", "DELTA_BINARY_PACKED"], "float64": ["RLE_DICTIONARY", "BYTE_STREAM_SPLIT"], "string": ["RLE_DICTIONARY", "DELTA_BYTE_ARRAY"], "bool": ["RLE"]}, {"bool": ["RLE_DICTIONARY"]}),
 )
 

@@ -95,36 +95,6 @@ pub const ColumnChunk = struct {
         batch.rep_levels.clearRetainingCapacity();
     }
 
-    /// Removes the first `rows` rows of a flat batch that owns its values.
-    pub fn dropRows(batch: *ColumnChunk, rows: usize) void {
-        std.debug.assert(batch.layout == .spaced and batch.max_repetition_level == 0 and batch.max_definition_level <= 1 and !batch.dictionary and batch.borrowed_values == null and rows <= batch.len);
-        if (rows == batch.len) return batch.clear();
-        const left = batch.len - rows;
-        if (batch.validity_bits.items.len > 0) {
-            if (batch.null_slots > 0) batch.null_slots -= rows - bits.count(batch.validity_bits.items, 0, rows);
-            bits.move(batch.validity_bits.items, 0, rows, left);
-            batch.validity_bits.shrinkRetainingCapacity((left + 7) / 8);
-        }
-        batch.null_entries = batch.null_slots;
-        if (batch.physical_type == .boolean) {
-            bits.move(batch.value_bytes.items, 0, rows, left);
-            batch.value_bytes.shrinkRetainingCapacity((left + 7) / 8);
-        } else if (batch.physical_type == .byte_array) {
-            const offsets = batch.offsets.items;
-            const base = offsets[rows];
-            dropFront(u8, &batch.bytes, base);
-            for (offsets[0 .. left + 1], offsets[rows..]) |*offset, old| offset.* = old - base;
-            batch.offsets.shrinkRetainingCapacity(left + 1);
-        } else {
-            const width = batch.value_bytes.items.len / batch.len;
-            @memmove(batch.value_bytes.items[0 .. left * width], batch.value_bytes.items[rows * width ..]);
-            batch.value_bytes.shrinkRetainingCapacity(left * width);
-        }
-        batch.len = left;
-        batch.value_count = left;
-        batch.row_count = left;
-    }
-
     /// The indices of a dictionary batch, one per value slot.
     pub fn dictionaryIndices(batch: *const ColumnChunk) []const u32 {
         std.debug.assert(batch.dictionary);
@@ -341,11 +311,11 @@ pub fn levelsFormLists(lists: []const u16, repetition: []const u16, definition: 
     return true;
 }
 
-/// The buffered entries of one nested leaf, as the record writer shreds them:
-/// the levels of every entry, and the PLAIN bytes of the present values with
-/// no slot for a null or an empty list. A byte array is its 4-byte
-/// little-endian length and its bytes, as a PLAIN page stores it, so pages are
-/// written from these bytes without a slot-by-slot pass.
+/// The entries of one nested leaf, as the record writer shreds them: the levels
+/// of every entry, and the PLAIN bytes of the present values with no slot for a
+/// null or an empty list. A byte array is its 4-byte little-endian length and its
+/// bytes, as a PLAIN page stores it, so pages are made of these bytes without a
+/// slot-by-slot pass. A BOOLEAN takes a byte.
 pub const LeafEntries = struct {
     def_levels: std.ArrayList(u16) = .empty,
     /// Empty for a leaf without repetition.
@@ -379,26 +349,91 @@ pub const LeafEntries = struct {
         entries.value_bytes = 0;
     }
 
-    /// Entries at the front, with the rows, the values, and the bytes in `plain` that are theirs.
-    pub const Front = struct { len: usize = 0, rows: usize = 0, values: usize = 0, plain: usize = 0 };
-
-    /// Removes the entries of `front`.
-    pub fn drop(entries: *LeafEntries, front: Front, byte_array: bool) void {
-        if (front.len == entries.len) return entries.clear();
-        dropFront(u16, &entries.def_levels, front.len);
-        if (entries.rep_levels.items.len > 0) dropFront(u16, &entries.rep_levels, front.len);
-        dropFront(u8, &entries.plain, front.plain);
-        entries.len -= front.len;
-        entries.row_count -= front.rows;
-        entries.values -= front.values;
-        if (byte_array) entries.value_bytes -= front.plain - 4 * front.values;
+    pub fn rows(entries: *const LeafEntries) NestedRows {
+        return .{ .definition = entries.def_levels.items, .repetition = entries.rep_levels.items, .rows = entries.row_count, .values = entries.values, .plain = entries.plain.items };
     }
 };
 
-fn dropFront(comptime T: type, list: *std.ArrayList(T), count: usize) void {
-    const left = list.items.len - count;
-    @memmove(list.items[0..left], list.items[count..]);
-    list.shrinkRetainingCapacity(left);
+/// Whole records of a nested leaf where they lie: the levels of each entry, and the PLAIN
+/// bytes of the values that are not null. A BOOLEAN takes one byte here.
+pub const NestedRows = struct {
+    definition: []const u16,
+    /// Empty for a leaf without repetition.
+    repetition: []const u16,
+    /// Entries that start a root record.
+    rows: usize,
+    values: usize,
+    plain: []const u8,
+};
+
+/// Rows of a flat leaf where they lie, in a batch or in an Arrow array.
+pub const FlatRows = struct {
+    len: usize,
+    nulls: usize = 0,
+    /// Bit `validity_start + i` is set when row `i` has a value. Only read when there are nulls.
+    validity: []const u8 = &.{},
+    validity_start: usize = 0,
+    values: union(enum) {
+        /// A slot of the leaf's width for each row. That of a null holds anything.
+        fixed: []const u8,
+        /// Bit `start + i` is the value of row `i`.
+        boolean: struct { bitmap: []const u8, start: usize },
+        /// The value of row `i` is `data[offsets[i]..offsets[i + 1]]`. The offsets ascend.
+        bytes: struct { offsets: []align(1) const u32, data: []const u8 },
+    },
+
+    /// Rows `offset..offset + len` of a spaced flat batch that is not in dictionary form.
+    pub fn of(batch: *const ColumnChunk, offset: usize, len: usize) FlatRows {
+        std.debug.assert(batch.layout == .spaced and !batch.dictionary and offset + len <= batch.value_count);
+        return .{
+            .len = len,
+            .nulls = if (batch.validity()) |validity| len - bits.count(validity, offset, len) else 0,
+            .validity = batch.validity_bits.items,
+            .validity_start = offset,
+            .values = switch (batch.physical_type) {
+                .boolean => .{ .boolean = .{ .bitmap = batch.value_bytes.items, .start = offset } },
+                .byte_array => .{ .bytes = .{ .offsets = if (len == 0) &.{0} else batch.offsets.items[offset..][0 .. len + 1], .data = batch.bytes.items } },
+                else => |physical| blk: {
+                    const width = physical.fixedWidth(batch.type_length).?;
+                    break :blk .{ .fixed = batch.valueBytes()[offset * width ..][0 .. len * width] };
+                },
+            },
+        };
+    }
+
+    /// Rows `from..from + len` of these, for a leaf with values of `width` bytes.
+    pub fn part(rows: FlatRows, width: usize, from: usize, len: usize) FlatRows {
+        if (len == rows.len) return rows;
+        var result = rows;
+        result.len = len;
+        result.validity_start += from;
+        if (rows.nulls > 0) result.nulls = len - bits.count(rows.validity, result.validity_start, len);
+        switch (result.values) {
+            .fixed => |*slots| slots.* = slots.*[from * width ..][0 .. len * width],
+            .boolean => |*run| run.start += from,
+            .bytes => |*run| run.offsets = run.offsets[from..][0 .. len + 1],
+        }
+        return result;
+    }
+
+    pub fn isNull(rows: FlatRows, i: usize) bool {
+        return rows.nulls > 0 and !bits.get(rows.validity, rows.validity_start + i);
+    }
+};
+
+/// Whether no offset is smaller than the one before it.
+pub fn ascends(offsets: []align(1) const u32) bool {
+    const Lanes = @Vector(16, u32);
+    var falls: @Vector(16, bool) = @splat(false);
+    var i: usize = 0;
+    while (i + 17 <= offsets.len) : (i += 16) {
+        const here: Lanes = @bitCast(std.mem.sliceAsBytes(offsets[i..][0..16])[0..64].*);
+        const next: Lanes = @bitCast(std.mem.sliceAsBytes(offsets[i + 1 ..][0..16])[0..64].*);
+        falls = @select(bool, next < here, @as(@Vector(16, bool), @splat(true)), falls);
+    }
+    if (@reduce(.Or, falls)) return false;
+    while (i + 1 < offsets.len) : (i += 1) if (offsets[i + 1] < offsets[i]) return false;
+    return true;
 }
 
 fn largestIndex(indices: []const u32) u32 {
@@ -463,58 +498,4 @@ test "[property] - [levels]: an entry short of its list is found at every positi
             try std.testing.expectEqual(alone, levelsFormLists(&.{1}, repetition[0..len], definition[0..len], null));
         }
     }
-}
-
-test "[property] - [batch]: rows dropped from the front leave the batch that the other rows make" {
-    const gpa = std.testing.allocator;
-    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
-    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
-    const random = prng.random();
-    for ([_]PhysicalType{ .boolean, .int32, .fixed_len_byte_array, .byte_array }) |physical| for (0..60) |round| {
-        const width: usize = if (physical == .int32) 4 else 3;
-        const count = random.intRangeAtMost(usize, 1, 40);
-        const dropped = random.uintAtMost(usize, count);
-        // The rows from `dropped` on, put in a batch of their own.
-        var whole: ColumnChunk = .{ .physical_type = physical, .max_definition_level = 1 };
-        defer whole.deinit(gpa);
-        var rest: ColumnChunk = .{ .physical_type = physical, .max_definition_level = 1 };
-        defer rest.deinit(gpa);
-        for (0..count) |row| {
-            const present = round % 3 == 0 or random.boolean();
-            const value: [6]u8 = if (present) @splat(random.int(u8)) else @splat(0);
-            const length = if (present) random.uintAtMost(usize, value.len) else 0;
-            for ([_]*ColumnChunk{ &whole, &rest }) |batch| {
-                if (batch == &rest and row < dropped) continue;
-                const at = batch.len;
-                if (at % 8 == 0) try batch.validity_bits.append(gpa, 0);
-                bits.set(batch.validity_bits.items, at, present);
-                switch (physical) {
-                    .boolean => {
-                        if (at % 8 == 0) try batch.value_bytes.append(gpa, 0);
-                        bits.set(batch.value_bytes.items, at, present and value[0] & 1 != 0);
-                    },
-                    .byte_array => {
-                        if (at == 0) try batch.offsets.append(gpa, 0);
-                        try batch.bytes.appendSlice(gpa, value[0..length]);
-                        try batch.offsets.append(gpa, @intCast(batch.bytes.items.len));
-                    },
-                    else => try batch.value_bytes.appendSlice(gpa, value[0..width]),
-                }
-                batch.len += 1;
-                batch.value_count += 1;
-                batch.row_count += 1;
-                batch.null_slots += @intFromBool(!present);
-                batch.null_entries = batch.null_slots;
-            }
-        }
-        whole.dropRows(dropped);
-        try std.testing.expectEqual([5]usize{ rest.len, rest.value_count, rest.row_count, rest.null_slots, rest.null_entries }, [5]usize{ whole.len, whole.value_count, whole.row_count, whole.null_slots, whole.null_entries });
-        for (0..rest.len) |i| {
-            try std.testing.expectEqual(rest.isNull(i), whole.isNull(i));
-            if (physical == .boolean) try std.testing.expectEqual(rest.boolean(i), whole.boolean(i));
-        }
-        if (physical != .boolean) try std.testing.expectEqualSlices(u8, rest.value_bytes.items, whole.value_bytes.items);
-        try std.testing.expectEqualSlices(u8, rest.bytes.items, whole.bytes.items);
-        try std.testing.expectEqualSlices(u32, rest.offsets.items, whole.offsets.items);
-    };
 }

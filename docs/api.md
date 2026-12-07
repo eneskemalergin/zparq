@@ -156,7 +156,7 @@ buffered.finish() WriteError!void
 buffered.deinit() void
 ```
 
-- **Copies** the rows it is given. Views must have equal lengths; nested and dense views are refused.
+- **Borrows** its input only during the call, which encodes the rows into the open row group. Views must have equal lengths; nested and dense views are refused.
 - **Borrows** the sink and the fields until `deinit`.
 
 ```zig
@@ -166,7 +166,7 @@ rw.writeStream(stream: *arrow.Stream) WriteError!void
 rw.flush() / rw.finish() / rw.deinit()
 ```
 
-- **Copies** the schema, so the caller may release it after `init`. `writeStream` leaves the stream to the caller.
+- **Copies** the schema, so the caller may release it after `init`. An array is borrowed only during `writeArray`, which encodes its rows into the open row group. `writeStream` leaves the stream to the caller.
 - **Fails with** `UnsupportedFormat` at `init` for an Arrow format it does not write, and `InvalidArray` for a null in a required child.
 
 See [Writing files](../wiki/Writing-Files.md).

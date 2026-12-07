@@ -13,7 +13,7 @@ Pick the writer by the shape of the data you hold. Each one writes standard Parq
 ```mermaid
 flowchart LR
     V["column views<br/>(readColumnInto output)"] --> W["Writer<br/>beginRowGroup, appendColumn, endColumn"]
-    P["primitive batches"] --> B["BufferedWriter<br/>copies rows into groups"]
+    P["primitive batches"] --> B["BufferedWriter<br/>cuts rows into groups"]
     A["Arrow struct arrays<br/>or an Arrow C stream"] --> R["RecordWriter<br/>derives the Parquet schema"]
     W --> F[("Parquet file")]
     B --> F
@@ -66,15 +66,15 @@ same as the source columns: True
 
 ## Small batches: BufferedWriter
 
-`BufferedWriter` copies small aligned batches into row groups, so the caller can reuse its input at once. It writes a group when the group reaches its row or byte limit ([Memory and limits](Memory-and-Limits#writers)), or when `flush()` is called. A single row over the byte limit fails with `error.GroupTooLarge`.
+`BufferedWriter` adds small aligned batches to the open row group and encodes them during the call, so the caller can reuse its input at once. It ends a group when the group reaches its row or byte limit ([Memory and limits](Memory-and-Limits#writers)), or when `flush()` is called. A single row over the byte limit fails with `error.GroupTooLarge`.
 
 Nested and dense batches are refused, and the views must have equal lengths. `flush()` emits a partial group without finalizing the file. The wrapper owns its inner writer, so call its methods, not the inner writer's.
 
 ## From Arrow: RecordWriter
 
-`writer.RecordWriter.init(allocator, sink, schema, options)` derives the Parquet schema from an Arrow struct schema, nesting included, and copies it, so the schema can be released after the call. `writeArray(array)` buffers the root records of a struct array. `writeStream(stream)` consumes an Arrow C stream of the same shape, such as `arrow.exportRecordStream` of a `RecordBatchReader`.
+`writer.RecordWriter.init(allocator, sink, schema, options)` derives the Parquet schema from an Arrow struct schema, nesting included, and copies it, so the schema can be released after the call. `writeArray(array)` adds the root records of a struct array to the open row group and encodes them during the call. `writeStream(stream)` consumes an Arrow C stream of the same shape, such as `arrow.exportRecordStream` of a `RecordBatchReader`.
 
-A row group ends at its root-record or byte limit, whichever comes first, and a record never spans two groups. `flush()` ends the current group early. Peak memory grows with the group size.
+A row group ends at its root-record or byte limit, whichever comes first, and a record never spans two groups. `flush()` ends the current group early. The file does not depend on how the records are spread over the arrays. Peak memory grows with the compressed size of a group ([Memory and limits](Memory-and-Limits#writers)).
 
 | Arrow      | Physical             | Annotation       |
 | ---------- | -------------------- | ---------------- |
@@ -138,7 +138,7 @@ These options change the bytes of the file. The size limits on pages, groups, an
 - **Codec state.** Zstd keeps one context from the first page until `deinit`. Brotli creates an encoder for each page. Gzip writes one libdeflate level-1 member per page, and LZ4 one Hadoop frame per page.
 - **Checksums.** `checksums` covers the stored bytes of each page, and the reader checks them.
 - **Data page v2.** A v2 page stores its repetition and definition levels uncompressed, ahead of the values, which are compressed alone. Its header records the byte lengths of the level sections, the null count, the row count, and whether the values are compressed. The last is false for uncompressed output.
-- **Dictionaries.** `dictionary: all` adds INT32, INT64, FLOAT, DOUBLE, and FIXED_LEN_BYTE_ARRAY to the byte arrays. BOOLEAN and INT96 are never dictionary encoded. A dictionary chunk starts with one PLAIN dictionary page. Once the dictionary passes `max_dictionary_page_bytes`, the page that crossed the bound stays dictionary encoded, and every later page of the chunk uses `encodings`. The pending page ends before its values would take the dictionary past the bound, so the dictionary passes that bound by at most one value. Until the dictionary is final, the writer holds the chunk's pages. Statistics and page indexes describe the values, so they do not change at the fallback.
+- **Dictionaries.** `dictionary: all` adds INT32, INT64, FLOAT, DOUBLE, and FIXED_LEN_BYTE_ARRAY to the byte arrays. BOOLEAN and INT96 are never dictionary encoded. A dictionary chunk starts with one PLAIN dictionary page. Once the dictionary passes `max_dictionary_page_bytes`, the page that crossed the bound stays dictionary encoded, and every later page of the chunk uses `encodings`. A page of byte arrays ends at the row that crosses the bound, so the dictionary passes it by the value of one row at most. A page of numbers is looked up as a whole, so there it can be the values of one page. Until the dictionary is final, the writer holds the chunk's pages. Statistics and page indexes describe the values, so they do not change at the fallback.
 - **Value encodings.** `encodings` takes these values, for the physical types named:
   - `integer`: `delta_binary_packed` or `byte_stream_split`, for INT32 and INT64.
   - `byte_array`: `delta_length_byte_array` or `delta_byte_array`.
