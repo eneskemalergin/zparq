@@ -37,6 +37,14 @@ def modules(script: Path, seen: dict) -> None:
             modules(module, seen)
 
 
+def age(entry: Path) -> float:
+    """When a hash was kept, or 0 for one that another stage has just removed."""
+    try:
+        return entry.stat().st_mtime
+    except FileNotFoundError:
+        return 0
+
+
 def program(path: Path) -> str:
     """The hash of a program stripped of symbols and debug information. It is kept beside the
     passes under the program's inode, time, and size, since every stage asks for it."""
@@ -50,7 +58,8 @@ def program(path: Path) -> str:
     found = hashlib.sha256(fresh.read_bytes()).hexdigest()
     fresh.write_text(found)
     fresh.replace(kept)
-    for old in sorted(KEPT.iterdir(), key=lambda entry: entry.stat().st_mtime)[:-64]:
+    # The names with a dot are the files that stages running beside this one still write.
+    for old in sorted(KEPT.glob("[!.]*"), key=age)[:-64]:
         old.unlink(missing_ok=True)
     return found
 
