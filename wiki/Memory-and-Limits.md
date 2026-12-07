@@ -93,7 +93,7 @@ Writer limits bound the file's pages, its footer, and its row groups. They apply
   - **One open page for each column,** of at most `max_page_rows` and `max_page_bytes`. `Writer` has one column open at a time, and the other two have all of them.
   - **One dictionary for each open column,** until it passes `max_dictionary_page_bytes`: its values, and a hash table of 6 to 16 bytes for each of them. A byte array takes 32 bytes more.
 - The footer is capped by `max_footer_bytes`, and the row-group count by `max_row_groups`.
-- The group limits count logical bytes: values, offsets, levels, and validity, not what the writer holds, which is often a small part of them. Buffers keep their capacity for the next group. The charge is 2 bytes per present level, the value width of each slot (a byte array adds 4 bytes of offset and its length), and one validity byte per slot (`BufferedWriter`) or per nullable slot (`RecordWriter`).
+- The group limits count logical bytes: values, offsets, levels, and validity, not what the writer holds, which is often a small part of them. When a group ends, its dictionaries and the buffers of its open pages are freed, except for small ones. The memory of its finished pages stays for the next group. The charge is 2 bytes per present level, the value width of each slot (a byte array adds 4 bytes of offset and its length), and one validity byte per slot (`BufferedWriter`) or per nullable slot (`RecordWriter`).
 
 ## Arrow IPC
 

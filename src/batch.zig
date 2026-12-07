@@ -419,6 +419,34 @@ pub const FlatRows = struct {
     pub fn isNull(rows: FlatRows, i: usize) bool {
         return rows.nulls > 0 and !bits.get(rows.validity, rows.validity_start + i);
     }
+
+    /// Bytes that the byte arrays of the `nulls` null rows among `from..from + len` cover,
+    /// which are usually none.
+    pub fn nullBytes(rows: FlatRows, from: usize, len: usize, nulls: usize) usize {
+        if (nulls == 0) return 0;
+        const offsets = rows.values.bytes.offsets[from..];
+        var total: usize = 0;
+        var at: usize = 0;
+        while (at < len) : (at += 64) {
+            var missing = ~bits.load64(rows.validity, rows.validity_start + from + at);
+            if (len - at < 64) missing &= (@as(u64, 1) << @intCast(len - at)) - 1;
+            while (missing != 0) : (missing &= missing - 1) {
+                const row = at + @ctz(missing);
+                total += offsets[row + 1] - offsets[row];
+            }
+        }
+        return total;
+    }
+
+    /// What the rows count for against the limit of a row group: two bytes for a level, one
+    /// for a validity, a slot for each value, and four bytes and its own for a byte array.
+    pub fn logicalBytes(rows: FlatRows, nullable: bool) usize {
+        return 3 * @as(usize, @intFromBool(nullable)) * rows.len + switch (rows.values) {
+            .fixed => |slots| slots.len,
+            .boolean => rows.len,
+            .bytes => |run| 4 * rows.len + (run.offsets[rows.len] - run.offsets[0] - rows.nullBytes(0, rows.len, rows.nulls)),
+        };
+    }
 };
 
 /// Whether no offset is smaller than the one before it.

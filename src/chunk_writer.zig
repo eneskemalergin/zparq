@@ -104,11 +104,14 @@ pub const Group = struct { rows: u64, bytes: u64 };
 const Sections = struct { repetition: usize = 0, definition: usize = 0 };
 
 /// Finished pages that wait for their place in the file. They lie one behind the other,
-/// whichever chunks they are of, in blocks that stay for the next row group. So they take
-/// their own bytes and a part of one block, and none is moved when others arrive.
+/// whichever chunks they are of, in blocks. So they take their own bytes and a part of one
+/// block, and none is moved when others arrive. The blocks stay for the next row group, since
+/// new memory costs a page fault for every 4 KiB of it.
 const PageStore = struct {
     blocks: std.ArrayList(*[block_bytes]u8) = .empty,
     len: usize = 0,
+    /// Bytes that others have taken in place of the blocks not in use, less than a block.
+    owed: usize = 0,
 
     const block_bytes = 256 * 1024;
 
@@ -117,6 +120,19 @@ const PageStore = struct {
     fn deinit(store: *PageStore, allocator: std.mem.Allocator) void {
         for (store.blocks.items) |block| allocator.destroy(block);
         store.blocks.deinit(allocator);
+    }
+
+    /// Frees blocks that are not in use for `bytes` that a dictionary has grown by. The
+    /// dictionaries of a group are largest while its pages are few, so without this they would
+    /// take their memory beside that of all pages of the group before.
+    fn giveUp(store: *PageStore, allocator: std.mem.Allocator, bytes: usize) void {
+        const used = std.math.divCeil(usize, store.len, block_bytes) catch unreachable;
+        store.owed += bytes;
+        while (store.owed >= block_bytes and store.blocks.items.len > used) {
+            allocator.destroy(store.blocks.pop().?);
+            store.owed -= block_bytes;
+        }
+        store.owed %= block_bytes;
     }
 
     fn append(store: *PageStore, allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!void {
@@ -166,7 +182,7 @@ pub const FileOutput = struct {
     compressed: std.Io.Writer.Allocating,
     encoder: codec.Encoder,
     /// Definition levels of a flat page with nulls, and dictionary indices of a page of numbers.
-    levels: std.ArrayList(u16) = .empty,
+    levels: std.ArrayList(u8) = .empty,
     indices: std.ArrayList(u32) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, options: WriterOptions) FileOutput {
@@ -225,7 +241,7 @@ pub const FileOutput = struct {
         out.emptyStore();
     }
 
-    /// Forgets the pages that waited, once they are all in the file. The blocks stay.
+    /// Forgets the pages that waited, once they are all in the file. Their memory stays.
     pub fn emptyStore(out: *FileOutput) void {
         out.store.len = 0;
     }
@@ -361,9 +377,9 @@ const OpenPage = struct {
     bounds: Bounds = .{},
     /// A bit for each row of a nullable flat leaf, set when the row holds a value.
     validity: std.ArrayList(u8) = .empty,
-    /// The levels of a nested leaf.
-    definition: std.ArrayList(u16) = .empty,
-    repetition: std.ArrayList(u16) = .empty,
+    /// The levels of a nested leaf. The depth that a schema may have keeps them in a byte.
+    definition: std.ArrayList(u8) = .empty,
+    repetition: std.ArrayList(u8) = .empty,
     /// The values: byte arrays as indices of the dictionary, if the page takes any, and
     /// others as PLAIN bytes. Values of one width are looked up when the page ends, all
     /// together, since a large dictionary is out of the cache each time the chunk is back.
@@ -466,6 +482,8 @@ pub const ChunkWriter = struct {
     pages: std.ArrayList(PageEntry) = .empty,
     page: OpenPage = .{},
     dictionary: Builder = .{},
+    /// What the dictionary held when the store last made room for it.
+    dictionary_bytes: usize = 0,
     /// Whether the open page takes indices: the type is eligible and the dictionary within
     /// its bound.
     indexed: bool = false,
@@ -489,9 +507,33 @@ pub const ChunkWriter = struct {
         chunk.* = undefined;
     }
 
+    /// Frees the buffers that hold values, unless they are small: the next row group would
+    /// only allocate them again.
+    fn release(chunk: *ChunkWriter, allocator: std.mem.Allocator) void {
+        const page = &chunk.page;
+        if (page.plain.list.capacity + 4 * page.indices.capacity + chunk.dictionary.heldBytes() <= 16 * 1024) return;
+        chunk.page.deinit(allocator);
+        chunk.page = .{};
+        chunk.freeDictionary(allocator);
+    }
+
+    fn freeDictionary(chunk: *ChunkWriter, allocator: std.mem.Allocator) void {
+        chunk.dictionary.deinit(allocator);
+        chunk.dictionary = .{};
+        chunk.dictionary_bytes = 0;
+    }
+
+    /// Lets the store make room for what the dictionary has grown by.
+    fn settle(chunk: *ChunkWriter, out: *FileOutput) void {
+        const held = chunk.dictionary.heldBytes();
+        if (held > chunk.dictionary_bytes) out.store.giveUp(out.allocator, held - chunk.dictionary_bytes);
+        chunk.dictionary_bytes = held;
+    }
+
     /// Starts an empty chunk of `leaf`, keeping the buffers. Its place in the file is known
     /// when it is `next` to be written.
     pub fn begin(chunk: *ChunkWriter, out: *const FileOutput, leaf: Leaf, next: bool) void {
+        std.debug.assert(leaf.max_definition_level <= std.math.maxInt(u8) and leaf.max_repetition_level <= std.math.maxInt(u8));
         chunk.leaf = leaf;
         chunk.rows = 0;
         chunk.values = 0;
@@ -633,26 +675,9 @@ pub const ChunkWriter = struct {
         const least = chunk.leastWidth();
         const plain, const values = switch (rows.values) {
             .fixed, .boolean => .{ present *| chunk.leaf.width().?, present *| @max(chunk.leaf.width().?, least) },
-            .bytes => |run| @as([2]usize, @splat(4 * present + (run.offsets[from + len] - run.offsets[from] - nullBytes(rows, from, len, nulls)))),
+            .bytes => |run| @as([2]usize, @splat(4 * present + (run.offsets[from + len] - run.offsets[from] - rows.nullBytes(from, len, nulls)))),
         };
         return .{ .entries = len, .rows = len, .values = present, .plain = plain, .cost = values +| present * level + nulls * (least + level) };
-    }
-
-    /// Bytes that the byte arrays of null rows cover, which are usually none.
-    fn nullBytes(rows: FlatRows, from: usize, len: usize, nulls: usize) usize {
-        if (nulls == 0) return 0;
-        const offsets = rows.values.bytes.offsets[from..];
-        var total: usize = 0;
-        var at: usize = 0;
-        while (at < len) : (at += 64) {
-            var missing = ~bits.load64(rows.validity, rows.validity_start + from + at);
-            if (len - at < 64) missing &= (@as(u64, 1) << @intCast(len - at)) - 1;
-            while (missing != 0) : (missing &= missing - 1) {
-                const row = at + @ctz(missing);
-                total += offsets[row + 1] - offsets[row];
-            }
-        }
-        return total;
     }
 
     fn putRows(chunk: *ChunkWriter, out: *FileOutput, rows: FlatRows) Error!void {
@@ -678,7 +703,7 @@ pub const ChunkWriter = struct {
             },
             .bytes => |run| {
                 var held: Held = .{ .indices = &page.indices };
-                const total = run.offsets[rows.len] - run.offsets[0] - nullBytes(rows, 0, rows.len, rows.nulls);
+                const total = run.offsets[rows.len] - run.offsets[0] - rows.nullBytes(0, rows.len, rows.nulls);
                 const values: []u8 = if (chunk.indexed) &.{} else try page.plain.add(allocator, 4 * present + total, chunk.mostPlain(out));
                 var at: usize = 0;
                 for (0..rows.len) |i| {
@@ -695,6 +720,7 @@ pub const ChunkWriter = struct {
                     try chunk.observe(out, value);
                 }
                 try held.flush(chunk, out);
+                chunk.settle(out);
             },
         }
     }
@@ -839,10 +865,10 @@ pub const ChunkWriter = struct {
         const page = &chunk.page;
         const allocator = out.allocator;
         const most = out.options.max_page_rows;
-        for ([_]*std.ArrayList(u16){ &page.definition, &page.repetition }, [_][]const u16{ records.definition, records.repetition }) |list, levels| {
+        for ([_]*std.ArrayList(u8){ &page.definition, &page.repetition }, [_][]const u16{ records.definition, records.repetition }) |list, levels| {
             if (levels.len == 0) continue;
-            try grow(u16, list, allocator, list.items.len + fit.entries, most);
-            list.appendSliceAssumeCapacity(levels[from.entries..][0..fit.entries]);
+            try grow(u8, list, allocator, list.items.len + fit.entries, most);
+            level_bits.narrow(list.addManyAsSliceAssumeCapacity(fit.entries), levels[from.entries..][0..fit.entries]);
         }
         page.bounds.nulls += fit.entries - fit.values;
         if (fit.values == 0) return;
@@ -867,6 +893,7 @@ pub const ChunkWriter = struct {
             at += 4 + value.len;
         }
         try held.flush(chunk, out);
+        chunk.settle(out);
     }
 
     // --- Values ---
@@ -897,6 +924,7 @@ pub const ChunkWriter = struct {
             try grow(u32, &out.indices, out.allocator, page.values, page.values);
             try chunk.dictionary.addShort(out.allocator, run, out.indices.addManyAsSliceAssumeCapacity(page.values));
         }
+        chunk.settle(out);
         page.plain.list.clearRetainingCapacity();
         return out.indices.items;
     }
@@ -1024,8 +1052,7 @@ pub const ChunkWriter = struct {
         chunk.indexed = false;
         if (chunk.offset != null) try chunk.place(out) else chunk.waiting_dictionary = try storeParts(out, &try chunk.dictionaryPage(out));
         // The values and their hash table often take more memory than the pages.
-        chunk.dictionary.deinit(out.allocator);
-        chunk.dictionary = .{};
+        chunk.freeDictionary(out.allocator);
     }
 
     /// The chunk's place is where the file ends now: writes its dictionary page, if any value
@@ -1195,7 +1222,12 @@ pub const OpenGroup = struct {
     /// Writes the group and starts an empty one.
     pub fn finish(group: *OpenGroup, out: *FileOutput) Error!void {
         try out.reserveGroup(group.chunks.len);
-        for (group.chunks) |*chunk| try chunk.finish(out);
+        for (group.chunks) |*chunk| {
+            try chunk.finish(out);
+            // Each of the chunks to come may build its dictionary only now, with its last page.
+            // The memory of this one is enough for the next.
+            chunk.release(out.allocator);
+        }
         try out.endGroup(group.rows, group.chunks.len);
         group.rows = 0;
         for (group.chunks, 0..) |*chunk, i| chunk.begin(out, chunk.leaf, i == 0);
@@ -1213,9 +1245,9 @@ pub fn pageSize(value: anytype) error{PageTooLarge}!i32 {
 /// 4-byte little-endian length; a v2 section has none, because its header holds
 /// the length. Returns the section's byte length, including a v1 prefix. The
 /// caller has checked that no level exceeds `maximum`.
-fn writeLevels(payload: *std.Io.Writer.Allocating, levels: []const u16, maximum: u16, prefixed: bool) Error!usize {
+fn writeLevels(payload: *std.Io.Writer.Allocating, levels: []const u8, maximum: u16, prefixed: bool) Error!usize {
     const section = try beginLevels(payload, prefixed);
-    try rle.encodeHybrid(u16, &payload.writer, levels, rle.bitWidth(maximum));
+    try rle.encodeHybrid(u8, &payload.writer, levels, rle.bitWidth(maximum));
     return finishLevels(payload, section, prefixed);
 }
 
@@ -1277,6 +1309,33 @@ inline fn packWidth(dst: []u8, slots: []const u8, width: usize, validity: []cons
 test "[failure] - [page header]: a size past the i32 header field is refused" {
     try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), try pageSize(std.math.maxInt(i32)));
     try std.testing.expectError(error.PageTooLarge, pageSize(@as(u64, 1) << 31));
+}
+
+test "[unit] - [page store]: blocks that no page is in make room for a dictionary" {
+    const gpa = std.testing.allocator;
+    const block = PageStore.block_bytes;
+    var store: PageStore = .{};
+    defer store.deinit(gpa);
+    const bytes = try gpa.alloc(u8, 3 * block + 1);
+    defer gpa.free(bytes);
+    @memset(bytes, 7);
+    try store.append(gpa, bytes);
+    // Every block is in use.
+    store.giveUp(gpa, 2 * block);
+    try std.testing.expectEqual(@as(usize, 4), store.blocks.items.len);
+    store.len = 0;
+    // The growth adds up until it is worth a block.
+    store.giveUp(gpa, block / 2);
+    try std.testing.expectEqual(@as(usize, 4), store.blocks.items.len);
+    store.giveUp(gpa, block / 2);
+    try std.testing.expectEqual(@as(usize, 3), store.blocks.items.len);
+    try store.append(gpa, "page");
+    store.giveUp(gpa, 10 * block);
+    try std.testing.expectEqual(@as(usize, 1), store.blocks.items.len);
+    var written: std.Io.Writer.Allocating = .init(gpa);
+    defer written.deinit();
+    try store.write(&written.writer, .{ .at = 0, .len = 4 });
+    try std.testing.expectEqualStrings("page", written.written());
 }
 
 fn expectHybrid(levels: []const u16, bit_width: u8, expected: []const u8) !void {
@@ -1350,7 +1409,7 @@ test "[unit] - [level encoder]: bit width 9 packs a group into nine bytes" {
 test "[unit] - [level encoder]: a level section starts with its byte length" {
     var payload: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer payload.deinit();
-    _ = try writeLevels(&payload, &@as([30]u16, @splat(1)), 1, true);
+    _ = try writeLevels(&payload, &@as([30]u8, @splat(1)), 1, true);
     try std.testing.expectEqualSlices(u8, &.{ 0x02, 0x00, 0x00, 0x00, 0x3c, 0x01 }, payload.written());
 }
 

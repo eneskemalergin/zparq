@@ -205,6 +205,11 @@ pub const Builder = struct {
         return b.count;
     }
 
+    /// Bytes of memory that the dictionary holds.
+    pub fn heldBytes(b: *const Builder) usize {
+        return b.plain.capacity + b.entries.capacity * @sizeOf(Entry) + b.table.len * @sizeOf(u32);
+    }
+
     /// Bytes of the dictionary page, which the writer bounds.
     pub fn bytes(b: *const Builder) usize {
         return b.plain.items.len;

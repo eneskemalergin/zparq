@@ -277,6 +277,43 @@ test "[unit] - [record pages]: pages are compressed as their rows arrive, and th
     try std.testing.expectEqual(@as(usize, 0), writer.writer.output.store.len);
 }
 
+test "[unit] - [record pages]: the buffers and dictionaries of a row group are freed when it ends, and its pages' memory stays" {
+    const values = try gpa.alloc(i64, 40_000);
+    defer gpa.free(values);
+    var prng = std.Random.DefaultPrng.init(3);
+    prng.random().bytes(std.mem.sliceAsBytes(values));
+    var x: Arrow.Schema = .{ .format = "l", .name = "x" };
+    var y: Arrow.Schema = .{ .format = "l", .name = "y" };
+    var fields = [_]*Arrow.Schema{ &x, &y };
+    const schema: Arrow.Schema = .{ .format = "+s", .name = "", .n_children = 2, .children = &fields };
+    var buffers = [_]?*const anyopaque{ null, values.ptr };
+    var column: Arrow.Array = .{ .length = @intCast(values.len), .n_buffers = 2, .buffers = &buffers };
+    var columns = [_]*Arrow.Array{ &column, &column };
+    var array: Arrow.Array = .{ .length = @intCast(values.len), .n_buffers = 1, .buffers = &.{null}, .n_children = 2, .children = &columns };
+
+    var buffer: [256]u8 = undefined;
+    var sink: std.Io.Writer.Discarding = .init(&buffer);
+    var writer = try zparq.writer.RecordWriter.init(gpa, &sink.writer, &schema, .{ .writer = .{ .dictionary = .all, .columns = &.{.{ .path = "y", .dictionary = false }} } });
+    defer writer.deinit();
+    const store = &writer.writer.output.store;
+    var blocks: ?usize = null;
+    for (0..3) |_| {
+        try writer.writeArray(&array);
+        try std.testing.expect(writer.group.chunks[0].dictionary.len() > 0);
+        try writer.flush();
+        // Each group has the same pages, so none needs more blocks than the first.
+        try std.testing.expect(store.blocks.items.len > 1);
+        try std.testing.expectEqual(blocks orelse store.blocks.items.len, store.blocks.items.len);
+        blocks = store.blocks.items.len;
+        try std.testing.expectEqual(@as(usize, 0), store.len);
+        for (writer.group.chunks) |*chunk| {
+            try std.testing.expectEqual(@as(usize, 0), chunk.dictionary.plain.capacity + chunk.dictionary.table.len);
+            try std.testing.expectEqual(@as(usize, 0), chunk.page.plain.list.capacity);
+        }
+    }
+    try writer.finish();
+}
+
 test "[failure] - [record pages]: an allocation failure at any point of two groups leaves no leak" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();

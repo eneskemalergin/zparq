@@ -586,17 +586,21 @@ pub fn lendsRows(records: *const Records, leaf: usize) bool {
 pub fn flatRows(records: *const Records, allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, leaf: usize, array: *const Array, row: usize, count: usize) Error!batch_mod.FlatRows {
     const child = (array.children orelse return error.InvalidArray)[leaf];
     const first = try checkedAdd(try offsetOf(child), try checkedAdd(try offsetOf(array), row));
-    const stop = try checkedAdd(first, count);
+    if (lendsRows(records, leaf)) return lendRows(records.leaf_nodes[leaf], child, first, count);
     const node = records.leaf_nodes[leaf];
-    if (!lendsRows(records, leaf)) {
-        batch.clear();
-        batch.physical_type = node.physical;
-        batch.type_length = @intCast(node.type_length);
-        batch.max_definition_level = records.columns[leaf].max_definition_level;
-        _ = try shredFlatLeaf(records, allocator, batch, leaf, child, first, count);
-        return .of(batch, 0, count);
-    }
+    batch.clear();
+    batch.physical_type = node.physical;
+    batch.type_length = @intCast(node.type_length);
+    batch.max_definition_level = records.columns[leaf].max_definition_level;
+    _ = try shredFlatLeaf(records, allocator, batch, leaf, child, first, count);
+    return .of(batch, 0, count);
+}
+
+/// Values `first..first + count` of `child`, the array of a primitive node whose store
+/// `lendsRows` names, as rows that lie in it.
+fn lendRows(node: *const Node, child: *const Array, first: usize, count: usize) Error!batch_mod.FlatRows {
     if (child.dictionary != null) return error.UnsupportedFormat;
+    const stop = try checkedAdd(first, count);
     const bitmap: []const u8 = if (validityBitmap(child)) |raw| raw[0 .. (try checkedAdd(stop, 7)) / 8] else &.{};
     const nulls = if (bitmap.len == 0) 0 else count - bits.count(bitmap, first, count);
     if (nulls > 0 and !node.nullable) return error.InvalidArray;
@@ -953,6 +957,7 @@ pub const LaneBuffers = struct {
 const Block = struct {
     shred: Shred,
     rows: usize,
+    lent: []?batch_mod.FlatRows,
     /// One set of buffers for each depth.
     buffers: *std.ArrayList(LaneBuffers),
 
@@ -963,12 +968,13 @@ const Block = struct {
 };
 
 /// Shreds the `count` rows of `array` from `row` on into the leaf buffers, as `shredRow` does
-/// one row after the other, and returns the logical bytes they add. A block that fails may
-/// leave partial entries. It fails where a row would, and for more entries than a block holds,
-/// so the caller goes through its rows one by one then.
-pub fn shredBlock(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.ColumnChunk, entries: []batch_mod.LeafEntries, buffers: *std.ArrayList(LaneBuffers), array: *const Array, row: usize, count: usize) (Error || error{BlockTooLarge})!usize {
+/// one row after the other, and returns the logical bytes they add. The rows of a flat leaf
+/// that lie in the array as they are needed go to `lent` instead, and are valid as long as it
+/// is. A block that fails may leave partial entries. It fails where a row would, and for more
+/// entries than a block holds, so the caller goes through its rows one by one then.
+pub fn shredBlock(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.ColumnChunk, lent: []?batch_mod.FlatRows, entries: []batch_mod.LeafEntries, buffers: *std.ArrayList(LaneBuffers), array: *const Array, row: usize, count: usize) (Error || error{BlockTooLarge})!usize {
     std.debug.assert(count > 0 and count <= block_rows);
-    var block: Block = .{ .shred = .{ .allocator = allocator, .records = records, .leaves = leaves, .entries = entries }, .rows = count, .buffers = buffers };
+    var block: Block = .{ .shred = .{ .allocator = allocator, .records = records, .leaves = leaves, .entries = entries }, .rows = count, .lent = lent, .buffers = buffers };
     if (row + count >= absent) return error.BlockTooLarge;
     var index: [block_rows]u32 = undefined;
     for (index[0..count], row..) |*place, k| place.* = @intCast(k);
@@ -984,11 +990,15 @@ fn shredLanes(block: *Block, node: *const Node, array: *const Array, given: Lane
     if (base >= absent or given.limit >= absent - base) return error.BlockTooLarge;
     const records = block.shred.records;
     const bitmap = validityBitmap(array);
-    if (node.kind == .primitive and !records.nested[node.first_leaf]) {
-        if (follows(given.index)) {
-            block.shred.cost += try shredFlatLeaf(records, block.shred.allocator, &block.shred.leaves[node.first_leaf], node.first_leaf, array, base + given.index[0], given.index.len);
-            return;
-        }
+    if (node.kind == .primitive and !records.nested[node.first_leaf] and follows(given.index)) {
+        const leaf = node.first_leaf;
+        const first = base + given.index[0];
+        if (lendsRows(records, leaf)) {
+            const rows = try lendRows(node, array, first, given.index.len);
+            block.lent[leaf] = rows;
+            block.shred.cost += rows.logicalBytes(records.columns[leaf].max_definition_level > 0);
+        } else block.shred.cost += try shredFlatLeaf(records, block.shred.allocator, &block.shred.leaves[leaf], leaf, array, first, given.index.len);
+        return;
     }
     var lanes = given;
     if (base != 0 or bitmap != null or node.nullable) {
@@ -1521,8 +1531,9 @@ fn decimalRun(comptime width: usize, dst: []u8, source: []const u8, present: ?[*
     }
 }
 
-/// Appends rows `first..first + count` of one flat leaf to `batch` and returns the
-/// logical bytes they add. `first` is the physical index of the first row in `child`.
+/// Appends rows `first..first + count` of a flat leaf whose rows cannot be lent (see
+/// `lendsRows`) to `batch` and returns the logical bytes they add. `first` is the physical
+/// index of the first row in `child`.
 fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, leaf: usize, child: *const Array, first: usize, count: usize) Error!usize {
     const column = records.columns[leaf];
     const node = records.leaf_nodes[leaf];
@@ -1544,32 +1555,7 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
     }
     var cost: usize = if (nullable) 3 * count else 0;
     switch (node.store) {
-        .boolean => {
-            const data = try bufferOf(child, 1);
-            for (0..count) |k| {
-                const index = first_value + k;
-                if (index % 8 == 0) try batch.value_bytes.append(allocator, 0);
-                const valid = bitmap == null or bitAt(bitmap.?, first + k);
-                bits.set(batch.value_bytes.items, index, valid and bitAt(data, first + k));
-            }
-            cost += count;
-        },
-        .fixed => {
-            const width = node.width;
-            const raw = try bufferOf(child, 1);
-            const start = try checkedMul(first, width);
-            const end_bytes = try checkedMul(try checkedAdd(first, count), width);
-            const dst = try batch.value_bytes.addManyAsSlice(allocator, try checkedMul(count, width));
-            if (nulls == 0) {
-                @memcpy(dst, raw[start..end_bytes]);
-            } else for (0..count) |k| {
-                const slot = dst[k * width ..][0..width];
-                if (bitAt(bitmap.?, first + k)) {
-                    @memcpy(slot, raw[start + k * width ..][0..width]);
-                } else @memset(slot, 0);
-            }
-            cost += count * width;
-        },
+        .boolean, .fixed, .var32 => unreachable,
         .decimal, .widen_i8, .widen_u8, .widen_i16, .widen_u16 => {
             const width = node.width;
             const dst = try batch.value_bytes.addManyAsSlice(allocator, try checkedMul(count, width));
@@ -1614,8 +1600,7 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
                 batch.offsets.appendAssumeCapacity(@intCast(batch.bytes.items.len));
             }
         },
-        .var32, .var64 => {
-            const wide = node.store == .var64;
+        .var64 => {
             if (batch.offsets.items.len == 0) try batch.offsets.append(allocator, 0);
             const offsets = try bufferOf(child, 1);
             try batch.offsets.ensureUnusedCapacity(allocator, count);
@@ -1623,14 +1608,14 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
             if (nulls == 0) {
                 // Every value is present, so the values are one run of the data buffer.
                 const data = try bufferOf(child, 2);
-                const base = try offsetAt(offsets, first, wide);
-                const last = try offsetAt(offsets, try checkedAdd(first, count), wide);
+                const base = try offsetAt(offsets, first, true);
+                const last = try offsetAt(offsets, try checkedAdd(first, count), true);
                 // ASCII values are valid UTF-8, so one scan of the run usually settles them all.
                 const ascii = !node.utf8 or last < base or bits.isAscii(data[base..last]);
                 const stored = batch.bytes.items.len;
                 var previous = base;
                 for (0..count) |k| {
-                    const end = try offsetAt(offsets, first + k + 1, wide);
+                    const end = try offsetAt(offsets, first + k + 1, true);
                     if (end < previous) return error.InvalidArray;
                     if (!ascii and !utf8.isValid(data[previous..end])) return error.InvalidArray;
                     cost += end - previous;
@@ -1643,8 +1628,8 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
             } else for (0..count) |k| {
                 const index = first + k;
                 if (bitAt(bitmap.?, index)) {
-                    const begin = try offsetAt(offsets, index, wide);
-                    const end = try offsetAt(offsets, index + 1, wide);
+                    const begin = try offsetAt(offsets, index, true);
+                    const end = try offsetAt(offsets, index + 1, true);
                     if (end < begin) return error.InvalidArray;
                     const data = try bufferOf(child, 2);
                     if (node.utf8 and !utf8.isValid(data[begin..end])) return error.InvalidArray;

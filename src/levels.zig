@@ -56,6 +56,14 @@ pub fn indexOfZero(levels: []const u16, nth: usize) usize {
     return levels.len;
 }
 
+/// Copies `levels`, none of which passes 255, to as many bytes.
+pub fn narrow(bytes: []u8, levels: []const u16) void {
+    std.debug.assert(bytes.len == levels.len);
+    var at: usize = 0;
+    while (at + block <= levels.len) : (at += block) bytes[at..][0..block].* = @as(@Vector(block, u8), @truncate(@as(Lanes, levels[at..][0..block].*)));
+    for (bytes[at..], levels[at..]) |*byte, level| byte.* = @truncate(level);
+}
+
 /// The bits of `values` that `kept` marks, moved together at the low end.
 pub fn pack(values: u64, kept: u64) u64 {
     if (kept == std.math.maxInt(u64)) return values;
@@ -95,6 +103,9 @@ test "[property] - [levels]: masks, counts, and packed bits match an entry-by-en
         try std.testing.expectEqual(levels.len, indexOfZero(levels, zeros + 1));
         try std.testing.expectEqual(reached, countAtLeast(levels, bound));
         try std.testing.expectEqual(zeros, countZero(levels));
+        var bytes: [buffer.len]u8 = undefined;
+        narrow(bytes[0..levels.len], levels);
+        for (bytes[0..levels.len], levels) |byte, level| try std.testing.expectEqual(level, byte);
         const first = levels[0..@min(block, levels.len)];
         for (first, 0..) |level, i| {
             try std.testing.expectEqual(level >= bound, atLeast(first, bound) >> @intCast(i) & 1 == 1);

@@ -37,7 +37,9 @@ pub const RecordWriter = struct {
     group: chunk_writer.OpenGroup,
     /// One block of nested rows on its way into the group, split into the leaves: those that
     /// have levels of their own (`arrow.Records.nested`) in `entries`, the flat ones in `leaves`.
+    /// Flat rows that lie in the Arrow array as they are needed stay there, in `lent`.
     leaves: []batch_mod.ColumnChunk,
+    lent: []?batch_mod.FlatRows,
     entries: []batch_mod.LeafEntries,
     lanes: std.ArrayList(arrow.LaneBuffers) = .empty,
     /// Rows are shredded in blocks of up to `block_rows`, which grows and shrinks with the
@@ -63,11 +65,14 @@ pub const RecordWriter = struct {
         const leaves = try allocator.alloc(batch_mod.ColumnChunk, records.columns.len);
         errdefer allocator.free(leaves);
         for (leaves, records.columns) |*leaf, column| leaf.* = .{ .physical_type = column.physical_type, .type_length = @intCast(column.type_length), .max_definition_level = column.max_definition_level };
+        const lent = try allocator.alloc(?batch_mod.FlatRows, leaves.len);
+        errdefer allocator.free(lent);
+        @memset(lent, null);
         const entries = try allocator.alloc(batch_mod.LeafEntries, leaves.len);
         errdefer allocator.free(entries);
         @memset(entries, .{});
         const group: chunk_writer.OpenGroup = try .init(&writer.output, writer.columns);
-        return .{ .allocator = allocator, .records = records, .writer = writer, .group = group, .leaves = leaves, .entries = entries, .options = options };
+        return .{ .allocator = allocator, .records = records, .writer = writer, .group = group, .leaves = leaves, .lent = lent, .entries = entries, .options = options };
     }
 
     /// Frees the buffers and the writer. Rows not yet flushed are dropped; an
@@ -76,6 +81,7 @@ pub const RecordWriter = struct {
         for (self.leaves) |*leaf| leaf.deinit(self.allocator);
         for (self.entries) |*entries| entries.deinit(self.allocator);
         self.allocator.free(self.leaves);
+        self.allocator.free(self.lent);
         self.allocator.free(self.entries);
         for (self.lanes.items) |*lanes| lanes.deinit(self.allocator);
         self.lanes.deinit(self.allocator);
@@ -201,7 +207,7 @@ pub const RecordWriter = struct {
     /// find one by one.
     fn addBlock(self: *RecordWriter, array: *const arrow.Array, row: usize, count: usize) WriteError!enum { done, too_large, by_row } {
         defer self.clearBlock();
-        const cost = arrow.shredBlock(&self.records, self.allocator, self.leaves, self.entries, &self.lanes, array, row, count) catch |err| switch (err) {
+        const cost = arrow.shredBlock(&self.records, self.allocator, self.leaves, self.lent, self.entries, &self.lanes, array, row, count) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BlockTooLarge => return .too_large,
             else => return .by_row,
@@ -225,14 +231,15 @@ pub const RecordWriter = struct {
     /// Adds the shredded rows to the open group.
     fn addShredded(self: *RecordWriter, rows: usize, cost: usize) WriteError!void {
         const out = &self.writer.output;
-        for (self.group.chunks, self.leaves, self.entries, self.records.nested) |*chunk, *leaf, *entries, nested| {
-            if (nested) try chunk.addRecords(out, entries.rows()) else try chunk.addRows(out, .of(leaf, 0, leaf.len));
+        for (self.group.chunks, self.leaves, self.lent, self.entries, self.records.nested) |*chunk, *leaf, lent, *entries, nested| {
+            if (nested) try chunk.addRecords(out, entries.rows()) else try chunk.addRows(out, lent orelse .of(leaf, 0, leaf.len));
         }
         self.group.rows += rows;
         self.bytes += cost;
     }
 
     fn clearBlock(self: *RecordWriter) void {
+        @memset(self.lent, null);
         for (self.leaves, self.entries) |*leaf, *entries| {
             leaf.clear();
             entries.clear();
