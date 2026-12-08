@@ -79,7 +79,7 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-`openFile` reads the footer, and the file stays open and borrowed until `reader.deinit()` ([Inside a Parquet file](Inside-a-Parquet-File) explains what the footer holds). Each `readColumnInto` decodes one column chunk into `batch` and keeps the batch's buffers for the next column, so the batch grows only when a column needs more than any before it.
+`openFile` reads the footer, and the file stays open and borrowed until `reader.deinit()` ([Inside a Parquet file](Inside-a-Parquet-File) explains what the footer holds). `openBuffer` opens a file that is in memory, and `openFileRegion` one that lies inside another file, by its offset and size, such as a member that a ZIP archive stores uncompressed. Each `readColumnInto` decodes one column chunk into `batch` and keeps the batch's buffers for the next column, so the batch grows only when a column needs more than any before it.
 
 ## 4. Run it
 

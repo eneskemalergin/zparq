@@ -49,6 +49,8 @@ The arguments, the options, or the order of calls break the contract.
 - `TypeMismatch`: `values(T)` with a `T` that is not the column's physical type. `NotRepeated`: `listView` on a flat column.
 - `InvalidArray`, `InvalidBatch`, `InvalidSchema`: input to a writer that does not match its schema, such as a null in a required column or a string that is not UTF-8. `readRowGroupFields` also returns `InvalidSchema` for a field index listed twice.
 - `InvalidState`, `RowCountMismatch`: writer calls out of order, or a column that ended after the wrong number of rows.
+- `OffsetOverflow`: the byte arrays of an Arrow array, or the rows written at a time, take more bytes than their 32-bit offsets reach. `DictionaryTooLarge`: a batch of a field read as a dictionary has more values than 32-bit indices.
+- `CompressionFailed`: the codec's library refused to compress a page, as LZ4 does when it has almost 2 GiB.
 - The limit errors: `OutputTooLarge`, `DecodeTooLarge`, `PageTooLarge`, `ChunkTooLarge`, `HeaderTooLarge`, `IndexTooLarge`, `FooterTooLarge`, `MetadataTooLarge`, `BodyTooLarge`, `GroupTooLarge`, and `SchemaTooDeep` for `limits.max_nesting`. Each one names the limit that was reached. [Memory and limits](Memory-and-Limits) lists every limit with its error and its default.
 
 ## What a failure leaves

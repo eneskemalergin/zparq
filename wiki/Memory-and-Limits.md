@@ -63,7 +63,7 @@ A dictionary field is charged its plain output plus 4 bytes per row. A view fiel
 
 ## Whole row groups
 
-`readRowGroup` and `readRowGroupFields` return one row group as one Arrow struct array. They read the group as a single record batch under a fixed budget of 1 GiB. The budget is part of the library, not an option.
+`readRowGroup` and `readRowGroupFields` return one row group as one Arrow struct array. They read the group as a single record batch under fixed budgets, which are part of the library and not options.
 
 | Budget covers          | Limit | Error            |
 | ---------------------- | ----- | ---------------- |
@@ -71,7 +71,7 @@ A dictionary field is charged its plain output plus 4 bytes per row. A view fiel
 | one stored page        | 1 GiB | `PageTooLarge`   |
 | decode state           | 2 GiB | `DecodeTooLarge` |
 
-A group over the budget fails with that error and returns none of its rows. Read such a group with a `RecordBatchReader`, which returns it in batches. The array a call returns holds the whole group, so the budget also bounds that array. The stored pages of all selected leaves are held together, so their sum can exceed the budget by about one page per leaf.
+A group over a budget fails with its error and returns none of its rows. Read such a group with a `RecordBatchReader`, which returns it in batches. The array a call returns holds the whole group, so the first budget also bounds that array. The stored pages of all selected leaves are held together, so their sum can exceed the second by about one page per leaf.
 
 ## Writers
 

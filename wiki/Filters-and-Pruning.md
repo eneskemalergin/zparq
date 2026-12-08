@@ -69,7 +69,7 @@ Values are physical. An integer compares exactly with an integer leaf: a non-neg
 `init` refuses a term it cannot use:
 
 - `InvalidPredicate`: a value of the wrong kind for the leaf.
-- `UnsupportedPredicate`: a comparison on a BOOLEAN, INT96, or FIXED_LEN_BYTE_ARRAY leaf, on a DECIMAL byte array, with a NaN literal, or on a field that is repeated or inside a group.
+- `UnsupportedPredicate`: a comparison on a BOOLEAN, INT96, or FIXED_LEN_BYTE_ARRAY leaf, on a DECIMAL byte array, or with a NaN literal, and any term on a column inside a list or map, or whose `.field` is a group.
 - `ColumnOutOfRange`: a field index out of range.
 
 The ColumnIndex of each filtered field is read first, and each selected leaf's OffsetIndex when its row group is first reached. A location must start inside its chunk, and its rows must lie inside the row group, or the call fails with `InvalidMetadata`. The size limit on an index is in [Memory and limits](Memory-and-Limits).

@@ -1,5 +1,5 @@
 //! The example programs of the wiki pages: each subcommand is the example of one page.
-//! Inputs are files of `tests/data`; `copy` and `ipc` write the file path they are given.
+//! Inputs are files of `tests/data`; `copy`, `ipc`, and `lists` write the file path they are given.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -14,6 +14,7 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout.interface;
     defer out.flush() catch {};
     const command = args[1];
+    if (std.mem.eql(u8, command, "lists")) return writeLists(init, args[2]);
     const file = try std.Io.Dir.cwd().openFile(init.io, args[2], .{});
     defer file.close(init.io);
     var reader = try zparq.openFile(init.gpa, init.io, file, .{});
@@ -122,6 +123,38 @@ fn copy(init: std.process.Init, reader: *zparq.Reader, path: []const u8) !void {
     var writer = try zparq.writer.Writer.init(gpa, &sink.interface, &fields, .{ .compression = .zstd, .page_version = .v2 });
     defer writer.deinit();
     try writer.writeBatch(&views);
+    try writer.finish();
+}
+
+/// Writes three rows, an id and a list of numbers, from Arrow arrays over the program's own memory.
+fn writeLists(init: std.process.Init, path: []const u8) !void {
+    const arrow = zparq.arrow;
+    var id: arrow.Schema = .{ .name = "id", .format = "l" };
+    var number: arrow.Schema = .{ .name = "element", .format = "g" };
+    var elements = [_]*arrow.Schema{&number};
+    var numbers: arrow.Schema = .{ .name = "numbers", .format = "+l", .n_children = 1, .children = &elements };
+    var fields = [_]*arrow.Schema{ &id, &numbers };
+    const schema: arrow.Schema = .{ .format = "+s", .n_children = 2, .children = &fields };
+
+    // Row i has the values from offsets[i] to offsets[i + 1], so the second row has none.
+    const ids = [_]i64{ 1, 2, 3 };
+    const offsets = [_]i32{ 0, 2, 2, 5 };
+    const values = [_]f64{ 1.5, 2.5, 3.5, 4.5, 5.5 };
+    // The first buffer of an array says which rows are null. Null for it means that none is.
+    var id_array: arrow.Array = .{ .length = 3, .n_buffers = 2, .buffers = &.{ null, &ids } };
+    var value_array: arrow.Array = .{ .length = 5, .n_buffers = 2, .buffers = &.{ null, &values } };
+    var element_arrays = [_]*arrow.Array{&value_array};
+    var list_array: arrow.Array = .{ .length = 3, .n_buffers = 2, .buffers = &.{ null, &offsets }, .n_children = 1, .children = &element_arrays };
+    var columns = [_]*arrow.Array{ &id_array, &list_array };
+    const rows: arrow.Array = .{ .length = 3, .n_buffers = 1, .buffers = &.{null}, .n_children = 2, .children = &columns };
+
+    const file = try std.Io.Dir.cwd().createFile(init.io, path, .{});
+    defer file.close(init.io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var sink = file.writerStreaming(init.io, &buffer);
+    var writer = try zparq.writer.RecordWriter.init(init.gpa, &sink.interface, &schema, .{ .writer = .{ .compression = .snappy } });
+    defer writer.deinit();
+    try writer.writeArray(&rows);
     try writer.finish();
 }
 

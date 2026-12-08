@@ -91,6 +91,7 @@ stream.deinit() void
 
 - `RowRange` is `{ group, start, end }`: the rows of one row group from `start` up to `end`, which is not included. `RecordBatchReaderOptions.rows` opens a stream over ranges, and `selectRows` moves it to others. It keeps the buffers, and it makes a failed stream usable again. `batchRange` gives the rows that the last batch holds. With `gather` set, a batch is filled from ranges that follow each other in a row group, and `batchRange` spans them.
 - `RecordBatchReaderOptions.columns` lists leaf columns (`Reader.findColumn`) in place of `fields`. A struct or a list in the batch holds only the listed ones.
+- `RecordBatchReaderOptions.dictionary_fields` and `.view_fields` list flat byte-array fields that come as Arrow dictionary or view arrays. `.large_offsets` gives the other byte arrays, and lists, 64-bit offsets.
 - **Copies** the option slices and the ranges. The byte literals of `filter` must outlive the stream.
 - **Borrows** the batch from `next` until the next call, `rewind`, or `deinit`.
 - **Owns** the arrays from `nextArray` and `nextArrow`, which outlive the stream.
@@ -119,7 +120,7 @@ readRowGroupFields(allocator, reader: *Reader, group: usize, fields: []const usi
 ```
 
 - **Owns** the export; `deinit()` frees it.
-- Reads under a fixed 1 GiB budget. A larger group fails with `OutputTooLarge`, `PageTooLarge`, or `DecodeTooLarge` and returns no rows.
+- Reads under fixed budgets: 1 GiB for the output (`OutputTooLarge`) and for a stored page (`PageTooLarge`), and 2 GiB for the decode state (`DecodeTooLarge`). A larger group fails and returns no rows.
 - `readRowGroupFields` fails with `InvalidSchema` for a field index listed twice. An empty selection returns the row count with no fields.
 
 ## Writers
@@ -143,6 +144,12 @@ writer.deinit() void
 - `beginRowGroup` takes a positive row count. `endColumn` follows exactly that many rows, for each column in schema order.
 - `writeBatch` with no rows writes no row group.
 - `setKeyValue` **copies** a pair into the footer's key-value metadata, replacing the value of a key set before. It fails with `InvalidSchema` for text that is not UTF-8. `BufferedWriter` and `RecordWriter` have it too.
+- `WriterOptions` sets the bytes of the file, beside its [limits](#limits):
+  - `compression` is a `metadata.Codec`, default `.uncompressed`. `compression_level` is `?i32`: a Zstd level or a Brotli quality, or null for the codec's default.
+  - `page_version` is `.v1` (default) or `.v2`.
+  - `dictionary` is `.byte_arrays` (default), `.all`, or `.off`. `encodings` holds the encoding of the other pages for each kind of value: `integer`, `byte_array`, `float`, `fixed_len_byte_array`, and `boolean`, each `.plain` by default.
+  - `checksums`, `statistics`, and `page_index` are on, and `coalesce_pages`, which lets small appends share pages, is off.
+  - `truncate_bounds` is `?usize`, default null: the length that byte-array bounds are cut to.
 - `WriterOptions.columns` lists `ColumnOptions`, `{ path, encoding, dictionary }`, for leaves whose encoding differs from the file's. `init` fails with `InvalidSchema` when a path names no leaf or its type has no such encoding.
 - `WriterOptions.sorting_columns` lists `metadata.SortingColumn`, `{ column, descending, nulls_first }`: the order the caller's rows have. It is written and not checked, and `metadata.RowGroup.sorting_columns` gives it back.
 - `appendColumn` and `appendLeaf` check shape, nulls, row counts, and UTF-8 before writing, so a failed check leaves the writer usable.

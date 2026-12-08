@@ -74,6 +74,44 @@ Nested and dense batches are refused, and the views must have equal lengths. `fl
 
 `writer.RecordWriter.init(allocator, sink, schema, options)` derives the Parquet schema from an Arrow struct schema, nesting included, and copies it, so the schema can be released after the call. `writeArray(array)` adds the root records of a struct array to the open row group and encodes them during the call. `writeStream(stream)` consumes an Arrow C stream of the same shape, such as `arrow.exportRecordStream` of a `RecordBatchReader`.
 
+The arrays can lie over memory that your program already has. `examples/main.zig` describes three rows of an id and a list of numbers this way, a schema and then the values:
+
+```zig
+var id: arrow.Schema = .{ .name = "id", .format = "l" };
+var number: arrow.Schema = .{ .name = "element", .format = "g" };
+var elements = [_]*arrow.Schema{&number};
+var numbers: arrow.Schema = .{ .name = "numbers", .format = "+l", .n_children = 1, .children = &elements };
+var fields = [_]*arrow.Schema{ &id, &numbers };
+const schema: arrow.Schema = .{ .format = "+s", .n_children = 2, .children = &fields };
+
+// Row i has the values from offsets[i] to offsets[i + 1], so the second row has none.
+const ids = [_]i64{ 1, 2, 3 };
+const offsets = [_]i32{ 0, 2, 2, 5 };
+const values = [_]f64{ 1.5, 2.5, 3.5, 4.5, 5.5 };
+// The first buffer of an array says which rows are null. Null for it means that none is.
+var id_array: arrow.Array = .{ .length = 3, .n_buffers = 2, .buffers = &.{ null, &ids } };
+var value_array: arrow.Array = .{ .length = 5, .n_buffers = 2, .buffers = &.{ null, &values } };
+var element_arrays = [_]*arrow.Array{&value_array};
+var list_array: arrow.Array = .{ .length = 3, .n_buffers = 2, .buffers = &.{ null, &offsets }, .n_children = 1, .children = &element_arrays };
+var columns = [_]*arrow.Array{ &id_array, &list_array };
+const rows: arrow.Array = .{ .length = 3, .n_buffers = 1, .buffers = &.{null}, .n_children = 2, .children = &columns };
+
+var writer = try zparq.writer.RecordWriter.init(gpa, &sink.interface, &schema, .{ .writer = .{ .compression = .snappy } });
+defer writer.deinit();
+try writer.writeArray(&rows);
+try writer.finish();
+```
+
+```console
+$ ./zig-out/bin/examples lists zig-out/lists.parquet
+$ python3 -c "import pyarrow.parquet as pq; print(*pq.read_table('zig-out/lists.parquet').to_pylist(), sep='\n')"
+{'id': 1, 'numbers': [1.5, 2.5]}
+{'id': 2, 'numbers': []}
+{'id': 3, 'numbers': [3.5, 4.5, 5.5]}
+```
+
+`writeArray` returns when the rows are in the row group, so the same arrays can carry the next rows. A field of the schema holds nulls when its `flags` are 2.
+
 A row group ends at its root-record or byte limit, whichever comes first, and a record never spans two groups. `flush()` ends the current group early. The file does not depend on how the records are spread over the arrays. Peak memory grows with the compressed size of a group ([Memory and limits](Memory-and-Limits#writers)).
 
 | Arrow      | Physical             | Annotation       |
