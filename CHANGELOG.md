@@ -6,6 +6,11 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+Two changes need action:
+
+- **Write files again that hold a dictionary view.** Versions 0.1.0 and 0.2.0 wrote wrong values without an error when `Writer` got a view of one of `dictionary_fields` without nulls, and its own dictionary was off or had passed `max_dictionary_page_bytes`.
+- **Read again what a filter with `lt` or `gt` selected from a FLOAT column.** Versions 0.1.0 and 0.2.0 rounded the literal to FLOAT first, so they could leave out rows that match it in double precision.
+
 ### Added
 
 - **Reading rows by range:** `RecordBatchReader` takes `rows`, ranges of rows of a row group, and `selectRows` moves an open stream to others. A page index finds them, a page that is open is read on, and a chunk's dictionary is kept. `batchRange` gives the rows of the last batch, which a filter makes hard to count. `gather` fills batches from many ranges, so scattered rows come in full batches.
@@ -19,16 +24,15 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ### Changed
 
+- **Speed and memory** (`RecordBatchReader`, `RecordWriter`, `BufferedWriter`): reading and writing take less memory and less time, most of all for files that DuckDB wrote, for lists, and for writes with a codec.
+- **Large Snappy pages** (`RecordBatchReader`, `ColumnCursor`):
+  - A damaged page of 256 KiB or more that has no checksum can give the rows before the damage first, and then the error.
+  - A view of a page of that size has at most 8,192 rows.
+- **Size of a dictionary** (`max_dictionary_page_bytes`): a page of strings ends at the row that takes its dictionary past the limit. Before, the dictionary could pass it by a whole page.
 - **Arrow batches from `RecordBatchReader`:** a stream keeps one decoded window per column alive instead of two when each array is released before the next one is asked for, and each column gets its own released buffers back. Peak memory falls by 7 to 19% on the measured files, and reads are 3 to 11% faster with glibc's default settings.
-- **Large Snappy pages:** a data page of 256 KiB or more in version 1, with PLAIN or dictionary values, is decompressed while its values are read, 128 KiB at a time for each column, so neither its stored nor its decompressed bytes are held whole. DuckDB stores a column's row group as one such page. The measured files of DuckDB are read with 9 to 33% of the memory that 0.2.0 takes and in 54 to 79% of its time. When such a page has no checksum and is damaged, the rows before the damage may come before the error. A `ColumnCursor` view of one has at most 8,192 rows. A dictionary page over 256 KiB is read from its file in pieces.
 - **Large page bodies:** on Linux and with libc's allocator, zparq asks for huge pages for a decompressed page of 2 MiB or more. Files written by DuckDB read 10 to 15% faster with glibc's default settings.
-- **Buffers of pages and dictionaries:** a dictionary is decompressed where it stays, and a buffer of a read is as large as its page, not up to half as large again. Files with compressed dictionaries are read with up to 30% less memory.
-- **Dictionaries:** the writer looks up a block of values at a time, in a hash table of 4 bytes per slot, and all numbers of a page together. With a dictionary on every column, tables of numbers are written in about half the time, and the files are the same byte for byte.
 - **Writing levels and indices:** runs of equal values are found 64 values at a time, and the rest is packed eight at a time, not a byte at a time. With a dictionary on every column, the measured tables are written in 5 to 16% less time, and the files are the same byte for byte.
-- **Memory of `RecordWriter` and `BufferedWriter`:** they hold no rows. Each row is encoded as it arrives, a flat one straight from its Arrow array, and a page is compressed when it is full. Only finished pages wait for the end of a row group, and those of the first column just for their dictionary. With Snappy and a dictionary on every column, the measured tables are written with 5 to 55% of the memory that 0.2.0 takes and in 24 to 72% of its time. With the default settings, which do not compress, it is 24 to 95% of the memory and 32 to 63% of the time.
-- **Where a dictionary ends:** a page of strings that takes its dictionary past `max_dictionary_page_bytes` ends at that row, so the dictionary passes the bound by one row's value and not by a page. One of numbers ends with the page that passes the bound, now also with `coalesce_pages`. In a column with a dictionary and an encoding of its own, a page of nulls alone is PLAIN. All other files are the same byte for byte.
 - **Writing nested rows:** `RecordWriter` splits up to 1,024 rows at a time into columns, not one, and finds the end of most pages from counts of their entries. A file of a million nested events takes 44% less time to read and write again, and the files are the same byte for byte.
-- **Reading lists:** an Arrow array takes the values of a list's elements over from the stream, as it does for a flat column, and the level buffers stay for the next batch. A file of a million nested events reads in 40% of the time that 0.2.0 takes, with 46% of its memory.
 - **Snappy compression:** the hash table of each block is cleared 64 bytes at a time, not one. Writes with Snappy take 4 to 10% less time on the measured tables.
 - **Clearing buffers:** null values and bitmaps are cleared 64 bytes at a time, not one. A table of mostly empty columns reads with 13% fewer instructions, and the benchmark files with up to 2.5% fewer.
 - **UTF-8 checks:** strings are checked 32 bytes at a time when they are read and written. A file of English text with some other characters reads 25% faster.
@@ -42,12 +46,16 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
-- **Filters on FLOAT columns:** `lt` and `gt` keep every row that matches the literal in double precision. A literal such as 0.1 was rounded to a FLOAT first, which dropped rows that PyArrow and DataFusion keep.
-- **Lists inside null structs:** a nullable struct with a required list, map, or struct in it, some of whose rows are null, failed with `InvalidMetadata` when a list was below it. It reads now, and the children are absent with their struct.
-- **Damaged runs:** a run of a value that is wider than its bit width fails with `CorruptPage`. In a page of booleans it read as values.
-- **Checks before writing:** `appendColumn` and `appendLeaf` refuse a batch whose buffers hold less than it counts with `InvalidBatch`, and leave the writer usable. A page limit that a value of some column would never fit is refused by `init`, not by the first row.
-- **Dictionary views written by `Writer`:** a view of `dictionary_fields` without nulls was written from the wrong buffers where the writer's own dictionary is off or has ended, which gave wrong values or a crash. It is written as its values.
-- **Memory of footer metadata:** `setKeyValue` frees the value it replaces. An allocation that fails while a page index is written is reported as `OutOfMemory`, not as `WriteFailed`.
+- **Dictionary views** (`Writer.appendColumn`, `Writer.writeBatch`): a view of a field in dictionary form is written as its values.
+- **Filters on FLOAT columns** (`lt`, `gt`): a filter keeps every row that matches the literal in double precision.
+- **Lists inside null structs** (`RecordBatchReader`): a nullable struct with a required list or map below it is read when it is null in some rows. Before, such a file failed with `InvalidMetadata`.
+- **Damaged runs** (`RecordBatchReader`, `readColumn`): a run whose value is wider than its bit width fails with `CorruptPage`. Before, a page of booleans gave values for one.
+- **Checks before writing** (`Writer`):
+  - `appendColumn` and `appendLeaf` refuse a batch that holds fewer values than it counts, with `InvalidBatch`.
+  - `init` refuses a page limit that a value of some column can never fit. Before, the first row failed.
+- **Footer metadata** (`setKeyValue`, `finish`):
+  - A value that another one replaces no longer takes memory until the end.
+  - An allocation that fails while the page index is written gives `OutOfMemory`. Before, it gave `WriteFailed`.
 - **Data page v2 of repeated columns:** a page no longer splits a row, which the format forbids for version 2 pages.
 - **Names inside maps:** `RecordWriter` names the parts of a map `key_value`, `key`, and `value`, as the format does, and not as the Arrow schema names them.
 - **Long text in page headers:** the default of `max_header_bytes` is 16 MiB instead of 64 KiB, as in Arrow C++. Polars stores the smallest and largest text of each page whole in its header, so a file it wrote with texts over 32 KiB failed with `HeaderTooLarge`.
