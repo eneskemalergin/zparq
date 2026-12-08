@@ -4,9 +4,11 @@
 //! its decompressed body, and a `Cursor` records where each level and value
 //! decoder stands. `decodeEntries` then appends the next entries of that page
 //! to a batch, so a leaf holds the values its caller asked for rather than a
-//! whole page. Dictionaries stay in `Scratch` for the whole chunk, and every
-//! page is decoded from the cursor alone. `page_reader.zig` drives these
-//! steps for every read, whole chunks included.
+//! whole page. Of a large Snappy page the body is not held whole either: the
+//! cursor reads it through a window (`snappy_window.zig`). Dictionaries stay in
+//! `Scratch` for the whole chunk, and every page is decoded from the cursor
+//! alone. `page_reader.zig` drives these steps for every read, whole chunks
+//! included.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -23,6 +25,7 @@ const metadata = @import("metadata.zig");
 const page = @import("page.zig");
 const plain = @import("encoding/plain.zig");
 const rle = @import("rle.zig");
+const snappy_window = @import("snappy_window.zig");
 const kernels = @import("decode_kernels.zig");
 const BitRange = kernels.BitRange;
 const lowMask = kernels.lowMask;
@@ -80,7 +83,12 @@ const DictSlot = struct { index: u32 = 0, stamp: u32 = 0 };
 
 /// Decode buffers reused across pages and chunks.
 pub const Scratch = struct {
+    /// The body of a compressed page, or the part of it that the cursor's window holds.
     decompressed: DecodeBuffer = .empty,
+    /// The level sections of a page that is read through a window, which moves past them.
+    level_bytes: std.ArrayList(u8) = .empty,
+    /// Whether a window met a copy from before it, see `snappy_window.Window.slides`.
+    slides: bool = false,
     indices: std.ArrayList(u32) = .empty,
     levels: std.ArrayList(u16) = .empty,
     bitmap: std.ArrayList(u8) = .empty,
@@ -104,6 +112,7 @@ pub const Scratch = struct {
     pub fn deinit(scratch: *Scratch, allocator: std.mem.Allocator) void {
         scratch.codec.deinit(allocator);
         scratch.decompressed.deinit(allocator);
+        scratch.level_bytes.deinit(allocator);
         scratch.indices.deinit(allocator);
         scratch.levels.deinit(allocator);
         scratch.bitmap.deinit(allocator);
@@ -151,7 +160,7 @@ pub const Scratch = struct {
 /// decode budget: the batch and scratch buffers, before any growth.
 pub fn retainedBytes(batch: *const ColumnChunk, scratch: *const Scratch) u128 {
     var used: u128 = batchBytes(batch) + dictionaryBytes(batch);
-    inline for (.{ scratch.decompressed, scratch.indices, scratch.levels, scratch.bitmap, scratch.dict_values, scratch.dict_ends, scratch.dict_map, scratch.previous, scratch.temp_bytes, scratch.temp_ends }) |list| {
+    inline for (.{ scratch.decompressed, scratch.level_bytes, scratch.indices, scratch.levels, scratch.bitmap, scratch.dict_values, scratch.dict_ends, scratch.dict_map, scratch.previous, scratch.temp_bytes, scratch.temp_ends }) |list| {
         used += @as(u128, list.capacity) * @sizeOf(@TypeOf(list.items[0]));
     }
     return used;
@@ -184,6 +193,8 @@ pub const Context = struct {
     /// The stored bytes of the page being started, when they are read as they are
     /// decompressed. The page's payload is then empty.
     pieces: ?codec.Pieces = null,
+    /// The stored bytes of the page being decoded, when its body is read through a window.
+    stored: ?snappy_window.Source = null,
 };
 
 /// Decoder of one level section.
@@ -229,7 +240,33 @@ pub const Cursor = struct {
     prefixes: delta.Decoder = .{ .src = &.{} },
     /// Byte offset of the next byte-array data of a delta encoding.
     data_pos: usize = 0,
+    /// The part of the page that is in memory, when that is not all of it. `body` is then what
+    /// it holds of the values, and `values_at` is where that begins in the page.
+    window: ?snappy_window.Window = null,
+    values_at: usize = 0,
 };
+
+/// Pages from this size on are read through a window. A smaller one fits the window at most
+/// twice, so little would be gained.
+const window_from = 2 * snappy_window.capacity;
+
+/// Entries that one step decodes from a window at most. It keeps what a step reads of the page
+/// within the window.
+pub const window_step = 8192;
+
+/// Whether the page that `header` describes is read through a window. Its values must lie in
+/// the order in which they are decoded.
+pub fn readsWindow(compression: metadata.Codec, column: Column, header: page.Header) bool {
+    if (!snappy_window.available or compression != .snappy or header.uncompressed_size < window_from) return false;
+    const info = header.data orelse return false;
+    if (header.page_type != .data_page or column.physical_type == .boolean) return false;
+    if (column.max_repetition_level > 0 and info.repetition_level_encoding != .rle) return false;
+    if (column.max_definition_level > 0 and info.definition_level_encoding != .rle) return false;
+    return switch (info.encoding) {
+        .plain, .plain_dictionary, .rle_dictionary => true,
+        else => false,
+    };
+}
 
 /// One decoding step: the context, the batch appended to, and the cursor.
 const Step = struct {
@@ -334,8 +371,25 @@ pub fn decodeEntries(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usiz
 /// The bytes that fastparquet writes after the values of each page.
 const fastparquet_padding: [8]u8 = @splat(0);
 
-/// Checks that a page ended with all of its entries and values.
-pub fn finishDataPage(cursor: *Cursor) Error!void {
+/// Checks that a page ended with all of its entries and values, and reads what is left of one
+/// that is read through a window.
+pub fn finishDataPage(ctx: Context, batch: *ColumnChunk, cursor: *Cursor) Error!void {
+    if (cursor.window == null) return checkEnd(cursor);
+    var guard: Guard = .{};
+    const inner = try guard.enter(ctx, batch);
+    finishWindow(.{ .ctx = inner, .batch = batch, .cursor = cursor }) catch |err| return guard.map(err);
+}
+
+fn finishWindow(step: Step) Error!void {
+    const window = &step.cursor.window.?;
+    if (window.end < window.size) try keepLent(step);
+    // Whether more than the padding follows the values takes a byte more to see.
+    if (step.cursor.encoding == .plain) try moveWindow(step, step.cursor.pos, fastparquet_padding.len + 1);
+    try checkEnd(step.cursor);
+    try window.finish(step.ctx.scratch_allocator, &step.ctx.scratch.decompressed, step.ctx.stored.?);
+}
+
+fn checkEnd(cursor: *Cursor) Error!void {
     if (cursor.left != 0) return error.CorruptPage;
     switch (cursor.encoding) {
         .delta_binary_packed => try cursor.values.finish(),
@@ -412,11 +466,15 @@ fn startDataPageInner(ctx: Context, cursor: *Cursor, current: page.Page) Error!u
             const n: usize = info.num_values;
             count = n;
             try checkEncoding(column.physical_type, info.encoding);
-            const body = try decompress(ctx, current.payload, header.uncompressed_size, &ctx.scratch.decompressed, 0);
+            const body = if (ctx.stored != null) try startWindow(ctx, cursor, header) else try decompress(ctx, current.payload, header.uncompressed_size, &ctx.scratch.decompressed, 0);
             var pos: usize = 0;
             if (column.max_repetition_level > 0) cursor.rep = try levelsSection(body, &pos, info.repetition_level_encoding, column.max_repetition_level, n);
             if (column.max_definition_level > 0) cursor.def = try levelsSection(body, &pos, info.definition_level_encoding, column.max_definition_level, n);
-            try beginValues(ctx, cursor, body[pos..], info.encoding, n);
+            if (cursor.window) |*window| {
+                cursor.values_at = pos;
+                try window.reach(ctx.scratch_allocator, &ctx.scratch.decompressed, ctx.stored.?, pos, 1);
+                try beginValues(ctx, cursor, window.held(&ctx.scratch.decompressed, pos), info.encoding, n);
+            } else try beginValues(ctx, cursor, body[pos..], info.encoding, n);
         },
         .data_page_v2 => {
             const info = header.data_v2 orelse return error.CorruptPage;
@@ -454,6 +512,87 @@ fn startDataPageInner(ctx: Context, cursor: *Cursor, current: page.Page) Error!u
     }
     cursor.left = count;
     return count;
+}
+
+/// Opens a window at the start of the page that `header` describes, and returns a copy of its
+/// level sections.
+fn startWindow(ctx: Context, cursor: *Cursor, header: page.Header) Error![]const u8 {
+    const buffer = &ctx.scratch.decompressed;
+    const source = ctx.stored.?;
+    const allocator = ctx.scratch_allocator;
+    try takeRoom(allocator, buffer, snappy_window.capacity);
+    var window: snappy_window.Window = try .init(source, header.compressed_size, header.uncompressed_size, ctx.scratch.slides);
+    var levels: usize = 0;
+    for ([_]u16{ ctx.column.max_repetition_level, ctx.column.max_definition_level }) |max_level| {
+        if (max_level == 0) continue;
+        if (window.size - levels < 4) return error.CorruptPage;
+        try window.reach(allocator, buffer, source, 0, levels + 4);
+        const len = std.mem.readInt(u32, window.held(buffer, levels)[0..4], .little);
+        if (len > window.size - levels - 4) return error.CorruptPage;
+        levels += 4 + @as(usize, len);
+        try window.reach(allocator, buffer, source, 0, levels);
+    }
+    try takeRoom(allocator, &ctx.scratch.level_bytes, levels);
+    ctx.scratch.level_bytes.appendSliceAssumeCapacity(window.held(buffer, 0)[0..levels]);
+    cursor.window = window;
+    return ctx.scratch.level_bytes.items;
+}
+
+/// Moves the window of the page in `step` on until it holds what the next `present` values
+/// take. Byte arrays do so for themselves, since only their lengths tell.
+noinline fn reachValues(step: Step, present: usize) Error!void {
+    const cursor = step.cursor;
+    try keepLent(step);
+    if (cursor.encoding == .plain) {
+        const width = step.batch.physical_type.fixedWidth(step.batch.type_length) orelse return;
+        return moveWindow(step, cursor.pos, std.math.mul(usize, present, width) catch return error.CorruptPage);
+    }
+    if (present == 0) return;
+    const decoder = try indexDecoder(step);
+    // The first byte of the values, the width of the indices, is not the decoder's.
+    const passed = cursor.body.len - decoder.bytes.len;
+    // At most each value has a run of its own, of a header of up to five bytes and four for
+    // the value. The decoder loads eight bytes at once.
+    try moveWindow(step, passed + decoder.nextByte(), 9 * present + 64);
+    const window = &cursor.window.?;
+    decoder.goOn(cursor.body, window.size - window.end);
+}
+
+/// Drops the first `passed` bytes of the body, and moves the window until the body has `count`
+/// bytes or goes to the end of the page.
+fn moveWindow(step: Step, passed: usize, count: usize) Error!void {
+    const cursor = step.cursor;
+    const window = &cursor.window.?;
+    const buffer = &step.ctx.scratch.decompressed;
+    cursor.values_at += passed;
+    cursor.pos = 0;
+    try window.reach(step.ctx.scratch_allocator, buffer, step.ctx.stored.?, cursor.values_at, count);
+    step.ctx.scratch.slides = window.slides;
+    cursor.body = window.held(buffer, cursor.values_at);
+}
+
+/// Decodes the next `ends.len` PLAIN byte arrays, appends them to `bytes`, and writes their
+/// end offsets to `ends`.
+fn plainArrays(step: Step, ends: []u32, bytes: *std.ArrayList(u8)) Error!void {
+    const cursor = step.cursor;
+    const allocator = step.ctx.allocator;
+    if (cursor.window == null) {
+        const read = try plain.decodeByteArrays(allocator, cursor.body[cursor.pos..], ends, bytes, false);
+        cursor.pos += read.bytes;
+        return;
+    }
+    var done: usize = 0;
+    var ahead: usize = 4 * ends.len;
+    while (done < ends.len) {
+        try moveWindow(step, cursor.pos, ahead);
+        const window = &cursor.window.?;
+        const read = try plain.decodeByteArrays(allocator, cursor.body, ends[done..], bytes, window.end < window.size);
+        cursor.pos = read.bytes;
+        done += read.values;
+        // The next value goes past the window: ask for its length, or for all of it.
+        const left = cursor.body[read.bytes..];
+        ahead = if (left.len < 4) 4 else 4 + @as(usize, std.mem.readInt(u32, left[0..4], .little));
+    }
 }
 
 /// Checks that the value encodings of a page are defined for its column type.
@@ -655,6 +794,7 @@ fn decodeEntriesInner(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usi
     const step: Step = .{ .ctx = ctx, .batch = batch, .cursor = cursor };
     const counts = try levelStep(step, n);
     if (max_rep > 0 and !batch_mod.levelsFormLists(ctx.column.list_definition_levels, batch.rep_levels.items[batch.len..], batch.def_levels.items[batch.len..], previous)) return error.CorruptPage;
+    if (cursor.window != null) try reachValues(step, counts.present);
     if (!try lendValues(step, counts)) try valueStep(step, counts);
     cursor.left -= n;
     cursor.present_done += counts.present;
@@ -812,10 +952,7 @@ fn levelStep(step: Step, n: usize) Error!Counts {
 noinline fn lendValues(step: Step, counts: Counts) Error!bool {
     const batch = step.batch;
     const cursor = step.cursor;
-    if (batch.borrowed_values) |borrowed| {
-        try batch.value_bytes.appendSlice(step.ctx.allocator, borrowed);
-        batch.borrowed_values = null;
-    }
+    try keepLent(step);
     if (!step.ctx.options.borrow_values or cursor.encoding != .plain or counts.slots != counts.present or batch.value_count != 0) return false;
     const width = batch.physical_type.fixedWidth(batch.type_length) orelse return false;
     const len = std.math.mul(usize, counts.present, width) catch return error.CorruptPage;
@@ -823,6 +960,14 @@ noinline fn lendValues(step: Step, counts: Counts) Error!bool {
     batch.borrowed_values = cursor.body[cursor.pos..][0..len];
     cursor.pos += len;
     return true;
+}
+
+/// Copies the values that the batch was lent into it, before others join them or the page's
+/// bytes change place.
+fn keepLent(step: Step) Error!void {
+    const borrowed = step.batch.borrowed_values orelse return;
+    try step.batch.value_bytes.appendSlice(step.ctx.allocator, borrowed);
+    step.batch.borrowed_values = null;
 }
 
 fn valueStep(step: Step, counts: Counts) Error!void {
@@ -890,8 +1035,7 @@ fn dictionaryStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRa
         },
         .plain => {
             const ends = try addSlice(ctx.allocator, &batch.dict_offsets, present);
-            const consumed = try plain.decodeByteArrays(ctx.allocator, cursor.body[cursor.pos..], ends, &batch.bytes);
-            cursor.pos += consumed;
+            try plainArrays(step, ends, &batch.bytes);
             for (dense, 0..) |*index, k| index.* = @intCast(first_entry + k);
         },
         .delta_length_byte_array, .delta_byte_array => {
@@ -964,10 +1108,7 @@ fn byteArrayStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRan
     const ends = try addSlice(ctx.allocator, &batch.offsets, slots);
     const dense_ends = ends[0..present];
     switch (cursor.encoding) {
-        .plain => {
-            const consumed = try plain.decodeByteArrays(ctx.allocator, cursor.body[cursor.pos..], dense_ends, &batch.bytes);
-            cursor.pos += consumed;
-        },
+        .plain => try plainArrays(step, dense_ends, &batch.bytes),
         .delta_length_byte_array => try deltaArrays(step, &batch.bytes, dense_ends, false),
         .delta_byte_array => try deltaArrays(step, &batch.bytes, dense_ends, true),
         .plain_dictionary, .rle_dictionary => if (present > 0) {
@@ -1528,7 +1669,7 @@ fn decodeDictionaryTestPage(ctx: Context, batch: *ColumnChunk, header: page.Head
         try decodeEntries(ctx, batch, &cursor, n, null);
         left -= n;
     }
-    try finishDataPage(&cursor);
+    try checkEnd(&cursor);
 }
 
 fn expectDictionaryTestWindow(batch: *const ColumnChunk) !void {
@@ -1570,7 +1711,7 @@ test "[unit] - [borrowed values]: a PLAIN step lends the page's values and a lat
         }
         // A second step into the same batch needs one buffer for all four values.
         try decodeEntries(ctx, &batch, &cursor, 1, null);
-        try finishDataPage(&cursor);
+        try checkEnd(&cursor);
         try std.testing.expectEqual(@as(?[]const u8, null), batch.borrowed_values);
         const values = try batch.values(i32);
         try std.testing.expectEqual(@as(usize, 4), values.len);

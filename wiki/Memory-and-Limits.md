@@ -36,11 +36,12 @@ The reader's options apply to everything read through it, cursors and streams in
 | `max_header_bytes`      | 16 MiB | 16 MiB  | `HeaderTooLarge` |
 | `max_decode_bytes`      | 64 MiB | see below  | `DecodeTooLarge` |
 
-- A cursor keeps the largest page, dictionary, and scratch it has seen, so its memory follows the page size. `max_output_bytes` counts validity and offsets with the values, and a single value that cannot fit fails rather than being split.
+- A cursor keeps the largest page, dictionary, and scratch it has seen, so its memory follows the page size, except for large Snappy pages, of which it holds a part (below). `max_output_bytes` counts validity and offsets with the values, and a single value that cannot fit fails rather than being split.
 - A stream's `max_decode_bytes` defaults to 64 MiB plus 4 MiB for each selected leaf. The base covers one page body at the default page limit. Each leaf's share covers its other pages, its dictionary, and its window of one batch.
 - The decode budget is one budget for every selected leaf together. It covers the decoded windows, page bodies, scratch, and dictionaries, with their retained capacity, and the released storage kept for the next Arrow batch.
 - On Linux, zparq asks the kernel for huge pages (`madvise`) for a page body that spans at least one, since filling a large new buffer costs a page fault per 4 KiB otherwise. The kernel may decline, and the limits count the same bytes either way.
 - The leaves of a row group are decoded in step, so the current page body of every selected leaf is held at once. A writer that stores a whole row group's column in one page makes those bodies large. Set `max_decode_bytes` yourself for such files.
+- Snappy is the exception, since DuckDB writes such pages with it. A version 1 data page of 256 KiB or more whose values are PLAIN or dictionary encoded is decompressed as its values are read, and each leaf holds 128 KiB of it. A page whose Snappy data copies from further back than its blocks of 64 KiB, which other encoders may write, is decompressed whole. So is every page in a build with the system's libsnappy.
 
 For a stream over a file, the peak of requested live bytes is bounded by:
 
@@ -109,4 +110,4 @@ The IPC reader's limits apply to each message, and each one is checked before th
 - Allocator overhead, the stack, and process RSS.
 - Arrays and copies that a consumer holds after they were handed out.
 
-A leaf decompresses each page into one buffer that grows to the largest page it has held. A large page body is therefore one allocation of its full size. An allocator that backs large blocks with huge pages changes the time and RSS of that allocation, but not the bounds above, which count requested bytes.
+A leaf decompresses each page that it holds whole into one buffer that grows to the largest of them. A large page body is therefore one allocation of its full size. An allocator that backs large blocks with huge pages changes the time and RSS of that allocation, but not the bounds above, which count requested bytes.

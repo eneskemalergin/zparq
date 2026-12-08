@@ -33,35 +33,40 @@ pub fn copyBytes(dst: []u8, src: []const u8) void {
     }
 }
 
-/// Decodes `count` length-prefixed byte arrays. Appends their bytes to
+/// Values that a call of `decodeByteArrays` decoded, and the bytes they took.
+pub const Decoded = struct { values: usize, bytes: usize };
+
+/// Decodes `ends.len` length-prefixed byte arrays. Appends their bytes to
 /// `bytes` and writes each value's end offset, measured from the start of
-/// `bytes`, to `ends`. Returns the bytes consumed.
+/// `bytes`, to `ends`. With `cut`, `src` goes on elsewhere, and only the values
+/// that lie whole in it are decoded.
 pub fn decodeByteArrays(
     allocator: std.mem.Allocator,
     src: []const u8,
     ends: []u32,
     bytes: *std.ArrayList(u8),
-) Error!usize {
+    cut: bool,
+) Error!Decoded {
     // One pass over the length prefixes checks every length against the page
     // and sizes the reservation to the bytes these values hold, so a step
     // does not reserve the rest of the page. The copy pass relies on it.
     var total: usize = 0;
     var scan: usize = 0;
-    for (ends) |_| {
-        if (src.len - scan < 4) return error.CorruptPage;
+    const whole = for (ends, 0..) |_, i| {
+        if (src.len - scan < 4) break i;
         const len = std.mem.readInt(u32, src[scan..][0..4], .little);
-        scan += 4;
-        if (len > src.len - scan) return error.CorruptPage;
+        if (len > src.len - scan - 4) break i;
         total += len;
-        scan += len;
-    }
+        scan += 4 + @as(usize, len);
+    } else ends.len;
+    if (whole < ends.len and !cut) return error.CorruptPage;
     const start = bytes.items.len;
     if (total > std.math.maxInt(u32) - start) return error.CorruptPage;
     try bytes.ensureUnusedCapacity(allocator, total);
     const region = bytes.addManyAsSliceAssumeCapacity(total);
     var pos: usize = 0;
     var written: usize = 0;
-    for (ends) |*end| {
+    for (ends[0..whole]) |*end| {
         const len = std.mem.readInt(u32, src[pos..][0..4], .little);
         pos += 4;
         copyBytes(region[written..][0..len], src[pos..][0..len]);
@@ -69,7 +74,7 @@ pub fn decodeByteArrays(
         written += len;
         end.* = @intCast(start + written);
     }
-    return pos;
+    return .{ .values = whole, .bytes = pos };
 }
 
 test "[unit] - [plain]: decodes byte arrays into one buffer with end offsets" {
@@ -77,9 +82,15 @@ test "[unit] - [plain]: decodes byte arrays into one buffer with end offsets" {
     defer bytes.deinit(std.testing.allocator);
     var ends: [3]u32 = undefined;
     const src = [_]u8{ 2, 0, 0, 0, 'h', 'i', 0, 0, 0, 0, 3, 0, 0, 0, 'a', 'b', 'c' };
-    try std.testing.expectEqual(src.len, try decodeByteArrays(std.testing.allocator, &src, &ends, &bytes));
+    try std.testing.expectEqual(Decoded{ .values = 3, .bytes = src.len }, try decodeByteArrays(std.testing.allocator, &src, &ends, &bytes, false));
     try std.testing.expectEqualSlices(u32, &.{ 2, 2, 5 }, &ends);
     try std.testing.expectEqualStrings("hiabc", bytes.items);
+    // A source that is cut anywhere in the third value gives the two before it.
+    for (10..src.len) |length| {
+        bytes.clearRetainingCapacity();
+        try std.testing.expectEqual(Decoded{ .values = 2, .bytes = 10 }, try decodeByteArrays(std.testing.allocator, src[0..length], &ends, &bytes, true));
+        try std.testing.expectEqualStrings("hi", bytes.items);
+    }
 }
 
 test "[unit] - [plain]: copies byte runs of every short length exactly" {
@@ -98,6 +109,6 @@ test "[failure] - [plain]: rejects byte-array lengths past the page" {
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(std.testing.allocator);
     var ends: [1]u32 = undefined;
-    try std.testing.expectError(error.CorruptPage, decodeByteArrays(std.testing.allocator, &.{ 5, 0, 0, 0, 'a' }, &ends, &bytes));
-    try std.testing.expectError(error.CorruptPage, decodeByteArrays(std.testing.allocator, &.{ 5, 0, 0 }, &ends, &bytes));
+    try std.testing.expectError(error.CorruptPage, decodeByteArrays(std.testing.allocator, &.{ 5, 0, 0, 0, 'a' }, &ends, &bytes, false));
+    try std.testing.expectError(error.CorruptPage, decodeByteArrays(std.testing.allocator, &.{ 5, 0, 0 }, &ends, &bytes, false));
 }

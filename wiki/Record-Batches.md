@@ -136,4 +136,4 @@ A field that is nested, repeated, or not a byte array fails at `init` with `erro
 
 ## Memory
 
-A batch decodes only the values it takes, so a leaf's decoded window is about one batch wide, whatever the size of the page. A page's decompressed body and its dictionary stay in memory until the page or chunk is finished. `max_decode_bytes` is one budget for all the selected leaves together. [Memory and limits](Memory-and-Limits#cursors-and-record-streams) gives its default and the bound on the stream's peak.
+A batch decodes only the values it takes, so a leaf's decoded window is about one batch wide, whatever the size of the page. A page's decompressed body and its dictionary stay in memory until the page or chunk is finished; of a large Snappy page only a part does. `max_decode_bytes` is one budget for all the selected leaves together. [Memory and limits](Memory-and-Limits#cursors-and-record-streams) gives its default and the bound on the stream's peak.

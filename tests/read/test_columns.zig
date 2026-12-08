@@ -351,7 +351,7 @@ test "[failure] - [columns]: enforces byte budgets and permits reuse after failu
 
 /// One required int64 column of `rows` random values as one Snappy page, which Snappy
 /// cannot shrink, so the stored page is as large as its values. Caller frees.
-fn snappyPage(rows: usize, random: std.Random, checksums: bool) ![]u8 {
+fn snappyPage(rows: usize, random: std.Random, encoding: zparq.writer.IntegerEncoding, checksums: bool) ![]u8 {
     var values: zparq.ColumnChunk = .{ .physical_type = .int64, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
     defer values.deinit(gpa);
     try values.value_bytes.resize(gpa, rows * 8);
@@ -359,7 +359,7 @@ fn snappyPage(rows: usize, random: std.Random, checksums: bool) ![]u8 {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
     const fields = [_]zparq.writer.Field{.{ .name = "value", .physical_type = .int64, .nullable = false }};
-    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{ .compression = .snappy, .max_page_rows = rows, .max_page_bytes = 1 << 24, .checksums = checksums });
+    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{ .compression = .snappy, .encodings = .{ .integer = encoding }, .max_page_rows = rows, .max_page_bytes = 1 << 24, .checksums = checksums });
     defer writer.deinit();
     try writer.beginRowGroup(rows);
     try writer.appendColumn(.{ .batch = &values, .offset = 0, .len = rows });
@@ -376,8 +376,10 @@ test "[property] - [columns]: a large Snappy page reads from a file as from a bu
     defer tmp.cleanup();
     const io = std.testing.io;
     const rows = 40_000;
-    for ([_]bool{ true, false }) |checksums| {
-        const bytes = try snappyPage(rows, random, checksums);
+    // PLAIN values are read as their page is decompressed. The streams of BYTE_STREAM_SPLIT
+    // need the whole page, whose stored bytes are read from a file in pieces.
+    for ([_]zparq.writer.IntegerEncoding{ .plain, .byte_stream_split }, [_]bool{ true, false }) |encoding, checksums| {
+        const bytes = try snappyPage(rows, random, encoding, checksums);
         defer gpa.free(bytes);
         try tmp.dir.writeFile(io, .{ .sub_path = "page.parquet", .data = bytes });
         const file = try tmp.dir.openFile(io, "page.parquet", .{ .mode = .read_write });
@@ -418,6 +420,92 @@ test "[property] - [columns]: a large Snappy page reads from a file as from a bu
                 try std.testing.expect(round > 0);
                 try std.testing.expectError(err, from_file.readColumnInto(gpa, 0, 0, .{}, &batch));
             }
+        }
+    }
+}
+
+/// Appends the rows of `view`: the bytes of an INT64, and the length and bytes of a byte array,
+/// or the largest length for a null.
+fn appendRows(list: *std.ArrayList(u8), view: zparq.ColumnView) !void {
+    if (view.batch.physical_type == .int64) return list.appendSlice(gpa, std.mem.sliceAsBytes(try view.values(i64)));
+    for (0..view.len) |i| {
+        const value: []const u8 = if (view.isNull(i)) "" else view.byteArray(i);
+        const length: u32 = if (view.isNull(i)) std.math.maxInt(u32) else @intCast(value.len);
+        try list.appendSlice(gpa, std.mem.asBytes(&length));
+        try list.appendSlice(gpa, value);
+    }
+}
+
+test "[property] - [columns]: a Snappy page too large to hold whole gives its values on every path" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    // Each file has one page of more than 256 KiB: PLAIN integers, PLAIN byte arrays with nulls
+    // and a value of 200,000 bytes, and indices of 16 bits.
+    for ([_]struct { rows: usize, text: bool, dictionary: bool }{
+        .{ .rows = 40_000, .text = false, .dictionary = false },
+        .{ .rows = 4_000, .text = true, .dictionary = false },
+        .{ .rows = 140_000, .text = false, .dictionary = true },
+    }, 0..) |case, k| {
+        var source: zparq.ColumnChunk = .{ .physical_type = if (case.text) .byte_array else .int64, .max_definition_level = @intFromBool(case.text), .len = case.rows, .value_count = case.rows, .row_count = case.rows };
+        defer source.deinit(gpa);
+        if (case.text) {
+            const text = "a text whose parts come again and again, now and then with a number in it: ";
+            try source.validity_bits.appendNTimes(gpa, 0xff, (case.rows + 7) / 8);
+            try source.offsets.append(gpa, 0);
+            for (0..case.rows) |row| {
+                if (row % 5 == 3) {
+                    source.validity_bits.items[row / 8] &= ~(@as(u8, 1) << @intCast(row % 8));
+                    source.null_slots += 1;
+                } else if (row == 2_000) {
+                    for (0..50_000) |_| try source.bytes.appendSlice(gpa, std.mem.asBytes(&random.int(u32)));
+                } else try source.bytes.print(gpa, "{s}{d}", .{ text[0..random.uintLessThan(usize, text.len)], random.int(u16) });
+                try source.offsets.append(gpa, @intCast(source.bytes.items.len));
+            }
+            source.null_entries = source.null_slots;
+        } else for (0..case.rows) |row| {
+            const value: i64 = if (case.dictionary) @intCast(row * 7 % 33_000) else random.int(u20);
+            try source.value_bytes.appendSlice(gpa, std.mem.asBytes(&value));
+        }
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "v", .physical_type = source.physical_type, .nullable = case.text }}, .{ .compression = .snappy, .dictionary = if (case.dictionary) .all else .off, .max_page_rows = case.rows, .max_page_bytes = 1 << 24, .checksums = k == 0 });
+        defer writer.deinit();
+        const whole: zparq.ColumnView = .{ .batch = &source, .offset = 0, .len = case.rows };
+        try writer.writeBatch(&.{whole});
+        try writer.finish();
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(gpa);
+        try appendRows(&expected, whole);
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "page.parquet", .data = output.written() });
+        const file = try tmp.dir.openFile(io, "page.parquet", .{});
+        defer file.close(io);
+        for ([_]bool{ true, false }) |buffered| {
+            var reader = if (buffered) try zparq.openBuffer(gpa, output.written(), .{}) else try zparq.openFile(gpa, io, file, .{});
+            defer reader.deinit();
+            var rows: std.ArrayList(u8) = .empty;
+            defer rows.deinit(gpa);
+            var column = try reader.readColumn(gpa, 0, 0, .{});
+            defer column.deinit(gpa);
+            try appendRows(&rows, .{ .batch = &column, .offset = 0, .len = column.len });
+            try std.testing.expectEqualSlices(u8, expected.items, rows.items);
+            if (buffered) continue;
+
+            rows.clearRetainingCapacity();
+            var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{});
+            defer cursor.deinit();
+            while (try cursor.next()) |view| try appendRows(&rows, view);
+            try std.testing.expectEqualSlices(u8, expected.items, rows.items);
+
+            rows.clearRetainingCapacity();
+            var records = try zparq.RecordBatchReader.init(gpa, &reader, .{});
+            defer records.deinit();
+            while (try records.next()) |batch| try appendRows(&rows, batch.columns[0]);
+            try std.testing.expectEqualSlices(u8, expected.items, rows.items);
         }
     }
 }
@@ -823,6 +911,90 @@ test "[unit] - [data page]: eight zero bytes after the values are the padding of
             } else try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{}));
         }
     }
+}
+
+/// Appends `size` as the Thrift compact protocol stores an i32.
+fn appendSize(list: *std.ArrayList(u8), size: usize) !void {
+    var left = 2 * size;
+    while (left >= 0x80) : (left >>= 7) try list.append(gpa, @as(u8, @truncate(left)) | 0x80);
+    try list.append(gpa, @intCast(left));
+}
+
+/// Bytes that Snappy compresses alone.
+const snappy_block = 64 * 1024;
+
+/// A required v1 page of `values` PLAIN values, whose `body` is stored as Snappy literals of a
+/// block each. Caller frees.
+fn literalPage(body: []const u8, values: usize) ![]u8 {
+    // A Snappy block is its length, then for each literal a tag, its length less one, and its bytes.
+    var stored: std.ArrayList(u8) = .empty;
+    defer stored.deinit(gpa);
+    var length = body.len;
+    while (length >= 0x80) : (length >>= 7) try stored.append(gpa, @as(u8, @truncate(length)) | 0x80);
+    try stored.append(gpa, @intCast(length));
+    var at: usize = 0;
+    while (at < body.len) : (at += snappy_block) {
+        const literal = body[at..@min(at + snappy_block, body.len)];
+        try stored.append(gpa, 61 << 2);
+        try stored.appendSlice(gpa, std.mem.asBytes(&@as(u16, @intCast(literal.len - 1))));
+        try stored.appendSlice(gpa, literal);
+    }
+    // The header: type DATA_PAGE, the two sizes, then num_values, PLAIN values, and RLE levels.
+    var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(gpa);
+    try bytes.appendSlice(gpa, &.{ 0x15, 0x00, 0x15 });
+    try appendSize(&bytes, body.len);
+    try bytes.append(gpa, 0x15);
+    try appendSize(&bytes, stored.items.len);
+    try bytes.appendSlice(gpa, &.{ 0x2c, 0x15 });
+    try appendSize(&bytes, values);
+    try bytes.appendSlice(gpa, &.{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00 });
+    try bytes.appendSlice(gpa, stored.items);
+    return bytes.toOwnedSlice(gpa);
+}
+
+test "[edge] - [data page]: the bytes after the values of a large Snappy page may start in one block and end in the next" {
+    const zeros: [9]u8 = @splat(0);
+    // The values end shortly before the end of a block, or with it.
+    for ([_]usize{ 4 * snappy_block - 8, 4 * snappy_block - 4, 4 * snappy_block, 5 * snappy_block - 4 }) |size| {
+        for ([_][]const u8{ "", zeros[0..8], zeros[0..7] ++ .{1}, .{1} ++ zeros[0..7], zeros[0..7], zeros[0..9] }, 0..) |tail, k| {
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(gpa);
+            for (0..size / 4) |i| try body.appendSlice(gpa, std.mem.asBytes(&@as(i32, @intCast(i))));
+            try body.appendSlice(gpa, tail);
+            const bytes = try literalPage(body.items, size / 4);
+            defer gpa.free(bytes);
+            var reader = try openChunk(gpa, bytes, int32_column, @intCast(size / 4), .snappy, .{});
+            defer reader.deinit();
+            if (k < 2) {
+                var batch = try reader.readColumn(gpa, 0, 0, .{ .layout = .dense });
+                defer batch.deinit(gpa);
+                try std.testing.expectEqualSlices(u8, body.items[0..size], batch.value_bytes.items);
+            } else try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{ .layout = .dense }));
+        }
+    }
+}
+
+test "[edge] - [column cursor]: values that a view reads in place stay when the end of their page is read" {
+    // The padding of the page lies past the block that its last values fill.
+    const width = 16;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (0..4 * snappy_block / 4) |i| try body.appendSlice(gpa, std.mem.asBytes(&@as(u32, @intCast(i))));
+    const values = body.items.len / width;
+    try body.appendNTimes(gpa, 0, 8);
+    const bytes = try literalPage(body.items, values);
+    defer gpa.free(bytes);
+    var reader = try openChunk(gpa, bytes, .{ .node = 0, .path = &.{"v"}, .physical_type = .fixed_len_byte_array, .type_length = width, .max_definition_level = 0, .max_repetition_level = 0, .element_definition_level = 0 }, @intCast(values), .snappy, .{});
+    defer reader.deinit();
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{});
+    defer cursor.deinit();
+    var row: usize = 0;
+    while (try cursor.next()) |view| {
+        try std.testing.expectEqualSlices(u8, body.items[row * width ..][0 .. view.len * width], view.batch.valueBytes()[view.offset * width ..][0 .. view.len * width]);
+        row += view.len;
+    }
+    try std.testing.expectEqual(values, row);
 }
 
 test "[unit] - [columns]: a file of fastparquet, which pads its pages, reads whole" {

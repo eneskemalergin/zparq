@@ -21,7 +21,6 @@ pub fn build(b: *std.Build) void {
     // file's `created_by` so readers can recognise the release that wrote it.
     const options = b.addOptions();
     options.addOption([]const u8, "version", @import("build.zig.zon").version);
-    module.addOptions("build_options", options);
     // Zstd pages are coded by the system libzstd, Brotli pages by
     // libbrotlidec and libbrotlienc, LZ4 pages by liblz4, and gzip pages are
     // inflated and deflated by libdeflate.
@@ -38,6 +37,8 @@ pub fn build(b: *std.Build) void {
     // symbol visibility keeps calls between its own functions out of line,
     // which slows Snappy decoding; the vendored build avoids that.
     const snappy = b.option(enum { system, vendored }, "snappy", "Snappy decoder: snappy 1.2.2 fetched from build.zig.zon and compiled in (default), or the system libsnappy") orelse .vendored;
+    options.addOption(bool, "snappy_parts", snappy == .vendored);
+    module.addOptions("build_options", options);
     switch (snappy) {
         .system => module.linkSystemLibrary("snappy", .{}),
         .vendored => if (b.lazyDependency("snappy", .{})) |upstream| {

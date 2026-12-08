@@ -33,10 +33,27 @@ pub const Decoder = struct {
     /// Values of the current bit-packed run consumed, modulo 8. Zero at a
     /// group boundary.
     phase: u3 = 0,
+    /// Bytes of the input after `bytes`, when a caller gives it in parts, see `goOn`.
+    more: usize = 0,
 
     pub fn init(bytes: []const u8, bit_width: u8) Error!Decoder {
         if (bit_width > max_bit_width) return error.CorruptPage;
         return .{ .bytes = bytes, .bit_width = @intCast(bit_width) };
+    }
+
+    /// The place in `bytes` of the first byte that is still needed.
+    pub fn nextByte(d: *const Decoder) usize {
+        return if (d.run_left > 0 and d.bit_packed) d.bit_pos / 8 else d.pos;
+    }
+
+    /// Goes on in `bytes`, which begin with the byte at `nextByte` and are followed by `more`.
+    /// They must hold all of the values that are asked for until the next call.
+    pub fn goOn(d: *Decoder, bytes: []const u8, more: usize) void {
+        const passed = d.nextByte();
+        d.bytes = bytes;
+        d.more = more;
+        d.pos -= passed;
+        d.bit_pos -|= 8 * passed;
     }
 
     /// Decodes exactly `out.len` values. `T` must hold every value of
@@ -93,7 +110,7 @@ pub const Decoder = struct {
         if (header & 1 == 1) {
             // `count` groups of 8 values. A writer may stop the final group's
             // bytes early; only the values whose bits are present decode.
-            const bytes: usize = @intCast(@min(count * d.bit_width, d.bytes.len - d.pos));
+            const bytes: usize = @intCast(@min(count * d.bit_width, d.bytes.len - d.pos + d.more));
             const values = if (d.bit_width == 0) count * 8 else @min(count * 8, @as(u64, bytes) * 8 / d.bit_width);
             d.bit_packed = true;
             d.bit_pos = d.pos * 8;

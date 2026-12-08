@@ -55,7 +55,7 @@ The arguments, the options, or the order of calls break the contract.
 
 ## What a failure leaves
 
-- **Cursors and record streams.** After an error, `next()`, `nextArray()`, `nextArrow()`, and `arrowSchema()` fail with `CursorFailed` until you `rewind()` or destroy the cursor or stream. A `ColumnCursor` can also `select()` another chunk. Rows returned before the error do not complete the column; a column is complete only once `next()` has returned `null`.
+- **Cursors and record streams.** After an error, `next()`, `nextArray()`, `nextArrow()`, and `arrowSchema()` fail with `CursorFailed` until you `rewind()` or destroy the cursor or stream. A `ColumnCursor` can also `select()` another chunk. Rows returned before the error do not complete the column, and without a page checksum they may be from the damaged page itself. A column is complete only once `next()` has returned `null`.
 - **Writers.** Whether a writer stays usable depends on when the error came. [Writing files](Writing-Files#writer-states-and-failures) has the states.
 - **Arrow arrays** handed out before a failure stay valid, and release as usual.
 - `OutOfMemory` and the `std.Io` errors of the file or sink you passed in pass through unchanged.

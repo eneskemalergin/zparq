@@ -7,7 +7,9 @@
 //! current one is spent; `readWindow` empties the batch first. The decoded
 //! entries of a leaf therefore follow its callers' windows, not the page
 //! size. Stored-page and header buffers are reused across pages and rewinds. A
-//! large Snappy page is read from a file in pieces while it is decompressed.
+//! large Snappy page is decompressed as its values are read (`snappy_window.zig`),
+//! and one whose values do not lie in reading order is read from a file in pieces
+//! while it is decompressed.
 //! Limits are passed per call, so a caller that owns several readers can
 //! share one decode budget. `readWhole` runs the same loop over a whole chunk
 //! into a caller's batch.
@@ -24,6 +26,7 @@ const decode = @import("decode.zig");
 const metadata = @import("metadata.zig");
 const page = @import("page.zig");
 const reader_mod = @import("reader.zig");
+const snappy_window = @import("snappy_window.zig");
 
 /// Per-leaf limits applied to each page read. Excludes the Reader's own limits,
 /// which always apply as well.
@@ -87,6 +90,8 @@ pub const PageReader = struct {
     batch: batch_mod.ColumnChunk = .{},
     stored: std.ArrayList(u8) = .empty,
     header_bytes: std.ArrayList(u8) = .empty,
+    /// Where the stored bytes of the page begin that `cursor` reads through a window.
+    stored_at: u64 = 0,
     seen_dictionary: bool = false,
     seen_data: bool = false,
     /// The chunk whose dictionary `scratch` holds, by where it and its data pages start, and
@@ -315,10 +320,15 @@ pub const PageReader = struct {
             }
             try pages.readPage(limits);
         }
-        const n = @min(max_entries, pages.cursor.left);
-        try decode.decodeEntries(pages.context(limits), &pages.batch, &pages.cursor, n, pages.last_definition);
+        var ctx = pages.context(limits);
+        var stored: StoredReader = .{ .pages = pages, .buffer = limits.payloads orelse &pages.stored };
+        const windowed = pages.cursor.window != null;
+        if (windowed) ctx.stored = stored.source();
+        const most: usize = if (windowed) decode.window_step else std.math.maxInt(usize);
+        const n = @min(max_entries, pages.cursor.left, most);
+        decode.decodeEntries(ctx, &pages.batch, &pages.cursor, n, pages.last_definition) catch |err| return stored.failure orelse err;
         if (pages.column.max_repetition_level != 0) pages.last_definition = pages.batch.def_levels.getLastOrNull() orelse pages.last_definition;
-        if (pages.cursor.left == 0) try decode.finishDataPage(&pages.cursor);
+        if (pages.cursor.left == 0) decode.finishDataPage(ctx, &pages.batch, &pages.cursor) catch |err| return stored.failure orelse err;
         return n;
     }
 
@@ -383,10 +393,21 @@ pub const PageReader = struct {
         if (header.compressed_size > limits.max_stored_page_bytes or header.uncompressed_size > pages.reader.options.max_uncompressed_page_bytes) return error.PageTooLarge;
         if (header.compressed_size > pages.end - pages.pos) return error.Truncated;
         var pieces: ?PieceReader = null;
+        const windowed = !pages.dictionary and decode.readsWindow(pages.compression, pages.column, header);
+        pages.stored_at = pages.pos;
         const payload: []const u8 = switch (pages.reader.source) {
             .buffer => |bytes| bytes[@intCast(pages.pos)..][0..header.compressed_size],
             .file => blk: {
                 const buffer = pages.payloadBuffer(header, limits);
+                if (windowed) {
+                    // The checksum covers the whole page, whose values are used before its end is read.
+                    if (pages.reader.options.verify_checksums and header.crc != null) {
+                        try buffer.ensureTotalCapacityPrecise(allocator, piece_bytes);
+                        var whole: PieceReader = .init(pages, header, buffer.allocatedSlice()[0..piece_bytes]);
+                        try whole.check(header);
+                    }
+                    break :blk &.{};
+                }
                 if (pages.inPieces(header)) {
                     try buffer.ensureTotalCapacityPrecise(allocator, piece_bytes);
                     pieces = .init(pages, header, buffer.allocatedSlice()[0..piece_bytes]);
@@ -403,6 +424,8 @@ pub const PageReader = struct {
         if (count > pages.remaining) return error.CorruptPage;
         var ctx = pages.context(limits);
         if (pieces) |*source| ctx.pieces = source.interface();
+        var stored: StoredReader = .{ .pages = pages, .buffer = limits.payloads orelse &pages.stored };
+        if (windowed) ctx.stored = stored.source();
         switch (header.page_type) {
             .dictionary_page => {
                 if (pages.seen_dictionary or pages.seen_data) return error.CorruptPage;
@@ -432,13 +455,13 @@ pub const PageReader = struct {
                 }
                 pages.seen_data = true;
                 const current: page.Page = .{ .header = header, .payload = payload, .offset = 0 };
-                if (pieces == null) try decode.checkPage(ctx.options, header, payload);
+                if (pieces == null and !(windowed and pages.reader.source == .file)) try decode.checkPage(ctx.options, header, payload);
                 const started = decode.startDataPage(ctx, &pages.batch, &pages.cursor, current);
                 if (pieces) |*source| try source.check(header);
-                _ = try started;
+                _ = started catch |err| return stored.failure orelse err;
                 if (records) |expected| try decode.checkRecords(pages.context(limits), &pages.batch, &pages.cursor, count, expected);
                 pages.remaining -= count;
-                if (count == 0) try decode.finishDataPage(&pages.cursor);
+                if (count == 0) decode.finishDataPage(ctx, &pages.batch, &pages.cursor) catch |err| return stored.failure orelse err;
             },
             .index_page => {},
             _ => return error.UnsupportedPage,
@@ -498,6 +521,36 @@ pub const PageReader = struct {
 
 /// Bytes read at a time from a page that is decompressed as it is read.
 pub const piece_bytes = 256 * 1024;
+
+/// Reads the stored bytes of the page that a leaf decodes through a window.
+const StoredReader = struct {
+    pages: *PageReader,
+    /// Where the bytes of a file go. The leaves of a stream share it.
+    buffer: *std.ArrayList(u8),
+    failure: ?reader_mod.ReadError = null,
+
+    fn source(stored: *StoredReader) snappy_window.Source {
+        return .{ .context = stored, .read = read };
+    }
+
+    fn read(context: *anyopaque, offset: usize, size: usize) ?[]const u8 {
+        const stored: *StoredReader = @ptrCast(@alignCast(context));
+        const pages = stored.pages;
+        const at = pages.stored_at + offset;
+        if (pages.reader.source == .buffer) return pages.reader.source.buffer[@intCast(at)..][0..size];
+        const buffer = stored.buffer;
+        buffer.ensureTotalCapacityPrecise(pages.reader.gpa, @min(size, piece_bytes)) catch |err| {
+            stored.failure = err;
+            return null;
+        };
+        const bytes = buffer.allocatedSlice()[0..@min(size, piece_bytes)];
+        pages.readAt(bytes, at) catch |err| {
+            stored.failure = err;
+            return null;
+        };
+        return bytes;
+    }
+};
 
 /// Reads the stored bytes of one page in pieces for `codec.decompressPieces`.
 const PieceReader = struct {
@@ -654,4 +707,39 @@ test "[unit] - [page reader]: a seek reads the index and dictionary pages before
         const late = [_]metadata.PageLocation{.{ .offset = @intCast(spliced.items.len), .compressed_size = 0, .first_row = 0 }};
         try std.testing.expectError(error.CorruptPage, pages.seek(limits, &late, 8, 3, 8));
     }
+}
+
+test "[unit] - [page reader]: a large Snappy page is never held whole, stored or decompressed" {
+    if (!snappy_window.available) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const writer_mod = @import("writer.zig");
+    const rows = 40_000;
+    var values: batch_mod.ColumnChunk = .{ .physical_type = .int64, .len = rows, .value_count = rows, .row_count = rows };
+    defer values.deinit(gpa);
+    var prng: std.Random.DefaultPrng = .init(1);
+    prng.random().bytes(try values.value_bytes.addManyAsSlice(gpa, rows * 8));
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var writer = try writer_mod.Writer.init(gpa, &out.writer, &.{.{ .name = "v", .physical_type = .int64, .nullable = false }}, .{ .compression = .snappy, .max_page_rows = rows });
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = &values, .offset = 0, .len = rows }});
+    try writer.finish();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "page.parquet", .data = out.written() });
+    const file = try tmp.dir.openFile(std.testing.io, "page.parquet", .{});
+    defer file.close(std.testing.io);
+    var reader = try reader_mod.openFile(gpa, std.testing.io, file, .{});
+    defer reader.deinit();
+
+    var pages = try PageReader.init(&reader, 0, 0);
+    defer pages.deinit();
+    const limits: Limits = .{ .max_stored_page_bytes = 1 << 20, .max_header_bytes = 1 << 10, .max_decode_bytes = 1 << 20 };
+    var read: usize = 0;
+    while (pages.pending() > 0) {
+        try pages.readWindow(limits, rows);
+        read += pages.batch.len;
+        try std.testing.expect(pages.scratch.decompressed.capacity <= snappy_window.capacity and pages.stored.capacity <= piece_bytes);
+    }
+    try std.testing.expectEqual(@as(usize, rows), read);
 }
