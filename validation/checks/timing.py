@@ -47,11 +47,12 @@ def _sample(pid, marker):
 
 def sampled(argv, interval=0.005, env=None):
     """Runs ARGV with environment ENV (the caller's when None) and samples its RSS
-    every INTERVAL seconds once it runs. The peak is the highest kernel
-    high-water mark seen, which only ever rises."""
+    every INTERVAL seconds once it runs, and more often at first, so that a run of a
+    few milliseconds is seen too. The peak is the highest kernel high-water mark
+    seen, which only ever rises."""
     start = time.perf_counter()
     marker = b"".join(os.fsencode(part) + b"\0" for part in argv)
-    rss, peak = [], 0
+    rss, peak, pause = [], 0, interval / 32
     with tempfile.TemporaryFile() as output:
         proc = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT, env=env)
         while True:
@@ -62,7 +63,8 @@ def sampled(argv, interval=0.005, env=None):
             if sample:
                 rss.append(sample[0])
                 peak = max(peak, sample[1])
-            time.sleep(interval)
+                pause = min(interval, 2 * pause)
+            time.sleep(pause)
         proc.returncode = os.waitstatus_to_exitcode(status)
         wall = time.perf_counter() - start
         output.seek(0)
