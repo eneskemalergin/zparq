@@ -1,8 +1,9 @@
 """Equality of Arrow data for the checks, down to the bits of each float.
 
 PyArrow's equals counts -0.0 as 0.0 and so drops the sign of a zero, so a
-reader or writer that lost the sign would pass. Top-level float columns are
-compared as integers of their width; every other column by PyArrow's equals.
+reader or writer that lost the sign would pass, and it counts a NaN in a nested
+column as different from itself. So floats are compared as integers of their
+width, at every depth, and the other values by PyArrow's equals.
 """
 
 import pyarrow as pa
@@ -13,12 +14,31 @@ def equal_values(expected, actual):
     if expected.num_rows != actual.num_rows or not expected.schema.equals(actual.schema, check_metadata=False):
         return False
     for left, right in zip(expected.columns, actual.columns, strict=True):
-        if pa.types.is_floating(left.type):
-            bits = {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[left.type.bit_width]
+        bits = bits_type(left.type)
+        if bits != left.type:
             left, right = (pa.chunked_array([chunk.view(bits) for chunk in side.chunks], bits) for side in (left, right))
         if not left.equals(right):
             return False
     return True
+
+
+def bits_type(kind):
+    """The type with an unsigned integer of the same width in place of each float."""
+    if pa.types.is_floating(kind):
+        return {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[kind.bit_width]
+    if pa.types.is_struct(kind):
+        return pa.struct([bits_field(field) for field in kind])
+    if pa.types.is_map(kind):
+        return pa.map_(bits_field(kind.key_field), bits_field(kind.item_field))
+    if pa.types.is_list(kind):
+        return pa.list_(bits_field(kind.value_field))
+    if pa.types.is_large_list(kind):
+        return pa.large_list(bits_field(kind.value_field))
+    return kind
+
+
+def bits_field(field):
+    return field.with_type(bits_type(field.type))
 
 
 def equal_array(expected, actual):

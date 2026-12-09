@@ -571,7 +571,7 @@ test "[unit] - damage: the seed and the case give the same damage again, and the
     defer second.deinit(gpa);
     var changes: std.ArrayList(u8) = .empty;
     defer changes.deinit(gpa);
-    var seen = std.EnumSet(Change).initEmpty();
+    var seen: std.EnumSet(Change) = .empty;
     for (0..500) |case| {
         for ([_]*std.ArrayList(u8){ &first, &second }) |out| {
             var prng = std.Random.DefaultPrng.init(case);
@@ -584,7 +584,7 @@ test "[unit] - damage: the seed and the case give the same damage again, and the
         }
     }
     try std.testing.expectEqualSlices(u8, &before, &original);
-    try std.testing.expect(seen.eql(.initFull()));
+    try std.testing.expect(seen.eql(.full));
 }
 
 test "[edge] - damage: a file of any few bytes" {

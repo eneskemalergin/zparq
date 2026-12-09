@@ -12,6 +12,7 @@
 #                default reader (RecordBatchReader, at the default and at one
 #                record per batch), bounded batches, Arrow C Data, writer
 #                readback, records, buffered ingestion against Arrow C++,
+#                random tables written and read on every path and by the peers,
 #                leaks and allocation failures (with a forced-leak control),
 #                every single-byte corruption of each file, buffer and
 #                file input, and the package as a dependency; the features
@@ -43,7 +44,8 @@
 #
 # Options:
 #   --output DIR     run directory (default: a new one under tmp/validation/)
-#   --seed N         mutation seed (default: one drawn from the built program)
+#   --seed N         seed of the random tables and of the damaged files (default: one
+#                    drawn from the built program)
 #   --duration S     seconds of fuzzing (default 10)
 #   --jobs N         stages that run side by side, and build jobs (default 6)
 #   --memory GIB     memory for the stages that run side by side, shared out
@@ -117,12 +119,12 @@ fi
 (( deep && duration == 10 )) && duration=300
 # How far the sweeps go, and the corpus files left out: those that repeat the schema and
 # the writer of a smaller file. real-memory reads them still, since it is about length.
-offsets=1500 failures=2000 corpus_cases=40 writer_rows=16385 prune_cases=8 copy_limit=$(( 64 << 20 ))
+offsets=1500 failures=2000 corpus_cases=40 writer_rows=16385 prune_cases=8 random_cases=6000 copy_limit=$(( 64 << 20 ))
 skip=(--skip "hits_2.parquet,hits_3.parquet,hits_1x6.parquet,lineitem_sf1_duckdb.parquet,lineitem_sf10_duckdb.parquet,stream-100m.parquet")
 # The files of one table in other codecs and page versions: read alike, so written alike.
 skip_written=(--skip "matrix-snappy-v1.parquet,matrix-gzip-v1.parquet,matrix-zstd-v2.parquet,matrix-lz4-raw-v2.parquet,matrix-brotli-v1.parquet,matrix-zstd-nodict-v2.parquet,matrix-snappy-oldpages.parquet")
 if (( deep )); then
-  offsets=1000000 failures=1000000 corpus_cases=400 writer_rows=65537 prune_cases=24 copy_limit=$(( 1 << 30 ))
+  offsets=1000000 failures=1000000 corpus_cases=400 writer_rows=65537 prune_cases=24 random_cases=200000 copy_limit=$(( 1 << 30 ))
   skip=() skip_written=()
 fi
 
@@ -611,6 +613,11 @@ validate_shards() {
   done
 }
 
+# Each build draws its own random cases, so runs over a changing library cover new ones.
+draw_seed() {
+  [[ -n $seed ]] || seed=$(( $(cksum <"$safe/bin/validate" | cut -d' ' -f1) % 1000000 ))
+}
+
 # The prune stages: one per job, side by side. They take their input files from one
 # shared list, largest first, so each takes more while the others work, and each file
 # draws its cases from its own seed. PREFIX names the stages (PREFIX-1 to PREFIX-N), TIER
@@ -685,6 +692,9 @@ for mode in "${modes[@]}"; do
       shapes_stages
       prune_stages prune quick written "${fixtures[@]}" "${shape_files[@]}" "${inputs[@]}"
       validate_shards leaks leaks --max-failures "$failures" -- "${fixtures[@]}" "${inputs[@]}"
+      draw_seed
+      validate_shards random random --seed "$seed" --cases "$random_cases" --
+      parallel_stage random-peers "$python" "$bin/parquet-rs-dump" "$safe/bin/validate" "$safe/bin/zparq-dump" -- "$python" -B "$checks/random_check.py" --validate "$safe/bin/validate" --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/random" --seed "$seed"
       parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${shape_files[@]}" "${inputs[@]}"
       parallel_stage allocators "$safe/bin/validate" -- "$safe/bin/validate" allocators "${fixtures[@]}" "${inputs[@]}"
       parallel_stage single-stream "$safe/bin/validate" -- "$safe/bin/validate" single-stream "${fixtures[@]}" "${shape_files[@]}" "${inputs[@]}"
@@ -702,8 +712,7 @@ for mode in "${modes[@]}"; do
       ;;
     mutate)
       mapfile -t mutation_inputs < <(printf '%s\n' "${fixtures[@]}" "${shape_files[@]}" "$shapes"/*.arrow; corpus_passing)
-      # Each build draws its own cases, so runs over a changing reader cover new ones.
-      [[ -n $seed ]] || seed=$(( $(cksum <"$safe/bin/validate" | cut -d' ' -f1) % 1000000 ))
+      draw_seed
       stage mutate "$python" "$bin/parquet-rs-dump" "${corpus:-parquet-testing}" "$safe/bin/validate" "$safe/bin/zparq-dump" "$checks/oracles.py" -- bash "$checks/mutate.sh" "$safe/bin" "$python" "$checks/oracles.py" "$bin/parquet-rs-dump" "$validation/mutate/rules.tsv" "$output/mutate" "$seed" "$duration" "$jobs" "${mutation_inputs[@]}"
       ;;
     coverage)
@@ -758,7 +767,7 @@ fi
 # writer, ingestion, and record checks wrote, and the consumer's archive, are kept only
 # so that a failed run can be diagnosed.
 if [[ $state == pass ]]; then
-  for file in "$output"/writer/*.parquet "$output"/writer-2049/*.parquet "$output"/ingestion/*.parquet "$output"/record-writer*/*.parquet "$output"/records/*.parquet "$output"/ipc/*.arrow "$output"/shapes-ipc/*.arrow "$output"/shapes-written/*.parquet "$output"/layout/*.parquet; do
+  for file in "$output"/writer/*.parquet "$output"/writer-2049/*.parquet "$output"/ingestion/*.parquet "$output"/record-writer*/*.parquet "$output"/records/*.parquet "$output"/ipc/*.arrow "$output"/shapes-ipc/*.arrow "$output"/shapes-written/*.parquet "$output"/layout/*.parquet "$output"/random/*.parquet "$output"/random/*.arrow; do
     [[ -f $file ]] && rm -f -- "$file"
   done
   rm -f -- "$output/consumer/zparq.tar.gz"

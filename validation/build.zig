@@ -9,7 +9,14 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const dependency = b.dependency("zparq", .{ .target = target, .optimize = optimize });
     const zparq = dependency.module("zparq");
-    const imports: []const std.Build.Module.Import = &.{.{ .name = "zparq", .module = zparq }};
+    // The unit tests make their random tables with the same file.
+    const random_arrays = b.createModule(.{
+        .root_source_file = dependency.path("tests/random_arrays.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zparq", .module = zparq }},
+    });
+    const imports: []const std.Build.Module.Import = &.{ .{ .name = "zparq", .module = zparq }, .{ .name = "random_arrays", .module = random_arrays } };
 
     // One program, compiled once (zparq is compiled once per program otherwise), and
     // installed under each name it runs as: the adapters and the validator. See

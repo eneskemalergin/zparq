@@ -51,6 +51,9 @@
 //!   validate fuzz --seed N --seconds S [--part K/N] [--keep DIR] [--case I] FILE...
 //!     Reads damaged copies of the files; see fuzz.zig.
 //!
+//!   validate random --seed N [--cases C] [--part K/N] [--keep DIR] [--case I]
+//!     Writes random tables and reads them back; see random.zig. It takes no file.
+//!
 //! With `--part K/N`, leaks and corrupt run only the failure points or offsets
 //! whose position modulo N is K, so N processes with parts 0/N to N-1/N split one
 //! sweep between them and together run each case once.
@@ -66,6 +69,7 @@ const zparq = @import("zparq");
 
 const Ledger = @import("ledger.zig").Ledger;
 const fuzz = @import("fuzz.zig");
+const random_tables = @import("random.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -78,6 +82,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
     var forced_leak = false;
     var part: Part = .{};
     var fuzzing: fuzz.Options = .{};
+    var cases: u64 = 1000;
     var first: usize = 1;
     while (first < args.len and std.mem.startsWith(u8, args[first], "--")) : (first += 1) {
         if (std.mem.eql(u8, args[first], "--forced-leak")) {
@@ -90,12 +95,12 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
             first += 1;
             if (first >= args.len) return usage();
             fuzzing.keep = args[first];
-        } else if (std.mem.eql(u8, args[first], "--seed") or std.mem.eql(u8, args[first], "--seconds") or std.mem.eql(u8, args[first], "--case")) {
+        } else if (std.mem.eql(u8, args[first], "--seed") or std.mem.eql(u8, args[first], "--seconds") or std.mem.eql(u8, args[first], "--case") or std.mem.eql(u8, args[first], "--cases")) {
             first += 1;
             if (first >= args.len) return usage();
             const number = std.fmt.parseInt(u64, args[first], 10) catch return usage();
             const name = args[first - 1];
-            if (std.mem.eql(u8, name, "--seed")) fuzzing.seed = number else if (std.mem.eql(u8, name, "--seconds")) fuzzing.seconds = number else fuzzing.case = number;
+            if (std.mem.eql(u8, name, "--seed")) fuzzing.seed = number else if (std.mem.eql(u8, name, "--seconds")) fuzzing.seconds = number else if (std.mem.eql(u8, name, "--cases")) cases = number else fuzzing.case = number;
         } else if (std.mem.eql(u8, args[first], "--max-failures") or std.mem.eql(u8, args[first], "--max-offsets")) {
             first += 1;
             if (first >= args.len) return usage();
@@ -104,14 +109,20 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
             return usage();
         }
     }
+    var out_buffer: [4096]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &out_buffer);
+    const w = &out.interface;
+    if (std.mem.eql(u8, args[0], "random")) {
+        if (first < args.len) return usage();
+        const status = try random_tables.run(io, w, .{ .seed = fuzzing.seed, .cases = cases, .part = part.index, .parts = part.count, .keep = fuzzing.keep, .case = fuzzing.case });
+        try w.flush();
+        return status;
+    }
     // No file means nothing is checked: that is incomplete, never a pass.
     if (first >= args.len) {
         std.debug.print("validate {s}: no input file\n", .{args[0]});
         return 3;
     }
-    var out_buffer: [4096]u8 = undefined;
-    var out = Io.File.stdout().writerStreaming(io, &out_buffer);
-    const w = &out.interface;
     if (std.mem.eql(u8, args[0], "fuzz")) {
         fuzzing.part = part.index;
         fuzzing.parts = part.count;
@@ -167,7 +178,7 @@ fn verdict(ok: bool) Outcome {
 }
 
 pub fn usage() u8 {
-    std.debug.print("usage: validate leaks [--max-failures N] [--part K/N] [--forced-leak] FILE... | validate corrupt [--max-offsets N] [--part K/N] FILE... | validate sources FILE... | validate allocators FILE... | validate single-stream FILE... | validate stats FILE... | validate fuzz --seed N --seconds S [--part K/N] [--keep DIR] [--case I] FILE...\n", .{});
+    std.debug.print("usage: validate leaks [--max-failures N] [--part K/N] [--forced-leak] FILE... | validate corrupt [--max-offsets N] [--part K/N] FILE... | validate sources FILE... | validate allocators FILE... | validate single-stream FILE... | validate stats FILE... | validate fuzz --seed N --seconds S [--part K/N] [--keep DIR] [--case I] FILE... | validate random --seed N [--cases C] [--part K/N] [--keep DIR] [--case I]\n", .{});
     return 2;
 }
 
