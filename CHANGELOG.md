@@ -51,6 +51,7 @@ Two changes need action:
 - **Lists inside null structs** (`RecordBatchReader`): a nullable struct with a required list or map below it is read when it is null in some rows. Before, such a file failed with `InvalidMetadata`.
 - **Damaged runs** (`RecordBatchReader`, `readColumn`): a run whose value is wider than its bit width fails with `CorruptPage`. Before, a page of booleans gave values for one.
 - **Checks before writing** (`Writer`):
+  - `appendColumn` refuses text that is not UTF-8 with `InvalidBatch` in a writer opened with `initSchema` too. Before, only `appendLeaf` did.
   - `appendColumn` and `appendLeaf` refuse a batch that holds fewer values than it counts, with `InvalidBatch`.
   - `init` refuses a page limit that a value of some column can never fit. Before, the first row failed.
 - **Footer metadata** (`setKeyValue`, `finish`):

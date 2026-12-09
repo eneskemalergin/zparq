@@ -246,7 +246,7 @@ pub const Writer = struct {
         errdefer arena.deinit();
         const leaves = metadata.buildColumns(arena.allocator(), schema, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSchema;
         const fields = try arena.allocator().alloc(Field, leaves.len);
-        for (fields, leaves) |*field, leaf| field.* = .{ .name = leaf.path[leaf.path.len - 1], .physical_type = leaf.physical_type, .type_length = @intCast(@max(0, leaf.type_length)), .nullable = leaf.max_definition_level > 0 };
+        for (fields, leaves) |*field, leaf| field.* = .{ .name = leaf.path[leaf.path.len - 1], .physical_type = leaf.physical_type, .type_length = @intCast(@max(0, leaf.type_length)), .nullable = leaf.max_definition_level > 0, .utf8 = holdsUtf8(schema[leaf.node]) };
         // Leaf names can repeat under different parents; validate flat init
         // with unique temporary names, then retain the actual schema paths.
         const names = try arena.allocator().alloc(Field, leaves.len);
@@ -310,9 +310,7 @@ pub const Writer = struct {
         if (view.len > writer.group_rows - writer.chunk.rows) return error.RowCountMismatch;
         if (!holdsCounts(batch)) return error.InvalidBatch;
         if (!field.nullable and view.nullCount() != 0) return error.InvalidBatch;
-        if (field.utf8) for (0..view.len) |i| {
-            if (!view.isNull(i) and !utf8.isValid(view.byteArray(i))) return error.InvalidBatch;
-        };
+        if (field.utf8 and !isText(view)) return error.InvalidBatch;
         errdefer writer.state = .failed;
         try writer.chunk.addView(&writer.output, view);
         if (!writer.output.options.coalesce_pages) try writer.chunk.endPage(&writer.output);
@@ -335,13 +333,7 @@ pub const Writer = struct {
         if (!holdsCounts(batch) or batch.row_count != (if (leaf.max_repetition_level > 0) level_bits.countZero(repetition) else batch.len)) return error.InvalidBatch;
         if (leaf.max_repetition_level > 0 and !batch_mod.levelsFormLists(leaf.list_definition_levels, repetition, definition, null)) return error.InvalidBatch;
         if (level_bits.countAtLeast(definition, leaf.max_definition_level + 1) + level_bits.countAtLeast(repetition, leaf.max_repetition_level + 1) != 0) return error.InvalidBatch;
-        if (holdsUtf8(writer.schema.?[leaf.node])) {
-            if (batch.physical_type != .byte_array) return error.InvalidSchema;
-            // ASCII bytes are valid UTF-8, so a scan of all the bytes usually settles the check.
-            if (!bits.isAscii(batch.byteArrayData())) for (0..batch.value_count) |i| {
-                if (!batch.isNull(i) and !utf8.isValid(batch.byteArray(i))) return error.InvalidBatch;
-            };
-        }
+        if (writer.fields[writer.column].utf8 and !isText(.{ .batch = batch, .offset = 0, .len = batch.value_count })) return error.InvalidBatch;
         errdefer writer.state = .failed;
         if (writer.columns[writer.column].isNested()) {
             try writer.addNested(batch);
@@ -638,6 +630,18 @@ pub const Writer = struct {
         return location;
     }
 };
+
+/// Whether every value of a byte array view is UTF-8.
+pub fn isText(view: stream.ColumnView) bool {
+    const batch = view.batch;
+    if (!batch.dictionary and view.len > 0) {
+        // ASCII is UTF-8, so a scan over all the values usually settles it.
+        const ends = batch.offsets.items[view.offset..][0 .. view.len + 1];
+        if (bits.isAscii(batch.byteArrayData()[ends[0]..ends[view.len]])) return true;
+    }
+    for (0..view.len) |i| if (!view.isNull(i) and !utf8.isValid(view.byteArray(i))) return false;
+    return true;
+}
 
 /// Whether the buffers of a batch hold what it counts, so that each of its entries and slots
 /// can be read.

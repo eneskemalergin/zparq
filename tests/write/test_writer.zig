@@ -1025,19 +1025,24 @@ test "[integration] - [writer]: JSON, ENUM, and BSON columns keep their annotati
     }
 }
 
-test "[failure] - [writer]: JSON and ENUM values that are not UTF-8 are refused" {
-    const schema = [_]zparq.metadata.SchemaNode{
-        .{ .name = "schema", .num_children = 1 },
-        .{ .name = "kind", .physical_type = .byte_array, .repetition = .required, .logical_type = .@"enum" },
-    };
-    var bad = try stringBatch(gpa, &.{"\xff"});
+test "[failure] - [writer]: STRING, JSON, and ENUM values that are not UTF-8 are refused" {
+    var bad = try stringBatch(gpa, &.{ "good", "\xff" });
     defer bad.deinit(gpa);
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
-    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
-    defer writer.deinit();
-    try writer.beginRowGroup(1);
-    try std.testing.expectError(error.InvalidBatch, writer.appendLeaf(&bad));
+    for ([_]zparq.LogicalType{ .string, .json, .@"enum" }) |annotation| {
+        const schema = [_]zparq.metadata.SchemaNode{
+            .{ .name = "schema", .num_children = 1 },
+            .{ .name = "text", .physical_type = .byte_array, .repetition = .required, .logical_type = annotation },
+        };
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+        defer writer.deinit();
+        try writer.beginRowGroup(2);
+        try std.testing.expectError(error.InvalidBatch, writer.appendLeaf(&bad));
+        try std.testing.expectError(error.InvalidBatch, writer.appendColumn(.{ .batch = &bad, .offset = 0, .len = 2 }));
+        // The rows before the bad one can still be written.
+        try writer.appendColumn(.{ .batch = &bad, .offset = 0, .len = 1 });
+    }
 }
 
 test "[failure] - [writer]: JSON, ENUM, and BSON annotations on another physical type are refused" {
