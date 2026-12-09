@@ -47,6 +47,8 @@ pub const Leaf = struct {
     max_definition_level: u16 = 0,
     max_repetition_level: u16 = 0,
     order: Order = .none,
+    /// Whether the values are UTF-8.
+    text: bool = false,
     /// The encoding of the pages that are not dictionary encoded, and whether the first are.
     encoding: metadata.Encoding = .plain,
     dictionary: bool = false,
@@ -328,40 +330,31 @@ pub const FileOutput = struct {
     fn storeBoundOf(out: *FileOutput, leaf: Leaf, bounds: *const Bounds, is_max: bool) Error!?Bound {
         switch (leaf.order) {
             .none => return null,
-            .bytes => return out.storeBound(if (is_max) bounds.hi_bytes.items else bounds.lo_bytes.items, is_max, true),
-            .decimal_bytes => return out.storeBound(if (is_max) bounds.hi_bytes.items else bounds.lo_bytes.items, is_max, false),
+            .bytes, .decimal_bytes => {
+                const value = if (is_max) bounds.hi_bytes.items else bounds.lo_bytes.items;
+                // A bound is a value of the column's type, which may have a fixed length. The
+                // prefix of a decimal is another number.
+                if (leaf.order == .bytes and leaf.physical_type == .byte_array) if (out.options.truncate_bounds) |limit| if (value.len > limit) {
+                    var raised: [4]u8 = undefined;
+                    if (stats_mod.shorten(value, limit, leaf.text, is_max, &raised)) |parts| return out.storeBound(parts, false);
+                };
+                return out.storeBound(.{ value, &.{} }, true);
+            },
             .signed, .unsigned, .ieee => {
                 var buffer: [8]u8 = undefined;
-                return out.storeBound(stats_mod.encodeKey(leaf.physical_type, leaf.order, stats_mod.boundKey(bounds, is_max), &buffer), is_max, false);
+                return out.storeBound(.{ stats_mod.encodeKey(leaf.physical_type, leaf.order, stats_mod.boundKey(bounds, is_max), &buffer), &.{} }, true);
             },
         }
     }
 
-    /// Appends a bound to `bound_bytes`, truncating it when allowed. Returns
-    /// null when the stored bound would exceed `max_bound_bytes`.
-    fn storeBound(out: *FileOutput, bytes: []const u8, is_max: bool, truncatable: bool) Error!?Bound {
+    /// Appends a bound in two parts to `bound_bytes`. Returns null when it has more than
+    /// `max_bound_bytes`.
+    fn storeBound(out: *FileOutput, parts: [2][]const u8, exact: bool) Error!?Bound {
         const start = out.bound_bytes.items.len;
-        var keep = bytes.len;
-        var exact = true;
-        var raise_last = false;
-        if (truncatable) if (out.options.truncate_bounds) |limit| {
-            if (bytes.len > limit) {
-                keep = limit;
-                exact = false;
-                if (is_max) {
-                    // A prefix ending in 0xff has no shorter upper bound; the whole value is kept.
-                    while (keep > 0 and bytes[keep - 1] == 0xff) keep -= 1;
-                    if (keep == 0) {
-                        keep = bytes.len;
-                        exact = true;
-                    } else raise_last = true;
-                }
-            }
-        };
-        if (keep > out.options.max_bound_bytes) return null;
-        try out.bound_bytes.appendSlice(out.allocator, bytes[0..keep]);
-        if (raise_last) out.bound_bytes.items[start + keep - 1] += 1;
-        return .{ .start = start, .len = keep, .exact = exact };
+        const len = parts[0].len + parts[1].len;
+        if (len > out.options.max_bound_bytes) return null;
+        for (parts) |part| try out.bound_bytes.appendSlice(out.allocator, part);
+        return .{ .start = start, .len = len, .exact = exact };
     }
 };
 

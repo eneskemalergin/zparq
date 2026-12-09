@@ -7,6 +7,7 @@ const std = @import("std");
 const loadBytes = @import("bits.zig").loadBytes;
 const metadata = @import("metadata.zig");
 const short_key = @import("short_key.zig");
+const utf8 = @import("utf8.zig");
 
 /// Sort order that bounds use for one leaf. `ieee` is the IEEE 754 total order
 /// of a FLOAT, DOUBLE, or FLOAT16 leaf. `none` writes null counts only.
@@ -289,6 +290,39 @@ pub fn boundKey(bounds: *const Bounds, is_max: bool) u64 {
     return if (is_max) bounds.hi else bounds.lo;
 }
 
+/// A shorter bound in place of `value`, which has more than `limit` bytes: a prefix of at most
+/// `limit` bytes, and for a maximum its last byte raised, which comes second. The bound of a
+/// text is a text too: it ends between two characters, and the last one is raised to the next.
+/// Null when no such bound exists. `raised` holds the second part.
+pub fn shorten(value: []const u8, limit: usize, text: bool, is_max: bool, raised: *[4]u8) ?[2][]const u8 {
+    var end = characterStart(value, limit, text);
+    while (end > 0) {
+        if (!is_max) return .{ value[0..end], &.{} };
+        const last = characterStart(value, end - 1, text);
+        if (raise(value[last..end], text, raised)) |next| return .{ value[0..last], next };
+        end = last;
+    }
+    return null;
+}
+
+/// Where the byte at `index` begins, or in a text the character that it is a part of.
+fn characterStart(value: []const u8, index: usize, text: bool) usize {
+    var start = index;
+    while (text and start > 0 and index - start < 3 and value[start] & 0xc0 == 0x80) start -= 1;
+    return start;
+}
+
+/// The byte or the character that follows `last` and has its length, or null when there is none.
+fn raise(last: []const u8, text: bool, buffer: *[4]u8) ?[]const u8 {
+    const next = buffer[0..last.len];
+    @memcpy(next, last);
+    var i = last.len - 1;
+    // The bytes of a character after its first count from 0x80 to 0xbf.
+    while (i > 0 and next[i] == 0xbf) : (i -= 1) next[i] = 0x80;
+    next[i] +%= 1;
+    return if (if (text) utf8.isValid(next) else next[0] != 0) next else null;
+}
+
 /// Column statistics of one chunk, or of one page in the page index.
 pub const ChunkStats = struct {
     nulls: u64,
@@ -455,6 +489,37 @@ pub fn compareSignedBigEndian(a: []const u8, b: []const u8) std.math.Order {
         }
     }
     return .eq;
+}
+
+test "[edge] - [cut bounds]: a bound of text is cut between characters, and its last one is raised" {
+    const cases = [_]struct { value: []const u8, limit: usize, min: ?[]const u8, max: ?[]const u8, text: bool = true }{
+        // The limit falls inside a character, or behind it.
+        .{ .value = "a\u{e9}x", .limit = 2, .min = "a", .max = "b" },
+        .{ .value = "a\u{e9}x", .limit = 3, .min = "a\u{e9}", .max = "a\u{ea}" },
+        .{ .value = "\u{6f3f}x", .limit = 3, .min = "\u{6f3f}", .max = "\u{6f40}" },
+        // The next character is longer, or a surrogate, or there is none.
+        .{ .value = "a\u{7ff}x", .limit = 3, .min = "a\u{7ff}", .max = "b" },
+        .{ .value = "a\u{d7ff}x", .limit = 4, .min = "a\u{d7ff}", .max = "b" },
+        .{ .value = "\u{10ffff}x", .limit = 4, .min = "\u{10ffff}", .max = null },
+        .{ .value = "\x7fx", .limit = 1, .min = "\x7f", .max = null },
+        // The first character is longer than the limit.
+        .{ .value = "\u{6f22}\u{5b57}", .limit = 2, .min = null, .max = null },
+        // Bytes are cut anywhere.
+        .{ .value = "a\u{e9}x", .limit = 2, .min = "a\xc3", .max = "a\xc4", .text = false },
+        .{ .value = "a\xff\xffx", .limit = 3, .min = "a\xff\xff", .max = "b", .text = false },
+        .{ .value = "\xff\xffx", .limit = 2, .min = "\xff\xff", .max = null, .text = false },
+    };
+    for (cases) |case| for ([_]?[]const u8{ case.min, case.max }, [_]bool{ false, true }) |expected, is_max| {
+        errdefer std.debug.print("{x} cut to {d}, max {}\n", .{ case.value, case.limit, is_max });
+        var raised: [4]u8 = undefined;
+        const parts = shorten(case.value, case.limit, case.text, is_max, &raised) orelse {
+            try std.testing.expect(expected == null);
+            continue;
+        };
+        const bound = try std.mem.concat(std.testing.allocator, u8, &parts);
+        defer std.testing.allocator.free(bound);
+        try std.testing.expectEqualStrings(expected orelse return error.TestUnexpectedResult, bound);
+    };
 }
 
 test "[unit] - [decimal order]: compares two's complement values of different lengths" {

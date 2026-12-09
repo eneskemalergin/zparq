@@ -6,10 +6,13 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-Two changes need action:
+Three changes need action:
 
 - **Write files again that hold a dictionary view.** Versions 0.1.0 and 0.2.0 wrote wrong values without an error when `Writer` got a view of one of `dictionary_fields` without nulls, and its own dictionary was off or had passed `max_dictionary_page_bytes`.
 - **Read again what a filter with `lt` or `gt` selected from a FLOAT column.** Versions 0.1.0 and 0.2.0 rounded the literal to FLOAT first, so they could leave out rows that match it in double precision.
+- **Write files again that got shortened statistics (`truncate_bounds`).** Versions 0.1.0 and 0.2.0 shortened some bounds to values that their column cannot hold.
+  - PyArrow aborts when it reads the statistics of a FIXED_LEN_BYTE_ARRAY column that is wider than the limit, and when it filters by such a column.
+  - PyArrow raises an error when it reads the statistics of a text column whose bound ends inside a character.
 
 ### Added
 
@@ -50,6 +53,7 @@ Two changes need action:
 - **Filters on FLOAT columns** (`lt`, `gt`): a filter keeps every row that matches the literal in double precision.
 - **Lists inside null structs** (`RecordBatchReader`): a nullable struct with a required list or map below it is read when it is null in some rows. Before, such a file failed with `InvalidMetadata`.
 - **Damaged runs** (`RecordBatchReader`, `readColumn`): a run whose value is wider than its bit width fails with `CorruptPage`. Before, a page of booleans gave values for one.
+- **Shortened statistics** (`truncate_bounds`): bounds of text are cut between two characters, and those of FIXED_LEN_BYTE_ARRAY columns stay whole.
 - **Checks before writing** (`Writer`):
   - `appendColumn` refuses text that is not UTF-8 with `InvalidBatch` in a writer opened with `initSchema` too. Before, only `appendLeaf` did.
   - `appendColumn` and `appendLeaf` refuse a batch that holds fewer values than it counts, with `InvalidBatch`.

@@ -214,7 +214,7 @@ Each column chunk of an ordered type also gets a ColumnIndex and an OffsetIndex,
 
 An OffsetIndex names the row that each page starts with, so a page of a repeated leaf holds whole records: it ends at the last record that fits its limits, and a record that alone exceeds them gets a page of its own. Data page v2 requires the same. Only with `page_index` off and v1 pages do the limits split a long record.
 
-`truncate_bounds` cuts byte-array bounds longer than that many bytes. The minimum keeps a prefix, and the maximum keeps a prefix with its last byte raised. Both are marked inexact. A maximum whose prefix is all `0xff` bytes has no shorter upper bound, so it is kept whole and exact. A bound still longer than `max_bound_bytes` is left out. Its chunk then has no ColumnIndex but keeps its OffsetIndex.
+`truncate_bounds` cuts BYTE_ARRAY bounds longer than that many bytes. The minimum keeps a prefix, and the maximum keeps a prefix with its last byte raised. Both are marked inexact. Bounds of a STRING, ENUM, or JSON column are cut between two characters, and the maximum's last character is raised to the next one, so they are UTF-8 as well. A bound that has no shorter one is kept whole and exact, such as a maximum whose prefix is all `0xff` bytes, or a text whose first character is longer than the limit. Decimals and values of a fixed size are never cut. A bound still longer than `max_bound_bytes` is left out. Its chunk then has no ColumnIndex but keeps its OffsetIndex.
 
 ## Writer states and failures
 

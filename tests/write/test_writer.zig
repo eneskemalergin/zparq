@@ -1296,6 +1296,34 @@ test "[edge] - [writer statistics]: truncated bounds stay valid and are marked i
     try std.testing.expect(!stats.is_min_value_exact.? and !stats.is_max_value_exact.?);
 }
 
+test "[edge] - [writer statistics]: truncated bounds are values of their column" {
+    // A bound of text ends between characters, and one of a type of fixed length is not cut.
+    var text = try stringBatch(gpa, &.{ "a\u{e9}t\u{e9}", "\u{17c}\u{f3}\u{142}w" });
+    defer text.deinit(gpa);
+    var keys: zparq.ColumnChunk = .{ .physical_type = .fixed_len_byte_array, .type_length = 4, .len = 2, .value_count = 2, .row_count = 2 };
+    defer keys.deinit(gpa);
+    try keys.value_bytes.appendSlice(gpa, "\x00\x01\x02\x03\xfe\xff\xff\xff");
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    const fields = [_]zparq.writer.Field{ .{ .name = "s", .physical_type = .byte_array, .nullable = false, .utf8 = true }, .{ .name = "k", .physical_type = .fixed_len_byte_array, .type_length = 4, .nullable = false } };
+    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{ .truncate_bounds = 3 });
+    defer writer.deinit();
+    try writer.writeBatch(&.{ .{ .batch = &text, .offset = 0, .len = 2 }, .{ .batch = &keys, .offset = 0, .len = 2 } });
+    try writer.finish();
+
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    const columns = reader.metadata.row_groups[0].columns;
+    const words = columns[0].statistics.?;
+    try std.testing.expectEqualStrings("a\u{e9}", words.min_value.?);
+    try std.testing.expectEqualStrings("\u{17d}", words.max_value.?);
+    try std.testing.expect(!words.is_min_value_exact.? and !words.is_max_value_exact.?);
+    const whole = columns[1].statistics.?;
+    try std.testing.expectEqualStrings("\x00\x01\x02\x03", whole.min_value.?);
+    try std.testing.expectEqualStrings("\xfe\xff\xff\xff", whole.max_value.?);
+    try std.testing.expect(whole.is_min_value_exact.? and whole.is_max_value_exact.?);
+}
+
 test "[edge] - [writer statistics]: decimal bounds are never truncated" {
     // The maximum 65536 is 00 01 00 00. A two-byte prefix reads as 2, which is not
     // a bound on the column, so the bounds must stay whole.

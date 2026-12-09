@@ -150,10 +150,11 @@ pub const WriterOptions = struct {
     /// Writes a ColumnIndex and an OffsetIndex for each column chunk. The pages of a
     /// repeated leaf then hold whole records.
     page_index: bool = true,
-    /// Byte-array bounds longer than this are truncated and marked inexact:
-    /// min keeps a prefix, max keeps a prefix with its last byte raised. Null
-    /// keeps every bound whole. Decimal bounds are never truncated: a prefix of
-    /// a signed big-endian number is not a bound on it.
+    /// BYTE_ARRAY bounds longer than this are truncated and marked inexact:
+    /// min keeps a prefix, max keeps a prefix with its last byte raised, or in a
+    /// text its last character. Null keeps every bound whole. So are those that no
+    /// shorter value bounds, and those of decimals: a prefix of a signed
+    /// big-endian number is not a bound on it.
     truncate_bounds: ?usize = null,
     /// Bounds longer than this many bytes after truncation are not written, and a chunk with
     /// a page that has none has no ColumnIndex.
@@ -678,6 +679,7 @@ fn describeLeaves(allocator: std.mem.Allocator, fields: []const Field, leaves: ?
         .max_definition_level = if (leaves) |known| known[i].max_definition_level else @intFromBool(field.nullable),
         .max_repetition_level = if (leaves) |known| known[i].max_repetition_level else 0,
         .order = stats_mod.fieldOrder(field.physical_type),
+        .text = field.utf8,
         .encoding = valueEncoding(options, field),
         .dictionary = dictionaryEnabled(options.dictionary, field),
     };

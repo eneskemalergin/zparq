@@ -238,12 +238,27 @@ def check_statistics_and_index(path, source):
     return failures
 
 
-def truncated_bound(value, is_max, limit):
-    """The bound the writer stores for `value` (bytes) under `truncate_bounds=limit`,
-    and whether it is exact. A minimum keeps a prefix. A maximum keeps a prefix
-    without its trailing 0xff bytes and raises the last byte; a prefix of only
-    0xff bytes keeps the whole value."""
-    if limit is None or len(value) <= limit:
+def truncated_bound(value, is_max, limit, kind):
+    """The bound the writer stores for `value` (bytes) of the type `kind` under
+    `truncate_bounds=limit`, and whether it is exact. A minimum keeps a prefix. A
+    maximum keeps a prefix without its trailing 0xff bytes and raises the last byte;
+    a prefix of only 0xff bytes keeps the whole value. A text keeps whole characters,
+    and its maximum raises the last one that has a next one of its length. A value of a
+    fixed size is kept whole."""
+    if limit is None or len(value) <= limit or pa.types.is_fixed_size_binary(kind):
+        return value, True
+    if pa.types.is_string(kind):
+        text = value.decode()
+        while len(text.encode()) > limit:
+            text = text[:-1]
+        while text:
+            if not is_max:
+                return text.encode(), False
+            code = ord(text[-1]) + 1
+            following = chr(code).encode() if code < 0x110000 and not 0xD800 <= code < 0xE000 else b""
+            if len(following) == len(text[-1].encode()):
+                return text[:-1].encode() + following, False
+            text = text[:-1]
         return value, True
     if not is_max:
         return value[:limit], False
@@ -283,8 +298,8 @@ def check_bounds(path, source, limit, max_bound=None):
             present = sorted(as_bytes(values))
             if not present:
                 continue
-            low, low_exact = truncated_bound(present[0], False, limit)
-            high, high_exact = truncated_bound(present[-1], True, limit)
+            low, low_exact = truncated_bound(present[0], False, limit, values.type)
+            high, high_exact = truncated_bound(present[-1], True, limit, values.type)
             if max_bound is not None and max(len(low), len(high)) > max_bound:
                 if column.statistics.has_min_max or 6 in chunk:
                     failures.append(f"{label}: a bound longer than {max_bound} bytes is written, or a ColumnIndex is")
@@ -307,8 +322,8 @@ def check_bounds(path, source, limit, max_bound=None):
                     if not null_pages[p]:
                         failures.append(f"{label} page {p}: all-null page without null_page")
                     continue
-                page_low = truncated_bound(min(part), False, limit)[0]
-                page_high = truncated_bound(max(part), True, limit)[0]
+                page_low = truncated_bound(min(part), False, limit, values.type)[0]
+                page_high = truncated_bound(max(part), True, limit, values.type)[0]
                 if null_pages[p] or mins[p] != page_low or maxs[p] != page_high:
                     failures.append(f"{label} page {p}: bounds {mins[p]!r}..{maxs[p]!r} expected {page_low!r}..{page_high!r}")
         row_start += rows
@@ -733,6 +748,8 @@ def main():
         "text": pa.array([None if i % 7 == 0 else f"{i % 50:02d}-shared-prefix-{i}" for i in indices], pa.string()),
         "blob": pa.array([None if i % 5 == 0 else (b"\xff" * 6 if i % 9 == 0 else b"") + bytes([i % 200, 9, i % 11])
                           for i in indices], pa.binary()),
+        "word": pa.array(["zażółć gęślą jaźń ąęćż 漢字かな 𝛼𝛽𝛾"[i % 29:] + "\u07ff\ud7ff"[i % 2] * (i % 3) for i in indices], pa.string()),
+        "key": pa.array([i.to_bytes(2, "big") * 8 for i in indices], pa.binary(16)),
     })
     bounds_source = args.directory / f"source-bounds-{args.rows}.parquet"
     if bounds_source.exists():
