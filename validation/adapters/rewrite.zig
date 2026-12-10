@@ -37,8 +37,8 @@ fn parseSwitch(value: []const u8) !bool {
     return error.InvalidArgument;
 }
 
-/// Applies one `--name=value` option. `dictionary` takes off, byte_arrays, or
-/// all; `dictionary-bytes` takes the dictionary page bound in bytes, and `page-rows`
+/// Applies one `--name=value` option. `dictionary` takes off, byte_arrays, all, or
+/// auto; `dictionary-bytes` takes the dictionary page bound in bytes, and `page-rows`
 /// the most rows of a page; `integer`, `byte-array`, `float`, `fixed-len`, and
 /// `boolean` take the value encodings of the writer's `Encodings`, spelled as their
 /// enum names; `truncate-bounds` and `max-bound-bytes` take the writer's byte-array

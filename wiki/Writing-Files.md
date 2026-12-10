@@ -47,13 +47,13 @@ $ python3 examples/read_copy.py zig-out/copy.parquet tests/data/flat_plain.parqu
 created_by: zparq version 0.2.0
 i32 ZSTD PLAIN/RLE min -8 max 7 nulls 0
 i64 ZSTD PLAIN/RLE min -9223372036854775808 max 4611686018427387904 nulls 2
-s ZSTD PLAIN/RLE/RLE_DICTIONARY min  max été nulls 2
+s ZSTD PLAIN/RLE min  max été nulls 2
 {'i32': [1, -2, 3, -4, 5, -6, 7, -8], 'i64': [10, None, -30, 40, None, 4611686018427387904, -9223372036854775808, 0], 's': ['a', None, '', 'hello', None, 'zz', 'été', 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx']}
 same as the source columns: True
 ```
 
 - `created_by` names the release that wrote the file. Apart from that standard field, the file holds no zparq-specific metadata.
-- The string column is dictionary encoded (`RLE_DICTIONARY`), and the integers are PLAIN, because the default `dictionary` setting covers byte arrays only. `RLE` is the encoding of the levels.
+- Every column is PLAIN, because no value in this small file repeats enough for a dictionary to pay ([Options](#options)). A column with one would name `RLE_DICTIONARY` as well. `RLE` is the encoding of the levels.
 - The string column's minimum is the empty string and its maximum is `été`, not the run of `x`. Byte arrays compare as unsigned bytes, and `é` starts with the byte `0xC3`, above `x` (`0x78`).
 
 ## Column views: Writer
@@ -162,7 +162,7 @@ These options change the bytes of the file. The size limits on pages, groups, an
 | `compression`       | `.uncompressed` | page codec                  |
 | `compression_level` | codec default   | codec level                 |
 | `page_version`      | `.v1`           | data page format            |
-| `dictionary`        | `.byte_arrays`  | types with a dictionary     |
+| `dictionary`        | `.auto`         | columns with a dictionary   |
 | `encodings`         | PLAIN           | non-dictionary pages        |
 | `columns`           | none            | encoding of single columns  |
 | `sorting_columns`   | none            | declared row order          |
@@ -176,7 +176,15 @@ These options change the bytes of the file. The size limits on pages, groups, an
 - **Codec state.** Zstd keeps one context from the first page until `deinit`. Brotli creates an encoder for each page. Gzip writes one libdeflate level-1 member per page, and LZ4 one Hadoop frame per page.
 - **Checksums.** `checksums` covers the stored bytes of each page, and the reader checks them.
 - **Data page v2.** A v2 page stores its repetition and definition levels uncompressed, ahead of the values, which are compressed alone. Its header records the byte lengths of the level sections, the null count, the row count, and whether the values are compressed. The last is false for uncompressed output.
-- **Dictionaries.** `dictionary: all` adds INT32, INT64, FLOAT, DOUBLE, and FIXED_LEN_BYTE_ARRAY to the byte arrays. BOOLEAN and INT96 are never dictionary encoded. A dictionary chunk starts with one PLAIN dictionary page. Once the dictionary passes `max_dictionary_page_bytes`, the page that crossed the bound stays dictionary encoded, and every later page of the chunk uses `encodings`. A page of byte arrays ends at the row that crosses the bound, so the dictionary passes it by the value of one row at most. A page of numbers is looked up as a whole, so there it can be the values of one page. Until the dictionary is final, the writer holds the chunk's pages. Statistics and page indexes describe the values, so they do not change at the fallback.
+- **Dictionaries.** A dictionary chunk starts with one PLAIN dictionary page, which holds each distinct value once, and its data pages hold indices into it. BOOLEAN and INT96 are never dictionary encoded. For the other types, `dictionary` decides:
+  - `auto`, the default, gives a column chunk a dictionary only as long as the chunk is smaller with it.
+  - `all` gives every chunk one, and `byte_arrays` those of BYTE_ARRAY columns, whether it makes them smaller or not.
+  - `off` gives none. `ColumnOptions.dictionary` turns the dictionary of one column on or off, whatever the policy.
+- **When a dictionary pays.** It makes a column larger when most of its values occur once, as identifiers and measured numbers do. This is how `auto` finds out:
+  - The writer compresses the first page of a chunk both ways, as indices and in the encoding that the column has without a dictionary. It also sees whether new values become rarer within the page, and so what the dictionary is worth to the pages after it. If it is not worth its size, the chunk has none.
+  - A later page is compressed both ways when the answer was close, or when most of its values are new. The dictionary ends there if it does not pay any longer.
+  - A chunk of one page always gets the smaller form. For longer ones the answer is an estimate, so a chunk can end up a little larger than the smaller form would be. Pages with fewer than 256 values say too little and are not tried, so small appends to a `Writer` need `coalesce_pages`.
+- **The bound of a dictionary.** Once the dictionary passes `max_dictionary_page_bytes`, the page that crossed the bound stays dictionary encoded, and every later page of the chunk uses `encodings`. A page of byte arrays ends at the row that crosses the bound, so the dictionary passes it by the value of one row at most. A page of numbers is looked up as a whole, so there it can be the values of one page. Until the dictionary is final, the writer holds the chunk's pages. Statistics and page indexes describe the values, so they do not change where a dictionary ends.
 - **Value encodings.** `encodings` takes these values, for the physical types named:
   - `integer`: `delta_binary_packed` or `byte_stream_split`, for INT32 and INT64.
   - `byte_array`: `delta_length_byte_array` or `delta_byte_array`.

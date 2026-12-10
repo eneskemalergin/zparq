@@ -213,6 +213,7 @@ def main():
     parser.add_argument("--record-write", required=True, type=Path)
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--group-rows", type=int, default=None)
+    parser.add_argument("--options", default="", help="more options of zparq-record-write, in one argument")
     parser.add_argument("--corpus", type=Path, help="real-world corpus table; its files of --tier are checked too")
     parser.add_argument("--real", type=Path, help="directory of the corpus files")
     parser.add_argument("--tier", choices=sorted(TIERS), default="quick")
@@ -250,6 +251,7 @@ def main():
         command = [args.record_write.resolve(), source, target]
         if args.group_rows:
             command += ["--group-rows", str(args.group_rows)]
+        command += args.options.split()
         subprocess.run([str(part) for part in command], check=True, capture_output=True, timeout=900)
         expected = plain(pq.read_table(source))
         actual = pq.read_table(target, page_checksum_verification=True)

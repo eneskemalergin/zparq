@@ -147,7 +147,7 @@ writer.deinit() void
 - `WriterOptions` sets the bytes of the file, beside its [limits](#limits):
   - `compression` is a `metadata.Codec`, default `.uncompressed`. `compression_level` is `?i32`: a Zstd level or a Brotli quality, or null for the codec's default.
   - `page_version` is `.v1` (default) or `.v2`.
-  - `dictionary` is `.byte_arrays` (default), `.all`, or `.off`. `encodings` holds the encoding of the other pages for each kind of value: `integer`, `byte_array`, `float`, `fixed_len_byte_array`, and `boolean`, each `.plain` by default.
+  - `dictionary` is `.auto` (default), `.all`, `.byte_arrays`, or `.off`. `.auto` covers the types of `.all`, and gives a column chunk a dictionary only as long as the chunk is smaller with it. `encodings` holds the encoding of the other pages for each kind of value: `integer`, `byte_array`, `float`, `fixed_len_byte_array`, and `boolean`, each `.plain` by default.
   - `checksums`, `statistics`, and `page_index` are on, and `coalesce_pages`, which lets small appends share pages, is off.
   - `truncate_bounds` is `?usize`, default null: the length that `BYTE_ARRAY` bounds are cut to, in a text between two characters.
 - `WriterOptions.columns` lists `ColumnOptions`, `{ path, encoding, dictionary }`, for leaves whose encoding differs from the file's. `init` fails with `InvalidSchema` when a path names no leaf or its type has no such encoding.

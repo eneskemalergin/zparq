@@ -56,8 +56,11 @@ pub const Field = struct {
 };
 
 /// Which columns are dictionary encoded. `all` covers every type with a
-/// dictionary form (not BOOLEAN or INT96).
-pub const DictionaryPolicy = enum { off, byte_arrays, all };
+/// dictionary form (not BOOLEAN or INT96). `auto` covers the same types, but gives
+/// a column chunk a dictionary only as long as it makes the chunk smaller. To find
+/// out, the writer compresses the first page of a chunk both ways, and a later one
+/// when the answer was close or many of its values are new.
+pub const DictionaryPolicy = enum { off, byte_arrays, all, auto };
 
 /// Data page layout. v2 stores the level sections uncompressed, outside the
 /// compressed values, and records the null and row counts in its header.
@@ -94,8 +97,9 @@ pub const ColumnOptions = struct {
     /// `Encodings`. It is used from the first page on: naming one turns the column's
     /// dictionary off unless `dictionary` is true. Null keeps the file's.
     encoding: ?metadata.Encoding = null,
-    /// Whether its pages are dictionary encoded while the dictionary is within its bound.
-    /// BOOLEAN and INT96 have no dictionary. Null keeps the file's policy.
+    /// Whether its pages are dictionary encoded while the dictionary is within its bound,
+    /// whether that makes them smaller or not. BOOLEAN and INT96 have no dictionary. Null
+    /// keeps the file's policy.
     dictionary: ?bool = null,
 };
 
@@ -120,11 +124,11 @@ pub const WriterOptions = struct {
     /// Value encodings of pages that are not dictionary encoded.
     encodings: Encodings = .{},
     /// Dictionary encoding of value pages. A column's first pages use it until
-    /// its dictionary passes `max_dictionary_page_bytes`; the rest of the column
-    /// chunk uses `encodings`. PyArrow and parquet-rs enable dictionaries by
-    /// default for every type, so `all` matches them; this default covers byte
-    /// arrays only.
-    dictionary: DictionaryPolicy = .byte_arrays,
+    /// its dictionary passes `max_dictionary_page_bytes` or, with the default,
+    /// no longer makes the column smaller; the rest of the column chunk uses
+    /// `encodings`. PyArrow and parquet-rs keep a dictionary for every type
+    /// until its bound, which `all` does.
+    dictionary: DictionaryPolicy = .auto,
     /// Columns whose encoding differs from `encodings` and `dictionary`. Read by `init`.
     columns: []const ColumnOptions = &.{},
     /// The order that the caller's rows have in each row group, which readers may rely on.
@@ -292,7 +296,7 @@ pub const Writer = struct {
         try writer.output.reserveGroup(writer.fields.len);
         writer.group_rows = rows;
         writer.column = 0;
-        writer.chunk.begin(&writer.output, writer.columns[0], true);
+        writer.chunk.begin(&writer.output, writer.columns[0], true, rows);
         writer.state = .group;
     }
 
@@ -392,7 +396,7 @@ pub const Writer = struct {
         if (writer.column == writer.fields.len) {
             try writer.output.endGroup(writer.group_rows, writer.fields.len);
             writer.state = .ready;
-        } else writer.chunk.begin(&writer.output, writer.columns[writer.column], true);
+        } else writer.chunk.begin(&writer.output, writer.columns[writer.column], true, writer.group_rows);
     }
 
     /// Writes one row group from aligned borrowed column views.
@@ -682,6 +686,7 @@ fn describeLeaves(allocator: std.mem.Allocator, fields: []const Field, leaves: ?
         .text = field.utf8,
         .encoding = valueEncoding(options, field),
         .dictionary = dictionaryEnabled(options.dictionary, field),
+        .weighs = options.dictionary == .auto,
     };
     for (options.columns, 0..) |column, k| {
         for (options.columns[0..k]) |earlier| if (std.mem.eql(u8, earlier.path, column.path)) return error.InvalidSchema;
@@ -702,6 +707,7 @@ fn describeLeaves(allocator: std.mem.Allocator, fields: []const Field, leaves: ?
         if (column.dictionary) |wanted| {
             if (wanted and !dictionaryEnabled(.all, fields[index])) return error.InvalidSchema;
             leaf.dictionary = wanted;
+            leaf.weighs = false;
         }
     }
     return result;
@@ -729,7 +735,7 @@ fn dictionaryEnabled(policy: DictionaryPolicy, field: Field) bool {
     return switch (policy) {
         .off => false,
         .byte_arrays => field.physical_type == .byte_array,
-        .all => switch (field.physical_type) {
+        .all, .auto => switch (field.physical_type) {
             .int32, .int64, .float, .double, .fixed_len_byte_array, .byte_array => true,
             else => false,
         },

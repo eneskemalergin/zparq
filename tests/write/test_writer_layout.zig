@@ -368,7 +368,7 @@ test "[regression] - [writer pages]: a version 2 page never splits a row, with o
     for ([_]bool{ true, false }) |indexed| {
         var output: std.Io.Writer.Allocating = .init(gpa);
         defer output.deinit();
-        var writer = try Writer.initSchema(gpa, &output.writer, &list_schema, .{ .max_page_rows = 4, .page_version = .v2, .page_index = indexed });
+        var writer = try Writer.initSchema(gpa, &output.writer, &list_schema, .{ .max_page_rows = 4, .page_version = .v2, .page_index = indexed, .dictionary = .off });
         defer writer.deinit();
         try writer.beginRowGroup(batch.row_count);
         try writer.appendLeaf(&batch);

@@ -6,13 +6,14 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-Three changes need action:
+Four changes need action:
 
 - **Write files again that hold a dictionary view.** Versions 0.1.0 and 0.2.0 wrote wrong values without an error when `Writer` got a view of one of `dictionary_fields` without nulls, and its own dictionary was off or had passed `max_dictionary_page_bytes`.
 - **Read again what a filter with `lt` or `gt` selected from a FLOAT column.** Versions 0.1.0 and 0.2.0 rounded the literal to FLOAT first, so they could leave out rows that match it in double precision.
 - **Write files again that got shortened statistics (`truncate_bounds`).** Versions 0.1.0 and 0.2.0 shortened some bounds to values that their column cannot hold.
   - PyArrow aborts when it reads the statistics of a FIXED_LEN_BYTE_ARRAY column that is wider than the limit, and when it filters by such a column.
   - PyArrow raises an error when it reads the statistics of a text column whose bound ends inside a character.
+- **Set `dictionary` to `.byte_arrays` if a program relies on the encodings of the files it writes.** The new default gives columns of numbers a dictionary where one pays, and strings none where it does not.
 
 ### Added
 
@@ -27,6 +28,7 @@ Three changes need action:
 
 ### Changed
 
+- **Dictionaries by default** (`WriterOptions.dictionary`): the new policy `.auto` gives every type that can have a dictionary one, but only in the column chunks that it makes smaller. Files are smaller, most of all those written without a codec, and those with a codec are usually faster to read. Before, the default was a dictionary for byte arrays alone, whether it paid or not.
 - **Speed and memory** (`RecordBatchReader`, `RecordWriter`, `BufferedWriter`): reading and writing take less memory and less time, most of all for files that DuckDB wrote, for lists, and for writes with a codec.
 - **Large Snappy pages** (`RecordBatchReader`, `ColumnCursor`):
   - A damaged page of 256 KiB or more that has no checksum can give the rows before the damage first, and then the error.

@@ -587,9 +587,14 @@ shapes_stages() {
 # The record-writer and ipc stages, declared by dev and by integration. record-writer
 # takes the same files in both modes; ipc takes the files of its mode.
 record_writer_stage() {
+  write_records record-writer ""
+  if (( deep )); then write_records record-writer-zstd "--zstd"; fi
+}
+
+write_records() { # PREFIX OPTIONS
   local part
   for ((part = 0; part < jobs; part++)); do
-  parallel_stage "record-writer-$((part + 1))" "$python" "$safe/bin/zparq-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zparq-record-write" --directory "$output/record-writer-$((part + 1))" --part "$part/$jobs" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick "${skip_written[@]}" --oracles "$checks/oracles.py" --zparq-dump "$safe/bin/zparq-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
+    parallel_stage "$1-$((part + 1))" "$python" "$safe/bin/zparq-record-write" "$bin/parquet-rs-dump" "$real_dir/corpus.tsv" -- "$python" -B "$checks/check_record_writer.py" --record-write "$safe/bin/zparq-record-write" --options="$2" --directory "$output/$1-$((part + 1))" --part "$part/$jobs" --corpus "$real_dir/corpus.tsv" --real "$real_dir" --tier quick "${skip_written[@]}" --oracles "$checks/oracles.py" --zparq-dump "$safe/bin/zparq-dump" --parquet-rs-dump "$bin/parquet-rs-dump" "${record_fixtures[@]}"
   done
 }
 

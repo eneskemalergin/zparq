@@ -16,5 +16,6 @@ test {
     _ = @import("write/test_writer_layout.zig");
     _ = @import("write/test_record_writer.zig");
     _ = @import("write/test_record_blocks.zig");
+    _ = @import("write/test_auto_dictionaries.zig");
     _ = @import("ipc/test_ipc.zig");
 }

@@ -735,7 +735,8 @@ test "[unit] - [record writer]: nested leaves write the bytes of the leaf path u
         .{ .writer = .{ .compression = .snappy } },
         .{ .writer = .{ .compression = .zstd, .page_version = .v2 } },
         .{ .writer = .{ .checksums = false, .statistics = false, .page_index = false } },
-        .{ .writer = .{ .max_page_rows = 1 } },
+        // The policy `auto` counts on the rows to come, which only `Writer` is told.
+        .{ .writer = .{ .max_page_rows = 1, .dictionary = .byte_arrays } },
         .{ .writer = .{ .dictionary = .off, .max_page_bytes = 48 } },
     };
     const sources = [_][]const u8{ support.fixtures.nested, support.fixtures.nested_strings, support.fixtures.struct_list };

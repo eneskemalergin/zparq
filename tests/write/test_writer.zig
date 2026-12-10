@@ -1496,7 +1496,7 @@ fn dictionaryRoundtrip(allocator: std.mem.Allocator, strings: []const []const u8
 }
 
 fn fallbackRoundtrip(allocator: std.mem.Allocator) !void {
-    try dictionaryRoundtrip(allocator, &distinct_strings, .{ .max_page_rows = 4, .max_dictionary_page_bytes = 32 });
+    try dictionaryRoundtrip(allocator, &distinct_strings, .{ .dictionary = .byte_arrays, .max_page_rows = 4, .max_dictionary_page_bytes = 32 });
 }
 
 test "[integration] - [writer dictionary]: byte arrays round-trip with index runs across pages" {
@@ -1525,7 +1525,7 @@ test "[integration] - [writer dictionary]: a dictionary past its bound falls bac
     defer batch.deinit(gpa);
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .nullable = false }}, .{ .max_page_rows = 4, .max_dictionary_page_bytes = 32 });
+    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .nullable = false }}, .{ .dictionary = .byte_arrays, .max_page_rows = 4, .max_dictionary_page_bytes = 32 });
     defer writer.deinit();
     try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = distinct_strings.len }});
     try writer.finish();
@@ -1566,8 +1566,8 @@ fn dictionaryPageLength(options: zparq.writer.WriterOptions) !i64 {
 test "[regression] - [writer dictionary]: coalesced pages keep the dictionary within its bound" {
     // One value per page crosses the 32-byte bound at the sixth entry. Coalesced
     // pages must stop the dictionary at the same entry, not at the whole column.
-    const per_value = try dictionaryPageLength(.{ .max_dictionary_page_bytes = 32, .max_page_rows = 1 });
-    const coalesced = try dictionaryPageLength(.{ .max_dictionary_page_bytes = 32, .coalesce_pages = true });
+    const per_value = try dictionaryPageLength(.{ .dictionary = .byte_arrays, .max_dictionary_page_bytes = 32, .max_page_rows = 1 });
+    const coalesced = try dictionaryPageLength(.{ .dictionary = .byte_arrays, .max_dictionary_page_bytes = 32, .coalesce_pages = true });
     try std.testing.expectEqual(per_value, coalesced);
 }
 

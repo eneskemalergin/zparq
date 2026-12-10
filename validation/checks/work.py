@@ -15,8 +15,8 @@ another, nothing is compared.
 
 Modes: read (every field as Arrow arrays), dictionary and views (the byte-array fields in
 that form), and the file's records written by the record writer to a counting sink, with its
-defaults (write) and with Snappy and a dictionary on every column (write-snappy), which is
-how PyArrow writes unless it is told otherwise.
+defaults (write), with Snappy and a dictionary on every column (write-snappy), which is
+how PyArrow writes unless it is told otherwise, and with Zstd (write-zstd).
 """
 
 import argparse
@@ -37,7 +37,9 @@ READ = ["yellow_tripdata_2024-01", "green_tripdata_2024-01", "hits_1", "imdb_tra
 STRINGS = ["yellow_tripdata_2024-01", "hits_1", "imdb_train", "matrix-snappy-v1"]
 WRITE = ["yellow_tripdata_2024-01", "imdb_train", "events-nested-200k", "timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb", "matrix-none-v1"]
 SNAPPY = ["yellow_tripdata_2024-01", "hits_1", "imdb_train", "events-nested-1m", "timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb", "orders_sf1_duckdb"]
-CASES = [("read", name) for name in READ] + [(mode, name) for mode in ("dictionary", "views") for name in STRINGS] + [("write", name) for name in WRITE] + [("write-snappy", name) for name in SNAPPY]
+ZSTD = ["hits_1", "events-nested-1m", "timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb"]
+WRITER_OPTIONS = {"write": [], "write-snappy": ["--snappy", "--dictionaries"], "write-zstd": ["--zstd"]}
+CASES = [("read", name) for name in READ] + [(mode, name) for mode in ("dictionary", "views") for name in STRINGS] + [("write", name) for name in WRITE] + [("write-snappy", name) for name in SNAPPY] + [("write-zstd", name) for name in ZSTD]
 MORE_WORK = 1.02
 MORE_MEMORY = 1.05
 
@@ -45,7 +47,7 @@ MORE_MEMORY = 1.05
 def command(args, mode, name):
     path = args.real / f"{name}.parquet"
     if mode.startswith("write"):
-        return [args.bin / "zparq-record-write", path, "--discard", *(["--snappy", "--dictionaries"] if mode == "write-snappy" else [])]
+        return [args.bin / "zparq-record-write", path, "--discard", *WRITER_OPTIONS[mode]]
     if mode == "read":
         return [args.bin / "zparq-stream", path]
     return [args.bin / "zparq-stream", f"--{mode}", ",".join(map(str, byte_array_fields(path))), path]

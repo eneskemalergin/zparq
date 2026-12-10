@@ -4,9 +4,9 @@
 //! prints the rows and bytes, for timing. `--bare` turns off statistics, the
 //! page index, and the dictionary, the configuration of the Arrow C++ rewrite
 //! it is compared with. `--page-rows N`, `--v2`, `--snappy`, `--zstd`, `--level N`, and
-//! `--dictionaries` set the pages, `--column PATH ENCODING` the encoding of one leaf,
-//! `--sorted LEAF` declares an ascending order, and `--keep-metadata` copies the source's
-//! key-value metadata.
+//! `--dictionaries` (for every type, whether they pay or not) set the pages, `--column
+//! PATH ENCODING` the encoding of one leaf, `--sorted LEAF` declares an ascending order,
+//! and `--keep-metadata` copies the source's key-value metadata.
 
 const std = @import("std");
 const zparq = @import("zparq");

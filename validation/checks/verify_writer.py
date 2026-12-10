@@ -401,12 +401,15 @@ def rewrite(command):
 # encodings its column chunks must name in the footer. The dictionary bound
 # of 4 KiB makes the dictionary fall back partway through a chunk. A dictionary
 # of numbers ends with the page that passes its bound, so that case has short pages.
+# No value of the table occurs twice, so none of its columns is smaller with one.
 ENCODINGS = (
     ("dictionary-off", ["--dictionary=off"],
      {"string": ["PLAIN"]}, {"string": ["RLE_DICTIONARY"]}),
     ("dictionary-all", ["--dictionary=all"],
      {"int64": ["RLE_DICTIONARY"], "float64": ["RLE_DICTIONARY"], "string": ["RLE_DICTIONARY"]}, {"bool": ["RLE_DICTIONARY"]}),
-    ("dictionary-fallback", ["--dictionary-bytes=4096"],
+    ("dictionary-auto", ["--dictionary=auto"],
+     {"int64": ["PLAIN"], "string": ["PLAIN"]}, {"int64": ["RLE_DICTIONARY"], "float64": ["RLE_DICTIONARY"], "string": ["RLE_DICTIONARY"]}),
+    ("dictionary-fallback", ["--dictionary=byte_arrays", "--dictionary-bytes=4096"],
      {"string": ["RLE_DICTIONARY", "PLAIN"]}, {}),
     ("delta-integers", ["--dictionary=off", "--integer=delta_binary_packed"],
      {"int64": ["DELTA_BINARY_PACKED"]}, {"int64": ["RLE_DICTIONARY"]}),

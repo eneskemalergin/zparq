@@ -121,6 +121,58 @@ pub fn gatherByteArrays(
     }
 }
 
+/// What one page shows of a chunk's dictionary: whether the chunk is smaller with it.
+pub const Trial = struct {
+    /// The values of the page, and those of them that are new to the dictionary, in the first
+    /// half of the page and in the second.
+    values: usize,
+    new: [2]usize,
+    /// The bytes that the page takes in the file without the dictionary and with it, and
+    /// those that its new values take in the dictionary.
+    plain: usize,
+    indices: usize,
+    added: usize,
+
+    /// The bytes of the next `ahead` values with the dictionary, as a part of those without:
+    /// over 1 when it does not pay. The values to come are like those of the page, but new ones
+    /// become rarer from page to page, as they do from half to half of this one. If no page
+    /// before has used the dictionary, this one could do without, so its bytes count too.
+    pub fn share(trial: Trial, ahead: usize, first: bool) f64 {
+        const pages = real(ahead) / real(trial.values);
+        const by_half = if (trial.new[1] >= trial.new[0]) 1 else real(trial.new[1]) / real(trial.new[0]);
+        // The new values of the pages to come, a page in which all are as new as in the second
+        // half of this one being 1: factor, factor², and so on.
+        const factor = by_half * by_half;
+        const sum = if (factor == 1) pages else factor * (1 - std.math.pow(f64, factor, pages)) / (1 - factor);
+        const new = trial.new[0] + trial.new[1];
+        const added = if (new == 0) 0 else real(trial.added) * 2 * real(trial.new[1]) / real(new) * sum;
+        const counted = pages + @as(f64, if (first) 1 else 0);
+        const with = counted * real(trial.indices) + added + if (first) real(trial.added) else 0;
+        return with / @max(1, counted * real(trial.plain));
+    }
+
+    fn real(count: usize) f64 {
+        return @floatFromInt(count);
+    }
+};
+
+test "[unit] - [dictionary trial]: a dictionary pays when few of the values to come are new" {
+    // A page of 8,192 INT64 values that are all new: more of them cost their index on top.
+    const distinct: Trial = .{ .values = 8192, .new = .{ 4096, 4096 }, .plain = 65_536, .indices = 13_315, .added = 65_536 };
+    for ([_]usize{ 0, 8192, 1 << 20 }) |ahead| try std.testing.expect(distinct.share(ahead, true) > 1.2);
+    // Drawn from 20,000 values: the first page alone is larger with a dictionary, the chunk is not.
+    const drawn: Trial = .{ .values = 8192, .new = .{ 3704, 3018 }, .plain = 65_536, .indices = 13_315, .added = 53_776 };
+    try std.testing.expect(drawn.share(0, true) > 1);
+    try std.testing.expect(drawn.share(1 << 17, true) < 0.4);
+    // No value of a later page is new, or each is.
+    const known: Trial = .{ .values = 8192, .new = .{ 0, 0 }, .plain = 65_536, .indices = 14_339, .added = 0 };
+    try std.testing.expect(known.share(1 << 17, false) < 0.22);
+    try std.testing.expect(distinct.share(1 << 17, false) > 1.2);
+    // Values that compress better than their indices need no dictionary, however few they are.
+    const alike: Trial = .{ .values = 8192, .new = .{ 1, 0 }, .plain = 60, .indices = 100, .added = 10 };
+    try std.testing.expect(alike.share(1 << 17, true) > 1.6);
+}
+
 /// Failures of `Builder`: memory, or a value or dictionary that the
 /// format cannot describe.
 pub const BuildError = std.mem.Allocator.Error || error{PageTooLarge};
@@ -147,6 +199,8 @@ pub const Builder = struct {
     table: []u32 = &.{},
     /// Number of the page whose values are being added, from 1.
     page: u32 = 1,
+    /// The values that earlier pages added, and their bytes in `plain`.
+    earlier: struct { count: usize = 0, bytes: usize = 0 } = .{},
     byte_array: bool = true,
     width: usize = 0,
 
@@ -182,6 +236,7 @@ pub const Builder = struct {
         // The next value starts a small table, so a column pays for its own values only.
         b.slots = b.table[0..0];
         b.page = 1;
+        b.earlier = .{};
         b.byte_array = byte_array;
         b.width = width;
     }
@@ -194,6 +249,7 @@ pub const Builder = struct {
 
     /// Starts a page: no value has been added on it.
     pub fn newPage(b: *Builder) void {
+        b.earlier = .{ .count = b.count, .bytes = b.plain.items.len };
         b.page +%= 1;
         if (b.page != 0) return;
         for (b.entries.items) |*entry| entry.page = 0;
@@ -208,6 +264,12 @@ pub const Builder = struct {
     /// Bytes of memory that the dictionary holds.
     pub fn heldBytes(b: *const Builder) usize {
         return b.plain.capacity + b.entries.capacity * @sizeOf(Entry) + b.table.len * @sizeOf(u32);
+    }
+
+    /// The PLAIN bytes of byte array number `index`: its length and its bytes.
+    pub fn plainOf(b: *const Builder, index: u32) []const u8 {
+        const entry = b.entries.items[index];
+        return b.plain.items[entry.start - 4 ..][0 .. 4 + entry.len];
     }
 
     /// Bytes of the dictionary page, which the writer bounds.
