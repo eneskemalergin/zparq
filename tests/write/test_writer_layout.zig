@@ -214,6 +214,72 @@ test "[unit] - [writer columns]: a column's own encoding is used, with its dicti
     }
 }
 
+/// Writes `pair` in pages of 1,000 rows without dictionaries.
+fn writePair(pair: *const Pair, options: Options) !std.Io.Writer.Allocating {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    errdefer output.deinit();
+    var given = options;
+    given.dictionary = .off;
+    given.max_page_rows = 1000;
+    var writer = try Writer.init(gpa, &output.writer, &Pair.fields, given);
+    defer writer.deinit();
+    try writer.writeBatch(&pair.views());
+    try writer.finish();
+    return output;
+}
+
+test "[unit] - [writer columns]: a column is compressed with its own codec" {
+    var pair = try Pair.init(3000);
+    defer pair.deinit();
+    const Codec = zparq.Codec;
+    const Case = struct { file: Codec, columns: []const zparq.writer.ColumnOptions, codecs: [2]Codec };
+    for ([_]Case{
+        .{ .file = .zstd, .columns = &.{.{ .path = "half", .compression = .uncompressed }}, .codecs = .{ .zstd, .uncompressed } },
+        .{ .file = .uncompressed, .columns = &.{.{ .path = "half", .compression = .lz4_raw, .encoding = .byte_stream_split }}, .codecs = .{ .uncompressed, .lz4_raw } },
+        .{ .file = .brotli, .columns = &.{ .{ .path = "half", .compression = .gzip }, .{ .path = "id", .compression = .snappy, .dictionary = true } }, .codecs = .{ .snappy, .gzip } },
+    }) |case| {
+        for ([_]zparq.writer.PageVersion{ .v1, .v2 }) |version| {
+            var file = try writePair(&pair, .{ .compression = case.file, .columns = case.columns, .page_version = version });
+            defer file.deinit();
+            var reader = try zparq.openBuffer(gpa, file.written(), .{});
+            defer reader.deinit();
+            for (reader.metadata.row_groups[0].columns, case.codecs, [_]*const zparq.ColumnChunk{ &pair.id, &pair.half }, 0..) |chunk, codec, expected, column| {
+                try std.testing.expectEqual(codec, chunk.codec);
+                if (codec == .uncompressed) try std.testing.expectEqual(chunk.total_uncompressed_size, chunk.total_compressed_size);
+                var actual = try reader.readColumn(gpa, 0, column, .{});
+                defer actual.deinit(gpa);
+                try support.expectSameBatch(expected, &actual);
+            }
+        }
+    }
+}
+
+/// What the two columns of `pair` take in the file.
+fn chunkSizes(pair: *const Pair, options: Options) ![2]i64 {
+    var file = try writePair(pair, options);
+    defer file.deinit();
+    var reader = try zparq.openBuffer(gpa, file.written(), .{});
+    defer reader.deinit();
+    const chunks = reader.metadata.row_groups[0].columns;
+    return .{ chunks[0].total_compressed_size, chunks[1].total_compressed_size };
+}
+
+test "[unit] - [writer columns]: a column's level is its own, the file's, or the default of the codec it names" {
+    var pair = try Pair.init(3000);
+    defer pair.deinit();
+    const low = try chunkSizes(&pair, .{ .compression_level = 1 });
+    const usual = try chunkSizes(&pair, .{});
+    const high = try chunkSizes(&pair, .{ .compression_level = 19 });
+    // The levels tell the files apart.
+    for (0..2) |column| try std.testing.expect(high[column] < usual[column] and usual[column] != low[column]);
+    for ([_]struct { level: ?i32, column: zparq.writer.ColumnOptions, expected: [2]i64 }{
+        .{ .level = 1, .column = .{ .path = "id", .compression_level = 19 }, .expected = .{ high[0], low[1] } },
+        .{ .level = 19, .column = .{ .path = "id", .encoding = .plain }, .expected = high },
+        .{ .level = 19, .column = .{ .path = "id", .compression = .zstd }, .expected = .{ usual[0], high[1] } },
+        .{ .level = null, .column = .{ .path = "half", .compression = .zstd, .compression_level = 1 }, .expected = .{ usual[0], low[1] } },
+    }) |case| try std.testing.expectEqual(case.expected, try chunkSizes(&pair, .{ .compression_level = case.level, .columns = &.{case.column} }));
+}
+
 test "[failure] - [writer columns]: settings that name no column or do not fit its type are refused" {
     const fields = [_]zparq.writer.Field{
         .{ .name = "n", .physical_type = .int32 },
@@ -234,6 +300,14 @@ test "[failure] - [writer columns]: settings that name no column or do not fit i
         &.{.{ .path = "b", .dictionary = true }},
     };
     for (refused) |columns| try std.testing.expectError(error.InvalidSchema, Writer.init(gpa, &output.writer, &fields, .{ .columns = columns }));
+    // A level that the codec does not have, and codecs that take none or are not written.
+    try std.testing.expectError(error.InvalidSchema, Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{.{ .path = "n", .compression_level = 23 }} }));
+    try std.testing.expectError(error.InvalidSchema, Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{.{ .path = "n", .compression = .brotli, .compression_level = 12 }} }));
+    for ([_]zparq.writer.ColumnOptions{
+        .{ .path = "n", .compression = .lzo },
+        .{ .path = "n", .compression = .snappy, .compression_level = 1 },
+    }) |column| try std.testing.expectError(error.UnsupportedCompression, Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{column} }));
+    try std.testing.expectError(error.UnsupportedCompression, Writer.init(gpa, &output.writer, &fields, .{ .compression = .uncompressed, .columns = &.{.{ .path = "n", .compression_level = 3 }} }));
     try std.testing.expectEqual(@as(usize, 0), output.written().len);
     var writer = try Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{ .{ .path = "b", .encoding = .rle, .dictionary = false }, .{ .path = "s", .encoding = .delta_byte_array } } });
     writer.deinit();

@@ -5,8 +5,9 @@
 //! the page index, and the dictionary, the configuration of the Arrow C++ rewrite
 //! it is compared with. `--page-rows N`, `--v2`, `--uncompressed`, `--snappy`, `--zstd`,
 //! `--level N`, and `--dictionaries` (for every type, whether they pay or not) set the
-//! pages, `--column PATH ENCODING` the encoding of one leaf, `--sorted LEAF` declares an
-//! ascending order, and `--keep-metadata` copies the source's key-value metadata.
+//! pages, `--column PATH ENCODING` the encoding of one leaf, `--column-codec PATH CODEC
+//! LEVEL` its codec, with a level or `-`, `--sorted LEAF` declares an ascending order, and
+//! `--keep-metadata` copies the source's key-value metadata.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -49,8 +50,13 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
             index += 1;
             try sorting.append(init.gpa, .{ .column = try std.fmt.parseInt(usize, args[index], 10) });
         } else if (std.mem.eql(u8, args[index], "--column") and index + 2 < args.len) {
-            try columns.append(init.gpa, .{ .path = args[index + 1], .encoding = std.meta.stringToEnum(zparq.Encoding, args[index + 2]) orelse return error.InvalidArgument });
+            (try settings(&columns, init.gpa, args[index + 1])).encoding = std.meta.stringToEnum(zparq.Encoding, args[index + 2]) orelse return error.InvalidArgument;
             index += 2;
+        } else if (std.mem.eql(u8, args[index], "--column-codec") and index + 3 < args.len) {
+            const column = try settings(&columns, init.gpa, args[index + 1]);
+            column.compression = std.meta.stringToEnum(zparq.Codec, args[index + 2]) orelse return error.InvalidArgument;
+            if (!std.mem.eql(u8, args[index + 3], "-")) column.compression_level = try std.fmt.parseInt(i32, args[index + 3], 10);
+            index += 3;
         } else if (std.mem.eql(u8, args[index], "--group-rows") and index + 1 < args.len) {
             index += 1;
             options.max_group_rows = try std.fmt.parseInt(usize, args[index], 10);
@@ -94,4 +100,11 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         try stdout.interface.print("rows={d} bytes={d}\n", .{ reader.metadata.num_rows, counting.fullCount() });
         try stdout.interface.flush();
     }
+}
+
+/// The settings of the leaf at `path`, added if there are none yet.
+fn settings(columns: *std.ArrayList(zparq.writer.ColumnOptions), gpa: std.mem.Allocator, path: []const u8) !*zparq.writer.ColumnOptions {
+    for (columns.items) |*column| if (std.mem.eql(u8, column.path, path)) return column;
+    try columns.append(gpa, .{ .path = path });
+    return &columns.items[columns.items.len - 1];
 }

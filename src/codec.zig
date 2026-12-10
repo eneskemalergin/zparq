@@ -151,17 +151,29 @@ pub fn levelRange(codec: metadata.Codec) ?LevelRange {
     };
 }
 
-pub const EncodeError = error{ OutOfMemory, OutputTooSmall, CompressionFailed, UnsupportedCompression };
-
-/// Compresses one page for one codec. Compressor state that the library keeps
-/// between calls is created on the first page and reused: the gzip compressor
-/// (libdeflate level 1) and the Zstd context. `deinit` frees both. Snappy and
-/// LZ4_RAW and LZ4 calls are stateless, and Brotli's one-shot call creates its
-/// state for each page.
-pub const Encoder = struct {
-    codec: metadata.Codec,
+/// How the pages of a column are compressed.
+pub const Compression = struct {
+    codec: metadata.Codec = .uncompressed,
     /// Zstd level or Brotli quality; null selects the codec's default.
     level: ?i32 = null,
+
+    /// Fails for a codec that is not written, and for a level that the codec does not take.
+    pub fn check(compression: Compression) error{ UnsupportedCompression, LevelOutOfRange }!void {
+        if (!isSupported(compression.codec)) return error.UnsupportedCompression;
+        const level = compression.level orelse return;
+        const range = levelRange(compression.codec) orelse return error.UnsupportedCompression;
+        if (level < range.min or level > range.max) return error.LevelOutOfRange;
+    }
+};
+
+pub const EncodeError = error{ OutOfMemory, OutputTooSmall, CompressionFailed, UnsupportedCompression };
+
+/// Compresses pages, one at a time. Compressor state that the library keeps
+/// between calls is created on the codec's first page and reused: the gzip
+/// compressor (libdeflate level 1) and the Zstd context, which takes any level.
+/// `deinit` frees both. Snappy and LZ4_RAW and LZ4 calls are stateless, and
+/// Brotli's one-shot call creates its state for each page.
+pub const Encoder = struct {
     gzip: ?*c.Compressor = null,
     zstd: ?*c.ZstdCompressor = null,
 
@@ -191,10 +203,10 @@ pub const Encoder = struct {
     /// Writes the compressed form of `src` into `dst` and returns its length.
     /// `dst` should hold `maxCompressedSize` bytes; `error.OutputTooSmall`
     /// reports a shorter `dst`.
-    pub fn compress(encoder: *Encoder, src: []const u8, dst: []u8) EncodeError!usize {
+    pub fn compress(encoder: *Encoder, compression: Compression, src: []const u8, dst: []u8) EncodeError!usize {
         // Snappy writes without a capacity check, so every codec gets the bound first.
-        if (dst.len < maxCompressedSize(encoder.codec, src.len)) return error.OutputTooSmall;
-        switch (encoder.codec) {
+        if (dst.len < maxCompressedSize(compression.codec, src.len)) return error.OutputTooSmall;
+        switch (compression.codec) {
             .gzip => {
                 const compressor = encoder.gzip orelse blk: {
                     const created = c.libdeflate_alloc_compressor(1) orelse return error.OutOfMemory;
@@ -211,7 +223,7 @@ pub const Encoder = struct {
                     encoder.zstd = created;
                     break :blk created;
                 };
-                const level: c_int = @intCast(encoder.level orelse default_zstd_level);
+                const level: c_int = @intCast(compression.level orelse default_zstd_level);
                 const size = c.ZSTD_compressCCtx(context, dst.ptr, dst.len, src.ptr, src.len, level);
                 if (c.ZSTD_isError(size) != 0) return switch (c.ZSTD_getErrorCode(size)) {
                     c.zstd_error_dst_size_too_small => error.OutputTooSmall,
@@ -233,7 +245,7 @@ pub const Encoder = struct {
                 std.mem.writeInt(u32, dst[4..8], @intCast(size), .big);
                 return lz4_frame_header + size;
             },
-            .brotli => return brotli.encode(src, dst, encoder.level orelse default_brotli_quality),
+            .brotli => return brotli.encode(src, dst, compression.level orelse default_brotli_quality),
             else => return error.UnsupportedCompression,
         }
     }
@@ -362,9 +374,9 @@ test "[property] - [snappy pieces]: a block decodes the same however it is cut" 
     for (&raw, 0..) |*byte, i| byte.* = if (i % 600 < 250) prng.random().int(u8) else @intCast(i % 11);
     const block = try gpa.alloc(u8, Encoder.maxCompressedSize(.snappy, raw.len));
     defer gpa.free(block);
-    var encoder: Encoder = .{ .codec = .snappy };
+    var encoder: Encoder = .{};
     defer encoder.deinit();
-    const bytes = block[0..try encoder.compress(&raw, block)];
+    const bytes = block[0..try encoder.compress(.{ .codec = .snappy }, &raw, block)];
     var out: [raw.len + 1]u8 = undefined;
     for (5..129) |size| {
         var pieces: TestPieces = .{ .bytes = bytes, .size = size, .available = bytes.len };
@@ -390,19 +402,19 @@ test "[unit] - [encoder]: round-trips pages of every writable codec through the 
     var raw: [70_000]u8 = undefined;
     for (&raw, 0..) |*byte, i| byte.* = if (i % 7 == 0) random.int(u8) else @intCast(i % 13);
     var out: [70_000]u8 = undefined;
+    var encoder: Encoder = .{};
+    defer encoder.deinit();
     for ([_]metadata.Codec{ .gzip, .zstd, .snappy, .lz4, .lz4_raw, .brotli }) |codec| {
-        var encoder: Encoder = .{ .codec = codec };
-        defer encoder.deinit();
         const packed_bytes = try std.testing.allocator.alloc(u8, Encoder.maxCompressedSize(codec, raw.len));
         defer std.testing.allocator.free(packed_bytes);
-        const len = try encoder.compress(&raw, packed_bytes);
+        const len = try encoder.compress(.{ .codec = codec }, &raw, packed_bytes);
         try decompress(&scratch, codec, packed_bytes[0..len], &out);
         try std.testing.expectEqualSlices(u8, &raw, &out);
         // The same encoder handles a later, shorter page.
-        const again = try encoder.compress(raw[0..9_000], packed_bytes);
+        const again = try encoder.compress(.{ .codec = codec }, raw[0..9_000], packed_bytes);
         try decompress(&scratch, codec, packed_bytes[0..again], out[0..9_000]);
         try std.testing.expectEqualSlices(u8, raw[0..9_000], out[0..9_000]);
-        try std.testing.expectError(error.OutputTooSmall, encoder.compress(&raw, packed_bytes[0..8]));
+        try std.testing.expectError(error.OutputTooSmall, encoder.compress(.{ .codec = codec }, &raw, packed_bytes[0..8]));
     }
 }
 
@@ -410,11 +422,11 @@ test "[unit] - [encoder]: LZ4 pages are one Hadoop frame holding their sizes" {
     var scratch: Scratch = .{};
     defer scratch.deinit(std.testing.allocator);
     const text = "lz4 frame, lz4 frame, lz4 frame, lz4 frame";
-    var encoder: Encoder = .{ .codec = .lz4 };
+    var encoder: Encoder = .{};
     defer encoder.deinit();
     const packed_bytes = try std.testing.allocator.alloc(u8, Encoder.maxCompressedSize(.lz4, text.len));
     defer std.testing.allocator.free(packed_bytes);
-    const len = try encoder.compress(text, packed_bytes);
+    const len = try encoder.compress(.{ .codec = .lz4 }, text, packed_bytes);
     try std.testing.expectEqual(@as(u32, text.len), std.mem.readInt(u32, packed_bytes[0..4], .big));
     try std.testing.expectEqual(@as(u32, @intCast(len - lz4_frame_header)), std.mem.readInt(u32, packed_bytes[4..8], .big));
     var out: [text.len]u8 = undefined;
@@ -424,20 +436,23 @@ test "[unit] - [encoder]: LZ4 pages are one Hadoop frame holding their sizes" {
 
 test "[unit] - [encoder]: keeps one zstd context and one gzip compressor across pages" {
     var packed_bytes: [2048]u8 = undefined;
-    inline for (.{ metadata.Codec.zstd, metadata.Codec.gzip }) |codec| {
-        var encoder: Encoder = .{ .codec = codec };
-        defer encoder.deinit();
-        _ = try encoder.compress("abcabcabcabc", &packed_bytes);
-        const first = if (codec == .zstd) encoder.zstd else encoder.gzip;
-        _ = try encoder.compress("xyzxyzxyzxyz", &packed_bytes);
-        const second = if (codec == .zstd) encoder.zstd else encoder.gzip;
-        try std.testing.expect(first != null and first == second);
-    }
+    var encoder: Encoder = .{};
+    defer encoder.deinit();
+    _ = try encoder.compress(.{ .codec = .zstd }, "abcabcabcabc", &packed_bytes);
+    _ = try encoder.compress(.{ .codec = .gzip }, "abcabcabcabc", &packed_bytes);
+    const first = encoder;
+    try std.testing.expect(first.zstd != null and first.gzip != null);
+    // The context takes the level of each page.
+    _ = try encoder.compress(.{ .codec = .zstd, .level = 7 }, "xyzxyzxyzxyz", &packed_bytes);
+    _ = try encoder.compress(.{ .codec = .gzip }, "xyzxyzxyzxyz", &packed_bytes);
+    try std.testing.expectEqual(first, encoder);
 }
 
 test "[edge] - [encoder]: every level bound of a codec decodes to its input" {
     var scratch: Scratch = .{};
     defer scratch.deinit(std.testing.allocator);
+    var encoder: Encoder = .{};
+    defer encoder.deinit();
     const text = comptime compat.repeatSlice("the quick brown fox jumps over the lazy dog ", 40);
     var out: [text.len]u8 = undefined;
     for ([_]struct { codec: metadata.Codec, levels: [2]i32 }{
@@ -445,16 +460,22 @@ test "[edge] - [encoder]: every level bound of a codec decodes to its input" {
         .{ .codec = .brotli, .levels = .{ 0, 11 } },
     }) |case| {
         for (case.levels) |level| {
-            var encoder: Encoder = .{ .codec = case.codec, .level = level };
-            defer encoder.deinit();
+            const compression: Compression = .{ .codec = case.codec, .level = level };
+            try compression.check();
             var packed_bytes: [text.len * 2]u8 = undefined;
-            const len = try encoder.compress(text, &packed_bytes);
+            const len = try encoder.compress(compression, text, &packed_bytes);
             try decompress(&scratch, case.codec, packed_bytes[0..len], &out);
             try std.testing.expectEqualStrings(text, &out);
         }
+        for ([_]i32{ case.levels[0] - 1, case.levels[1] + 1 }) |level| {
+            try std.testing.expectError(error.LevelOutOfRange, (Compression{ .codec = case.codec, .level = level }).check());
+        }
     }
-    try std.testing.expectEqual(@as(?LevelRange, null), levelRange(.snappy));
-    try std.testing.expectEqual(@as(?LevelRange, null), levelRange(.gzip));
+    for ([_]metadata.Codec{ .uncompressed, .snappy, .gzip, .lz4, .lz4_raw }) |codec| {
+        try (Compression{ .codec = codec }).check();
+        try std.testing.expectError(error.UnsupportedCompression, (Compression{ .codec = codec, .level = 1 }).check());
+    }
+    try std.testing.expectError(error.UnsupportedCompression, (Compression{ .codec = .lzo }).check());
 }
 
 test "[unit] - [snappy]: decodes literals and every copy tag" {

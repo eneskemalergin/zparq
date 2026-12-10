@@ -150,7 +150,8 @@ writer.deinit() void
   - `dictionary` is `.auto` (default), `.all`, `.byte_arrays`, or `.off`. `.auto` covers the types of `.all`, and gives a column chunk a dictionary only as long as the chunk is smaller with it. `encodings` holds the encoding of the other pages for each kind of value: `integer`, `byte_array`, `float`, `fixed_len_byte_array`, and `boolean`, each `.plain` by default.
   - `checksums`, `statistics`, and `page_index` are on, and `coalesce_pages`, which lets small appends share pages, is off.
   - `truncate_bounds` is `?usize`, default null: the length that `BYTE_ARRAY` bounds are cut to, in a text between two characters.
-- `WriterOptions.columns` lists `ColumnOptions`, `{ path, encoding, dictionary }`, for leaves whose encoding differs from the file's. `init` fails with `InvalidSchema` when a path names no leaf or its type has no such encoding.
+- `WriterOptions.columns` lists `ColumnOptions`, `{ path, encoding, dictionary, compression, compression_level }`, for leaves that are encoded or compressed in another way than the file's. A level that is null is the default of the codec named beside it, or the file's level if none is.
+- `init` fails with `InvalidSchema` when a path names no leaf, its type has no such encoding, or its codec no such level, and with `UnsupportedCompression` for a codec that is not written or takes no level.
 - `WriterOptions.sorting_columns` lists `metadata.SortingColumn`, `{ column, descending, nulls_first }`: the order the caller's rows have. It is written and not checked, and `metadata.RowGroup.sorting_columns` gives it back.
 - `appendColumn` and `appendLeaf` check shape, nulls, row counts, and UTF-8 before writing, so a failed check leaves the writer usable.
 - `finish` rejects an incomplete group and cannot be repeated. `deinit` never fails. Flushing is not an fsync.

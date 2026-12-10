@@ -101,6 +101,11 @@ pub const ColumnOptions = struct {
     /// whether that makes them smaller or not. BOOLEAN and INT96 have no dictionary. Null
     /// keeps the file's policy.
     dictionary: ?bool = null,
+    /// The codec of its pages. Null keeps the file's.
+    compression: ?metadata.Codec = null,
+    /// The level of its codec. Null selects the default of the codec named here, or keeps
+    /// the file's level if none is.
+    compression_level: ?i32 = null,
 };
 
 /// Value encodings of the pages that are not dictionary encoded. Each option
@@ -131,7 +136,7 @@ pub const WriterOptions = struct {
     /// `encodings`. PyArrow and parquet-rs keep a dictionary for every type
     /// until its bound, which `all` does.
     dictionary: DictionaryPolicy = .auto,
-    /// Columns whose encoding differs from `encodings` and `dictionary`. Read by `init`.
+    /// Columns that are encoded or compressed in another way than the file's. Read by `init`.
     columns: []const ColumnOptions = &.{},
     /// The order that the caller's rows have in each row group, which readers may rely on.
     /// The writer declares it and does not check it. Borrowed until `finish`.
@@ -197,11 +202,7 @@ pub const Writer = struct {
 
     /// `init` for `fields`, whose paths in a nested schema are those of `leaves`.
     fn open(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, leaves: ?[]const metadata.Column, options: WriterOptions) WriteError!Writer {
-        if (!codec.isSupported(options.compression)) return error.UnsupportedCompression;
-        if (options.compression_level) |level| {
-            const range = codec.levelRange(options.compression) orelse return error.UnsupportedCompression;
-            if (level < range.min or level > range.max) return error.InvalidSchema;
-        }
+        _ = try checked(.{ .codec = options.compression, .level = options.compression_level });
         if (fields.len == 0 or fields.len > std.math.maxInt(i32) or options.max_page_rows == 0 or options.max_page_rows > std.math.maxInt(i32) or options.max_page_bytes > std.math.maxInt(i32)) return error.InvalidSchema;
         if (options.truncate_bounds == 0) return error.InvalidSchema;
         if (options.max_dictionary_page_bytes == 0 or options.max_dictionary_page_bytes > std.math.maxInt(i32)) return error.InvalidSchema;
@@ -482,7 +483,7 @@ pub const Writer = struct {
                 const path = if (writer.leaves) |leaves| leaves[column].path else &.{field.name};
                 try compact.list(path.len, 8);
                 for (path) |name| try compact.string(name);
-                try compact.integer(4, compat.enumToInt(out.options.compression));
+                try compact.integer(4, compat.enumToInt(writer.columns[column].compression.codec));
                 try compact.long(5, @intCast(chunk.values));
                 try compact.long(6, @intCast(chunk.raw_size));
                 try compact.long(7, @intCast(chunk.size));
@@ -689,6 +690,7 @@ fn describeLeaves(allocator: std.mem.Allocator, fields: []const Field, leaves: ?
         .encoding = valueEncoding(options, field),
         .dictionary = dictionaryEnabled(options.dictionary, field),
         .weighs = options.dictionary == .auto,
+        .compression = .{ .codec = options.compression, .level = options.compression_level },
     };
     for (options.columns, 0..) |column, k| {
         for (options.columns[0..k]) |earlier| if (std.mem.eql(u8, earlier.path, column.path)) return error.InvalidSchema;
@@ -711,8 +713,22 @@ fn describeLeaves(allocator: std.mem.Allocator, fields: []const Field, leaves: ?
             leaf.dictionary = wanted;
             leaf.weighs = false;
         }
+        if (column.compression) |wanted| {
+            leaf.compression = try checked(.{ .codec = wanted, .level = column.compression_level });
+        } else if (column.compression_level) |level| {
+            leaf.compression = try checked(.{ .codec = options.compression, .level = level });
+        }
     }
     return result;
+}
+
+/// `compression`, if pages can be written with it.
+fn checked(compression: codec.Compression) error{ UnsupportedCompression, InvalidSchema }!codec.Compression {
+    compression.check() catch |err| return switch (err) {
+        error.UnsupportedCompression => error.UnsupportedCompression,
+        error.LevelOutOfRange => error.InvalidSchema,
+    };
+    return compression;
 }
 
 /// Whether the writer encodes values of a physical type this way.

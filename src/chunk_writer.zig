@@ -54,6 +54,7 @@ pub const Leaf = struct {
     dictionary: bool = false,
     /// Whether the dictionary ends when it does not make the chunk smaller.
     weighs: bool = false,
+    compression: codec.Compression = .{},
 
     /// Whether its rows arrive with levels. Others have a value or a null each.
     pub fn isNested(leaf: Leaf) bool {
@@ -184,7 +185,7 @@ pub const FileOutput = struct {
     payload: std.Io.Writer.Allocating,
     header: std.Io.Writer.Allocating,
     compressed: std.Io.Writer.Allocating,
-    encoder: codec.Encoder,
+    encoder: codec.Encoder = .{},
     /// Definition levels of a flat page with nulls, and dictionary indices of a page of numbers.
     levels: std.ArrayList(u8) = .empty,
     indices: std.ArrayList(u32) = .empty,
@@ -197,7 +198,6 @@ pub const FileOutput = struct {
             .payload = .init(allocator),
             .header = .init(allocator),
             .compressed = .init(allocator),
-            .encoder = .{ .codec = options.compression, .level = options.compression_level },
         };
     }
 
@@ -263,15 +263,15 @@ pub const FileOutput = struct {
 
     /// The compressed form of a page whose payload is `payload` and then `values`. The first
     /// `prefix` bytes, the level sections of a v2 page, stay uncompressed in front of it.
-    fn compress(out: *FileOutput, payload: []const u8, values: OpenPage.Plain, prefix: usize) Error![]const u8 {
+    fn compress(out: *FileOutput, compression: codec.Compression, payload: []const u8, values: OpenPage.Plain, prefix: usize) Error![]const u8 {
         const body = if (values.len() == 0) payload[prefix..] else (try values.after(out, payload[prefix..]));
-        const bound = codec.Encoder.maxCompressedSize(out.options.compression, body.len);
+        const bound = codec.Encoder.maxCompressedSize(compression.codec, body.len);
         try out.compressed.ensureTotalCapacityPrecise(prefix + bound);
         out.compressed.clearRetainingCapacity();
         // `after` may have moved the payload.
         if (prefix > 0) try out.compressed.writer.writeAll(out.payload.written()[0..prefix]);
         const room = try out.compressed.writer.writableSliceGreedy(bound);
-        const size = out.encoder.compress(body, room[0..bound]) catch |err| return switch (err) {
+        const size = out.encoder.compress(compression, body, room[0..bound]) catch |err| return switch (err) {
             error.OutputTooSmall => error.PageTooLarge,
             else => |other| other,
         };
@@ -280,13 +280,13 @@ pub const FileOutput = struct {
     }
 
     /// The bytes that `payload` takes in the file.
-    fn storedSize(out: *FileOutput, payload: []const u8) Error!usize {
-        if (out.options.compression == .uncompressed or payload.len == 0) return payload.len;
-        return (try out.compress(payload, .{}, 0)).len;
+    fn storedSize(out: *FileOutput, compression: codec.Compression, payload: []const u8) Error!usize {
+        if (compression.codec == .uncompressed or payload.len == 0) return payload.len;
+        return (try out.compress(compression, payload, .{}, 0)).len;
     }
 
     /// The fields of a page header other than its sizes and checksum.
-    const PageShape = struct { entries: usize, rows: u64 = 0, nulls: u64 = 0, encoding: metadata.Encoding = .plain, sections: Sections = .{} };
+    const PageShape = struct { entries: usize, rows: u64 = 0, nulls: u64 = 0, encoding: metadata.Encoding = .plain, sections: Sections = .{}, compressed: bool = false };
 
     /// Serializes the header of a page stored as `stored`, whose payload has `uncompressed`
     /// bytes. A data page is a v2 page when the options ask for it; a dictionary page is
@@ -312,7 +312,7 @@ pub const FileOutput = struct {
                 try compact.integer(4, compat.enumToInt(shape.encoding));
                 try compact.integer(5, try pageSize(shape.sections.definition));
                 try compact.integer(6, try pageSize(shape.sections.repetition));
-                try compact.field(7, if (out.options.compression != .uncompressed) 1 else 2);
+                try compact.field(7, if (shape.compressed) 1 else 2);
                 try compact.stop();
             } else {
                 try compact.field(5, 12);
@@ -1070,15 +1070,15 @@ pub const ChunkWriter = struct {
         out.payload.clearRetainingCapacity();
         try out.payload.ensureTotalCapacityPrecise(4 * indices.len + 64);
         try dict_encoding.encodeIndices(&out.payload.writer, indices, dictionary.len());
-        const with = try out.storedSize(out.payload.written());
+        const with = try out.storedSize(chunk.leaf.compression, out.payload.written());
         out.payload.clearRetainingCapacity();
         if (chunk.leaf.encoding != .plain) try chunk.encodeValues(out);
         return .{
             .values = indices.len,
             .new = .{ half - earlier.count, dictionary.len() - half },
-            .plain = try out.storedSize(if (chunk.leaf.encoding == .plain) chunk.page.plain.bytes() else out.payload.written()),
+            .plain = try out.storedSize(chunk.leaf.compression, if (chunk.leaf.encoding == .plain) chunk.page.plain.bytes() else out.payload.written()),
             .indices = with,
-            .added = try out.storedSize(dictionary.plain.items[earlier.bytes..]),
+            .added = try out.storedSize(chunk.leaf.compression, dictionary.plain.items[earlier.bytes..]),
         };
     }
 
@@ -1131,8 +1131,9 @@ pub const ChunkWriter = struct {
         const payload = out.payload.written();
         const uncompressed = payload.len + page.plain.len();
         const prefix = if (prefixed) 0 else sections.repetition + sections.definition;
-        const stored: [2][]const u8 = if (out.options.compression == .uncompressed) .{ payload, page.plain.bytes() } else .{ try out.compress(payload, page.plain, prefix), &.{} };
-        const header = try out.pageHeader(.data, .{ .entries = page.entries, .rows = page.rows, .nulls = page.bounds.nulls, .encoding = encoding, .sections = sections }, uncompressed, stored);
+        const compressed = leaf.compression.codec != .uncompressed;
+        const stored: [2][]const u8 = if (compressed) .{ try out.compress(leaf.compression, payload, page.plain, prefix), &.{} } else .{ payload, page.plain.bytes() };
+        const header = try out.pageHeader(.data, .{ .entries = page.entries, .rows = page.rows, .nulls = page.bounds.nulls, .encoding = encoding, .sections = sections, .compressed = compressed }, uncompressed, stored);
         try chunk.addRaw(header.len + uncompressed);
         chunk.encodings.add(encoding);
         const size = header.len + stored[0].len + stored[1].len;
@@ -1194,7 +1195,8 @@ pub const ChunkWriter = struct {
     /// The header and the stored bytes of the dictionary page.
     fn dictionaryPage(chunk: *ChunkWriter, out: *FileOutput) Error![2][]const u8 {
         const values = chunk.dictionary.plain.items;
-        const stored = if (out.options.compression == .uncompressed) values else try out.compress(values, .{}, 0);
+        const compression = chunk.leaf.compression;
+        const stored = if (compression.codec == .uncompressed) values else try out.compress(compression, values, .{}, 0);
         const header = try out.pageHeader(.dictionary, .{ .entries = chunk.dictionary.len() }, values.len, .{ stored, &.{} });
         try chunk.addRaw(header.len + values.len);
         return .{ header, stored };

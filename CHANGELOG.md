@@ -22,7 +22,7 @@ Four changes need action:
 - **Reading rows by range:** `RecordBatchReader` takes `rows`, ranges of rows of a row group, and `selectRows` moves an open stream to others. A page index finds them, a page that is open is read on, and a chunk's dictionary is kept. `batchRange` gives the rows of the last batch, which a filter makes hard to count. `gather` fills batches from many ranges, so scattered rows come in full batches.
 - **Single columns inside structs and lists:** `RecordBatchReaderOptions.columns` lists the leaf columns to read, and the rest of their fields is left out.
 - **Key-value metadata:** `setKeyValue` on every writer stores a pair in the footer, at any time before `finish`.
-- **Encodings by column:** `WriterOptions.columns` sets the encoding and the dictionary of single leaves by their path.
+- **Settings by column** (`WriterOptions.columns`): single leaves, named by their path, can have an encoding, a dictionary, a codec, and a level of their own.
 - **Page index for repeated columns:** every column with an order gets a ColumnIndex and an OffsetIndex. The pages of a repeated column then start at a record.
 - **Row order:** `WriterOptions.sorting_columns` declares the columns the rows are sorted by, and `metadata.RowGroup.sorting_columns` gives those of a file.
 - **Filters on columns inside structs:** a `predicate.Term` names a leaf by `column` in place of a top-level `field`, which is optional now.

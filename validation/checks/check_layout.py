@@ -1,5 +1,5 @@
 """Checks what a caller decides about a file that zparq writes: its key-value metadata, its
-declared order, the encoding of each column, and where the pages of its lists end.
+declared order, the encoding and codec of each column, and where the pages of its lists end.
 
     peer-python -B check_layout.py --record-write BIN --directory DIR
 
@@ -26,8 +26,10 @@ from equality import equal_values
 
 ROWS = 6000
 QUERIES = 12
-PAGES = ([], ["--page-rows", "50"], ["--page-rows", "50", "--v2"], ["--page-rows", "700", "--v2", "--zstd"], ["--page-rows", "7", "--zstd"])
+PAGES = ([], ["--page-rows", "50", "--uncompressed"], ["--page-rows", "50", "--v2", "--snappy"], ["--page-rows", "700", "--v2"], ["--page-rows", "7"])
 ENCODINGS = {"id": "DELTA_BINARY_PACKED", "mz": "BYTE_STREAM_SPLIT", "point.values.list.element": "BYTE_STREAM_SPLIT", "names.list.element": "DELTA_LENGTH_BYTE_ARRAY"}
+# The codec and the level of single columns; the others have the file's codec.
+CODECS = {"mz": ("UNCOMPRESSED", "-"), "point.n": ("SNAPPY", "-"), "names.list.element": ("ZSTD", "9")}
 METADATA = {b"run": json.dumps({"instrument": "é"}).encode(), b"empty": b"", b"count": str(ROWS).encode()}
 
 
@@ -46,7 +48,7 @@ def source_table(rng):
     }).replace_schema_metadata(METADATA)
 
 
-def check_file(path, table, rng):
+def check_file(path, table, rng, codec):
     problems = []
     if not equal_values(table, pq.read_table(path, page_checksum_verification=True)):
         problems.append("PyArrow reads other values")
@@ -65,6 +67,9 @@ def check_file(path, table, rng):
             wanted = ENCODINGS.get(chunk.path_in_schema)
             if wanted and (wanted not in chunk.encodings or "RLE_DICTIONARY" in chunk.encodings):
                 problems.append(f"{chunk.path_in_schema} is encoded as {chunk.encodings}")
+            wanted = CODECS.get(chunk.path_in_schema, (codec,))[0]
+            if chunk.compression != wanted:
+                problems.append(f"{chunk.path_in_schema} is compressed with {chunk.compression}, not {wanted}")
     context = SessionContext(SessionConfig().set("datafusion.execution.parquet.pushdown_filters", "true").set("datafusion.execution.parquet.enable_page_index", "true").with_target_partitions(1))
     context.register_parquet("t", str(path))
     pruned = 0
@@ -97,10 +102,12 @@ def main():
     pq.write_table(table, source)
     failures = 0
     settings = [part for path, encoding in ENCODINGS.items() for part in ("--column", path, encoding.lower())]
+    settings += [part for path, (codec, level) in CODECS.items() for part in ("--column-codec", path, codec.lower(), level)]
     for number, pages in enumerate(PAGES):
         target = args.directory / f"layout-{number}.parquet"
         subprocess.run([str(args.record_write.resolve()), str(source), str(target), "--keep-metadata", "--sorted", "0", "--group-rows", "2500", *settings, *pages], check=True, timeout=60)
-        problems, pruned = check_file(target, table, rng)
+        codec = "UNCOMPRESSED" if "--uncompressed" in pages else "SNAPPY" if "--snappy" in pages else "ZSTD"
+        problems, pruned = check_file(target, table, rng, codec)
         if "50" in pages and pruned == 0:
             problems.append("DataFusion skipped no page, so the index was not tried")
         failures += bool(problems)

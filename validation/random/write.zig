@@ -17,7 +17,7 @@ const writers = zparq.writer;
 pub fn chooseOptions(case: *Case, long: bool) writers.WriterOptions {
     const random = case.random;
     const large = long and !case.oneIn(3);
-    const compression = if (large) .snappy else ([_]zparq.Codec{ .snappy, .snappy, .zstd, .lz4_raw, .uncompressed, .gzip, .brotli, .lz4 })[random.uintLessThan(usize, 8)];
+    const compression = if (large) .snappy else chooseCodec(random);
     const encodings: writers.Encodings = .{
         .integer = random.enumValue(writers.IntegerEncoding),
         .byte_array = random.enumValue(writers.ByteArrayEncoding),
@@ -27,11 +27,7 @@ pub fn chooseOptions(case: *Case, long: bool) writers.WriterOptions {
     };
     return .{
         .compression = compression,
-        .compression_level = switch (compression) {
-            .zstd => if (random.boolean()) null else random.intRangeAtMost(i32, 1, 4),
-            .brotli => random.intRangeAtMost(i32, 0, 4),
-            else => null,
-        },
+        .compression_level = chooseLevel(random, compression),
         .page_version = if (large) .v1 else random.enumValue(writers.PageVersion),
         .encodings = if (random.boolean()) .{} else encodings,
         .dictionary = random.enumValue(writers.DictionaryPolicy),
@@ -46,6 +42,18 @@ pub fn chooseOptions(case: *Case, long: bool) writers.WriterOptions {
         .page_index = random.boolean(),
         .truncate_bounds = if (random.boolean()) null else random.intRangeAtMost(usize, 1, 8),
         .max_bound_bytes = if (case.oneIn(4)) random.uintAtMost(usize, 10) else 4096,
+    };
+}
+
+fn chooseCodec(random: std.Random) zparq.Codec {
+    return ([_]zparq.Codec{ .snappy, .snappy, .zstd, .lz4_raw, .uncompressed, .gzip, .brotli, .lz4 })[random.uintLessThan(usize, 8)];
+}
+
+fn chooseLevel(random: std.Random, codec: zparq.Codec) ?i32 {
+    return switch (codec) {
+        .zstd => if (random.boolean()) null else random.intRangeAtMost(i32, 1, 4),
+        .brotli => random.intRangeAtMost(i32, 0, 4),
+        else => null,
     };
 }
 
@@ -67,8 +75,11 @@ fn chooseColumns(case: *Case, reader: *const zparq.Reader) ![]const writers.Colu
             .boolean => &.{ .plain, .rle },
             else => continue,
         };
+        const codec: ?zparq.Codec = if (random.boolean()) null else chooseCodec(random);
         try list.append(case.arena, .{
             .path = try std.mem.join(case.arena, ".", column.path),
+            .compression = codec,
+            .compression_level = if (codec) |named| chooseLevel(random, named) else null,
             .encoding = if (random.boolean()) encodings[random.uintLessThan(usize, encodings.len)] else null,
             .dictionary = if (random.boolean()) null else column.physical_type != .boolean and random.boolean(),
         });
