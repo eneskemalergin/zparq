@@ -588,7 +588,10 @@ shapes_stages() {
 # takes the same files in both modes; ipc takes the files of its mode.
 record_writer_stage() {
   write_records record-writer ""
-  if (( deep )); then write_records record-writer-uncompressed "--uncompressed"; fi
+  if (( deep )); then
+    write_records record-writer-uncompressed "--uncompressed"
+    write_records record-writer-encodings "--auto-encodings"
+  fi
 }
 
 write_records() { # PREFIX OPTIONS

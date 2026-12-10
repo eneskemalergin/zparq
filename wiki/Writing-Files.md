@@ -200,6 +200,10 @@ These options change the bytes of the file. The size limits on pages, groups, an
 
   The delta encoders write blocks of 128 values in four miniblocks. `delta_byte_array` shares each value's prefix with the previous value, for fixed-width values too. A page with one of these encodings is collected as PLAIN bytes and encoded when the page ends.
 
+- **The smallest encoding.** `auto` for a kind of value, or `.encodings = .auto` for every kind, gives each column chunk the encoding that makes it smallest. Timestamps, counters, and sorted keys gain most.
+  - The writer tries the encodings on the first page of a chunk that has no dictionary, and with `dictionary: auto` it compares them with the dictionary too. PLAIN is read fastest, so another encoding has to save 5%. A page of fewer than 256 values is not tried, unless no other follows.
+  - It tries `delta_binary_packed` for integers, `byte_stream_split` for FLOAT and DOUBLE, both delta encodings for byte arrays, `delta_byte_array` for fixed-length values, and `rle` for booleans.
+  - PyArrow, DuckDB, and parquet-rs read all of these. Some readers do not, so this is not the default. You can leave out the kind that a reader refuses.
 - **Single columns.** `columns` lists `ColumnOptions`, each with the `path` of a leaf, such as `point.mz`:
   - `encoding` names the encoding of its values. It is used from the first page on, so the column's dictionary is off unless `dictionary` is true.
   - `dictionary` turns the column's dictionary on or off.

@@ -148,6 +148,7 @@ writer.deinit() void
   - `compression` is a `metadata.Codec`, default `.zstd`. `compression_level` is `?i32`: a Zstd level or a Brotli quality, or null for the codec's default, 3 and 4.
   - `page_version` is `.v1` (default) or `.v2`.
   - `dictionary` is `.auto` (default), `.all`, `.byte_arrays`, or `.off`. `.auto` covers the types of `.all`, and gives a column chunk a dictionary only as long as the chunk is smaller with it. `encodings` holds the encoding of the other pages for each kind of value: `integer`, `byte_array`, `float`, `fixed_len_byte_array`, and `boolean`, each `.plain` by default.
+  - `.auto` for a kind gives each column chunk the encoding that makes it smallest, and `.encodings = .auto` does so for every kind.
   - `checksums`, `statistics`, and `page_index` are on, and `coalesce_pages`, which lets small appends share pages, is off.
   - `truncate_bounds` is `?usize`, default null: the length that `BYTE_ARRAY` bounds are cut to, in a text between two characters.
 - `WriterOptions.columns` lists `ColumnOptions`, `{ path, encoding, dictionary, compression, compression_level }`, for leaves that are encoded or compressed in another way than the file's. A level that is null is the default of the codec named beside it, or the file's level if none is.

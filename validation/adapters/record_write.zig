@@ -4,10 +4,11 @@
 //! prints the rows and bytes, for timing. `--bare` turns off the codec, statistics,
 //! the page index, and the dictionary, the configuration of the Arrow C++ rewrite
 //! it is compared with. `--page-rows N`, `--v2`, `--uncompressed`, `--snappy`, `--zstd`,
-//! `--level N`, and `--dictionaries` (for every type, whether they pay or not) set the
-//! pages, `--column PATH ENCODING` the encoding of one leaf, `--column-codec PATH CODEC
-//! LEVEL` its codec, with a level or `-`, `--sorted LEAF` declares an ascending order, and
-//! `--keep-metadata` copies the source's key-value metadata.
+//! `--level N`, `--dictionaries` (for every type, whether they pay or not), and
+//! `--auto-encodings` set the pages, `--column PATH ENCODING` the encoding of one leaf,
+//! `--column-codec PATH CODEC LEVEL` its codec, with a level or `-`, `--sorted LEAF`
+//! declares an ascending order, and `--keep-metadata` copies the source's key-value
+//! metadata.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -38,6 +39,8 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
             options.writer.compression = .zstd;
         } else if (std.mem.eql(u8, args[index], "--dictionaries")) {
             options.writer.dictionary = .all;
+        } else if (std.mem.eql(u8, args[index], "--auto-encodings")) {
+            options.writer.encodings = .auto;
         } else if (std.mem.eql(u8, args[index], "--level") and index + 1 < args.len) {
             index += 1;
             options.writer.compression_level = try std.fmt.parseInt(i32, args[index], 10);

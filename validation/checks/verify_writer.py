@@ -427,6 +427,8 @@ ENCODINGS = (
      {"fixed": ["DELTA_BYTE_ARRAY"]}, {}),
     ("all-encodings", ["--dictionary=all", "--dictionary-bytes=4096", "--page-rows=1000", "--integer=delta_binary_packed", "--byte-array=delta_byte_array", "--float=byte_stream_split", "--boolean=rle"],
      {"int64": ["RLE_DICTIONARY", "DELTA_BINARY_PACKED"], "float64": ["RLE_DICTIONARY", "BYTE_STREAM_SPLIT"], "string": ["RLE_DICTIONARY", "DELTA_BYTE_ARRAY"], "bool": ["RLE"]}, {"bool": ["RLE_DICTIONARY"]}),
+    ("auto-encodings", ["--dictionary=off", "--integer=auto", "--byte-array=auto", "--float=auto", "--fixed-len=auto", "--boolean=auto"],
+     {"int32": ["DELTA_BINARY_PACKED"], "int64": ["DELTA_BINARY_PACKED"], "string": ["DELTA_BYTE_ARRAY"], "fixed": ["DELTA_BYTE_ARRAY"]}, {}),
 )
 
 

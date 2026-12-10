@@ -68,24 +68,26 @@ pub const PageVersion = enum { v1, v2 };
 
 /// INT32 and INT64 values. DELTA_BINARY_PACKED stores differences between
 /// neighbours in blocks of 128 values. BYTE_STREAM_SPLIT puts each byte position
-/// of the values in its own stream.
-pub const IntegerEncoding = enum { plain, delta_binary_packed, byte_stream_split };
+/// of the values in its own stream. `auto` tries PLAIN and DELTA_BINARY_PACKED.
+pub const IntegerEncoding = enum { plain, delta_binary_packed, byte_stream_split, auto };
 
 /// BYTE_ARRAY values. The delta encodings store the lengths as
 /// DELTA_BINARY_PACKED; DELTA_BYTE_ARRAY also stores each value's prefix shared
-/// with the previous value.
-pub const ByteArrayEncoding = enum { plain, delta_length_byte_array, delta_byte_array };
+/// with the previous value. `auto` tries all three.
+pub const ByteArrayEncoding = enum { plain, delta_length_byte_array, delta_byte_array, auto };
 
 /// FLOAT and DOUBLE values. BYTE_STREAM_SPLIT puts each byte position of the
-/// values in its own stream.
-pub const FloatEncoding = enum { plain, byte_stream_split };
+/// values in its own stream. `auto` tries both.
+pub const FloatEncoding = enum { plain, byte_stream_split, auto };
 
 /// FIXED_LEN_BYTE_ARRAY values. DELTA_BYTE_ARRAY shares each value's prefix with
 /// the previous value; BYTE_STREAM_SPLIT works as for the fixed-width types.
-pub const FixedLenEncoding = enum { plain, delta_byte_array, byte_stream_split };
+/// `auto` tries PLAIN and DELTA_BYTE_ARRAY.
+pub const FixedLenEncoding = enum { plain, delta_byte_array, byte_stream_split, auto };
 
 /// BOOLEAN values. RLE stores runs of equal values in the RLE/bit-packed hybrid.
-pub const BooleanEncoding = enum { plain, rle };
+/// `auto` tries both.
+pub const BooleanEncoding = enum { plain, rle, auto };
 
 /// Settings of one leaf column, in place of the file's.
 pub const ColumnOptions = struct {
@@ -110,12 +112,21 @@ pub const ColumnOptions = struct {
 
 /// Value encodings of the pages that are not dictionary encoded. Each option
 /// applies to the physical types named in its comment; other types stay PLAIN.
+///
+/// With `auto` for a type, each column chunk has the encoding that makes it smallest.
+/// The writer tries the encodings on the first page of the chunk that has no dictionary
+/// indices, and compares them with the dictionary under the dictionary policy `auto`.
+/// BYTE_STREAM_SPLIT is tried for FLOAT and DOUBLE alone: the format has it for the other
+/// types since later, and fewer readers know it there.
 pub const Encodings = struct {
     integer: IntegerEncoding = .plain,
     byte_array: ByteArrayEncoding = .plain,
     float: FloatEncoding = .plain,
     fixed_len_byte_array: FixedLenEncoding = .plain,
     boolean: BooleanEncoding = .plain,
+
+    /// `auto` for every type.
+    pub const auto: Encodings = .{ .integer = .auto, .byte_array = .auto, .float = .auto, .fixed_len_byte_array = .auto, .boolean = .auto };
 };
 
 pub const WriterOptions = struct {
@@ -760,26 +771,37 @@ fn dictionaryEnabled(policy: DictionaryPolicy, field: Field) bool {
     };
 }
 
-/// The encoding of a page's values when they are not dictionary encoded.
-fn valueEncoding(options: WriterOptions, field: Field) metadata.Encoding {
+/// The encoding of a page's values when they are not dictionary encoded, or null for `auto`.
+fn valueEncoding(options: WriterOptions, field: Field) ?metadata.Encoding {
     return switch (field.physical_type) {
         .int32, .int64 => switch (options.encodings.integer) {
             .plain => .plain,
             .delta_binary_packed => .delta_binary_packed,
             .byte_stream_split => .byte_stream_split,
+            .auto => null,
         },
         .byte_array => switch (options.encodings.byte_array) {
             .plain => .plain,
             .delta_length_byte_array => .delta_length_byte_array,
             .delta_byte_array => .delta_byte_array,
+            .auto => null,
         },
-        .float, .double => if (options.encodings.float == .byte_stream_split) .byte_stream_split else .plain,
+        .float, .double => switch (options.encodings.float) {
+            .plain => .plain,
+            .byte_stream_split => .byte_stream_split,
+            .auto => null,
+        },
         .fixed_len_byte_array => switch (options.encodings.fixed_len_byte_array) {
             .plain => .plain,
             .delta_byte_array => .delta_byte_array,
             .byte_stream_split => .byte_stream_split,
+            .auto => null,
         },
-        .boolean => if (options.encodings.boolean == .rle) .rle else .plain,
+        .boolean => switch (options.encodings.boolean) {
+            .plain => .plain,
+            .rle => .rle,
+            .auto => null,
+        },
         else => .plain,
     };
 }

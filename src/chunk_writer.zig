@@ -49,8 +49,9 @@ pub const Leaf = struct {
     order: Order = .none,
     /// Whether the values are UTF-8.
     text: bool = false,
-    /// The encoding of the pages that are not dictionary encoded, and whether the first are.
-    encoding: metadata.Encoding = .plain,
+    /// The encoding of the pages that are not dictionary encoded, or null if each chunk has
+    /// the one that makes it smallest, and whether the first pages have a dictionary.
+    encoding: ?metadata.Encoding = .plain,
     dictionary: bool = false,
     /// Whether the dictionary ends when it does not make the chunk smaller.
     weighs: bool = false,
@@ -479,6 +480,8 @@ pub const ChunkWriter = struct {
     /// Its finished pages with their headers, before compression.
     raw: u64 = 0,
     encodings: metadata.EncodingSet = .{},
+    /// The encoding of the pages without indices, or null while no page has settled it.
+    encoding: ?metadata.Encoding = .plain,
     bounds: Bounds = .{},
     pages: std.ArrayList(PageEntry) = .empty,
     page: OpenPage = .{},
@@ -549,6 +552,7 @@ pub const ChunkWriter = struct {
         chunk.encodings = .{};
         chunk.encodings.add(.plain);
         chunk.encodings.add(.rle);
+        chunk.encoding = leaf.encoding;
         chunk.bounds.reset();
         chunk.pages.clearRetainingCapacity();
         chunk.page.clear(leaf);
@@ -1009,18 +1013,19 @@ pub const ChunkWriter = struct {
         if (chunk.page.entries == 0) return;
         const indices = try chunk.takeIndices(out);
         const full = chunk.passesBound(out);
-        switch (try chunk.weigh(out, indices, if (full) 0 else chunk.valuesAhead())) {
+        const ahead = chunk.valuesAhead();
+        switch (try chunk.weigh(out, indices, if (full) 0 else ahead)) {
             .keep => {
-                try chunk.writePage(out, indices);
+                try chunk.writePage(out, indices, ahead == 0);
                 if (full) try chunk.endDictionary(out);
             },
             .end => {
-                try chunk.writePage(out, indices);
+                try chunk.writePage(out, indices, ahead == 0);
                 try chunk.endDictionary(out);
             },
             .drop => {
                 try chunk.dropDictionary(out);
-                try chunk.writePage(out, &.{});
+                try chunk.writePage(out, &.{}, ahead == 0);
             },
         }
     }
@@ -1071,15 +1076,46 @@ pub const ChunkWriter = struct {
         try out.payload.ensureTotalCapacityPrecise(4 * indices.len + 64);
         try dict_encoding.encodeIndices(&out.payload.writer, indices, dictionary.len());
         const with = try out.storedSize(chunk.leaf.compression, out.payload.written());
-        out.payload.clearRetainingCapacity();
-        if (chunk.leaf.encoding != .plain) try chunk.encodeValues(out);
         return .{
             .values = indices.len,
             .new = .{ half - earlier.count, dictionary.len() - half },
-            .plain = try out.storedSize(chunk.leaf.compression, if (chunk.leaf.encoding == .plain) chunk.page.plain.bytes() else out.payload.written()),
+            .plain = try chunk.sizeWithout(out),
             .indices = with,
             .added = try out.storedSize(chunk.leaf.compression, dictionary.plain.items[earlier.bytes..]),
         };
+    }
+
+    /// What the open page, whose values are its PLAIN bytes, takes in the file without a
+    /// dictionary. If the leaf leaves the encoding open, it is settled by this page.
+    fn sizeWithout(chunk: *ChunkWriter, out: *FileOutput) Error!usize {
+        if (chunk.leaf.encoding) |given| return chunk.sizeAs(out, given);
+        chunk.encoding = .plain;
+        var least = try chunk.sizeAs(out, .plain);
+        // PLAIN values are read fastest, so another encoding has to save a twentieth of them.
+        var below = least - least / 20;
+        const others: []const metadata.Encoding = switch (chunk.leaf.physical_type) {
+            .int32, .int64 => &.{.delta_binary_packed},
+            .float, .double => &.{.byte_stream_split},
+            .byte_array => &.{ .delta_length_byte_array, .delta_byte_array },
+            .fixed_len_byte_array => &.{.delta_byte_array},
+            .boolean => &.{.rle},
+            else => unreachable,
+        };
+        for (others) |encoding| {
+            const size = try chunk.sizeAs(out, encoding);
+            if (size >= below) continue;
+            chunk.encoding = encoding;
+            least = size;
+            below = size;
+        }
+        return least;
+    }
+
+    fn sizeAs(chunk: *ChunkWriter, out: *FileOutput, encoding: metadata.Encoding) Error!usize {
+        if (encoding == .plain) return out.storedSize(chunk.leaf.compression, chunk.page.plain.bytes());
+        out.payload.clearRetainingCapacity();
+        try chunk.encodeValues(out, encoding);
+        return out.storedSize(chunk.leaf.compression, out.payload.written());
     }
 
     /// Puts the byte arrays that `indices` stand for into the open page as PLAIN bytes.
@@ -1105,10 +1141,12 @@ pub const ChunkWriter = struct {
     // --- Pages in the file ---
 
     /// Encodes and compresses the open page, whose values are `indices` or its PLAIN bytes, and
-    /// writes it or lets it wait.
-    fn writePage(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32) Error!void {
+    /// writes it or lets it wait. `ends` tells whether no values are likely to follow.
+    fn writePage(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32, ends: bool) Error!void {
         const page = &chunk.page;
         const leaf = chunk.leaf;
+        // A page of few values says little of those to come, and is PLAIN.
+        if (chunk.encoding == null and !chunk.indexed and page.values >= @as(usize, if (ends) 1 else least_weighed)) _ = try chunk.sizeWithout(out);
         // Levels take up to three bytes each, and indices four, whatever the encoding makes of
         // them. An allocation that fails inside a write would come out as `WriteFailed`.
         out.payload.clearRetainingCapacity();
@@ -1119,13 +1157,13 @@ pub const ChunkWriter = struct {
         if (leaf.isNested()) {
             sections.definition = try writeLevels(&out.payload, page.definition.items, leaf.max_definition_level, prefixed);
         } else if (leaf.max_definition_level > 0) sections.definition = try chunk.writeValidity(out, prefixed);
-        const encoding: metadata.Encoding = if (indices.len > 0) .rle_dictionary else if (chunk.indexed) .plain else leaf.encoding;
+        const encoding: metadata.Encoding = if (indices.len > 0) .rle_dictionary else if (chunk.indexed) .plain else chunk.encoding orelse .plain;
         if (indices.len > 0) {
             try dict_encoding.encodeIndices(&out.payload.writer, indices, chunk.dictionary.len());
             // The next page needs the room again, unless its values are byte arrays.
             if (leaf.width() == null) page.plain.list.clearAndFree(out.allocator) else page.plain.list.clearRetainingCapacity();
         } else if (encoding != .plain) {
-            try chunk.encodeValues(out);
+            try chunk.encodeValues(out, encoding);
             page.plain.list.clearRetainingCapacity();
         }
         const payload = out.payload.written();
@@ -1152,9 +1190,11 @@ pub const ChunkWriter = struct {
         chunk.dictionary.newPage();
     }
 
-    /// Ends dictionary encoding for the rest of the chunk.
+    /// Ends dictionary encoding for the rest of the chunk. Its values were not as those to
+    /// come, so the next page settles their encoding, if that is open.
     fn endDictionary(chunk: *ChunkWriter, out: *FileOutput) Error!void {
         chunk.indexed = false;
+        chunk.encoding = chunk.leaf.encoding;
         if (chunk.offset != null) try chunk.place(out) else chunk.waiting_dictionary = try storeParts(out, &try chunk.dictionaryPage(out));
         // The values and their hash table often take more memory than the pages.
         chunk.freeDictionary(out.allocator);
@@ -1213,7 +1253,7 @@ pub const ChunkWriter = struct {
             indices = &.{};
         }
         if (chunk.waits) try chunk.place(out);
-        if (chunk.page.entries > 0) try chunk.writePage(out, indices);
+        if (chunk.page.entries > 0) try chunk.writePage(out, indices, true);
         const bounds = &chunk.bounds;
         const stats: ?stats_mod.ChunkStats = if (!out.options.statistics) null else if (bounds.count == 0 and bounds.nans == 0) .{ .nulls = bounds.nulls, .nans = 0, .min = null, .max = null } else .{
             .nulls = bounds.nulls,
@@ -1277,8 +1317,8 @@ pub const ChunkWriter = struct {
         return writeLevels(&out.payload, out.levels.items, 1, prefixed);
     }
 
-    /// Encodes the page's PLAIN bytes into the payload with the leaf's encoding.
-    fn encodeValues(chunk: *ChunkWriter, out: *FileOutput) Error!void {
+    /// Encodes the page's PLAIN bytes into the payload with an encoding other than PLAIN.
+    fn encodeValues(chunk: *ChunkWriter, out: *FileOutput, encoding: metadata.Encoding) Error!void {
         const allocator = out.allocator;
         const plain = chunk.page.plain.bytes();
         const count_of = chunk.page.values;
@@ -1286,7 +1326,7 @@ pub const ChunkWriter = struct {
         // a few headers; reserving that keeps allocation failures out of the sink.
         try out.payload.ensureUnusedCapacity(2 * plain.len + 256);
         const writer = &out.payload.writer;
-        switch (chunk.leaf.encoding) {
+        switch (encoding) {
             .delta_binary_packed => switch (chunk.leaf.physical_type) {
                 inline .int32, .int64 => |physical| {
                     const Value = if (physical == .int32) i32 else i64;
