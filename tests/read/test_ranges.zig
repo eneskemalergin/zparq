@@ -184,10 +184,10 @@ fn expectRange(stream: *const zparq.RecordBatchReader, first: usize, rows: usize
 
 /// The page and encoding settings that ranges are read under.
 const layouts = [_]zparq.writer.WriterOptions{
-    .{ .max_page_rows = 20 },
+    .{ .max_page_rows = 20, .compression = .uncompressed },
     .{ .max_page_rows = 64, .page_version = .v2, .compression = .zstd, .dictionary = .all },
     .{ .max_page_rows = 1000, .dictionary = .all, .compression = .snappy },
-    .{ .max_page_rows = 33, .dictionary = .all, .max_dictionary_page_bytes = 200, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_byte_array, .float = .byte_stream_split } },
+    .{ .max_page_rows = 33, .compression = .uncompressed, .dictionary = .all, .max_dictionary_page_bytes = 200, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_byte_array, .float = .byte_stream_split } },
     // Without a page index every range is found by reading the chunk from its start.
     .{ .max_page_rows = 20, .page_index = false },
 };

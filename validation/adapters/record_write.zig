@@ -1,12 +1,12 @@
 //! Rewrites a file through the record writer: every field of the source is read
 //! as the reader's Arrow stream, and the stream is written back as Parquet.
 //! The destination must not exist. `--discard` writes to a counting sink and
-//! prints the rows and bytes, for timing. `--bare` turns off statistics, the
-//! page index, and the dictionary, the configuration of the Arrow C++ rewrite
-//! it is compared with. `--page-rows N`, `--v2`, `--snappy`, `--zstd`, `--level N`, and
-//! `--dictionaries` (for every type, whether they pay or not) set the pages, `--column
-//! PATH ENCODING` the encoding of one leaf, `--sorted LEAF` declares an ascending order,
-//! and `--keep-metadata` copies the source's key-value metadata.
+//! prints the rows and bytes, for timing. `--bare` turns off the codec, statistics,
+//! the page index, and the dictionary, the configuration of the Arrow C++ rewrite
+//! it is compared with. `--page-rows N`, `--v2`, `--uncompressed`, `--snappy`, `--zstd`,
+//! `--level N`, and `--dictionaries` (for every type, whether they pay or not) set the
+//! pages, `--column PATH ENCODING` the encoding of one leaf, `--sorted LEAF` declares an
+//! ascending order, and `--keep-metadata` copies the source's key-value metadata.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -23,11 +23,14 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     var index: usize = 3;
     while (index < args.len) : (index += 1) {
         if (std.mem.eql(u8, args[index], "--bare")) {
+            options.writer.compression = .uncompressed;
             options.writer.statistics = false;
             options.writer.page_index = false;
             options.writer.dictionary = .off;
         } else if (std.mem.eql(u8, args[index], "--v2")) {
             options.writer.page_version = .v2;
+        } else if (std.mem.eql(u8, args[index], "--uncompressed")) {
+            options.writer.compression = .uncompressed;
         } else if (std.mem.eql(u8, args[index], "--snappy")) {
             options.writer.compression = .snappy;
         } else if (std.mem.eql(u8, args[index], "--zstd")) {

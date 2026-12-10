@@ -130,7 +130,7 @@ test "[unit] - [auto dictionary]: the other form is the encoding that the column
     // of DELTA_BINARY_PACKED take a bit. Those of 100 random numbers take 64.
     for (&columns[0], 0..) |*value, i| value.* = @intCast(i / 4);
     for ([_]zparq.writer.IntegerEncoding{ .plain, .delta_binary_packed }, [_][2]bool{ .{ true, true }, .{ false, true } }) |encoding, dictionaries| {
-        var file = try writeNumbers(columns[0..2], .{ .dictionary = .auto, .encodings = .{ .integer = encoding } });
+        var file = try writeNumbers(columns[0..2], .{ .compression = .uncompressed, .encodings = .{ .integer = encoding } });
         defer file.deinit();
         var reader = try zparq.openBuffer(gpa, file.written(), .{});
         defer reader.deinit();
@@ -151,7 +151,7 @@ test "[unit] - [auto dictionary]: pages do not wait for a dictionary that the ch
     for ([_]zparq.writer.DictionaryPolicy{ .all, .auto }, [_]bool{ true, false }) |policy, waits| {
         var output: std.Io.Writer.Allocating = .init(gpa);
         defer output.deinit();
-        var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "distinct", .physical_type = .int64, .nullable = false }}, .{ .dictionary = policy });
+        var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "distinct", .physical_type = .int64, .nullable = false }}, .{ .compression = .uncompressed, .dictionary = policy });
         defer writer.deinit();
         try writer.beginRowGroup(rows);
         var batch: zparq.ColumnChunk = .{ .physical_type = .int64, .len = rows, .value_count = rows, .row_count = rows };

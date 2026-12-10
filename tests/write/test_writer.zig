@@ -288,7 +288,7 @@ test "[integration] - [writer]: round-trips the codec levels at both ends of the
 
 test "[failure] - [writer]: frees partial state on allocation failure" {
     const options = [_]zparq.writer.WriterOptions{
-        .{ .max_page_rows = 3 },
+        .{ .max_page_rows = 3, .compression = .uncompressed },
         .{ .max_page_rows = 3, .compression = .gzip, .coalesce_pages = true },
         .{ .max_page_rows = 3, .compression = .zstd, .page_version = .v2 },
         .{ .max_page_rows = 3, .compression = .snappy },
@@ -716,7 +716,7 @@ test "[failure] - [buffered writer]: rejects zero group limits, nested and dense
     try std.testing.expectEqual(@as(u64, 0), writer.group.rows);
 }
 
-test "[unit] - [writer]: writes the PLAIN V1 bytes of three int32 values without statistics" {
+test "[unit] - [writer]: writes the PLAIN V1 bytes of three int32 values without a codec and statistics" {
     // Statistics and the page index are off, so this pins the page and footer layout alone.
     // Each segment follows the Parquet thrift layout: the magic, a page header
     // (type, sizes, CRC32 of the payload, data page header), the payload (a
@@ -755,7 +755,7 @@ test "[unit] - [writer]: writes the PLAIN V1 bytes of three int32 values without
     const fields = [_]zparq.writer.Field{.{ .name = "x", .physical_type = .int32 }};
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{ .statistics = false, .page_index = false });
+    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{ .compression = .uncompressed, .statistics = false, .page_index = false });
     defer writer.deinit();
     try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 3 }});
     try writer.finish();

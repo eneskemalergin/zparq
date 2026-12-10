@@ -337,7 +337,7 @@ fn expectLent(reader: *zparq.Reader, buffer: ?[]const u8) !void {
 
 test "[integration] - [column cursor]: a page whose values are all present lends them through both sources" {
     const cases = [_]zparq.writer.WriterOptions{
-        .{ .max_page_rows = lend_page_rows },
+        .{ .max_page_rows = lend_page_rows, .compression = .uncompressed },
         .{ .max_page_rows = lend_page_rows, .compression = .snappy, .page_version = .v2 },
         .{ .max_page_rows = lend_page_rows, .compression = .zstd },
     };
@@ -390,7 +390,7 @@ const CopyRoute = enum { append_column, append_leaf, write_batch, buffered };
 /// the source. The cursors' windows of `id` and `x` are lent, so each route
 /// reads borrowed values.
 fn copyLent(route: CopyRoute, options: zparq.writer.WriterOptions) !void {
-    var file = try lendingFile(.{ .max_page_rows = lend_page_rows });
+    var file = try lendingFile(.{ .max_page_rows = lend_page_rows, .compression = .uncompressed });
     defer file.deinit();
     var source = try zparq.openBuffer(gpa, file.written(), .{});
     defer source.deinit();

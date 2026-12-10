@@ -159,7 +159,7 @@ These options change the bytes of the file. The size limits on pages, groups, an
 
 | Option              | Default         | Sets                        |
 | ------------------- | --------------- | --------------------------- |
-| `compression`       | `.uncompressed` | page codec                  |
+| `compression`       | `.zstd`         | page codec                  |
 | `compression_level` | codec default   | codec level                 |
 | `page_version`      | `.v1`           | data page format            |
 | `dictionary`        | `.auto`         | columns with a dictionary   |
@@ -172,7 +172,13 @@ These options change the bytes of the file. The size limits on pages, groups, an
 | `page_index`        | `true`          | ColumnIndex and OffsetIndex |
 | `truncate_bounds`   | `null`          | cuts long byte bounds       |
 
-- **Codecs.** [Coverage](Coverage#encodings-and-codecs) lists the codecs. `compression_level` takes a Zstd level from 1 to 22 or a Brotli quality from 0 to 11. The defaults are Zstd 3 and Brotli 4. A level on a codec that has none fails with `error.UnsupportedCompression`. LZ4_RAW is the format's successor to LZ4 for new files.
+- **Codecs.** [Coverage](Coverage#encodings-and-codecs) lists the codecs. `compression_level` takes a Zstd level from 1 to 22 or a Brotli quality from 0 to 11. The defaults are Zstd 3 and Brotli 4. A level on a codec that has none fails with `error.UnsupportedCompression`.
+- **Which codec.** It depends on where the file goes:
+  - `zstd`, the default, makes the smallest files for the time it takes, so it suits files that are kept, sent, or read over a network. A level above 3 takes much longer to write and saves a few percent. The level hardly changes how fast a file is read.
+  - `lz4_raw` and `snappy` make larger files that are written and read faster, for files that are often read from a fast disk. The two are close to each other. More readers know Snappy, since it is older in the format.
+  - `uncompressed` is the fastest for files that stay in memory or on a fast disk for a short time.
+  - `gzip` and `brotli` take longer than Zstd for files of the same size, and `lz4` is the deprecated form of `lz4_raw`. All three are there for readers that need them.
+  - A codec sees one page at a time. So a table with long stretches of similar rows, such as a sorted one, gets smaller with larger pages (`max_page_rows`), and a reader then decodes more to reach a few rows.
 - **Codec state.** Zstd keeps one context from the first page until `deinit`. Brotli creates an encoder for each page. Gzip writes one libdeflate level-1 member per page, and LZ4 one Hadoop frame per page.
 - **Checksums.** `checksums` covers the stored bytes of each page, and the reader checks them.
 - **Data page v2.** A v2 page stores its repetition and definition levels uncompressed, ahead of the values, which are compressed alone. Its header records the byte lengths of the level sections, the null count, the row count, and whether the values are compressed. The last is false for uncompressed output.

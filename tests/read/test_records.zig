@@ -707,6 +707,8 @@ test "[integration] - [record batch reader]: a page of many values streams under
     defer output.deinit();
     const fields = [_]zparq.writer.Field{.{ .name = "value", .physical_type = .int64, .nullable = false }};
     var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{
+        .compression = .uncompressed,
+        .dictionary = .off,
         .max_page_rows = rows,
         .max_page_bytes = 16 * 1024 * 1024,
         .statistics = false,
@@ -752,7 +754,7 @@ fn groupedFile(allocator: std.mem.Allocator, rows: usize, group_rows: usize) ![]
         .{ .name = "id", .physical_type = .int64, .nullable = false },
         .{ .name = "x", .physical_type = .double, .nullable = false },
     };
-    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{ .max_page_rows = 1024, .statistics = false, .page_index = false });
+    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{ .compression = .uncompressed, .max_page_rows = 1024, .statistics = false, .page_index = false });
     defer writer.deinit();
     var start: usize = 0;
     while (start < rows) : (start += group_rows) {

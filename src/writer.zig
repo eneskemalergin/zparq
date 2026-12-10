@@ -115,8 +115,10 @@ pub const Encodings = struct {
 
 pub const WriterOptions = struct {
     /// Codec of every page: uncompressed, Snappy, Gzip, Zstd, LZ4_RAW, Brotli, or
-    /// LZ4 in its deprecated Hadoop framing, one frame per page (codec 5).
-    compression: metadata.Codec = .uncompressed,
+    /// LZ4 in its deprecated Hadoop framing, one frame per page (codec 5). No other codec
+    /// makes files as small as Zstd in as little time. Files that stay in memory or on a
+    /// fast disk are written and read sooner with LZ4_RAW, Snappy, or none.
+    compression: metadata.Codec = .zstd,
     /// Zstd level (1 to 22) or Brotli quality (0 to 11). Null selects the codec's
     /// default. A codec without a level refuses a value.
     compression_level: ?i32 = null,

@@ -15,8 +15,8 @@ another, nothing is compared.
 
 Modes: read (every field as Arrow arrays), dictionary and views (the byte-array fields in
 that form), and the file's records written by the record writer to a counting sink, with its
-defaults (write), with Snappy and a dictionary on every column (write-snappy), which is
-how PyArrow writes unless it is told otherwise, and with Zstd (write-zstd).
+defaults (write), without a codec (write-uncompressed), and with Snappy and a dictionary on
+every column (write-snappy), which is how PyArrow writes unless it is told otherwise.
 """
 
 import argparse
@@ -35,11 +35,11 @@ READ = ["yellow_tripdata_2024-01", "green_tripdata_2024-01", "hits_1", "imdb_tra
         "matrix-none-v1", "matrix-snappy-v1", "matrix-gzip-v1", "matrix-zstd-v2", "matrix-lz4-raw-v2", "matrix-brotli-v1", "matrix-zstd-nodict-v2",
         "lineitem_sf0_1_duckdb", "orders_sf1_duckdb"]
 STRINGS = ["yellow_tripdata_2024-01", "hits_1", "imdb_train", "matrix-snappy-v1"]
-WRITE = ["yellow_tripdata_2024-01", "imdb_train", "events-nested-200k", "timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb", "matrix-none-v1"]
+WRITE = ["hits_1", "events-nested-1m", "timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb"]
+UNCOMPRESSED = ["yellow_tripdata_2024-01", "imdb_train", "events-nested-200k", "timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb", "matrix-none-v1"]
 SNAPPY = ["yellow_tripdata_2024-01", "hits_1", "imdb_train", "events-nested-1m", "timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb", "orders_sf1_duckdb"]
-ZSTD = ["hits_1", "events-nested-1m", "timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb"]
-WRITER_OPTIONS = {"write": [], "write-snappy": ["--snappy", "--dictionaries"], "write-zstd": ["--zstd"]}
-CASES = [("read", name) for name in READ] + [(mode, name) for mode in ("dictionary", "views") for name in STRINGS] + [("write", name) for name in WRITE] + [("write-snappy", name) for name in SNAPPY] + [("write-zstd", name) for name in ZSTD]
+WRITER_OPTIONS = {"write": [], "write-uncompressed": ["--uncompressed"], "write-snappy": ["--snappy", "--dictionaries"]}
+CASES = [("read", name) for name in READ] + [(mode, name) for mode in ("dictionary", "views") for name in STRINGS] + [("write", name) for name in WRITE] + [("write-uncompressed", name) for name in UNCOMPRESSED] + [("write-snappy", name) for name in SNAPPY]
 MORE_WORK = 1.02
 MORE_MEMORY = 1.05
 

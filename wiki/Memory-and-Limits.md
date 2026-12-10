@@ -106,7 +106,7 @@ The IPC reader's limits apply to each message, and each one is checked before th
 
 ## Outside every limit
 
-- The state the C codec libraries keep, such as libzstd's and Brotli's contexts. The libraries allocate it themselves, outside the allocator you pass.
+- The state the C codec libraries keep, such as libzstd's and Brotli's contexts. The libraries allocate it themselves, outside the allocator you pass. For a writer with the default codec that is 0.6 MiB with pages of 64 KiB, and 1.3 MiB with pages of 1 MiB.
 - Allocator overhead, the stack, and process RSS.
 - Arrays and copies that a consumer holds after they were handed out.
 

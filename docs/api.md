@@ -145,7 +145,7 @@ writer.deinit() void
 - `writeBatch` with no rows writes no row group.
 - `setKeyValue` **copies** a pair into the footer's key-value metadata, replacing the value of a key set before. It fails with `InvalidSchema` for text that is not UTF-8. `BufferedWriter` and `RecordWriter` have it too.
 - `WriterOptions` sets the bytes of the file, beside its [limits](#limits):
-  - `compression` is a `metadata.Codec`, default `.uncompressed`. `compression_level` is `?i32`: a Zstd level or a Brotli quality, or null for the codec's default.
+  - `compression` is a `metadata.Codec`, default `.zstd`. `compression_level` is `?i32`: a Zstd level or a Brotli quality, or null for the codec's default, 3 and 4.
   - `page_version` is `.v1` (default) or `.v2`.
   - `dictionary` is `.auto` (default), `.all`, `.byte_arrays`, or `.off`. `.auto` covers the types of `.all`, and gives a column chunk a dictionary only as long as the chunk is smaller with it. `encodings` holds the encoding of the other pages for each kind of value: `integer`, `byte_array`, `float`, `fixed_len_byte_array`, and `boolean`, each `.plain` by default.
   - `checksums`, `statistics`, and `page_index` are on, and `coalesce_pages`, which lets small appends share pages, is off.

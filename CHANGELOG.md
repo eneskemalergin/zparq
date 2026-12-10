@@ -13,7 +13,9 @@ Four changes need action:
 - **Write files again that got shortened statistics (`truncate_bounds`).** Versions 0.1.0 and 0.2.0 shortened some bounds to values that their column cannot hold.
   - PyArrow aborts when it reads the statistics of a FIXED_LEN_BYTE_ARRAY column that is wider than the limit, and when it filters by such a column.
   - PyArrow raises an error when it reads the statistics of a text column whose bound ends inside a character.
-- **Set `dictionary` to `.byte_arrays` if a program relies on the encodings of the files it writes.** The new default gives columns of numbers a dictionary where one pays, and strings none where it does not.
+- **Name the codec and the dictionaries if a program relies on how its files are stored.** Two defaults of `WriterOptions` changed.
+  - Files are compressed with Zstd. Set `compression` to `.uncompressed` for readers without it.
+  - Columns of numbers have a dictionary where one pays, and strings none where it does not. Set `dictionary` to `.byte_arrays` for the encodings of 0.2.0.
 
 ### Added
 
@@ -28,6 +30,7 @@ Four changes need action:
 
 ### Changed
 
+- **Zstd by default** (`WriterOptions.compression`): files are compressed with Zstd at level 3. They are much smaller than those without a codec, and take longer to write and read. Before, the default was no codec.
 - **Dictionaries by default** (`WriterOptions.dictionary`): the new policy `.auto` gives every type that can have a dictionary one, but only in the column chunks that it makes smaller. Files are smaller, most of all those written without a codec, and those with a codec are usually faster to read. Before, the default was a dictionary for byte arrays alone, whether it paid or not.
 - **Speed and memory** (`RecordBatchReader`, `RecordWriter`, `BufferedWriter`): reading and writing take less memory and less time, most of all for files that DuckDB wrote, for lists, and for writes with a codec.
 - **Large Snappy pages** (`RecordBatchReader`, `ColumnCursor`):

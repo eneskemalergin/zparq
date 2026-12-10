@@ -1386,7 +1386,7 @@ fn dictionaryChunkFile() !std.Io.Writer.Allocating {
     try values.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&[_]i32{ 1, 2, 1, 2, 1, 2, 1, 2 }));
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    var writer = try zparq.writer.Writer.init(gpa, &out.writer, &.{.{ .name = "v", .physical_type = .int32, .nullable = false }}, .{ .dictionary = .all, .page_index = false });
+    var writer = try zparq.writer.Writer.init(gpa, &out.writer, &.{.{ .name = "v", .physical_type = .int32, .nullable = false }}, .{ .compression = .uncompressed, .dictionary = .all, .page_index = false });
     defer writer.deinit();
     try writer.beginRowGroup(8);
     try writer.appendColumn(.{ .batch = &values, .offset = 0, .len = 8 });

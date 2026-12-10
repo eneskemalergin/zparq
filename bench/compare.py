@@ -12,9 +12,9 @@ of the machine falls on both alike. A row gives the median time of each, their r
 ratio of the instructions they execute, and their peak memory. Instructions do not vary
 with the load, so they settle a small difference that the times leave open: under about
 3% a time ratio alone says nothing. Reads stream every column, and writes read a file and
-write it to a counting sink: with the writer's defaults, which do not compress, and with
-Snappy and a dictionary on every column. All run with the allocator's default settings. A
-BASE whose writer adapter has no Snappy is compared without those rows.
+write it to a counting sink: with Zstd, and with Snappy and a dictionary on every column.
+All run with the allocator's default settings. A BASE whose writer adapter does not know
+one of these codecs is compared without its rows.
 
 The comparison holds the lock that the timed stages of validation hold.
 """
@@ -38,6 +38,7 @@ READS = ["yellow_tripdata_2024-01", "lineitem_sf0_1_duckdb", "orders_sf1_duckdb"
 WRITES = ["yellow_tripdata_2024-01", "lineitem_sf0_1_duckdb", "events-nested-200k", "timeseries-1m"]
 SNAPPY = ["yellow_tripdata_2024-01", "lineitem_sf0_1_duckdb", "events-nested-200k", "timeseries-1m", "imdb_train"]
 MIN_ROUNDS = 3
+WRITE_OPTIONS = {"write": ["--zstd"], "snappy": ["--snappy", "--dictionaries"]}
 
 
 def run(*argv, **options):
@@ -97,7 +98,7 @@ def main() -> int:
     parser.add_argument("base", nargs="?", default="main", help="the git revision to compare with")
     parser.add_argument("--seconds", type=float, default=45, help="time for the runs, builds apart")
     parser.add_argument("--reads", nargs="*", default=READS, metavar="FILE", help="corpus files to read")
-    parser.add_argument("--writes", nargs="*", default=WRITES, metavar="FILE", help="corpus files to write uncompressed")
+    parser.add_argument("--writes", nargs="*", default=WRITES, metavar="FILE", help="corpus files to write with Zstd")
     parser.add_argument("--snappy", nargs="*", default=SNAPPY, metavar="FILE", help="corpus files to write with Snappy and dictionaries")
     args = parser.parse_args()
     cases = [("read", name) for name in args.reads] + [("write", name) for name in args.writes] + [("snappy", name) for name in args.snappy]
@@ -112,7 +113,7 @@ def main() -> int:
         path = str(REAL / f"{file}.parquet")
         if kind == "read":
             return [str(binaries / "zparq-stream"), path]
-        return [str(binaries / "zparq-record-write"), path, "--discard", *(["--snappy", "--dictionaries"] if kind == "snappy" else [])]
+        return [str(binaries / "zparq-record-write"), path, "--discard", *WRITE_OPTIONS[kind]]
 
     with open(LOCK, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -121,11 +122,10 @@ def main() -> int:
             try:
                 once(command(base, case))
             except Failed:
-                if case[0] != "snappy":
+                if case[0] == "read":
                     raise
                 cases.remove(case)
-        if args.snappy and not any(kind == "snappy" for kind, _ in cases):
-            print(f"{name} cannot write with Snappy from its adapter; its rows are left out")
+                print(f"{name} cannot write with {WRITE_OPTIONS[case[0]][0]} from its adapter; the row of {case[1]} is left out")
         if not cases:
             raise Failed("no row is left to compare")
         samples = {case: ([], []) for case in cases}
