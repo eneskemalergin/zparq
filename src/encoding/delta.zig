@@ -6,6 +6,8 @@
 //! takes a page a batch at a time keeps one miniblock of decoder state.
 
 const std = @import("std");
+const bits = @import("../bits.zig");
+const plain_encoding = @import("plain.zig");
 const rle = @import("../rle.zig");
 const thrift = @import("../thrift.zig");
 
@@ -72,18 +74,47 @@ pub const Decoder = struct {
             filled = 1;
             d.decoded = 1;
         }
-        const U = @Int(.unsigned, @bitSizeOf(T));
         while (filled < out.len) {
             if (d.mini_done == d.mini_len) try d.nextMini(T);
             const take = @min(d.mini_len - d.mini_done, out.len - filled);
-            for (0..take) |j| {
-                const value = readBits(d.src[d.mini_pos..], (d.mini_done + j) * @as(usize, d.mini_width), d.mini_width);
-                d.previous +%= d.mini_delta +% value;
-                out[filled + j] = @bitCast(@as(U, @truncate(d.previous)));
-            }
+            d.addUp(T, out[filled..][0..take]);
             d.mini_done += take;
             filled += take;
             d.decoded += take;
+        }
+    }
+
+    /// Writes the values that the next `out.len` differences of the miniblock lead to.
+    fn addUp(d: *Decoder, comptime T: type, out: []T) void {
+        const U = @Int(.unsigned, @bitSizeOf(T));
+        var value = d.previous;
+        defer d.previous = value;
+        const width: usize = d.mini_width;
+        if (width == 0) {
+            for (out) |*slot| {
+                value +%= d.mini_delta;
+                slot.* = @bitCast(@as(U, @truncate(value)));
+            }
+            return;
+        }
+        const src = d.src[d.mini_pos..];
+        const mask = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - width);
+        var bit = d.mini_done * width;
+        var direct: usize = 0;
+        // Eight bytes hold any value of up to 57 bits that starts in the first of them. The
+        // ends of the source are read with more care.
+        if (width <= 57 and src.len >= 8 and bit / 8 <= src.len - 8) {
+            direct = @min(out.len, ((src.len - 8) * 8 + 7 - bit) / width + 1);
+            for (out[0..direct]) |*slot| {
+                value +%= d.mini_delta +% (std.mem.readInt(u64, src[bit / 8 ..][0..8], .little) >> @intCast(bit % 8) & mask);
+                slot.* = @bitCast(@as(U, @truncate(value)));
+                bit += width;
+            }
+        }
+        for (out[direct..]) |*slot| {
+            value +%= d.mini_delta +% (bits.load64(src, bit) & mask);
+            slot.* = @bitCast(@as(U, @truncate(value)));
+            bit += width;
         }
     }
 
@@ -152,23 +183,6 @@ pub fn decode(comptime T: type, src: []const u8, out: []T) Error!usize {
     return d.pos;
 }
 
-/// Reads `width` bits starting at bit `bit` of `src`, least significant first.
-fn readBits(src: []const u8, bit: usize, width: u8) u64 {
-    var value: u64 = 0;
-    var got: u8 = 0;
-    var at = bit;
-    while (got < width) {
-        const shift: u3 = @intCast(at & 7);
-        const take: u8 = @min(8 - @as(u8, shift), width - got);
-        const mask: u16 = (@as(u16, 1) << @intCast(take)) - 1;
-        const chunk: u64 = (@as(u16, src[at >> 3]) >> shift) & mask;
-        value |= chunk << @intCast(got);
-        got += take;
-        at += take;
-    }
-    return value;
-}
-
 /// Failures of the encoders: scratch memory, and the sink.
 pub const EncodeError = std.Io.Writer.Error || std.mem.Allocator.Error;
 
@@ -190,22 +204,18 @@ pub fn encodeBinaryPacked(comptime T: type, out: *std.Io.Writer, values: []const
     try putUleb(out, values.len);
     try putZigzag(out, if (values.len == 0) 0 else values[0]);
     if (values.len < 2) return;
-    var previous: U = @bitCast(values[0]);
     var deltas: [block_values]T = undefined;
     var residuals: [block_values]u64 = undefined;
     var index: usize = 1;
     while (index < values.len) {
         const count = @min(block_values, values.len - index);
         var least: T = std.math.maxInt(T);
-        for (0..count) |j| {
-            const current: U = @bitCast(values[index + j]);
-            const delta: T = @bitCast(current -% previous);
-            deltas[j] = delta;
-            least = @min(least, delta);
-            previous = current;
+        for (deltas[0..count], values[index..][0..count], values[index - 1 ..][0..count]) |*delta, value, before| {
+            delta.* = value -% before;
+            least = @min(least, delta.*);
         }
         try putZigzag(out, least);
-        for (0..count) |j| residuals[j] = @as(U, @bitCast(deltas[j])) -% @as(U, @bitCast(least));
+        for (residuals[0..count], deltas[0..count]) |*residual, delta| residual.* = @as(U, @bitCast(delta -% least));
         var widths: [minis_per_block]u8 = @splat(0);
         for (0..minis_per_block) |mini| {
             const from = mini * mini_values;
@@ -228,21 +238,25 @@ pub fn encodeBinaryPacked(comptime T: type, out: *std.Io.Writer, values: []const
 /// Packs up to 32 residuals at `width` bits each, least significant bit first,
 /// and zero-pads to 32 values, so the miniblock is 4 * width bytes.
 fn packMini(out: *std.Io.Writer, residuals: []const u64, width: u8) std.Io.Writer.Error!void {
-    // At most 7 bits are held over and a residual takes 64, so 128 bits suffice.
-    var acc: u128 = 0;
-    var held: u8 = 0;
-    for (0..mini_values) |j| {
-        const value: u128 = if (j < residuals.len) residuals[j] else 0;
-        std.debug.assert(value >> @intCast(width) == 0);
-        acc |= value << @intCast(held);
-        held += width;
-        while (held >= 8) {
-            try out.writeByte(@truncate(acc));
-            acc >>= 8;
-            held -= 8;
+    var bytes: [8 * (mini_values + 1)]u8 = @splat(0);
+    var at: usize = 0;
+    // The bits that do not fill a word yet, fewer than 64.
+    var word: u64 = 0;
+    var held: u7 = 0;
+    for (residuals) |value| {
+        std.debug.assert(width == 64 or value >> @intCast(width) == 0);
+        word |= value << @intCast(held);
+        if (held + width < 64) {
+            held += @intCast(width);
+            continue;
         }
+        std.mem.writeInt(u64, bytes[at..][0..8], word, .little);
+        at += 8;
+        word = if (held == 0) 0 else value >> @intCast(64 - held);
+        held = @intCast(@as(usize, held) + width - 64);
     }
-    std.debug.assert(held == 0);
+    std.mem.writeInt(u64, bytes[at..][0..8], word, .little);
+    try out.writeAll(bytes[0 .. mini_values / 8 * @as(usize, width)]);
 }
 
 /// Writes `count` PLAIN byte-array values (each a 4-byte length and its bytes)
@@ -255,7 +269,10 @@ pub fn encodeLengthByteArray(allocator: std.mem.Allocator, out: *std.Io.Writer, 
     for (lengths) |*length| length.* = @intCast(valueAt(plain, &at, null).len);
     try encodeBinaryPacked(i32, out, lengths);
     at = 0;
-    for (0..count) |_| try out.writeAll(valueAt(plain, &at, null));
+    for (0..count) |_| {
+        const value = valueAt(plain, &at, null);
+        plain_encoding.copyBytes(try out.writableSlice(value.len), value);
+    }
 }
 
 /// Writes `count` PLAIN byte-array values as DELTA_BYTE_ARRAY: each value's
@@ -290,9 +307,9 @@ fn encodeSharedPrefixes(allocator: std.mem.Allocator, out: *std.Io.Writer, plain
     try encodeBinaryPacked(i32, out, prefixes);
     try encodeBinaryPacked(i32, out, suffixes);
     at = 0;
-    for (0..count) |i| {
-        const value = valueAt(plain, &at, width);
-        try out.writeAll(value[@intCast(prefixes[i])..]);
+    for (prefixes) |prefix| {
+        const suffix = valueAt(plain, &at, width)[@intCast(prefix)..];
+        plain_encoding.copyBytes(try out.writableSlice(suffix.len), suffix);
     }
 }
 
@@ -312,6 +329,10 @@ fn valueAt(plain: []const u8, at: *usize, width: ?usize) []const u8 {
 fn commonPrefix(a: []const u8, b: []const u8) usize {
     const limit = @min(a.len, b.len);
     var n: usize = 0;
+    while (n + 8 <= limit) : (n += 8) {
+        const unequal = std.mem.readInt(u64, a[n..][0..8], .little) ^ std.mem.readInt(u64, b[n..][0..8], .little);
+        if (unequal != 0) return n + @ctz(unequal) / 8;
+    }
     while (n < limit and a[n] == b[n]) n += 1;
     return n;
 }
@@ -374,6 +395,40 @@ fn plainRecords(allocator: std.mem.Allocator, strings: []const []const u8) ![]u8
         try out.appendSlice(allocator, text);
     }
     return out.toOwnedSlice(allocator);
+}
+
+test "[property] - [delta stepping]: differences of every width give their values in any steps" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    var values: [300]i64 = undefined;
+    var buffer: [4096]u8 = undefined;
+    for (0..65) |width| {
+        const mask = if (width == 0) 0 else @as(u64, std.math.maxInt(u64)) >> @intCast(64 - width);
+        const least = random.int(i64);
+        values[0] = random.int(i64);
+        for (values[1..], values[0 .. values.len - 1]) |*value, before| value.* = before +% least +% @as(i64, @bitCast(random.int(u64) & mask));
+        const count = random.intRangeAtMost(usize, 1, values.len);
+        var out = std.Io.Writer.fixed(&buffer);
+        try encodeBinaryPacked(i64, &out, values[0..count]);
+        const end = out.end;
+        // What follows the stream in the page is not part of it.
+        random.bytes(buffer[end..][0..16]);
+        for ([_]usize{ end, end + 1, end + 16 }) |length| {
+            const src = try std.testing.allocator.dupe(u8, buffer[0..length]);
+            defer std.testing.allocator.free(src);
+            var decoder: Decoder = .init(src);
+            var decoded: [values.len]i64 = undefined;
+            var done: usize = 0;
+            while (done < count) {
+                const step = @min(count - done, random.uintAtMost(usize, 70));
+                try decoder.next(i64, decoded[done..][0..step]);
+                done += step;
+            }
+            try decoder.finish();
+            try std.testing.expectEqualSlices(i64, values[0..count], decoded[0..count]);
+        }
+    }
 }
 
 test "[unit] - [delta encoder]: length and prefix byte arrays round-trip" {

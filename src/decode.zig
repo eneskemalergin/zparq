@@ -841,51 +841,68 @@ fn dictionaryIndices(step: Step, present: usize) Error![]const u32 {
     return indices;
 }
 
-/// Appends the next `ends.len` byte arrays of a delta-encoded page to `bytes`
-/// and writes their end offsets, absolute in `bytes`, to `ends`. With
-/// `prefixed`, each value shares a prefix with the value before it, which for
-/// the first value of a step is the last value of the previous step.
-fn deltaArrays(step: Step, bytes: *std.ArrayList(u8), ends: []u32, prefixed: bool) Error!void {
+/// Appends the next `ends.len` byte arrays of a page with DELTA_LENGTH_BYTE_ARRAY to `bytes`
+/// and writes their end offsets, absolute in `bytes`, to `ends`. The page has the values one
+/// behind the other, as `bytes` does.
+fn deltaLengthArrays(step: Step, bytes: *std.ArrayList(u8), ends: []u32) Error!void {
+    const cursor = step.cursor;
+    try cursor.lengths.next(i32, signed(ends));
+    const rest = cursor.body[cursor.data_pos..];
+    const start = bytes.items.len;
+    var total: usize = 0;
+    var lengths: u32 = 0;
+    for (ends) |*end| {
+        lengths |= end.*;
+        total += end.*;
+        end.* = @truncate(start + total);
+    }
+    // A length over the largest i32 was negative.
+    if (lengths > std.math.maxInt(i32) or total > rest.len or start + total > std.math.maxInt(u32)) return error.CorruptPage;
+    @memcpy(try addSlice(step.ctx.allocator, bytes, total), rest[0..total]);
+    cursor.data_pos += total;
+}
+
+/// `deltaLengthArrays` for DELTA_BYTE_ARRAY, where each value shares a prefix with the value
+/// before it, which for the first value of a step is the last value of the previous step.
+fn deltaArrays(step: Step, bytes: *std.ArrayList(u8), ends: []u32) Error!void {
+    if (ends.len == 0) return;
     const ctx = step.ctx;
     const cursor = step.cursor;
-    var prefixes: []const u32 = &.{};
-    if (prefixed) {
-        try ctx.scratch.indices.resize(ctx.scratch_allocator, ends.len);
-        prefixes = ctx.scratch.indices.items;
-        try cursor.prefixes.next(i32, signed(ctx.scratch.indices.items));
-    }
+    const previous = &ctx.scratch.previous;
+    try ctx.scratch.indices.resize(ctx.scratch_allocator, ends.len);
+    const prefixes = ctx.scratch.indices.items;
+    try cursor.prefixes.next(i32, signed(prefixes));
     try cursor.lengths.next(i32, signed(ends));
-    var from_scratch = true;
-    var prev_start: usize = 0;
-    var prev_len: usize = ctx.scratch.previous.items.len;
-    for (ends, 0..) |*end, i| {
+    const rest = cursor.body[cursor.data_pos..];
+    const start = bytes.items.len;
+    // What the values take is known before the first is copied, so `bytes` grows once.
+    var total: usize = 0;
+    var stored: usize = 0;
+    var length = previous.items.len;
+    for (prefixes, ends) |prefix, suffix| {
+        if (prefix > length or suffix > std.math.maxInt(i32)) return error.CorruptPage;
+        length = @as(usize, prefix) + suffix;
+        stored += suffix;
+        total += length;
+    }
+    if (stored > rest.len or start + total > std.math.maxInt(u32)) return error.CorruptPage;
+    const region = try addSlice(ctx.allocator, bytes, total);
+    var value: []const u8 = previous.items;
+    var at: usize = 0;
+    var from: usize = 0;
+    for (prefixes, ends) |prefix, *end| {
         const suffix: usize = end.*;
-        if (suffix > std.math.maxInt(i32)) return error.CorruptPage;
-        const prefix: usize = if (prefixed) prefixes[i] else 0;
-        if (prefix > prev_len) return error.CorruptPage;
-        if (suffix > cursor.body.len - cursor.data_pos) return error.CorruptPage;
-        const length = prefix + suffix;
-        const total = std.math.add(usize, bytes.items.len, length) catch return error.CorruptPage;
-        if (total > std.math.maxInt(u32)) return error.CorruptPage;
-        try bytes.ensureUnusedCapacity(ctx.allocator, length);
-        const start = bytes.items.len;
-        const value = bytes.addManyAsSliceAssumeCapacity(length);
-        if (from_scratch) {
-            plain.copyBytes(value[0..prefix], ctx.scratch.previous.items[0..prefix]);
-        } else {
-            plain.copyBytes(value[0..prefix], bytes.items[prev_start..][0..prefix]);
-        }
-        plain.copyBytes(value[prefix..], cursor.body[cursor.data_pos..][0..suffix]);
-        cursor.data_pos += suffix;
-        from_scratch = false;
-        prev_start = start;
-        prev_len = length;
-        end.* = @intCast(total);
+        const next = region[at..][0 .. prefix + suffix];
+        plain.copyBytes(next[0..prefix], value[0..prefix]);
+        plain.copyBytes(next[prefix..], rest[from..][0..suffix]);
+        value = next;
+        from += suffix;
+        at += next.len;
+        end.* = @intCast(start + at);
     }
-    if (ends.len > 0) {
-        ctx.scratch.previous.clearRetainingCapacity();
-        try ctx.scratch.previous.appendSlice(ctx.scratch_allocator, bytes.items[prev_start..][0..prev_len]);
-    }
+    cursor.data_pos += stored;
+    previous.clearRetainingCapacity();
+    try previous.appendSlice(ctx.scratch_allocator, value);
 }
 
 fn signed(values: []u32) []i32 {
@@ -1040,7 +1057,7 @@ fn dictionaryStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRa
         },
         .delta_length_byte_array, .delta_byte_array => {
             const ends = try addSlice(ctx.allocator, &batch.dict_offsets, present);
-            try deltaArrays(step, &batch.bytes, ends, cursor.encoding == .delta_byte_array);
+            if (cursor.encoding == .delta_byte_array) try deltaArrays(step, &batch.bytes, ends) else try deltaLengthArrays(step, &batch.bytes, ends);
             for (dense, 0..) |*index, k| index.* = @intCast(first_entry + k);
         },
         else => return error.UnsupportedEncoding,
@@ -1109,8 +1126,8 @@ fn byteArrayStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRan
     const dense_ends = ends[0..present];
     switch (cursor.encoding) {
         .plain => try plainArrays(step, dense_ends, &batch.bytes),
-        .delta_length_byte_array => try deltaArrays(step, &batch.bytes, dense_ends, false),
-        .delta_byte_array => try deltaArrays(step, &batch.bytes, dense_ends, true),
+        .delta_length_byte_array => try deltaLengthArrays(step, &batch.bytes, dense_ends),
+        .delta_byte_array => try deltaArrays(step, &batch.bytes, dense_ends),
         .plain_dictionary, .rle_dictionary => if (present > 0) {
             if (ctx.scratch.dict_count == 0) return error.CorruptPage;
             const decoder = try indexDecoder(step);
@@ -1163,7 +1180,7 @@ fn fixedStep(step: Step, counts: Counts, validity: ?BitRange) Error!void {
             const temp = &ctx.scratch.temp_bytes;
             temp.clearRetainingCapacity();
             try ctx.scratch.temp_ends.resize(ctx.scratch_allocator, present);
-            try deltaArrays(step, temp, ctx.scratch.temp_ends.items, true);
+            try deltaArrays(step, temp, ctx.scratch.temp_ends.items);
             const ends = ctx.scratch.temp_ends.items;
             var dense: usize = 0;
             for (0..slots) |i| {
