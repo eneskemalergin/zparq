@@ -13,6 +13,7 @@ const c = @import("clib.zig");
 const brotli = @import("brotli.zig");
 const compat = @import("compat.zig");
 const metadata = @import("metadata.zig");
+const snappy = @import("snappy.zig");
 
 pub const Error = error{
     UnsupportedCompression,
@@ -54,7 +55,7 @@ pub fn decompress(scratch: *Scratch, codec: metadata.Codec, src: []const u8, dst
             if (src.len != dst.len) return error.DecompressedSizeMismatch;
             @memcpy(dst, src);
         },
-        .snappy => try decodeSnappy(src, dst),
+        .snappy => try snappy.decode(src, dst),
         .gzip => try decodeGzip(scratch, src, dst),
         .zstd => try decodeZstd(scratch, src, dst),
         .lz4 => try decodeLz4Hadoop(src, dst),
@@ -67,10 +68,10 @@ pub fn decompress(scratch: *Scratch, codec: metadata.Codec, src: []const u8, dst
 /// The stored bytes of a page that are read as they are decoded, in pieces.
 pub const Pieces = struct {
     context: *anyopaque,
-    /// Returns the next piece and sets its length, or returns null when it cannot be
-    /// read. A piece stays valid until the next call. The first one holds at least
-    /// 5 bytes, or the whole page.
-    next: *const fn (context: *anyopaque, length: *usize) callconv(.c) ?[*]const u8,
+    /// Returns the last `unread` bytes of the piece before, and those that follow them, or null
+    /// when they cannot be read. A piece stays valid until the next call. It holds more than
+    /// `snappy.Decoder.ahead` bytes, unless the page ends with it.
+    next: *const fn (context: *anyopaque, unread: usize) ?[]const u8,
     /// Bytes of all pieces together.
     len: usize,
 };
@@ -83,10 +84,26 @@ pub fn readsPieces(codec: metadata.Codec) bool {
 /// Decompresses a page whose stored bytes come in pieces into exactly `dst.len` bytes.
 pub fn decompressPieces(codec: metadata.Codec, pieces: Pieces, dst: []u8) Error!void {
     if (!readsPieces(codec)) return error.UnsupportedCompression;
-    switch (c.zparq_snappy_uncompress_pieces(pieces.context, pieces.next, pieces.len, dst.ptr, dst.len)) {
-        0 => {},
-        2 => return error.DecompressedSizeMismatch,
-        else => return error.CorruptCompressedData,
+    var decoder: snappy.Decoder = .{};
+    var piece = pieces.next(pieces.context, 0) orelse return error.CorruptCompressedData;
+    var left = pieces.len - piece.len;
+    const head = snappy.header(piece) orelse return error.CorruptCompressedData;
+    if (head.size != dst.len) return error.DecompressedSizeMismatch;
+    piece = piece[head.first..];
+    var at: usize = 0;
+    while (true) {
+        const part = decoder.decode(piece, left == 0, dst, at);
+        at = part.end;
+        // A piece that stops early for another reason than its end is not followed by a good one.
+        if (part.bad_copy or part.read > piece.len) return error.CorruptCompressedData;
+        const unread = piece.len - part.read;
+        if (left == 0) {
+            if (unread > 0 or at != dst.len or !decoder.isDone()) return error.CorruptCompressedData;
+            return;
+        }
+        if (unread >= snappy.Decoder.ahead) return error.CorruptCompressedData;
+        piece = pieces.next(pieces.context, unread) orelse return error.CorruptCompressedData;
+        left -= piece.len - unread;
     }
 }
 
@@ -171,13 +188,22 @@ pub const EncodeError = error{ OutOfMemory, OutputTooSmall, CompressionFailed, U
 /// Compresses pages, one at a time. Compressor state that the library keeps
 /// between calls is created on the codec's first page and reused: the gzip
 /// compressor (libdeflate level 1) and the Zstd context, which takes any level.
-/// `deinit` frees both. Snappy and LZ4_RAW and LZ4 calls are stateless, and
-/// Brotli's one-shot call creates its state for each page.
+/// `init` allocates the table of the Snappy encoder, and `deinit` frees all three.
+/// LZ4_RAW and LZ4 calls are stateless, and Brotli's one-shot call creates its
+/// state for each page.
 pub const Encoder = struct {
     gzip: ?*c.Compressor = null,
     zstd: ?*c.ZstdCompressor = null,
+    /// Null in an encoder that gets no Snappy page.
+    table: ?*snappy.Encoder = null,
 
-    pub fn deinit(encoder: *Encoder) void {
+    /// `with_snappy` tells whether a page may be compressed with Snappy.
+    pub fn init(allocator: std.mem.Allocator, with_snappy: bool) error{OutOfMemory}!Encoder {
+        return .{ .table = if (with_snappy) try allocator.create(snappy.Encoder) else null };
+    }
+
+    pub fn deinit(encoder: *Encoder, allocator: std.mem.Allocator) void {
+        if (encoder.table) |table| allocator.destroy(table);
         if (encoder.gzip) |compressor| c.libdeflate_free_compressor(compressor);
         if (encoder.zstd) |context| _ = c.ZSTD_freeCCtx(context);
         encoder.* = undefined;
@@ -189,7 +215,7 @@ pub const Encoder = struct {
         return switch (codec) {
             .gzip => len + len / 8 + 1024,
             .zstd => c.ZSTD_compressBound(len),
-            .snappy => c.snappy_max_compressed_length(len),
+            .snappy => snappy.maxEncodedSize(len),
             .lz4_raw => lz4BlockBound(len),
             .lz4 => blk: {
                 const block = lz4BlockBound(len);
@@ -232,9 +258,8 @@ pub const Encoder = struct {
                 return size;
             },
             .snappy => {
-                var size = dst.len;
-                if (c.snappy_compress(src.ptr, src.len, dst.ptr, &size) != 0) return error.CompressionFailed;
-                return size;
+                if (src.len > std.math.maxInt(u32)) return error.CompressionFailed;
+                return encoder.table.?.encode(src, dst);
             },
             .lz4_raw => return compressLz4Block(src, dst),
             .lz4 => {
@@ -250,18 +275,6 @@ pub const Encoder = struct {
         }
     }
 };
-
-/// Decodes one raw Snappy block into the caller's separate output buffer,
-/// with libsnappy (the system library, or the vendored one; see build.zig).
-/// The block's declared length must equal `dst.len`.
-fn decodeSnappy(src: []const u8, dst: []u8) Error!void {
-    var declared: usize = 0;
-    if (c.snappy_uncompressed_length(src.ptr, src.len, &declared) != 0) return error.CorruptCompressedData;
-    if (declared != dst.len) return error.DecompressedSizeMismatch;
-    var written = dst.len;
-    if (c.snappy_uncompress(src.ptr, src.len, dst.ptr, &written) != 0) return error.CorruptCompressedData;
-    if (written != dst.len) return error.DecompressedSizeMismatch;
-}
 
 /// The size of one Hadoop LZ4 frame's header: the input size and the block size,
 /// each a big-endian u32.
@@ -345,18 +358,18 @@ const TestPieces = struct {
     size: usize,
     available: usize,
     /// Each piece is a copy that the next call overwrites, as a file's pieces are.
-    buffer: [128]u8 = undefined,
+    buffer: [2 * snappy.Decoder.ahead]u8 = undefined,
     pos: usize = 0,
 
-    fn next(context: *anyopaque, length: *usize) callconv(.c) ?[*]const u8 {
+    fn next(context: *anyopaque, unread: usize) ?[]const u8 {
         const pieces: *TestPieces = @ptrCast(@alignCast(context));
+        pieces.pos -= unread;
         const count = @min(pieces.size, pieces.bytes.len - pieces.pos);
         if (pieces.pos + count > pieces.available) return null;
         @memset(&pieces.buffer, 0xaa);
         @memcpy(pieces.buffer[0..count], pieces.bytes[pieces.pos..][0..count]);
         pieces.pos += count;
-        length.* = count;
-        return &pieces.buffer;
+        return pieces.buffer[0..count];
     }
 
     fn decode(pieces: *TestPieces, dst: []u8) Error!void {
@@ -374,11 +387,11 @@ test "[property] - [snappy pieces]: a block decodes the same however it is cut" 
     for (&raw, 0..) |*byte, i| byte.* = if (i % 600 < 250) prng.random().int(u8) else @intCast(i % 11);
     const block = try gpa.alloc(u8, Encoder.maxCompressedSize(.snappy, raw.len));
     defer gpa.free(block);
-    var encoder: Encoder = .{};
-    defer encoder.deinit();
+    var encoder: Encoder = try .init(gpa, true);
+    defer encoder.deinit(gpa);
     const bytes = block[0..try encoder.compress(.{ .codec = .snappy }, &raw, block)];
     var out: [raw.len + 1]u8 = undefined;
-    for (5..129) |size| {
+    for (snappy.Decoder.ahead + 1..2 * snappy.Decoder.ahead + 1) |size| {
         var pieces: TestPieces = .{ .bytes = bytes, .size = size, .available = bytes.len };
         @memset(&out, 0);
         try pieces.decode(out[0..raw.len]);
@@ -402,8 +415,8 @@ test "[unit] - [encoder]: round-trips pages of every writable codec through the 
     var raw: [70_000]u8 = undefined;
     for (&raw, 0..) |*byte, i| byte.* = if (i % 7 == 0) random.int(u8) else @intCast(i % 13);
     var out: [70_000]u8 = undefined;
-    var encoder: Encoder = .{};
-    defer encoder.deinit();
+    var encoder: Encoder = try .init(std.testing.allocator, true);
+    defer encoder.deinit(std.testing.allocator);
     for ([_]metadata.Codec{ .gzip, .zstd, .snappy, .lz4, .lz4_raw, .brotli }) |codec| {
         const packed_bytes = try std.testing.allocator.alloc(u8, Encoder.maxCompressedSize(codec, raw.len));
         defer std.testing.allocator.free(packed_bytes);
@@ -423,7 +436,7 @@ test "[unit] - [encoder]: LZ4 pages are one Hadoop frame holding their sizes" {
     defer scratch.deinit(std.testing.allocator);
     const text = "lz4 frame, lz4 frame, lz4 frame, lz4 frame";
     var encoder: Encoder = .{};
-    defer encoder.deinit();
+    defer encoder.deinit(std.testing.allocator);
     const packed_bytes = try std.testing.allocator.alloc(u8, Encoder.maxCompressedSize(.lz4, text.len));
     defer std.testing.allocator.free(packed_bytes);
     const len = try encoder.compress(.{ .codec = .lz4 }, text, packed_bytes);
@@ -437,7 +450,7 @@ test "[unit] - [encoder]: LZ4 pages are one Hadoop frame holding their sizes" {
 test "[unit] - [encoder]: keeps one zstd context and one gzip compressor across pages" {
     var packed_bytes: [2048]u8 = undefined;
     var encoder: Encoder = .{};
-    defer encoder.deinit();
+    defer encoder.deinit(std.testing.allocator);
     _ = try encoder.compress(.{ .codec = .zstd }, "abcabcabcabc", &packed_bytes);
     _ = try encoder.compress(.{ .codec = .gzip }, "abcabcabcabc", &packed_bytes);
     const first = encoder;
@@ -452,7 +465,7 @@ test "[edge] - [encoder]: every level bound of a codec decodes to its input" {
     var scratch: Scratch = .{};
     defer scratch.deinit(std.testing.allocator);
     var encoder: Encoder = .{};
-    defer encoder.deinit();
+    defer encoder.deinit(std.testing.allocator);
     const text = comptime compat.repeatSlice("the quick brown fox jumps over the lazy dog ", 40);
     var out: [text.len]u8 = undefined;
     for ([_]struct { codec: metadata.Codec, levels: [2]i32 }{
@@ -476,109 +489,6 @@ test "[edge] - [encoder]: every level bound of a codec decodes to its input" {
         try std.testing.expectError(error.UnsupportedCompression, (Compression{ .codec = codec, .level = 1 }).check());
     }
     try std.testing.expectError(error.UnsupportedCompression, (Compression{ .codec = .lzo }).check());
-}
-
-test "[unit] - [snappy]: decodes literals and every copy tag" {
-    var out: [65]u8 = undefined;
-    try decodeSnappy(&.{0}, out[0..0]);
-    try decodeSnappy(&.{ 9, 8, 'a', 'b', 'c', 9, 3 }, out[0..9]);
-    try std.testing.expectEqualStrings("abcabcabc", out[0..9]);
-    try decodeSnappy(&.{ 65, 0, 'x', 254, 1, 0 }, &out);
-    try std.testing.expectEqualStrings(&@as([65]u8, @splat('x')), &out);
-    try decodeSnappy(&.{ 6, 8, 'a', 'b', 'c', 11, 3, 0, 0, 0 }, out[0..6]);
-    try std.testing.expectEqualStrings("abcabc", out[0..6]);
-
-    for (1..5) |width| {
-        var encoded: [70]u8 = @splat(0);
-        encoded[0] = 64;
-        encoded[1] = @intCast((59 + width) << 2);
-        encoded[2] = 63;
-        @memset(encoded[2 + width ..][0..64], 'y');
-        try decodeSnappy(encoded[0 .. 2 + width + 64], out[0..64]);
-        try std.testing.expectEqualStrings(&@as([64]u8, @splat('y')), out[0..64]);
-    }
-}
-
-test "[property] - [snappy]: overlapping copies reproduce their seed pattern" {
-    var encoded: [136]u8 = undefined;
-    var out: [128]u8 = undefined;
-    for (1..65) |offset| {
-        for (1..65) |length| {
-            const total = offset + length;
-            var pos: usize = 1;
-            encoded[0] = @intCast(total & 0x7f);
-            if (total >= 128) {
-                encoded[0] |= 0x80;
-                encoded[1] = 1;
-                pos += 1;
-            }
-            if (offset <= 60) {
-                encoded[pos] = @intCast((offset - 1) << 2);
-                pos += 1;
-            } else {
-                encoded[pos] = 240;
-                encoded[pos + 1] = @intCast(offset - 1);
-                pos += 2;
-            }
-            for (0..offset) |i| encoded[pos + i] = @intCast(i);
-            pos += offset;
-            encoded[pos] = @intCast(((length - 1) << 2) | 2);
-            encoded[pos + 1] = @intCast(offset);
-            encoded[pos + 2] = 0;
-            pos += 3;
-            try decodeSnappy(encoded[0..pos], out[0..total]);
-            for (out[0..total], 0..) |byte, i| try std.testing.expectEqual(@as(u8, @intCast(i % offset)), byte);
-        }
-    }
-}
-
-test "[failure] - [snappy]: rejects truncation, invalid offsets, and size mismatches" {
-    var out: [9]u8 = undefined;
-    const valid = [_]u8{ 9, 8, 'a', 'b', 'c', 9, 3 };
-    for (0..valid.len) |end| {
-        try std.testing.expectError(error.CorruptCompressedData, decodeSnappy(valid[0..end], &out));
-    }
-    for ([_][]const u8{
-        &.{ 1, 1, 0 },                        &.{ 1, 2, 1, 0 },    &.{ 1, 3, 1, 0, 0, 0 },
-        &.{ 1, 240 },                         &.{ 1, 0 },          &.{ 1, 4, 'a', 'b' },
-        &.{ 0xff, 0xff, 0xff, 0xff, 0x10 },   &.{ 1, 3, 1, 0, 0 }, &.{ 1, 254, 1 },
-        &.{ 1, 252, 0xff, 0xff, 0xff, 0xff },
-    }) |bytes| try std.testing.expectError(error.CorruptCompressedData, decodeSnappy(bytes, out[0..1]));
-    try std.testing.expectError(error.DecompressedSizeMismatch, decodeSnappy(&.{0}, out[0..1]));
-    try std.testing.expectError(error.CorruptCompressedData, decodeSnappy(&.{ 0, 0, 'x' }, out[0..0]));
-}
-
-test "[edge] - [snappy]: accepts copy offsets beyond 64 KiB" {
-    const literal_len = 65_537;
-    const encoded = try std.testing.allocator.alloc(u8, literal_len + 12);
-    defer std.testing.allocator.free(encoded);
-    const out = try std.testing.allocator.alloc(u8, literal_len + 1);
-    defer std.testing.allocator.free(out);
-    // Output length 65538; a 3-byte literal length; COPY_4 at offset 65537.
-    @memcpy(encoded[0..7], &[_]u8{ 0x82, 0x80, 4, 248, 0, 0, 1 });
-    for (encoded[7..][0..literal_len], 0..) |*byte, i| byte.* = @intCast(i % 251);
-    @memcpy(encoded[7 + literal_len ..], &[_]u8{ 3, 1, 0, 1, 0 });
-    try decodeSnappy(encoded, out);
-    try std.testing.expectEqualSlices(u8, encoded[7..][0..literal_len], out[0..literal_len]);
-    try std.testing.expectEqual(@as(u8, 0), out[literal_len]);
-}
-
-test "[property] - [snappy]: bounded arbitrary input never writes outside output" {
-    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
-    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
-    const random = prng.random();
-    var input: [40]u8 = undefined;
-    var guarded: [66]u8 = undefined;
-    for (0..2000) |_| {
-        random.bytes(&input);
-        const len = random.uintAtMost(usize, 64);
-        @memset(&guarded, 0xa5);
-        decodeSnappy(input[0..random.uintAtMost(usize, input.len)], guarded[1..][0..len]) catch |err| {
-            try std.testing.expect(err == error.CorruptCompressedData or err == error.DecompressedSizeMismatch);
-        };
-        try std.testing.expectEqual(@as(u8, 0xa5), guarded[0]);
-        for (guarded[len + 1 ..]) |byte| try std.testing.expectEqual(@as(u8, 0xa5), byte);
-    }
 }
 
 test "[property] - [zstd]: validates frame sizes, concatenation, checksums, and truncation" {

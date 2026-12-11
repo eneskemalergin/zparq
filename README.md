@@ -56,7 +56,7 @@ zparq needs Zig 0.16.0 or 0.17.1 and these system libraries (Fedora package name
 - `lz4-devel`: LZ4 and LZ4_RAW pages, and LZ4 frames in Arrow IPC.
 - `libdeflate-devel`: Gzip pages.
 
-The first build downloads Snappy 1.2.2 and compiles it in; `-Dsnappy=system` links the system libsnappy (`snappy-devel`) instead. From a checkout:
+Snappy pages need no library. From a checkout:
 
 ```sh
 zig build test --summary all
@@ -169,7 +169,7 @@ Not supported:
 
 ## License
 
-zparq is licensed under the [Apache License, Version 2.0](LICENSE). The default build compiles in snappy 1.2.2, licensed BSD 3-clause. The logo and section strips in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0. [`NOTICE`](NOTICE) has the details of both.
+zparq is licensed under the [Apache License, Version 2.0](LICENSE). Its Snappy encoder and decoder follow snappy 1.2.2, licensed BSD 3-clause. The logo and section strips in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0. [`NOTICE`](NOTICE) has the details of both.
 
 <p align="center">
   <picture>

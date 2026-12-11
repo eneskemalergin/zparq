@@ -257,7 +257,7 @@ pub const window_step = 8192;
 /// Whether the page that `header` describes is read through a window. Its values must lie in
 /// the order in which they are decoded.
 pub fn readsWindow(compression: metadata.Codec, column: Column, header: page.Header) bool {
-    if (!snappy_window.available or compression != .snappy or header.uncompressed_size < window_from) return false;
+    if (compression != .snappy or header.uncompressed_size < window_from) return false;
     const info = header.data orelse return false;
     if (header.page_type != .data_page or column.physical_type == .boolean) return false;
     if (column.max_repetition_level > 0 and info.repetition_level_encoding != .rle) return false;

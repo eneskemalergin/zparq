@@ -206,12 +206,16 @@ pub const FileOutput = struct {
     payload: std.Io.Writer.Allocating,
     header: std.Io.Writer.Allocating,
     compressed: std.Io.Writer.Allocating,
-    encoder: codec.Encoder = .{},
+    encoder: codec.Encoder,
     /// Definition levels of a flat page with nulls, and dictionary indices of a page of numbers.
     levels: std.ArrayList(u8) = .empty,
     indices: std.ArrayList(u32) = .empty,
 
-    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, options: WriterOptions) FileOutput {
+    /// `leaves` are the columns whose chunks the file will hold.
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, options: WriterOptions, leaves: []const Leaf) error{OutOfMemory}!FileOutput {
+        const with_snappy = for (leaves) |leaf| {
+            if (leaf.compression.codec == .snappy) break true;
+        } else false;
         return .{
             .allocator = allocator,
             .sink = sink,
@@ -219,6 +223,9 @@ pub const FileOutput = struct {
             .payload = .init(allocator),
             .header = .init(allocator),
             .compressed = .init(allocator),
+            // Allocated before all that grows. Between buffers that come and go it would keep
+            // the holes that they leave apart.
+            .encoder = try .init(allocator, with_snappy),
         };
     }
 
@@ -232,7 +239,7 @@ pub const FileOutput = struct {
         out.payload.deinit();
         out.header.deinit();
         out.compressed.deinit();
-        out.encoder.deinit();
+        out.encoder.deinit(allocator);
         out.levels.deinit(allocator);
         out.indices.deinit(allocator);
         out.* = undefined;

@@ -11,15 +11,11 @@
 
 const std = @import("std");
 
-const build_options = @import("build_options");
-const c = @import("clib.zig");
+const snappy = @import("snappy.zig");
 
 pub const Error = error{ CorruptCompressedData, DecompressedSizeMismatch, Truncated, OutOfMemory };
 
 pub const Buffer = std.array_list.Aligned(u8, .@"16");
-
-/// Whether the build has the decoder. The system's libsnappy decodes whole blocks only.
-pub const available = build_options.snappy_parts;
 
 /// Bytes that a window holds, and those of a block that Snappy's encoders compress alone.
 pub const capacity = 128 * 1024;
@@ -31,8 +27,9 @@ const longest_copy = 64;
 /// The stored bytes of a page.
 pub const Source = struct {
     context: *anyopaque,
-    /// Returns up to `size` bytes, at least one, from `offset` in the page on, or null when
-    /// they cannot be read. They stay valid until the next call.
+    /// Returns `size` bytes from `offset` in the page on, or as many as it can hold, which is
+    /// more than `snappy.Decoder.ahead`, or null when they cannot be read. They stay valid until
+    /// the next call.
     read: *const fn (context: *anyopaque, offset: usize, size: usize) ?[]const u8,
 };
 
@@ -46,21 +43,15 @@ pub const Window = struct {
     /// The part of the body that the buffer holds from its first byte on.
     start: usize = 0,
     end: usize = 0,
-    /// What is left of a literal that the part ends in.
-    literal: usize = 0,
+    decoder: snappy.Decoder = .{},
     /// Whether copies cross blocks, so that the last 64 KiB stay when the part moves.
     slides: bool,
 
     pub fn init(source: Source, stored_size: usize, size: usize, slides: bool) Error!Window {
-        const head = source.read(source.context, 0, @min(stored_size, 5)) orelse return error.Truncated;
-        var declared: u64 = 0;
-        for (head, 0..) |byte, i| {
-            declared |= @as(u64, byte & 0x7f) << @intCast(7 * i);
-            if (byte >= 0x80) continue;
-            if (declared != size) return error.DecompressedSizeMismatch;
-            return .{ .size = size, .stored_size = stored_size, .first = i + 1, .stored = i + 1, .slides = slides };
-        }
-        return error.CorruptCompressedData;
+        const front = source.read(source.context, 0, @min(stored_size, 5)) orelse return error.Truncated;
+        const head = snappy.header(front) orelse return error.CorruptCompressedData;
+        if (head.size != size) return error.DecompressedSizeMismatch;
+        return .{ .size = size, .stored_size = stored_size, .first = head.first, .stored = head.first, .slides = slides };
     }
 
     /// Makes `buffer` hold the body from `from` to `from + count`, or to its end. No later call
@@ -94,13 +85,11 @@ pub const Window = struct {
     /// Decompresses the rest of the body and checks that the page ends with it.
     pub fn finish(window: *Window, allocator: std.mem.Allocator, buffer: *Buffer, source: Source) Error!void {
         while (window.end < window.size) try window.reach(allocator, buffer, source, window.end, 1);
-        if (window.stored != window.stored_size or window.literal != 0) return error.CorruptCompressedData;
+        if (window.stored != window.stored_size or !window.decoder.isDone()) return error.CorruptCompressedData;
     }
 
     /// Fills `bytes` from the end of the part on. Returns false at a copy from before the part.
     fn extend(window: *Window, bytes: []u8, source: Source) Error!bool {
-        // Without the decoder no page is read through a window.
-        if (comptime !available) unreachable;
         const limit = @min(bytes.len, window.size - window.start);
         while (window.end - window.start < limit) {
             const left = window.stored_size - window.stored;
@@ -109,16 +98,15 @@ pub const Window = struct {
             const room = limit - (window.end - window.start);
             const wanted = room / 32 + 512 + @as(usize, @intCast(@as(u128, room) * window.stored_size / window.size));
             const input = source.read(source.context, window.stored, @min(left, wanted)) orelse return error.Truncated;
-            var used: usize = 0;
-            var at = window.end - window.start;
-            const outcome = c.zparq_snappy_decode_part(input.ptr, input.len, &used, bytes.ptr, &at, limit, &window.literal);
-            const idle = used == 0 and at == window.end - window.start;
-            window.stored += used;
-            window.end = window.start + at;
-            if (outcome == 2 and window.start > 0) return false;
-            if (outcome != 0) return error.CorruptCompressedData;
+            const at = window.end - window.start;
+            const part = window.decoder.decode(input, input.len == left, bytes[0..limit], at);
+            // The page ends inside an element.
+            if (part.read > input.len) return error.CorruptCompressedData;
+            window.stored += part.read;
+            window.end = window.start + part.end;
+            if (part.bad_copy) return if (window.start > 0) false else error.CorruptCompressedData;
             // The next element does not fit the room, or the page ends inside it.
-            if (idle) break;
+            if (part.read == 0 and part.end == at) break;
         }
         return true;
     }
@@ -150,11 +138,21 @@ const TestSource = struct {
     }
 };
 
+/// Returns the block of `raw`, which the caller frees.
+fn encodeBody(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
+    const encoder = try gpa.create(snappy.Encoder);
+    defer gpa.destroy(encoder);
+    const room = try gpa.alloc(u8, snappy.maxEncodedSize(raw.len));
+    defer gpa.free(room);
+    return gpa.dupe(u8, room[0..encoder.encode(raw, room)]);
+}
+
 /// Reads the body of `stored` in steps of random sizes and checks each against `raw`. Returns
 /// whether the page was decompressed whole.
 fn expectBody(random: std.Random, stored: []const u8, raw: []const u8, slides: bool) !bool {
     const gpa = std.testing.allocator;
-    var from: TestSource = .{ .bytes = stored, .piece = random.intRangeAtMost(usize, 5, stored.len + 5), .readable = stored.len };
+    const least = snappy.Decoder.ahead + 1;
+    var from: TestSource = .{ .bytes = stored, .piece = random.intRangeAtMost(usize, least, stored.len + least), .readable = stored.len };
     var buffer: Buffer = .empty;
     defer buffer.deinit(gpa);
     try buffer.ensureTotalCapacityPrecise(gpa, @min(raw.len, capacity));
@@ -171,7 +169,6 @@ fn expectBody(random: std.Random, stored: []const u8, raw: []const u8, slides: b
 }
 
 test "[property] - [snappy window]: a body read in parts is the body read whole" {
-    if (!available) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var prng: std.Random.DefaultPrng = .init(std.testing.random_seed);
     const random = prng.random();
@@ -190,15 +187,12 @@ test "[property] - [snappy window]: a body read in parts is the body read whole"
         }
         i += part.len;
     }
-    var length: usize = c.snappy_max_compressed_length(raw.len);
-    const stored = try gpa.alloc(u8, length);
+    const stored = try encodeBody(gpa, raw);
     defer gpa.free(stored);
-    try std.testing.expectEqual(@as(c_int, 0), c.snappy_compress(raw.ptr, raw.len, stored.ptr, &length));
-    for ([_]bool{ false, true }) |slides| try std.testing.expect(!try expectBody(random, stored[0..length], raw, slides));
+    for ([_]bool{ false, true }) |slides| try std.testing.expect(!try expectBody(random, stored, raw, slides));
 }
 
 test "[edge] - [snappy window]: a copy from before the window gives the page whole" {
-    if (!available) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var prng: std.Random.DefaultPrng = .init(1);
     // Literals of 60 bytes, each followed by a copy of 64 from `offset` bytes back, once the
@@ -233,19 +227,16 @@ test "[edge] - [snappy window]: a copy from before the window gives the page who
 }
 
 test "[failure] - [snappy window]: a damaged or short page fails, and leaks nothing" {
-    if (!available) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var prng: std.Random.DefaultPrng = .init(std.testing.random_seed);
     const random = prng.random();
     const raw = try gpa.alloc(u8, 300_000);
     defer gpa.free(raw);
     for (raw, 0..) |*byte, i| byte.* = if (i / 1000 % 3 == 0) random.int(u8) else @truncate(i / 7);
-    var length: usize = c.snappy_max_compressed_length(raw.len);
-    const stored = try gpa.alloc(u8, length);
+    const stored = try encodeBody(gpa, raw);
     defer gpa.free(stored);
-    try std.testing.expectEqual(@as(c_int, 0), c.snappy_compress(raw.ptr, raw.len, stored.ptr, &length));
     for (0..40) |round| {
-        const bytes = try gpa.dupe(u8, stored[0..length]);
+        const bytes = try gpa.dupe(u8, stored);
         defer gpa.free(bytes);
         var from: TestSource = .{ .bytes = bytes, .piece = 100_000, .readable = bytes.len };
         var size = bytes.len;

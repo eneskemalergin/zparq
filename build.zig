@@ -29,46 +29,7 @@ pub fn build(b: *std.Build) void {
     module.linkSystemLibrary("brotlienc", .{});
     module.linkSystemLibrary("deflate", .{});
     module.linkSystemLibrary("lz4", .{});
-    // Snappy pages are decoded by snappy 1.2.2 compiled into the module by
-    // default, or by the system libsnappy with `-Dsnappy=system`. The default
-    // build fetches the `snappy` dependency of build.zig.zon, the release tarball
-    // (SHA-256 90f74bc1fbf78a6c56b3c4a082a05103b3a56bb17bca1a27e052ea11723292dc);
-    // the system build fetches nothing. A shared library built with default
-    // symbol visibility keeps calls between its own functions out of line,
-    // which slows Snappy decoding; the vendored build avoids that.
-    const snappy = b.option(enum { system, vendored }, "snappy", "Snappy decoder: snappy 1.2.2 fetched from build.zig.zon and compiled in (default), or the system libsnappy") orelse .vendored;
-    options.addOption(bool, "snappy_parts", snappy == .vendored);
     module.addOptions("build_options", options);
-    switch (snappy) {
-        .system => module.linkSystemLibrary("snappy", .{}),
-        .vendored => if (b.lazyDependency("snappy", .{})) |upstream| {
-            // The public header is the one upstream's CMake build generates.
-            const public_header = b.addConfigHeader(.{
-                .style = .{ .cmake = upstream.path("snappy-stubs-public.h.in") },
-                .include_path = "snappy-stubs-public.h",
-            }, .{
-                .PROJECT_VERSION_MAJOR = 1,
-                .PROJECT_VERSION_MINOR = 2,
-                .PROJECT_VERSION_PATCH = 2,
-                .HAVE_SYS_UIO_H_01 = 1,
-            });
-            const common = [_][]const u8{ "-std=c++17", "-fno-exceptions", "-fno-rtti", "-fno-semantic-interposition", "-DHAVE_BUILTIN_CTZ=1", "-DHAVE_BUILTIN_EXPECT=1", "-DHAVE_BUILTIN_PREFETCH=1", "-DHAVE_ATTRIBUTE_ALWAYS_INLINE=1" };
-            const flags = b.dupeStrings(if (optimize == @TypeOf(optimize).Debug) &common else &(common ++ [_][]const u8{"-DNDEBUG"}));
-            module.addConfigHeader(public_header);
-            module.addIncludePath(upstream.path("."));
-            module.addCSourceFiles(.{
-                .root = upstream.path("."),
-                .files = &.{ "snappy-sinksource.cc", "snappy-stubs-internal.cc", "snappy-c.cc" },
-                .flags = flags,
-                .language = .cpp,
-            });
-            // Takes the place of snappy.cc, which it includes.
-            module.addCSourceFiles(.{ .files = &.{"src/snappy_build.cc"}, .flags = flags, .language = .cpp });
-        },
-    }
-    // Snappy reads a block in pieces only through its C++ interface.
-    module.addCSourceFiles(.{ .files = &.{"src/snappy_pieces.cc"}, .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" }, .language = .cpp });
-    module.link_libcpp = true;
 
     // Zig 0.17 takes the paths of a format step as LazyPath values; Zig 0.16 takes strings.
     const fmt_paths = if (comptime builtin.zig_version.minor >= 17)

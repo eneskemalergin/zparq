@@ -558,6 +558,8 @@ const PieceReader = struct {
     buffer: []u8,
     pos: u64,
     left: usize,
+    /// Bytes of the piece that `buffer` holds.
+    held: usize = 0,
     /// The checksum of the pieces read so far, when the page has one to compare.
     crc: ?u32,
     failure: ?reader_mod.ReadError = null,
@@ -573,18 +575,19 @@ const PieceReader = struct {
         return .{ .context = source, .next = next, .len = source.left };
     }
 
-    fn next(context: *anyopaque, length: *usize) callconv(.c) ?[*]const u8 {
+    fn next(context: *anyopaque, unread: usize) ?[]const u8 {
         const source: *PieceReader = @ptrCast(@alignCast(context));
-        const piece = source.buffer[0..@min(source.buffer.len, source.left)];
-        source.pages.readAt(piece, source.pos) catch |err| {
+        @memmove(source.buffer[0..unread], source.buffer[source.held - unread ..][0..unread]);
+        const new = source.buffer[unread..][0..@min(source.buffer.len - unread, source.left)];
+        source.pages.readAt(new, source.pos) catch |err| {
             source.failure = err;
             return null;
         };
-        source.pos += piece.len;
-        source.left -= piece.len;
-        if (source.crc) |crc| source.crc = crc32.update(crc, piece);
-        length.* = piece.len;
-        return piece.ptr;
+        source.pos += new.len;
+        source.left -= new.len;
+        if (source.crc) |crc| source.crc = crc32.update(crc, new);
+        source.held = unread + new.len;
+        return source.buffer[0..source.held];
     }
 
     /// Called once the page was decoded, before its values or the decoder's error are
@@ -593,8 +596,7 @@ const PieceReader = struct {
         if (source.failure) |failure| return failure;
         if (source.crc == null) return;
         // A page that the decoder refused early has bytes left that the checksum covers.
-        var length: usize = undefined;
-        while (source.left > 0) _ = next(source, &length) orelse return source.failure.?;
+        while (source.left > 0) _ = next(source, 0) orelse return source.failure.?;
         if (source.crc.? != header.crc.?) return error.PageChecksumMismatch;
     }
 };
@@ -710,7 +712,6 @@ test "[unit] - [page reader]: a seek reads the index and dictionary pages before
 }
 
 test "[unit] - [page reader]: a large Snappy page is never held whole, stored or decompressed" {
-    if (!snappy_window.available) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const writer_mod = @import("writer.zig");
     const rows = 40_000;

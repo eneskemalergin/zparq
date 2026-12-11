@@ -233,7 +233,8 @@ pub const Writer = struct {
         for (options.sorting_columns) |sorting| if (sorting.column >= fields.len) return error.InvalidSchema;
         const columns = try describeLeaves(allocator, fields, leaves, options);
         errdefer allocator.free(columns);
-        var output: FileOutput = .init(allocator, sink, options);
+        var output: FileOutput = try .init(allocator, sink, options, columns);
+        errdefer output.deinit();
         try output.write(&.{"PAR1"});
         return .{ .allocator = allocator, .fields = fields, .output = output, .columns = columns };
     }

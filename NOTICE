@@ -16,10 +16,11 @@ are licensed under CC BY-SA 4.0 as well, not under the Apache License; they are 
 the library, and the assets/ directory is not part of the Zig package. The material is provided as
 is, without warranties, as the license states.
 
-== snappy 1.2.2 (BSD 3-clause), compiled into the library ==
+== snappy (BSD 3-clause), src/snappy.zig ==
 
-The default build compiles snappy 1.2.2, https://github.com/google/snappy, into the zparq module
-(`-Dsnappy=system` links the system libsnappy instead). Its license:
+The Snappy encoder makes the choices of snappy 1.2.2, https://github.com/google/snappy, and the
+decoder picks the next tag the way it does. Both are written in Zig; no code of snappy is compiled.
+Its license:
 
 Copyright 2011, Google Inc.
 All rights reserved.

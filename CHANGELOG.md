@@ -6,8 +6,9 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-Four changes need action:
+Five changes need action:
 
+- **Remove the build option `snappy`.** A build that still passes `-Dsnappy`, or `.snappy` to `b.dependency`, stops with an error.
 - **Write files again that hold a dictionary view.** Versions 0.1.0 and 0.2.0 wrote wrong values without an error when `Writer` got a view of one of `dictionary_fields` without nulls, and its own dictionary was off or had passed `max_dictionary_page_bytes`.
 - **Read again what a filter with `lt` or `gt` selected from a FLOAT column.** Versions 0.1.0 and 0.2.0 rounded the literal to FLOAT first, so they could leave out rows that match it in double precision.
 - **Write files again that got shortened statistics (`truncate_bounds`).** Versions 0.1.0 and 0.2.0 shortened some bounds to values that their column cannot hold.
@@ -33,7 +34,7 @@ Four changes need action:
 
 - **Zstd by default** (`WriterOptions.compression`): files are compressed with Zstd at level 3. They are much smaller than those without a codec, and take longer to write and read. Before, the default was no codec.
 - **Dictionaries by default** (`WriterOptions.dictionary`): the new policy `.auto` gives every type that can have a dictionary one, but only in the column chunks that it makes smaller. Files are smaller, most of all those written without a codec, and those with a codec are usually faster to read. Before, the default was a dictionary for byte arrays alone, whether it paid or not.
-- **Speed and memory** (`RecordBatchReader`, `RecordWriter`, `BufferedWriter`): reading and writing take less memory and less time, most of all for files that DuckDB wrote, for lists, for delta encodings, and for writes with a codec.
+- **Speed and memory** (`RecordBatchReader`, `RecordWriter`, `BufferedWriter`): reading and writing take less memory and less time, most of all for files that DuckDB wrote, for lists, for Snappy pages, for delta encodings, and for writes with a codec.
 - **Large Snappy pages** (`RecordBatchReader`, `ColumnCursor`):
   - A damaged page of 256 KiB or more that has no checksum can give the rows before the damage first, and then the error.
   - A view of a page of that size has at most 8,192 rows.
@@ -42,7 +43,7 @@ Four changes need action:
 - **Large page bodies:** on Linux and with libc's allocator, zparq asks for huge pages for a decompressed page of 2 MiB or more. Files written by DuckDB read 10 to 15% faster with glibc's default settings.
 - **Writing levels and indices:** runs of equal values are found 64 values at a time, and the rest is packed eight at a time, not a byte at a time. With a dictionary on every column, the measured tables are written in 5 to 16% less time, and the files are the same byte for byte.
 - **Writing nested rows:** `RecordWriter` splits up to 1,024 rows at a time into columns, not one, and finds the end of most pages from counts of their entries. A file of a million nested events takes 44% less time to read and write again, and the files are the same byte for byte.
-- **Snappy compression:** the hash table of each block is cleared 64 bytes at a time, not one. Writes with Snappy take 4 to 10% less time on the measured tables.
+- **Snappy pages** (`.compression = .snappy`): zparq encodes and decodes them itself. Their size stays about the same, and the same rows give the same bytes whatever processor zparq is built for.
 - **Clearing buffers:** null values and bitmaps are cleared 64 bytes at a time, not one. A table of mostly empty columns reads with 13% fewer instructions, and the benchmark files with up to 2.5% fewer.
 - **UTF-8 checks:** strings are checked 32 bytes at a time when they are read and written. A file of English text with some other characters reads 25% faster.
 - **Writer statistics:** the bounds of a page's numbers are taken over whole vectors, also where the column has nulls, and strings are compared by their first 16 bytes. Flat files are written 16 to 23% faster with statistics on, and the files are the same byte for byte.
@@ -52,6 +53,10 @@ Four changes need action:
 - **Small packed values:** levels and dictionary indices of up to 4 bits are unpacked eight at a time from one load. Files of lists read 4% faster.
 - **Decimals:** decimals of up to 8 bytes are widened to Arrow's 16 without a test for each value. A file with four such columns reads 3% faster.
 - **Page checksums:** libdeflate computes them, for reading and writing. Uncompressed files whose pages carry checksums, as zparq writes them, read 3 to 7 times faster.
+
+### Removed
+
+- **Snappy library** (`-Dsnappy`): a build no longer downloads snappy 1.2.2, compiles C++, or links libsnappy.
 
 ### Fixed
 

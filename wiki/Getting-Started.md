@@ -4,7 +4,7 @@ In this walk-through you build a program that opens a Parquet file and prints ea
 
 ## 1. Install Zig and the codec libraries
 
-zparq needs Zig 0.16.0 or 0.17.1. Its page codecs are the reference C and C++ libraries. All but Snappy are linked from the system; on Fedora they are these packages:
+zparq needs Zig 0.16.0 or 0.17.1. Its page codecs, all but Snappy, are the reference C libraries, linked from the system; on Fedora they are these packages:
 
 ```sh
 sudo dnf install libzstd-devel brotli-devel lz4-devel libdeflate-devel
@@ -15,7 +15,7 @@ sudo dnf install libzstd-devel brotli-devel lz4-devel libdeflate-devel
 - `lz4-devel`: LZ4 and LZ4_RAW pages, and LZ4 frames in Arrow IPC.
 - `libdeflate-devel`: Gzip pages.
 
-Snappy 1.2.2 needs no package: the build fetches its source and compiles it into the module. Build with `-Dsnappy=system` to link the system libsnappy (`snappy-devel`) instead.
+Snappy needs no package: zparq has its own encoder and decoder.
 
 ## 2. Add the dependency
 

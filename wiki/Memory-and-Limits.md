@@ -41,7 +41,7 @@ The reader's options apply to everything read through it, cursors and streams in
 - The decode budget is one budget for every selected leaf together. It covers the decoded windows, page bodies, scratch, and dictionaries, with their retained capacity, and the released storage kept for the next Arrow batch.
 - On Linux, zparq asks the kernel for huge pages (`madvise`) for a page body that spans at least one, since filling a large new buffer costs a page fault per 4 KiB otherwise. The kernel may decline, and the limits count the same bytes either way.
 - The leaves of a row group are decoded in step, so the current page body of every selected leaf is held at once. A writer that stores a whole row group's column in one page makes those bodies large. Set `max_decode_bytes` yourself for such files.
-- Snappy is the exception, since DuckDB writes such pages with it. A version 1 data page of 256 KiB or more whose values are PLAIN or dictionary encoded is decompressed as its values are read, and each leaf holds 128 KiB of it. A page whose Snappy data copies from further back than its blocks of 64 KiB, which other encoders may write, is decompressed whole. So is every page in a build with the system's libsnappy.
+- Snappy is the exception, since DuckDB writes such pages with it. A version 1 data page of 256 KiB or more whose values are PLAIN or dictionary encoded is decompressed as its values are read, and each leaf holds 128 KiB of it. A page whose Snappy data copies from further back than its blocks of 64 KiB, which other encoders may write, is decompressed whole.
 
 For a stream over a file, the peak of requested live bytes is bounded by:
 
