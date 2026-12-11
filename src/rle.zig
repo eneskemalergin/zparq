@@ -11,6 +11,7 @@
 //! is corrupt too, as in Arrow C++: no writer has a reason for one.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const thrift = @import("thrift.zig");
 
 const bits = @import("bits.zig");
@@ -144,16 +145,12 @@ pub const Decoder = struct {
         while (i < dest.len and d.phase != 0) : (i += 1) dest[i] = @truncate(d.readPacked());
         switch (d.bit_width) {
             inline 1...max_bit_width => |width| {
-                while (dest.len - i >= 8) : (i += 8) {
-                    const rest = d.bytes[d.bit_pos >> 3 ..];
-                    if (rest.len >= width + 8) {
-                        unpack8(width, T, rest, dest[i..][0..8]);
-                        d.bit_pos += @as(usize, width) * 8;
-                    } else {
-                        // The last bytes of the input: one value at a time.
-                        for (dest[i..][0..8]) |*slot| slot.* = @truncate(d.readPacked());
-                    }
-                }
+                const rest = d.bytes[d.bit_pos >> 3 ..];
+                // Groups whose load stays inside the input. The last values decode one at a time.
+                const groups = if (rest.len < loadSize(width)) 0 else @min((dest.len - i) / 8, (rest.len - loadSize(width)) / width + 1);
+                for (0..groups) |group| unpack8(width, T, rest[group * width ..], dest[i + 8 * group ..][0..8]);
+                i += 8 * groups;
+                d.bit_pos += 8 * groups * width;
             },
             else => unreachable,
         }
@@ -193,19 +190,41 @@ fn fillRun(comptime T: type, dest: []T, value: T) void {
     while (i < dest.len) : (i += 1) dest[i] = value;
 }
 
+/// Whether one instruction moves any bytes within each half of 32, and another shifts eight
+/// numbers, each by a count of its own.
+const has_wide_shuffles = builtin.cpu.arch == .x86_64 and builtin.cpu.has(.x86, .avx2);
+
+/// The bytes that `unpack8` reads.
+fn loadSize(comptime width: comptime_int) comptime_int {
+    if (width <= 4) return 4;
+    return if (has_wide_shuffles and width <= 25) width / 2 + 16 else 7 * width / 8 + 8;
+}
+
 /// Unpacks 8 values of `width` bits, packed LSB first from the start of
-/// `bytes`, which holds at least `width + 8` bytes. Up to 4 bits, the values are one
-/// 32-bit word, shifted by a different count in each lane of a vector. Wider, each value
-/// is one unaligned 64-bit load at its first byte, shifted down to its bit.
+/// `bytes`, which holds at least `loadSize(width)` bytes. Up to 4 bits, the values are one
+/// 32-bit word, shifted by a different count in each lane of a vector. Up to 25 bits, a
+/// shuffle brings the four bytes that hold a value into its lane. Else each value is one
+/// unaligned 64-bit load at its first byte, shifted down to its bit.
 fn unpack8(comptime width: comptime_int, comptime T: type, bytes: []const u8, out: *[8]T) void {
-    if (width <= 4) {
-        const words: @Vector(8, u32) = @splat(std.mem.readInt(u32, bytes[0..4], .little));
-        const shifts: @Vector(8, u5) = comptime shifts: {
-            var counts: [8]u5 = undefined;
-            for (&counts, 0..) |*count, j| count.* = j * width;
-            break :shifts counts;
+    if (width <= 4 or (has_wide_shuffles and width <= 25)) {
+        comptime var shifts: [8]u5 = undefined;
+        const words: @Vector(8, u32) = if (width <= 4) blk: {
+            inline for (&shifts, 0..) |*shift, j| shift.* = j * width;
+            break :blk @splat(std.mem.readInt(u32, bytes[0..4], .little));
+        } else blk: {
+            // The first four values lie in the first 16 bytes, and the others in 16 from the
+            // byte on in which the fifth begins.
+            const halves: [2][16]u8 = .{ bytes[0..16].*, bytes[width / 2 ..][0..16].* };
+            comptime var order: [32]i32 = undefined;
+            inline for (&shifts, 0..) |*shift, j| {
+                const half = j / 4;
+                const bit = j * width - half * (width / 2) * 8;
+                shift.* = bit % 8;
+                inline for (0..4) |k| order[4 * j + k] = 16 * half + bit / 8 + k;
+            }
+            break :blk @bitCast(@shuffle(u8, @as(@Vector(32, u8), @bitCast(halves)), undefined, order));
         };
-        const values = (words >> shifts) & @as(@Vector(8, u32), @splat((1 << width) - 1));
+        const values = words >> @as(@Vector(8, u5), shifts) & @as(@Vector(8, u32), @splat((1 << width) - 1));
         out.* = @as(@Vector(8, T), if (T == u32) values else @truncate(values));
         return;
     }
