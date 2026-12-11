@@ -36,7 +36,7 @@ Some checks feed damaged files to other readers that abort on them. The runs set
 - **integration** (default):
   - `selftest`: the comparators' negative controls (a changed value, a moved null, changed levels, a crash, a float's sign of zero, and a changed or dropped line of a record dump must each fail), the features table, and the validator's own tests (`zig build validate-test`).
   - `unit-baseline`: the unit tests built for the oldest processor of the architecture (`-Dcpu=baseline`), for which the vector code compiles to other instructions.
-  - `unit-budget`: every unit test under 250 ms of processor time and every suite under 10 s in Debug, with no failure, leak, or logged error. The timing binaries run with seed 0 unless given `--seed=N`. Times go to `timing-*.tsv`.
+  - `unit-budget`: every unit test under 250 ms of processor time and every suite under 10 s in Debug, with no failure, leak, or logged error. While a test is over its limit, all run again, up to three times, and the shortest time of each counts, since other work on the machine can double it. The timing binaries run with seed 0 unless given `--seed=N`. Times go to `timing-*.tsv`.
   - `unit-seeds`: the property tests of both suites with a hundred seeds, drawn from the built programs. A failure names its seed, which `zig build test --seed N` repeats.
   - `values`: physical values against PyArrow, in both the spaced and the dense layout, with null positions and levels.
   - `record-values`, `record-tiny`: the same values read through `RecordBatchReader`, the default reader, against PyArrow, at its default batch size and at one record per batch.

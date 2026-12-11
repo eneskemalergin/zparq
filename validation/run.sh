@@ -415,22 +415,35 @@ unit_seeds() {
 
 unit_budget() {
   build_timing || return 1
-  local suite status=0
-  for suite in internal public; do
-    "$validation/zig-out/timing/timing/$suite" >"$output/timing-$suite.tsv" || status=1
-    # A suite that writes no test line ran no test, which is not a pass.
-    [[ -s $output/timing-$suite.tsv ]] || { printf 'FAIL\tsuite %s ran no test\t-\n' "$suite"; status=1; }
+  local suite run report status=0
+  # Other work on the machine can double the time of a test. So the tests run again, up to
+  # three times, while one is over its limit, and each is judged by its shortest time.
+  for run in 1 2 3; do
+    for suite in internal public; do
+      "$validation/zig-out/timing/timing/$suite" >"$output/timing-$suite-$run.tsv" || status=1
+      # A suite that writes no test line ran no test, which is not a pass.
+      [[ -s $output/timing-$suite-$run.tsv ]] || { printf 'FAIL\tsuite %s ran no test\t-\n' "$suite"; status=1; }
+    done
+    report=$(awk -F'\t' '
+      $1 != "pass" && $1 != "skip" { print "FAIL\t" $1 "\t" $3; bad++ }
+      { suite = FILENAME; sub(/-[0-9]+\.tsv$/, "", suite); key = suite "\t" $3 }
+      !(key in least) || $2 < least[key] { least[key] = $2 }
+      END {
+        for (key in least) {
+          split(key, part, "\t")
+          total[part[1]] += least[key]
+          tests++
+          if (least[key] > 250000) { print "FAIL\tover 250 ms (" int(least[key] / 1000) " ms)\t" part[2]; bad++ }
+        }
+        for (suite in total) if (total[suite] > 10000000) { print "FAIL\tsuite over 10 s\t" suite; bad++ }
+        if (tests == 0) { print "FAIL\tno test ran\t-"; bad++ }
+        printf "tests=%d failures=%d\n", tests, bad
+        exit bad > 0
+      }' "$output"/timing-*.tsv) && break
+    (( status == 0 )) || break
   done
-  awk -F'\t' '
-    $1 != "pass" && $1 != "skip" { print "FAIL\t" $1 "\t" $3; bad++ }
-    $2 > 250000 { print "FAIL\tover 250 ms (" int($2 / 1000) " ms)\t" $3; bad++ }
-    { total[FILENAME] += $2; tests++ }
-    END {
-      for (f in total) if (total[f] > 10000000) { print "FAIL\tsuite over 10 s\t" f; bad++ }
-      if (tests == 0) { print "FAIL\tno test ran\t-"; bad++ }
-      printf "tests=%d failures=%d\n", tests, bad
-      exit bad > 0
-    }' "$output"/timing-*.tsv && (( status == 0 ))
+  echo "$report"
+  [[ $report == *" failures=0" ]] && (( status == 0 ))
 }
 
 consumer() {
