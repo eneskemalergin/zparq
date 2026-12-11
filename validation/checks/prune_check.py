@@ -312,12 +312,10 @@ def with_index_pyarrow(source: str, destination: str, page_version: str = "1.0")
 
 
 def with_index_duckdb(duckdb, source: str, destination: str) -> None:
-    # Uncompressed: zparq refuses some SNAPPY pages that DuckDB writes, a decoder
-    # finding that the pruning check does not test.
     rows = pq.ParquetFile(source).metadata.num_rows
     connection = duckdb.connect()
     connection.execute("PRAGMA threads=1")
-    connection.execute(f"COPY (SELECT * FROM read_parquet('{source}')) TO '{destination}' (FORMAT PARQUET, COMPRESSION 'uncompressed', ROW_GROUP_SIZE {max(1024, rows // 4)})")
+    connection.execute(f"COPY (SELECT * FROM read_parquet('{source}')) TO '{destination}' (FORMAT PARQUET, COMPRESSION 'snappy', ROW_GROUP_SIZE {max(1024, rows // 4)})")
     connection.close()
 
 
