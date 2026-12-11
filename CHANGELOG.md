@@ -58,7 +58,7 @@ Four changes need action:
 - **Dictionary views** (`Writer.appendColumn`, `Writer.writeBatch`): a view of a field in dictionary form is written as its values.
 - **Filters on FLOAT columns** (`lt`, `gt`): a filter keeps every row that matches the literal in double precision.
 - **Lists inside null structs** (`RecordBatchReader`): a nullable struct with a required list or map below it is read when it is null in some rows. Before, such a file failed with `InvalidMetadata`.
-- **Damaged runs** (`RecordBatchReader`, `readColumn`): a run whose value is wider than its bit width fails with `CorruptPage`. Before, a page of booleans gave values for one.
+- **Damaged runs** (`RecordBatchReader`, `readColumn`): a run whose value is wider than its bit width, or that has no values or more than the page holds, fails with `CorruptPage`. Before, such a page could give values.
 - **Shortened statistics** (`truncate_bounds`): bounds of text are cut between two characters, and those of FIXED_LEN_BYTE_ARRAY columns stay whole.
 - **Checks before writing** (`Writer`):
   - `appendColumn` refuses text that is not UTF-8 with `InvalidBatch` in a writer opened with `initSchema` too. Before, only `appendLeaf` did.

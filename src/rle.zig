@@ -4,9 +4,11 @@
 //!
 //! A decoder borrows its input. Run headers are checked against the bytes
 //! that remain; asking for more values than the input holds returns
-//! `error.CorruptPage`, and so does a run of a value wider than the bit width.
+//! `error.CorruptPage`, and so does a run of a value wider than the bit width,
+//! or one of more groups than the input holds.
 //! A zero run header ends the data, as it does in parquet-rs and Arrow C++, so
-//! asking for more values after it is corrupt.
+//! asking for more values after it is corrupt. A bit-packed run without a group
+//! is corrupt too, as in Arrow C++: no writer has a reason for one.
 
 const std = @import("std");
 const thrift = @import("thrift.zig");
@@ -104,13 +106,16 @@ pub const Decoder = struct {
     fn nextRun(d: *Decoder) Error!void {
         const header = try readUleb32(d.bytes, &d.pos);
         // A zero header ends the data. Callers read a run only for values the
-        // data still owes, so the bytes after it are never read as runs.
-        if (header == 0) return error.CorruptPage;
+        // data still owes, so the bytes after it are never read as runs. The
+        // header 1 is that of a bit-packed run without a group.
+        if (header <= 1) return error.CorruptPage;
         const count: u64 = header >> 1;
         if (header & 1 == 1) {
             // `count` groups of 8 values. A writer may stop the final group's
             // bytes early; only the values whose bits are present decode.
-            const bytes: usize = @intCast(@min(count * d.bit_width, d.bytes.len - d.pos + d.more));
+            const present = d.bytes.len - d.pos + d.more;
+            if ((count - 1) * d.bit_width > present) return error.CorruptPage;
+            const bytes: usize = @intCast(@min(count * d.bit_width, present));
             const values = if (d.bit_width == 0) count * 8 else @min(count * 8, @as(u64, bytes) * 8 / d.bit_width);
             d.bit_packed = true;
             d.bit_pos = d.pos * 8;
@@ -295,18 +300,16 @@ pub fn checkCount(bytes: []const u8, bit_width: u8, count: usize) Error!void {
             break;
         }
         const header = try readUleb32(bytes, &pos);
-        if (header == 0) return error.CorruptPage;
+        if (header <= 1) return error.CorruptPage;
         const runs: u64 = header >> 1;
         if (header & 1 == 1) {
-            if (runs > 0) {
-                const avail: u64 = bytes.len - pos;
-                const whole = (runs - 1) * width;
-                if (avail < whole) return error.CorruptPage;
-                const last = @min(width, avail - whole);
-                const present = if (width == 0) 8 else @min(8, last * 8 / width);
-                total += (runs - 1) * 8 + present;
-                pos += @intCast(whole + last);
-            }
+            const avail: u64 = bytes.len - pos;
+            const whole = (runs - 1) * width;
+            if (avail < whole) return error.CorruptPage;
+            const last = @min(width, avail - whole);
+            const present = if (width == 0) 8 else @min(8, last * 8 / width);
+            total += (runs - 1) * 8 + present;
+            pos += @intCast(whole + last);
             last_packed = true;
         } else {
             const value_bytes = (@as(usize, bit_width) + 7) / 8;
@@ -736,6 +739,37 @@ test "[regression] - [level runs]: a final bit-packed run may pad past the count
     followed[0] = 0x41;
     followed[33] = 0x02;
     try std.testing.expectError(error.CorruptPage, checkCount(&followed, 1, 8));
+}
+
+test "[failure] - [rle hybrid]: a bit-packed run without a group is corrupt" {
+    // Width 1: a run of no groups, and then eight values of 1.
+    const bytes = [_]u8{ 0x01, 0x10, 0x01 };
+    var out: [8]u8 = undefined;
+    for ([_]usize{ 0, 1 }) |from| {
+        var decoder = try Decoder.init(bytes[from..], 1);
+        if (from == 0) {
+            try std.testing.expectError(error.CorruptPage, checkCount(&bytes, 1, 8));
+            try std.testing.expectError(error.CorruptPage, decoder.decode(u8, &out));
+        } else {
+            try checkCount(bytes[from..], 1, 8);
+            try decoder.decode(u8, &out);
+            try std.testing.expectEqual(@as([8]u8, @splat(1)), out);
+        }
+    }
+}
+
+test "[failure] - [rle hybrid]: a bit-packed run may lack bytes of its last group alone" {
+    // Width 4: a run of three groups, four bytes each, that hold the values 0 to 15 and on.
+    const bytes = [_]u8{ 0x07, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x10, 0x32 };
+    var out: [20]u8 = undefined;
+    var whole = try Decoder.init(&bytes, 4);
+    try whole.decode(u8, &out);
+    for (out, 0..) |value, i| try std.testing.expectEqual(@as(u8, @intCast(i % 16)), value);
+    // Without a byte of the third group the first two still count, but not without the second's last.
+    var two = try Decoder.init(bytes[0..9], 4);
+    try two.decode(u8, out[0..16]);
+    var cut = try Decoder.init(bytes[0..8], 4);
+    try std.testing.expectError(error.CorruptPage, cut.decode(u8, out[0..1]));
 }
 
 test "[failure] - [level runs]: values after a zero run header are corrupt" {
