@@ -39,6 +39,18 @@ const Compact = thrift.Writer;
 
 pub const Error = std.Io.Writer.Error || error{ OutOfMemory, PageTooLarge, MetadataTooLarge, CompressionFailed, UnsupportedCompression };
 
+/// What the trial of a page showed about its column. The chunks of the next row groups go by
+/// it, since a trial in each costs much where chunks are short.
+const Learned = struct {
+    /// How many more chunks go by it before one tries again.
+    chunks: u8 = 0,
+    /// Whether the chunk did without a dictionary, and the encoding of its pages without one.
+    plain: bool = false,
+    encoding: ?metadata.Encoding = null,
+
+    const most_chunks = 7;
+};
+
 /// How the chunks of one leaf column are written.
 pub const Leaf = struct {
     physical_type: metadata.PhysicalType = .boolean,
@@ -56,6 +68,14 @@ pub const Leaf = struct {
     /// Whether the dictionary ends when it does not make the chunk smaller.
     weighs: bool = false,
     compression: codec.Compression = .{},
+    /// What the chunks of the row groups before showed.
+    learned: Learned = .{},
+
+    /// The encoding of a chunk's pages without a dictionary, or null if one of them has to
+    /// settle it.
+    fn knownEncoding(leaf: Leaf) ?metadata.Encoding {
+        return leaf.encoding orelse if (leaf.learned.chunks > 0) leaf.learned.encoding else null;
+    }
 
     /// Whether its rows arrive with levels. Others have a value or a null each.
     pub fn isNested(leaf: Leaf) bool {
@@ -495,6 +515,9 @@ pub const ChunkWriter = struct {
     /// entries that the chunk has when it is weighed again.
     clear: bool = false,
     weigh_at: u64 = 0,
+    /// Whether a page of the chunk was tried, and whether the dictionary was dropped then.
+    tried: bool = false,
+    dropped: bool = false,
     /// The rows that the chunk is likely to get, or 0 when nothing is known of them.
     likely_rows: u64 = 0,
     /// Where finished pages go. They wait while the dictionary may still grow, and while the
@@ -552,16 +575,19 @@ pub const ChunkWriter = struct {
         chunk.encodings = .{};
         chunk.encodings.add(.plain);
         chunk.encodings.add(.rle);
-        chunk.encoding = leaf.encoding;
+        chunk.encoding = leaf.knownEncoding();
         chunk.bounds.reset();
         chunk.pages.clearRetainingCapacity();
         chunk.page.clear(leaf);
         chunk.dictionary.reset(leaf.physical_type == .byte_array, leaf.width() orelse 0);
-        chunk.indexed = leaf.dictionary;
-        chunk.clear = false;
+        const learned = leaf.learned;
+        chunk.indexed = leaf.dictionary and !(leaf.weighs and learned.chunks > 0 and learned.plain);
+        chunk.clear = learned.chunks > 0;
         chunk.weigh_at = 0;
+        chunk.tried = false;
+        chunk.dropped = false;
         chunk.likely_rows = rows;
-        chunk.waits = leaf.dictionary or !next;
+        chunk.waits = chunk.indexed or !next;
         chunk.offset = if (next) out.position else null;
         chunk.data_offset = out.position;
         chunk.has_dictionary = false;
@@ -1046,21 +1072,21 @@ pub const ChunkWriter = struct {
     /// Whether the chunk goes on with its dictionary, ends it with the open page, whose indices
     /// these are, or does without one, if no page has used it. That takes a trial of the page.
     /// So it is found out on the first page that says enough, and again on one of which most
-    /// values are new, or if the answer was close, when the chunk has four times as many.
+    /// values are new, or if the answer was close, when the chunk has four times as many. A
+    /// chunk that goes by an earlier one tries only a page of which most values are new.
     fn weigh(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32, ahead: usize) Error!enum { keep, end, drop } {
         if (!chunk.leaf.weighs or indices.len == 0) return .keep;
         const first = chunk.dictionary.earlier.count == 0;
-        if (ahead == 0) {
-            // Nothing follows, so only a page that can do without the dictionary has a choice.
-            if (!first) return .keep;
-        } else {
-            const new = chunk.dictionary.len() - chunk.dictionary.earlier.count;
-            const asked = if (chunk.clear) new > indices.len / 2 else chunk.values >= chunk.weigh_at;
-            if (!asked or indices.len < least_weighed) return .keep;
-        }
+        const new = chunk.dictionary.len() - chunk.dictionary.earlier.count;
+        const asked = if (chunk.clear) new > indices.len / 2 else chunk.values >= chunk.weigh_at;
+        if (!asked) return .keep;
+        // If nothing follows, only a page that can do without the dictionary has a choice.
+        if (if (ahead == 0) !first else indices.len < least_weighed) return .keep;
         const share = (try chunk.trial(out, indices)).share(ahead, first);
         chunk.clear = share < 0.9;
         chunk.weigh_at = 4 * chunk.values;
+        chunk.tried = true;
+        chunk.dropped = share > 1 and first;
         return if (share <= 1) .keep else if (first) .drop else .end;
     }
 
@@ -1089,6 +1115,7 @@ pub const ChunkWriter = struct {
     /// dictionary. If the leaf leaves the encoding open, it is settled by this page.
     fn sizeWithout(chunk: *ChunkWriter, out: *FileOutput) Error!usize {
         if (chunk.leaf.encoding) |given| return chunk.sizeAs(out, given);
+        chunk.tried = true;
         chunk.encoding = .plain;
         var least = try chunk.sizeAs(out, .plain);
         // PLAIN values are read fastest, so another encoding has to save a twentieth of them.
@@ -1194,7 +1221,7 @@ pub const ChunkWriter = struct {
     /// come, so the next page settles their encoding, if that is open.
     fn endDictionary(chunk: *ChunkWriter, out: *FileOutput) Error!void {
         chunk.indexed = false;
-        chunk.encoding = chunk.leaf.encoding;
+        chunk.encoding = chunk.leaf.knownEncoding();
         if (chunk.offset != null) try chunk.place(out) else chunk.waiting_dictionary = try storeParts(out, &try chunk.dictionaryPage(out));
         // The values and their hash table often take more memory than the pages.
         chunk.freeDictionary(out.allocator);
@@ -1254,6 +1281,8 @@ pub const ChunkWriter = struct {
         }
         if (chunk.waits) try chunk.place(out);
         if (chunk.page.entries > 0) try chunk.writePage(out, indices, true);
+        const learned = &chunk.leaf.learned;
+        if (chunk.tried) learned.* = .{ .chunks = Learned.most_chunks, .plain = chunk.dropped, .encoding = chunk.encoding } else learned.chunks -|= 1;
         const bounds = &chunk.bounds;
         const stats: ?stats_mod.ChunkStats = if (!out.options.statistics) null else if (bounds.count == 0 and bounds.nans == 0) .{ .nulls = bounds.nulls, .nans = 0, .min = null, .max = null } else .{
             .nulls = bounds.nulls,

@@ -59,7 +59,8 @@ pub const Field = struct {
 /// dictionary form (not BOOLEAN or INT96). `auto` covers the same types, but gives
 /// a column chunk a dictionary only as long as it makes the chunk smaller. To find
 /// out, the writer compresses the first page of a chunk both ways, and a later one
-/// when the answer was close or many of its values are new.
+/// when the answer was close or many of its values are new. The chunks of the next
+/// seven row groups go by the answer.
 pub const DictionaryPolicy = enum { off, byte_arrays, all, auto };
 
 /// Data page layout. v2 stores the level sections uncompressed, outside the
@@ -116,6 +117,7 @@ pub const ColumnOptions = struct {
 /// With `auto` for a type, each column chunk has the encoding that makes it smallest.
 /// The writer tries the encodings on the first page of the chunk that has no dictionary
 /// indices, and compares them with the dictionary under the dictionary policy `auto`.
+/// The chunks of the next seven row groups go by the answer.
 /// BYTE_STREAM_SPLIT is tried for FLOAT and DOUBLE alone: the format has it for the other
 /// types since later, and fewer readers know it there.
 pub const Encodings = struct {
@@ -405,6 +407,7 @@ pub const Writer = struct {
         if (writer.chunk.rows != writer.group_rows) return error.RowCountMismatch;
         errdefer writer.state = .failed;
         try writer.chunk.finish(&writer.output);
+        writer.columns[writer.column].learned = writer.chunk.leaf.learned;
         writer.output.emptyStore();
         writer.column += 1;
         if (writer.column == writer.fields.len) {
