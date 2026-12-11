@@ -17,8 +17,9 @@ pub const Error = error{ CorruptCompressedData, DecompressedSizeMismatch, Trunca
 
 pub const Buffer = std.array_list.Aligned(u8, .@"16");
 
-/// Bytes that a window holds, and those of a block that Snappy's encoders compress alone.
-pub const capacity = 128 * 1024;
+/// Bytes that a window holds, and those of a block that Snappy's encoders compress alone. The
+/// window has room for one block, and for what a step of decoding takes from the one before.
+pub const capacity = 96 * 1024;
 const block = 64 * 1024;
 
 /// The most output of an element that is not a literal, which a part is never cut in.

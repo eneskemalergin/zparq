@@ -36,8 +36,8 @@ Five changes need action:
 - **Dictionaries by default** (`WriterOptions.dictionary`): the new policy `.auto` gives every type that can have a dictionary one, but only in the column chunks that it makes smaller. Files are smaller, most of all those written without a codec, and those with a codec are usually faster to read. Before, the default was a dictionary for byte arrays alone, whether it paid or not.
 - **Speed and memory** (`RecordBatchReader`, `RecordWriter`, `BufferedWriter`): reading and writing take less memory and less time, most of all for files that DuckDB wrote, for lists, for Snappy pages, for delta encodings, and for writes with a codec.
 - **Large Snappy pages** (`RecordBatchReader`, `ColumnCursor`):
-  - A damaged page of 256 KiB or more that has no checksum can give the rows before the damage first, and then the error.
-  - A view of a page of that size has at most 8,192 rows.
+  - A damaged page of 128 KiB or more that has no checksum can give the rows before the damage first, and then the error.
+  - A view of a page of that size has at most 4,096 rows.
 - **Size of a dictionary** (`max_dictionary_page_bytes`): a page of strings ends at the row that takes its dictionary past the limit. Before, the dictionary could pass it by a whole page.
 - **Arrow batches from `RecordBatchReader`:** a stream keeps one decoded window per column alive instead of two when each array is released before the next one is asked for, and each column gets its own released buffers back. Peak memory falls by 7 to 19% on the measured files, and reads are 3 to 11% faster with glibc's default settings.
 - **Large page bodies:** on Linux and with libc's allocator, zparq asks for huge pages for a decompressed page of 2 MiB or more. Files written by DuckDB read 10 to 15% faster with glibc's default settings.

@@ -246,13 +246,12 @@ pub const Cursor = struct {
     values_at: usize = 0,
 };
 
-/// Pages from this size on are read through a window. A smaller one fits the window at most
-/// twice, so little would be gained.
-const window_from = 2 * snappy_window.capacity;
+/// Pages from this size on are read through a window. Little would be gained for a smaller one.
+const window_from = 128 * 1024;
 
 /// Entries that one step decodes from a window at most. It keeps what a step reads of the page
 /// within the window.
-pub const window_step = 8192;
+pub const window_step = 4096;
 
 /// Whether the page that `header` describes is read through a window. Its values must lie in
 /// the order in which they are decoded.
