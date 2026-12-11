@@ -704,6 +704,10 @@ def ipc_verdict(damaged, written):
     import pyarrow.compute as pc
     from equality import equal_array
 
+    def lengths(array):
+        """Those of the lists or maps of an array."""
+        return pc.subtract(array.offsets[1:], array.offsets[:-1])
+
     def difference(first, second):
         """What differs between two arrays, or None. Struct fields are taken by position."""
         nested = [(pa.types.is_struct(array.type), pa.types.is_map(array.type), pa.types.is_list(array.type)) for array in (first, second)]
@@ -718,7 +722,7 @@ def ipc_verdict(damaged, written):
             if first.type.num_fields != second.type.num_fields:
                 return f"type {first.type}, zparq {second.type}"
             pairs = [(first.field(place), second.field(place)) for place in range(first.type.num_fields)]
-        elif not pc.list_value_length(first).equals(pc.list_value_length(second)):
+        elif not lengths(first).equals(lengths(second)):
             return f"lengths of {first.type}"
         else:
             pairs = [(first.keys, second.keys), (first.items, second.items)] if pa.types.is_map(first.type) else [(first.flatten(), second.flatten())]
