@@ -292,6 +292,8 @@ fn copyBatches(allocator: Allocator, gpa: Allocator, reader: anytype, output: *I
 fn sound(schema: *const arrow.Schema, array: *const arrow.Array) bool {
     if (array.length < 0 or array.offset < 0 or schema.n_children != array.n_children) return false;
     const format = std.mem.span(schema.format orelse return false);
+    // A null array has no bitmap, and no row of it has a value.
+    if (std.mem.eql(u8, format, "n")) return array.n_buffers == 0 and (array.null_count == -1 or array.null_count == array.length);
     const rows: Rows = .{ .first = @intCast(array.offset), .count = @intCast(array.length), .buffers = array.buffers.?[0..@intCast(array.n_buffers)] };
     var nulls: i64 = 0;
     for (0..rows.count) |row| nulls += @intFromBool(!rows.valid(row));

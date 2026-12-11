@@ -531,7 +531,7 @@ fn describe(allocator: std.mem.Allocator, node: *Node, owner: *BlockOwner) Error
     const array = try allocator.create(arrow.Array);
     const count = bufferCount(node);
     const buffers = try allocator.alloc(?*const anyopaque, count);
-    buffers[0] = if (node.nulls == 0 or node.value == .unknown) null else @ptrCast(node.validity.ptr);
+    if (count > 0) buffers[0] = if (node.nulls == 0) null else @ptrCast(node.validity.ptr);
     if (node.view) {
         buffers[1] = @ptrCast(node.views.ptr);
         buffers[2] = @ptrCast(node.values.ptr);
@@ -582,11 +582,12 @@ fn describeDictionary(allocator: std.mem.Allocator, node: *const Node, owner: *B
     return array;
 }
 
+/// The buffers of a node's array. A null array has none, not even a bitmap.
 fn bufferCount(node: *const Node) usize {
     return switch (node.kind) {
         .structure => 1,
         .list, .map => 2,
-        .primitive => if (node.value == .unknown) 1 else if (node.view) 4 else if (isByteArray(node)) 3 else 2,
+        .primitive => if (node.value == .unknown) 0 else if (node.view) 4 else if (isByteArray(node)) 3 else 2,
     };
 }
 

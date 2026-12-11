@@ -325,6 +325,44 @@ test "[failure] - [Arrow stream]: the row comparison refuses rows that start one
     try std.testing.expectError(error.TestExpectedEqual, expectSameRows(&expected.schema, &expected.array, 1, &shorter));
 }
 
+test "[unit] - [Arrow arrays]: a null column has no buffer, at the top or in a struct" {
+    const schema = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 2 },
+        .{ .name = "top", .physical_type = .int32, .repetition = .optional, .logical_type = .unknown },
+        .{ .name = "struct", .repetition = .optional, .num_children = 1 },
+        .{ .name = "field", .physical_type = .int32, .repetition = .optional, .logical_type = .unknown },
+    };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(3);
+    // The struct is null in the second row.
+    for ([_][3]u16{ .{ 0, 0, 0 }, .{ 1, 0, 1 } }, 1..) |levels, deepest| {
+        var batch: zparq.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = @intCast(deepest), .len = 3, .value_count = 3, .row_count = 3, .null_slots = 3, .null_entries = 3 };
+        defer batch.deinit(gpa);
+        try batch.def_levels.appendSlice(gpa, &levels);
+        try batch.validity_bits.append(gpa, 0);
+        try batch.value_bytes.appendNTimes(gpa, 0, 12);
+        try writer.appendLeaf(&batch);
+        try writer.endColumn();
+    }
+    try writer.finish();
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{});
+    defer stream.deinit();
+    var array = (try stream.nextArray()).?;
+    defer array.release.?(&array);
+    const in_struct = array.children.?[1];
+    try std.testing.expectEqual(@as(i64, 1), in_struct.null_count);
+    for ([_]*const zparq.arrow.Array{ array.children.?[0], in_struct.children.?[0] }) |nulls| {
+        try std.testing.expectEqual(@as(i64, 0), nulls.n_buffers);
+        try std.testing.expectEqual(@as(i64, 3), nulls.null_count);
+        try std.testing.expectEqual(@as(i64, 3), nulls.length);
+    }
+}
+
 test "[integration] - [Arrow stream]: streams several row groups and an empty file" {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();

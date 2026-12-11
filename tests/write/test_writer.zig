@@ -1111,7 +1111,7 @@ test "[integration] - [writer]: an UNKNOWN column reads back as an Arrow null ar
     try std.testing.expectEqualStrings("n", std.mem.span(record.schema.children.?[0].format.?));
     try std.testing.expectEqual(@as(i64, 2), column.length);
     try std.testing.expectEqual(@as(i64, 2), column.null_count);
-    try std.testing.expect(column.buffers.?[0] == null);
+    try std.testing.expectEqual(@as(i64, 0), column.n_buffers);
 }
 
 test "[failure] - [writer]: an UNKNOWN column that holds a value is refused on read" {
