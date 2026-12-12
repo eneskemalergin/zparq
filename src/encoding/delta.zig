@@ -4,6 +4,9 @@
 //! A `Decoder` borrows its input and produces values in steps. Its state is
 //! the header, the current miniblock, and a byte position, so a caller that
 //! takes a page a batch at a time keeps one miniblock of decoder state.
+//!
+//! The differences of a 32-bit column wrap at 32 bits. DuckDB counts them in 64,
+//! where one bit more is needed and nothing wraps. The decoder reads both.
 
 const std = @import("std");
 const bits = @import("../bits.zig");
@@ -39,6 +42,8 @@ pub const Decoder = struct {
     mini_len: usize = 0,
     mini_done: usize = 0,
     mini_delta: u64 = 0,
+    /// The differences need more bits than the values have, so each sum has to be a value.
+    mini_exact: bool = false,
 
     pub fn init(src: []const u8) Decoder {
         return .{ .src = src };
@@ -69,18 +74,38 @@ pub const Decoder = struct {
         if (out.len > d.count - d.decoded) return error.CorruptPage;
         var filled: usize = 0;
         if (d.decoded == 0) {
-            out[0] = std.math.cast(T, d.first) orelse return error.CorruptPage;
-            d.previous = @bitCast(@as(i64, out[0]));
+            out[0] = try valueOf(T, d.first);
+            d.previous = @bitCast(d.first);
             filled = 1;
             d.decoded = 1;
         }
         while (filled < out.len) {
             if (d.mini_done == d.mini_len) try d.nextMini(T);
             const take = @min(d.mini_len - d.mini_done, out.len - filled);
-            d.addUp(T, out[filled..][0..take]);
+            const values = out[filled..][0..take];
+            if (T == i32 and d.mini_exact) try d.addUpExactly(values) else d.addUp(T, values);
             d.mini_done += take;
             filled += take;
             d.decoded += take;
+        }
+    }
+
+    /// The value that a sum of differences stands for. A 32-bit one may come without a sign, as
+    /// DuckDB counts the values of an unsigned column.
+    fn valueOf(comptime T: type, sum: i64) Error!T {
+        if (std.math.cast(T, sum)) |value| return value;
+        if (T == i32) if (std.math.cast(u32, sum)) |value| return @bitCast(value);
+        return error.CorruptPage;
+    }
+
+    /// `addUp` for differences that a writer counted in 64 bits.
+    fn addUpExactly(d: *Decoder, out: []i32) Error!void {
+        const src = d.src[d.mini_pos..];
+        const width: usize = d.mini_width;
+        const mask = if (width == 0) 0 else @as(u64, std.math.maxInt(u64)) >> @intCast(64 - width);
+        for (out, d.mini_done..) |*slot, i| {
+            d.previous +%= d.mini_delta +% if (width == 0) 0 else bits.load64(src, i * width) & mask;
+            slot.* = try valueOf(i32, @bitCast(d.previous));
         }
     }
 
@@ -124,7 +149,7 @@ pub const Decoder = struct {
     pub fn skipAll(d: *Decoder, comptime T: type) Error!usize {
         if (d.src.len == 0) return 0;
         try d.start();
-        _ = std.math.cast(T, d.first) orelse return error.CorruptPage;
+        _ = try valueOf(T, d.first);
         if (d.decoded == 0 and d.count > 0) d.decoded = 1;
         while (d.decoded < d.count) {
             if (d.mini_done == d.mini_len) try d.nextMini(T);
@@ -159,11 +184,14 @@ pub const Decoder = struct {
         }
         const width = d.widths[d.mini_index];
         d.mini_index += 1;
-        if (width > @bitSizeOf(T)) return error.CorruptPage;
+        // Any two 32-bit values differ by a number of 33 bits, and so do two such differences.
+        const Difference = if (T == i32) i33 else T;
+        if (width > @bitSizeOf(Difference)) return error.CorruptPage;
         const length = (d.per_mini / 8) * width;
         if (length > d.src.len - d.pos) return error.CorruptPage;
-        const delta = std.math.cast(T, d.min_delta) orelse return error.CorruptPage;
-        d.mini_delta = @bitCast(@as(i64, delta));
+        if (std.math.cast(Difference, d.min_delta) == null) return error.CorruptPage;
+        d.mini_delta = @bitCast(d.min_delta);
+        d.mini_exact = width > @bitSizeOf(T) or std.math.cast(T, d.min_delta) == null;
         d.mini_pos = d.pos;
         d.mini_width = width;
         d.pos += length;
@@ -428,6 +456,52 @@ test "[property] - [delta stepping]: differences of every width give their value
             try decoder.finish();
             try std.testing.expectEqualSlices(i64, values[0..count], decoded[0..count]);
         }
+    }
+}
+
+test "[property] - [delta integers]: 32-bit values read the same when a writer counts in 64 bits" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    var values: [300]i64 = undefined;
+    var buffer: [4096]u8 = undefined;
+    for (0..120) |round| {
+        // Of a signed or of an unsigned column, over all of its range or close together at its end.
+        const spread = @as(i64, 1) << @intCast(1 + round % 32);
+        for (&values) |*value| value.* = if (round % 2 == 0) random.intRangeLessThan(i64, 0, spread) - (1 << 31) else (1 << 32) - 1 - random.intRangeLessThan(i64, 0, spread);
+        const count = random.intRangeAtMost(usize, 1, values.len);
+        var out = std.Io.Writer.fixed(&buffer);
+        try encodeBinaryPacked(i64, &out, values[0..count]);
+        var decoder: Decoder = .init(out.buffered());
+        var decoded: [values.len]i32 = undefined;
+        const cut = random.uintAtMost(usize, count);
+        try decoder.next(i32, decoded[0..cut]);
+        try decoder.next(i32, decoded[cut..count]);
+        for (values[0..count], decoded[0..count]) |value, bits_of| try std.testing.expectEqual(@as(i32, @truncate(value)), bits_of);
+        var skipped: Decoder = .init(out.buffered());
+        try std.testing.expectEqual(out.end, try skipped.skipAll(i32));
+    }
+}
+
+test "[failure] - [delta integers]: sums in 64 bits that no 32-bit value has are corrupt" {
+    var buffer: [512]u8 = undefined;
+    var decoded: [3]i32 = undefined;
+    const most = std.math.maxInt(u32);
+    for ([_][3]i64{ .{ most, 0, most }, .{ 0, most, 0 }, .{ std.math.maxInt(i32), std.math.minInt(i32), std.math.maxInt(i32) } }) |values| {
+        var out = std.Io.Writer.fixed(&buffer);
+        try encodeBinaryPacked(i64, &out, &values);
+        _ = try decode(i32, out.buffered(), &decoded);
+        for (values, decoded) |value, bits_of| try std.testing.expectEqual(@as(i32, @truncate(value)), bits_of);
+    }
+    for ([_][3]i64{
+        // The first value, a value among differences of 33 bits, and a difference of 34.
+        .{ most + 1, 0, 0 },                .{ std.math.minInt(i32) - 1, 0, 0 },
+        .{ most, 0, most + 1 },             .{ most, -1, most },
+        .{ std.math.minInt(i32), most, 0 },
+    }) |values| {
+        var out = std.Io.Writer.fixed(&buffer);
+        try encodeBinaryPacked(i64, &out, &values);
+        try std.testing.expectError(error.CorruptPage, decode(i32, out.buffered(), &decoded));
     }
 }
 
