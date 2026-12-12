@@ -1011,21 +1011,20 @@ fn shredLanes(block: *Block, node: *const Node, array: *const Array, given: Lane
         const step: u16 = @intFromBool(node.nullable);
         const shift: u32 = @intCast(base);
         if (bitmap) |bits_of| {
-            var nulls: u32 = 0;
-            for (index, def, given.index, given.def) |*place, *level, from, outer| {
+            var nulls = false;
+            if (follows(given.index)) {
+                const first = given.index[0] + shift;
+                nulls = runLanes(bits_of[0 .. (first + count + 7) / 8], first, step, given.def, index, def);
+            } else for (index, def, given.index, given.def) |*place, *level, from, outer| {
                 const there = from != absent;
                 const at = if (there) from + shift else 0;
                 const valid = there and bitAt(bits_of, at);
-                nulls |= @intFromBool(there and !valid);
+                nulls = nulls or (there and !valid);
                 place.* = if (valid) at else absent;
                 level.* = outer + (step & @intFromBool(valid));
             }
-            if (nulls != 0 and !node.nullable) return error.InvalidArray;
-        } else for (index, def, given.index, given.def) |*place, *level, from, outer| {
-            const there = from != absent;
-            place.* = if (there) from +% shift else absent;
-            level.* = outer + (step & @intFromBool(there));
-        }
+            if (nulls and !node.nullable) return error.InvalidArray;
+        } else shiftLanes(given, shift, step, index, def);
         lanes = .{ .index = index, .def = def, .rep = given.rep, .limit = given.limit + base };
     }
     switch (node.kind) {
@@ -1079,12 +1078,78 @@ fn elementLanes(comptime wide: bool, block: *Block, buffers: *LaneBuffers, node:
     return limit;
 }
 
+// Zig makes no vector code of a loop by itself, so the loops over entries name their vectors.
+const lane_count = level_bits.block;
+const Places = @Vector(lane_count, u32);
+const Levels = @Vector(lane_count, u16);
+const all_absent: Places = @splat(absent);
+
+/// The places from `first` on.
+inline fn placesFrom(first: usize) Places {
+    return @as(Places, @splat(@intCast(first))) +% std.simd.iota(u32, lane_count);
+}
+
+/// Sets the places and levels of entries that are the run of an array from `first` on: a
+/// valid one lies `step` levels above the level it has `outside`. Returns whether one is null.
+fn runLanes(validity: []const u8, first: u32, step: u16, outside: []const u16, index: []u32, def: []u16) bool {
+    var missing: u64 = 0;
+    var k: usize = 0;
+    while (k + lane_count <= index.len) : (k += lane_count) {
+        const word = bits.load64(validity, first + k);
+        const valid: @Vector(lane_count, bool) = @bitCast(word);
+        index[k..][0..lane_count].* = @select(u32, valid, placesFrom(first + k), all_absent);
+        const outer: Levels = outside[k..][0..lane_count].*;
+        def[k..][0..lane_count].* = @select(u16, valid, outer + @as(Levels, @splat(step)), outer);
+        missing |= ~word;
+    }
+    for (index[k..], def[k..], outside[k..], k..) |*place, *level, outer, i| {
+        const valid = bits.get(validity, first + i);
+        place.* = if (valid) first + @as(u32, @intCast(i)) else absent;
+        level.* = outer + (step & @intFromBool(valid));
+        missing |= @intFromBool(!valid);
+    }
+    return missing != 0;
+}
+
+/// Moves the places of the entries `given` that are there by `shift`, and their levels by `step`.
+fn shiftLanes(given: Lanes, shift: u32, step: u16, index: []u32, def: []u16) void {
+    var k: usize = 0;
+    while (k + lane_count <= index.len) : (k += lane_count) {
+        const from: Places = given.index[k..][0..lane_count].*;
+        const there = from != all_absent;
+        index[k..][0..lane_count].* = @select(u32, there, from +% @as(Places, @splat(shift)), all_absent);
+        const outer: Levels = given.def[k..][0..lane_count].*;
+        def[k..][0..lane_count].* = @select(u16, there, outer + @as(Levels, @splat(step)), outer);
+    }
+    for (index[k..], def[k..], given.index[k..], given.def[k..]) |*place, *level, from, outer| {
+        const there = from != absent;
+        place.* = if (there) from +% shift else absent;
+        level.* = outer + (step & @intFromBool(there));
+    }
+}
+
+/// How many of the entries have a place.
+fn countPresent(index: []const u32) usize {
+    var count: usize = 0;
+    var k: usize = 0;
+    while (k + lane_count <= index.len) : (k += lane_count) {
+        const there: u64 = @bitCast(@as(Places, index[k..][0..lane_count].*) != all_absent);
+        count += @popCount(there);
+    }
+    for (index[k..]) |place| count += @intFromBool(place != absent);
+    return count;
+}
+
 /// Whether the places follow each other without a gap, so that they are one run of the array.
 fn follows(index: []const u32) bool {
     const first = index[0];
-    var gaps: u32 = 0;
-    for (index, 0..) |place, k| gaps |= place ^ (first +% @as(u32, @intCast(k)));
-    return gaps == 0 and first != absent;
+    if (first == absent) return false;
+    var k: usize = 0;
+    while (k + lane_count <= index.len) : (k += lane_count) {
+        if (@reduce(.Or, @as(Places, index[k..][0..lane_count].*) != placesFrom(first + k))) return false;
+    }
+    for (index[k..], k..) |place, i| if (place != first + i) return false;
+    return true;
 }
 
 /// Appends the entries `lanes` of the leaf `node`, whose places are those in `array`'s buffers.
@@ -1108,8 +1173,7 @@ fn appendLanes(block: *Block, node: *const Node, array: *const Array, lanes: Lan
     if (column.max_definition_level > 0) shred.cost += slots;
     entries.len += count;
     entries.row_count += block.rows;
-    var present: usize = 0;
-    for (lanes.index) |place| present += @intFromBool(place != absent);
+    const present = countPresent(lanes.index);
     entries.values += present;
     switch (node.store) {
         .boolean => {
