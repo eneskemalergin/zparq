@@ -865,43 +865,42 @@ fn copyFlat(plan: *Plan, node: *Node, rows: usize) Error!void {
 fn structValidity(node: *Node, column: Column, rows: usize) Error!void {
     if (column.entry_end - column.entry != rows or column.slot_end - column.slot != rows) return error.InvalidMetadata;
     if (node.validity.len * 8 < rows) return error.InvalidMetadata;
-    const batch = column.batch;
-    var nulls: usize = 0;
     if (node.definition == 0) {
         bits.fill(node.validity, 0, rows, true);
-    } else if (batch.definitionLevels()) |levels| {
-        for (levels[column.entry..][0..rows], 0..) |level, row| {
-            const valid = level >= node.definition;
-            bits.set(node.validity, row, valid);
-            nulls += @intFromBool(!valid);
-        }
-    } else {
-        // Without a level stream the leaf's definition is 0 or 1, and its
-        // validity bits give that level.
-        for (0..rows) |row| {
-            const valid = !batch.isNull(column.slot + row);
-            bits.set(node.validity, row, valid);
-            nulls += @intFromBool(!valid);
-        }
+        node.nulls = 0;
+        return;
     }
-    node.nulls = nulls;
+    var present: usize = 0;
+    var row: usize = 0;
+    while (row < rows) : (row += level_bits.block) {
+        const count = @min(level_bits.block, rows - row);
+        const valid = rowsReaching(node.definition, column, row, count);
+        bits.store(node.validity, row, valid, count);
+        present += @popCount(valid);
+    }
+    node.nulls = rows - present;
 }
 
-/// The definition level of `row` of `column`, as `visit` reads it.
-fn definitionAt(column: Column, row: usize) u16 {
+/// Which of the `count` records from `row` on have a level of at least `definition` in
+/// `column`, a flat leaf: bit `i` for record `row + i`. `definition` is over 0, and `count` at
+/// most 64.
+fn rowsReaching(definition: u16, column: Column, row: usize, count: usize) u64 {
     const batch = column.batch;
-    if (batch.definitionLevels()) |levels| return levels[column.entry + row];
-    if (batch.max_definition_level == 0) return 0;
-    return @intFromBool(!batch.isNull(column.slot + row));
+    if (batch.definitionLevels()) |levels| return level_bits.atLeast(levels[column.entry + row ..][0..count], definition);
+    // Without a level stream the leaf's definition is 0 or 1, and its validity bits give it.
+    if (definition > batch.max_definition_level) return 0;
+    const all = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - count);
+    return if (batch.null_slots == 0) all else all & bits.load64(batch.validity_bits.items, column.slot + row);
 }
 
 /// Where the struct `node` is null, every leaf below it must sit below the
 /// struct's definition level, which `visit` requires when it nulls a struct.
 fn checkNullSpan(plan: *const Plan, node: *const Node, rows: usize) Error!void {
     for (plan.columns[node.first_leaf..node.leaf_end]) |column| {
-        for (0..rows) |row| {
-            if (bits.get(node.validity, row)) continue;
-            if (definitionAt(column, row) >= node.definition) return error.InvalidMetadata;
+        var row: usize = 0;
+        while (row < rows) : (row += level_bits.block) {
+            const reached = rowsReaching(node.definition, column, row, @min(level_bits.block, rows - row));
+            if (reached & ~bits.load64(node.validity, row) != 0) return error.InvalidMetadata;
         }
     }
 }
