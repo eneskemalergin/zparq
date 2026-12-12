@@ -202,7 +202,6 @@ pub const Plan = struct {
         root.first_leaf = 0;
         root.leaf_end = leaf_count;
         for (root.children) |child| _ = markFlat(child);
-        for (root.children) |child| try checkNullLeaves(child);
         for (dictionary) |field| {
             const child = try selectedChild(root, fields, field);
             if (child.kind != .primitive or !child.flat or (child.value != .binary and child.value != .utf8)) return error.DictionaryUnsupported;
@@ -260,16 +259,6 @@ fn markWide(node: *Node) void {
         },
         .structure, .map => {},
     }
-}
-
-/// Refuses an UNKNOWN leaf under a repeated field: its nulls are counted per row
-/// of a flat field only.
-fn checkNullLeaves(node: *const Node) Error!void {
-    if (node.kind == .primitive) {
-        if (node.value == .unknown and !node.flat) return error.UnsupportedNesting;
-        return;
-    }
-    for (node.children) |child| try checkNullLeaves(child);
 }
 
 /// The root child of the top-level field `field`, which `fields` maps to an

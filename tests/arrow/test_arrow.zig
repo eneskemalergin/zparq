@@ -363,6 +363,57 @@ test "[unit] - [Arrow arrays]: a null column has no buffer, at the top or in a s
     }
 }
 
+test "[unit] - [Arrow arrays]: a null column in lists has a null for each element" {
+    const schema = [_]zparq.metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 2 },
+        .{ .name = "nulls", .repetition = .optional, .num_children = 1, .logical_type = .list },
+        .{ .name = "list", .repetition = .repeated, .num_children = 1 },
+        .{ .name = "element", .physical_type = .int32, .repetition = .optional, .logical_type = .unknown },
+        .{ .name = "structs", .repetition = .optional, .num_children = 1, .logical_type = .list },
+        .{ .name = "list", .repetition = .repeated, .num_children = 1 },
+        .{ .name = "element", .repetition = .optional, .num_children = 1 },
+        .{ .name = "field", .physical_type = .int32, .repetition = .optional, .logical_type = .unknown },
+    };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
+    defer writer.deinit();
+    try writer.beginRowGroup(4);
+    // [null, null], null, [], [null], and the same with structs, of which one is null itself.
+    for ([_][5]u16{ .{ 2, 2, 0, 1, 2 }, .{ 3, 2, 0, 1, 3 } }, 3..) |levels, deepest| {
+        var batch: zparq.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = @intCast(deepest), .max_repetition_level = 1, .element_definition_level = 2, .len = 5, .value_count = 3, .row_count = 4, .null_slots = 3, .null_entries = 5 };
+        defer batch.deinit(gpa);
+        try batch.def_levels.appendSlice(gpa, &levels);
+        try batch.rep_levels.appendSlice(gpa, &.{ 0, 1, 0, 0, 0 });
+        try batch.validity_bits.append(gpa, 0);
+        try batch.value_bytes.appendNTimes(gpa, 0, 12);
+        try writer.appendLeaf(&batch);
+        try writer.endColumn();
+    }
+    try writer.finish();
+    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    defer reader.deinit();
+    // All rows at once, and one at a time.
+    for ([_]usize{ 65_536, 1 }) |rows| {
+        var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_rows = rows });
+        defer stream.deinit();
+        var elements: i64 = 0;
+        while (try stream.nextArray()) |next| {
+            var array = next;
+            defer array.release.?(&array);
+            const lists = array.children.?[0];
+            const structs = array.children.?[1].children.?[0];
+            elements += lists.children.?[0].length;
+            for ([_]*const zparq.arrow.Array{ lists.children.?[0], structs.children.?[0] }) |nulls| {
+                try std.testing.expectEqual(@as(i64, 0), nulls.n_buffers);
+                try std.testing.expectEqual(nulls.length, nulls.null_count);
+                try std.testing.expectEqual(structs.length, nulls.length);
+            }
+        }
+        try std.testing.expectEqual(@as(i64, 3), elements);
+    }
+}
+
 test "[integration] - [Arrow stream]: streams several row groups and an empty file" {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();

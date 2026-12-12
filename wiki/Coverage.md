@@ -50,7 +50,7 @@ Reading a column gives physical values, whatever the annotation. The annotation 
 - VARIANT, GEOMETRY, GEOGRAPHY, FILE, and FINITE_VECTOR read their physical type. Their own meaning is not read yet, and a group with the VARIANT annotation is a struct.
 - An unrecognized annotation does not fail a read. The column reads its physical type, and a group with one is a struct. Arrow export follows the same rule.
 - A UUID annotation on FIXED_LEN_BYTE_ARRAY(16) reads as fixed-size binary of 16 bytes (`w:16`). On any other physical type the column reads its physical type.
-- An UNKNOWN annotation reads as an Arrow null array (`n`) of the column's rows, all null, with no validity buffer. A value present in the column fails with `error.InvalidMetadata`, and an UNKNOWN leaf under a repeated field fails with `error.UnsupportedNesting`.
+- An UNKNOWN annotation reads as an Arrow null array (`n`) of the column's rows, all null, with no validity buffer. Inside a list or a map it has a null for each element. A value present in the column fails with `error.InvalidMetadata`.
 - `initSchema` writes the ConvertedType that matches each logical annotation, which readers that predate logical types look for. A DECIMAL node without its own scale and precision takes them from the annotation.
 
 ## Encodings and codecs
@@ -133,7 +133,7 @@ How each Arrow type moves: out of a Parquet file (through the record stream or `
 
 - Views and dictionaries come out of Parquet only for flat byte-array fields named in `view_fields` and `dictionary_fields` ([Record batches](Record-Batches#byte-arrays-as-dictionaries-or-views)).
 - `*` Large types come out of Parquet with the `large_offsets` option of `RecordBatchReader` ([Record batches](Record-Batches#as-arrow)). The default output keeps 32-bit offsets.
-- Duration, interval, union, fixed-size list, run-end encoded, and list view arrays are refused everywhere. In IPC they fail with `UnsupportedType`. Null arrays are refused by `RecordWriter` and IPC. The one null array that Parquet produces is an UNKNOWN column. Delta dictionaries are refused in IPC.
+- Duration, interval, union, fixed-size list, run-end encoded, and list view arrays are refused everywhere. In IPC they fail with `UnsupportedType`. Null arrays are refused by `RecordWriter` and IPC. The null arrays that Parquet produces are UNKNOWN columns. Delta dictionaries are refused in IPC.
 - Arrow date64 and time32 in seconds are refused by `RecordWriter`, because Parquet's TIME has no seconds unit.
 
 ## How it is checked
