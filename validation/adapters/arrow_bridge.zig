@@ -90,11 +90,18 @@ var single_threaded: std.Io.Threaded = .init_single_threaded;
 /// row group order. Releasing the stream closes the file. Arrays returned by
 /// the stream stay valid after the stream is released.
 export fn zparq_open_file_stream(path: [*:0]const u8, fields: [*]const usize, count: usize, stream: *zparq.arrow.Stream) c_int {
-    stream.* = openFileStream(std.mem.span(path), fields[0..count]) catch return 1;
+    stream.* = openFileStream(std.mem.span(path), .{ .fields = fields[0..count] }) catch return 1;
     return 0;
 }
 
-fn openFileStream(path: []const u8, fields: []const usize) !zparq.arrow.Stream {
+/// `zparq_open_file_stream` for every field, in arrays of at most `rows` rows. Returns null, or
+/// the name of the error.
+export fn zparq_open_file_rows(path: [*:0]const u8, rows: usize, stream: *zparq.arrow.Stream) ?[*:0]const u8 {
+    stream.* = openFileStream(std.mem.span(path), .{ .max_rows = rows }) catch |err| return @errorName(err);
+    return null;
+}
+
+fn openFileStream(path: []const u8, options: zparq.RecordBatchReaderOptions) !zparq.arrow.Stream {
     const allocator = std.heap.page_allocator;
     const io = single_threaded.io();
     const owned = try allocator.create(FileStream);
@@ -104,7 +111,7 @@ fn openFileStream(path: []const u8, fields: []const usize) !zparq.arrow.Stream {
     errdefer owned.file.close(io);
     owned.reader = try zparq.openFile(allocator, io, owned.file, .{});
     errdefer owned.reader.deinit();
-    var records = try zparq.RecordBatchReader.init(allocator, &owned.reader, .{ .fields = fields });
+    var records = try zparq.RecordBatchReader.init(allocator, &owned.reader, options);
     errdefer records.deinit();
     owned.inner = try zparq.arrow.exportRecordStream(records);
     return .{ .get_schema = fileSchema, .get_next = fileNext, .get_last_error = fileError, .release = releaseFileStream, .private_data = owned };

@@ -13,6 +13,7 @@
 #                record per batch), bounded batches, Arrow C Data, writer
 #                readback, records, buffered ingestion against Arrow C++,
 #                random tables written and read on every path and by the peers,
+#                and those of other writers,
 #                leaks and allocation failures (with a forced-leak control),
 #                every single-byte corruption of each file, buffer and
 #                file input, and the package as a dependency; the features
@@ -119,12 +120,12 @@ fi
 (( deep && duration == 10 )) && duration=300
 # How far the sweeps go, and the corpus files left out: those that repeat the schema and
 # the writer of a smaller file. real-memory reads them still, since it is about length.
-offsets=1500 failures=2000 corpus_cases=40 writer_rows=16385 prune_cases=8 random_cases=6000 copy_limit=$(( 64 << 20 ))
+offsets=1500 failures=2000 corpus_cases=40 writer_rows=16385 prune_cases=8 random_cases=6000 foreign_cases=3000 copy_limit=$(( 64 << 20 ))
 skip=(--skip "hits_2.parquet,hits_3.parquet,hits_1x6.parquet,lineitem_sf1_duckdb.parquet,lineitem_sf10_duckdb.parquet,stream-100m.parquet")
 # The files of one table in other codecs and page versions: read alike, so written alike.
 skip_written=(--skip "matrix-snappy-v1.parquet,matrix-gzip-v1.parquet,matrix-zstd-v2.parquet,matrix-lz4-raw-v2.parquet,matrix-brotli-v1.parquet,matrix-zstd-nodict-v2.parquet,matrix-snappy-oldpages.parquet")
 if (( deep )); then
-  offsets=1000000 failures=1000000 corpus_cases=400 writer_rows=65537 prune_cases=24 random_cases=200000 copy_limit=$(( 1 << 30 ))
+  offsets=1000000 failures=1000000 corpus_cases=400 writer_rows=65537 prune_cases=24 random_cases=200000 foreign_cases=100000 copy_limit=$(( 1 << 30 ))
   skip=() skip_written=()
 fi
 
@@ -716,6 +717,9 @@ for mode in "${modes[@]}"; do
       draw_seed
       validate_shards random random --seed "$seed" --cases "$random_cases" --
       parallel_stage random-peers "$python" "$bin/parquet-rs-dump" "$safe/bin/validate" "$safe/bin/zparq-dump" -- "$python" -B "$checks/random_check.py" --validate "$safe/bin/validate" --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/random" --seed "$seed"
+      for (( part = 0; part < jobs; part++ )); do
+        parallel_stage "foreign-$((part + 1))" "$python" "$safe/lib/libzparq_interop.so" -- env POLARS_MAX_THREADS=1 "$python" -B "$checks/foreign_check.py" --library "$safe/lib/libzparq_interop.so" --directory "$output/foreign-$((part + 1))" --seed "$seed" --cases "$foreign_cases" --part "$part/$jobs"
+      done
       parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${shape_files[@]}" "${inputs[@]}"
       parallel_stage allocators "$safe/bin/validate" -- "$safe/bin/validate" allocators "${fixtures[@]}" "${inputs[@]}"
       parallel_stage single-stream "$safe/bin/validate" -- "$safe/bin/validate" single-stream "${fixtures[@]}" "${shape_files[@]}" "${inputs[@]}"
