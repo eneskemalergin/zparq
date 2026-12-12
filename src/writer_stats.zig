@@ -5,6 +5,7 @@
 const std = @import("std");
 
 const loadBytes = @import("bits.zig").loadBytes;
+const loadAs = @import("bits.zig").loadAs;
 const metadata = @import("metadata.zig");
 const short_key = @import("short_key.zig");
 const utf8 = @import("utf8.zig");
@@ -225,7 +226,7 @@ fn integerRange(comptime Bits: type, bytes: []const u8, flip: Bits) ?struct { lo
     var highs: Keys = @splat(0);
     var at: usize = 0;
     while (at + run_step <= bytes.len) : (at += run_step) {
-        const keys = @as(Keys, @bitCast(bytes[at..][0..run_step].*)) ^ @as(Keys, @splat(flip));
+        const keys = loadAs(Keys, bytes[at..][0..run_step]) ^ @as(Keys, @splat(flip));
         lows = @min(lows, keys);
         highs = @max(highs, keys);
     }
@@ -265,7 +266,7 @@ fn floatRange(comptime Bits: type, bytes: []const u8) struct { lo: Bits, hi: Bit
             while (filled < run_step) : (filled += width) @memcpy(padded[filled..][0..width], rest[rest.len - width ..]);
             break :blk &padded;
         };
-        const bits: Keys = @bitCast(step.*);
+        const bits = loadAs(Keys, step);
         const negative = bits >= @as(Keys, @splat(sign));
         const keys = @select(Bits, negative, ~bits, bits | @as(Keys, @splat(sign)));
         const nan = (bits & @as(Keys, @splat(sign - 1))) > @as(Keys, @splat(infinity));

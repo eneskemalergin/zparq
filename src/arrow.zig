@@ -1510,8 +1510,8 @@ fn widenRun(comptime T: type, dst: []u8, source: []const u8) void {
     const count = source.len / size;
     var k: usize = 0;
     if (builtin.cpu.arch.endian() == .little) while (k + lanes <= count) : (k += lanes) {
-        const narrow: @Vector(lanes, T) = @bitCast(source[k * size ..][0 .. lanes * size].*);
-        dst[k * 4 ..][0 .. lanes * 4].* = @bitCast(@as(@Vector(lanes, i32), narrow));
+        const narrow = bits.loadAs(@Vector(lanes, T), source[k * size ..][0 .. lanes * size]);
+        bits.storeAs(@Vector(lanes, i32), dst[k * 4 ..][0 .. lanes * 4], narrow);
     };
     while (k < count) : (k += 1) std.mem.writeInt(i32, dst[k * 4 ..][0..4], std.mem.readInt(T, source[k * size ..][0..size], .little), .little);
 }
@@ -1521,12 +1521,12 @@ fn widenRun(comptime T: type, dst: []u8, source: []const u8) void {
 fn decimalRun(comptime width: usize, dst: []u8, source: []const u8, present: ?[*]const u8, first: usize) Error!void {
     const spare = 8 * (16 - width);
     for (0..source.len / 16) |k| {
-        const value = std.mem.readInt(i128, source[k * 16 ..][0..16], .little);
+        const value = std.mem.littleToNative(i128, bits.loadAs(i128, source[k * 16 ..][0..16]));
         // The value's low bytes, moved to the top and back, give it again when it fits.
         const top = value << spare;
         if (top >> spare != value and (present == null or bitAt(present.?, first + k))) return error.DecimalOutOfRange;
         var big: [16]u8 = undefined;
-        std.mem.writeInt(i128, &big, top, .big);
+        bits.storeAs(i128, &big, std.mem.nativeToBig(i128, top));
         dst[k * width ..][0..width].* = big[0..width].*;
     }
 }

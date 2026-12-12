@@ -66,6 +66,18 @@ pub fn load64(bits: []const u8, start: usize) u64 {
     return (low >> shift) | (high << @intCast(@as(u7, 64) - shift));
 }
 
+/// The vector or number that `bytes` holds, by one load. Zig 0.17 builds the result of a
+/// `@bitCast` from bytes to a vector or to 128 bits one byte at a time, and `std.mem.readInt` is
+/// such a cast.
+pub inline fn loadAs(comptime T: type, bytes: *const [@sizeOf(T)]u8) T {
+    return @as(*align(1) const T, @ptrCast(bytes)).*;
+}
+
+/// Writes a vector or number to `bytes`, by one store.
+pub inline fn storeAs(comptime T: type, bytes: *[@sizeOf(T)]u8, value: T) void {
+    @as(*align(1) T, @ptrCast(bytes)).* = value;
+}
+
 /// The `width` bytes of `bytes` from `at` on, at most eight, as a little-endian integer.
 pub fn loadBytes(bytes: []const u8, at: usize, width: usize) u64 {
     std.debug.assert(width > 0 and width <= 8 and at + width <= bytes.len);
@@ -219,6 +231,23 @@ test "[edge] - [short load]: bytes load from every place of a buffer, up to its 
         var expected: u64 = 0;
         for (0..width) |i| expected |= @as(u64, buffer[at + i]) << @intCast(8 * i);
         try std.testing.expectEqual(expected, loadBytes(buffer[0..size], at, width));
+    };
+}
+
+test "[edge] - [wide load]: vectors and wide numbers move to and from any address" {
+    var from: [80]u8 = undefined;
+    for (&from, 1..) |*byte, i| byte.* = @intCast(i);
+    inline for (.{ @Vector(8, u32), @Vector(16, u16), @Vector(4, u64), u128 }) |T| for (0..17) |at| {
+        const size = @sizeOf(T);
+        const value = loadAs(T, from[at..][0..size]);
+        // The lanes lie in memory in their order.
+        if (@typeInfo(T) == .vector) {
+            const lanes: [@typeInfo(T).vector.len]@typeInfo(T).vector.child = value;
+            try std.testing.expectEqualSlices(u8, from[at..][0..size], std.mem.asBytes(&lanes));
+        } else try std.testing.expectEqualSlices(u8, from[at..][0..size], std.mem.asBytes(&value));
+        var to: [80]u8 = @splat(0);
+        storeAs(T, to[at..][0..size], value);
+        for (from, to, 0..) |byte, moved, i| try std.testing.expectEqual(if (i >= at and i < at + size) byte else 0, moved);
     };
 }
 

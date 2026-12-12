@@ -222,7 +222,7 @@ fn unpack8(comptime width: comptime_int, comptime T: type, bytes: []const u8, ou
                 shift.* = bit % 8;
                 inline for (0..4) |k| order[4 * j + k] = 16 * half + bit / 8 + k;
             }
-            break :blk @bitCast(@shuffle(u8, @as(@Vector(32, u8), @bitCast(halves)), undefined, order));
+            break :blk @bitCast(@shuffle(u8, bits.loadAs(@Vector(32, u8), @ptrCast(&halves)), undefined, order));
         };
         const values = words >> @as(@Vector(8, u5), shifts) & @as(@Vector(8, u32), @splat((1 << width) - 1));
         out.* = @as(@Vector(8, T), if (T == u32) values else @truncate(values));
@@ -626,7 +626,7 @@ inline fn packGroup(comptime Packed: type, comptime T: type, group: [8]T, width:
     }
     // Words of 64 bits hold four values of up to 16 bits each, or two of up to 32.
     if (Packed == u128) {
-        const halves: [2]u64 = @bitCast(@as(@Vector(8, u16), @intCast(values)));
+        const halves: [2]u64 = @as(@Vector(2, u64), @bitCast(@as(@Vector(8, u16), @intCast(values))));
         var fours: [2]u64 = undefined;
         for (halves, &fours) |half, *four| {
             const pairs = (half & 0x0000ffff0000ffff) | (half & 0xffff0000ffff0000) >> (16 - width);
@@ -634,7 +634,7 @@ inline fn packGroup(comptime Packed: type, comptime T: type, group: [8]T, width:
         }
         return @as(u128, fours[0]) | @as(u128, fours[1]) << @as(u7, 4) * width;
     }
-    const quarters: [4]u64 = @bitCast(@as(@Vector(8, u32), @intCast(values)));
+    const quarters: [4]u64 = @as(@Vector(4, u64), @bitCast(@as(@Vector(8, u32), @intCast(values))));
     var pairs: [4]u64 = undefined;
     for (quarters, &pairs) |quarter, *pair| pair.* = (quarter & 0x00000000ffffffff) | (quarter & 0xffffffff00000000) >> (32 - width);
     var word: Packed = 0;

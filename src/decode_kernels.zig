@@ -170,14 +170,19 @@ pub fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_
             bits.fillBytes(std.mem.sliceAsBytes(chunk), 0);
         } else {
             // Branch-free: every slot reads its entry, and a null slot keeps
-            // none of its bytes.
+            // none of its bytes. A slot that fills a register is masked as a number.
             var k: usize = pos;
             var w = mask;
             for (chunk) |*slot| {
-                const keep: Word = @as(Word, 0) -% @as(Word, @intCast(w & 1));
-                const entry: Word = @bitCast(entries[buf[k]]);
-                slot.* = @bitCast(entry & keep);
-                k += @intCast(w & 1);
+                const present_bit: u8 = @intCast(w & 1);
+                if (width == 4 or width == 8) {
+                    const entry: Word = @bitCast(entries[buf[k]]);
+                    slot.* = @bitCast(entry & (@as(Word, 0) -% present_bit));
+                } else {
+                    const entry: @Vector(width, u8) = entries[buf[k]];
+                    slot.* = entry & @as(@Vector(width, u8), @splat(@as(u8, 0) -% present_bit));
+                }
+                k += present_bit;
                 w >>= 1;
             }
         }

@@ -455,8 +455,8 @@ pub fn ascends(offsets: []align(1) const u32) bool {
     var falls: @Vector(16, bool) = @splat(false);
     var i: usize = 0;
     while (i + 17 <= offsets.len) : (i += 16) {
-        const here: Lanes = @bitCast(std.mem.sliceAsBytes(offsets[i..][0..16])[0..64].*);
-        const next: Lanes = @bitCast(std.mem.sliceAsBytes(offsets[i + 1 ..][0..16])[0..64].*);
+        const here = bits.loadAs(Lanes, @ptrCast(offsets[i..][0..16]));
+        const next = bits.loadAs(Lanes, @ptrCast(offsets[i + 1 ..][0..16]));
         falls = @select(bool, next < here, @as(@Vector(16, bool), @splat(true)), falls);
     }
     if (@reduce(.Or, falls)) return false;

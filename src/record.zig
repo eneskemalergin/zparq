@@ -1018,7 +1018,7 @@ fn copyDecimal(comptime source: DecimalSource, node: *Node, column: Column, rows
             @memset(out, 0);
             continue;
         }
-        std.mem.writeInt(i128, out, try decimalAt(source, batch, column.slot + row), .little);
+        bits.storeAs(i128, out, std.mem.nativeToLittle(i128, try decimalAt(source, batch, column.slot + row)));
     }
 }
 
@@ -1045,7 +1045,7 @@ noinline fn copyDecimalWindow(node: *Node, column: Column, rows: usize) Error!vo
     }
     for (loaded..rows) |row| {
         const value = try logical.decimalToI128(batch.byteArray(column.slot + row));
-        std.mem.writeInt(i128, node.values[row * 16 ..][0..16], value, .little);
+        bits.storeAs(i128, node.values[row * 16 ..][0..16], std.mem.nativeToLittle(i128, value));
     }
 }
 
@@ -1087,8 +1087,8 @@ pub fn narrowInt32(comptime T: type, out: []T, source: []const u8) bool {
     var i: usize = 0;
     while (i + lanes <= out.len) : (i += lanes) {
         const words: Words = @as(*align(1) const Words, @ptrCast(source[i * 4 ..].ptr)).*;
-        const narrow: @Vector(lanes, Unsigned) = @truncate(words);
-        out[i..][0..lanes].* = @bitCast(narrow);
+        const narrow: @Vector(lanes, T) = @bitCast(@as(@Vector(lanes, Unsigned), @truncate(words)));
+        out[i..][0..lanes].* = narrow;
         outside |= (words +% bias_words) >> shift;
     }
     var fits = @reduce(.Or, outside) == 0;
@@ -1203,7 +1203,7 @@ fn appendValue(node: *Node, column: *const Column) Error!void {
                 .int64 => try decimalAt(.int64, batch, slot),
                 else => try decimalAt(.bytes, batch, slot),
             };
-            std.mem.writeInt(i128, out[0..16], value, .little);
+            bits.storeAs(i128, out[0..16], std.mem.nativeToLittle(i128, value));
         },
         .int96 => {
             const value = try logical.int96ToUnixNanos(batch.value_bytes.items[slot * 12 ..][0..12].*);

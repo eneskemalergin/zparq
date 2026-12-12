@@ -3,6 +3,8 @@
 
 const std = @import("std");
 
+const bits = @import("bits.zig");
+
 /// Bytes that a key holds.
 pub const width = 16;
 
@@ -21,7 +23,7 @@ pub fn of(value: []const u8) u128 {
             @as(u128, std.mem.readInt(u32, value[value.len - 4 ..][0..4], .big)) << @intCast(8 * (width - value.len)),
         8...15 => @as(u128, std.mem.readInt(u64, value[0..8], .big)) << 64 |
             @as(u128, std.mem.readInt(u64, value[value.len - 8 ..][0..8], .big)) << @intCast(8 * (width - value.len)),
-        else => std.mem.readInt(u128, value[0..width], .big),
+        else => std.mem.bigToNative(u128, bits.loadAs(u128, value[0..width])),
     };
 }
 
