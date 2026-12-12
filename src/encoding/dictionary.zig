@@ -301,14 +301,17 @@ pub const Builder = struct {
             const stored = b.plain.allocatedSlice();
             const table: Table = .of(b.slots);
             var hashes: [block]u64 = undefined;
-            for (hashes[0..found.len], at..) |*hash, i| hash.* = hashOfWord(loadWord(Word, fills, values, i * width, width));
+            // Sorted columns, and those of few values, have many blocks of one value.
+            const alike = fills and found.len == block and isOneWord(Word, values[at * width ..][0 .. block * @sizeOf(Word)]);
+            const looked_up = found[0..if (alike) 1 else found.len];
+            for (hashes[0..looked_up.len], at..) |*hash, i| hash.* = hashOfWord(loadWord(Word, fills, values, i * width, width));
             if (table.isFar()) {
-                for (hashes[0..found.len]) |hash| @prefetch(&table.slots[table.first(hash)], .{});
+                for (hashes[0..looked_up.len]) |hash| @prefetch(&table.slots[table.first(hash)], .{});
                 // The value that a slot most likely stands for is compared with, so it is asked
                 // for as well.
-                for (hashes[0..found.len]) |hash| @prefetch(stored.ptr + ((table.slots[table.first(hash)] & table.low) -| 1) * width, .{});
+                for (hashes[0..looked_up.len]) |hash| @prefetch(stored.ptr + ((table.slots[table.first(hash)] & table.low) -| 1) * width, .{});
             }
-            for (hashes[0..found.len], found, at..) |hash, *result, i| {
+            for (hashes[0..looked_up.len], looked_up, at..) |hash, *result, i| {
                 const word = loadWord(Word, fills, values, i * width, width);
                 const tag = table.tag(hash);
                 var slot = table.first(hash);
@@ -331,8 +334,15 @@ pub const Builder = struct {
                     }
                 }
             }
+            if (alike) found[0..block].* = @splat(found[0]);
             at += found.len;
         }
+    }
+
+    /// Whether the words of a block are all the same.
+    fn isOneWord(comptime Word: type, raw: *const [block * @sizeOf(Word)]u8) bool {
+        const words = bits.loadAs(@Vector(block, Word), raw);
+        return @reduce(.And, words == @as(@Vector(block, Word), @splat(words[0])));
     }
 
     /// The short value at `at` in `values`.
@@ -364,7 +374,11 @@ pub const Builder = struct {
             hash.* = hashOfKey(key.*, value.len);
             if (table.isFar()) @prefetch(&table.slots[table.first(hash.*)], .{});
         }
-        for (values, keys[0..values.len], hashes[0..values.len], found) |value, key, hash, *result| {
+        const alike = values[0].len <= short_key.width and for (values[1..], keys[1..values.len]) |value, key| {
+            if (key != keys[0] or value.len != values[0].len) break false;
+        } else true;
+        const looked_up = if (alike) 1 else values.len;
+        for (values[0..looked_up], keys[0..looked_up], hashes[0..looked_up], found[0..looked_up]) |value, key, hash, *result| {
             const tag = table.tag(hash);
             var slot = table.first(hash);
             while (true) : (slot = table.next(slot)) {
@@ -386,6 +400,7 @@ pub const Builder = struct {
                 break;
             }
         }
+        if (alike) @memset(found[1..], .{ .index = found[0].index, .on_page = true });
     }
 
     /// Adds `value` to the dictionary page and returns where its bytes begin.
@@ -533,7 +548,8 @@ fn expectFirstUse(b: *Builder, random: std.Random, width: ?usize, values: []cons
     b.reset(width == null, width orelse 0);
     var at: usize = 0;
     while (at < values.len) {
-        const part = values[at..][0..@min(values.len - at, random.uintAtMost(usize, Builder.block))];
+        const wanted = if (random.boolean()) Builder.block else random.uintAtMost(usize, Builder.block);
+        const part = values[at..][0..@min(values.len - at, wanted)];
         at += part.len;
         var indices: [Builder.block]u32 = undefined;
         var found: [Builder.block]Builder.Found = undefined;
@@ -580,9 +596,10 @@ test "[property] - [dictionary encoder]: values of every width get their index o
     random.bytes(&pool);
     var values: [900][]const u8 = undefined;
     for ([_]?usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 40, null }) |width| {
-        for (&values) |*value| {
+        for (&values, 0..) |*value, i| {
             const length = width orelse random.uintAtMost(usize, 40);
-            value.* = pool[random.uintAtMost(usize, pool.len - length)..][0..length];
+            // Most of them lie in runs, so that a block may hold one value alone.
+            value.* = if (i % 200 > 80) values[i - 1] else pool[random.uintAtMost(usize, pool.len - length)..][0..length];
         }
         try expectFirstUse(&b, random, width, &values);
     }
