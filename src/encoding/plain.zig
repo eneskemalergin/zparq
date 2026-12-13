@@ -52,21 +52,29 @@ pub fn decodeByteArrays(
     // does not reserve the rest of the page. The copy pass relies on it.
     var total: usize = 0;
     var scan: usize = 0;
+    var longest: u32 = 0;
     const whole = for (ends, 0..) |_, i| {
         if (src.len - scan < 4) break i;
         const len = std.mem.readInt(u32, src[scan..][0..4], .little);
         if (len > src.len - scan - 4) break i;
         total += len;
+        longest = @max(longest, len);
         scan += 4 + @as(usize, len);
     } else ends.len;
     if (whole < ends.len and !cut) return error.CorruptPage;
     const start = bytes.items.len;
     if (total > std.math.maxInt(u32) - start) return error.CorruptPage;
-    try bytes.ensureUnusedCapacity(allocator, total);
-    const region = bytes.addManyAsSliceAssumeCapacity(total);
+    const spare: usize = if (longest <= widest_window) widest_window else 0;
+    try bytes.ensureUnusedCapacity(allocator, total + spare);
+    const region = bytes.addManyAsSliceAssumeCapacity(total + spare);
+    defer bytes.shrinkRetainingCapacity(start + total);
     var pos: usize = 0;
-    var written: usize = 0;
-    for (ends[0..whole]) |*end| {
+    // The narrowest window that holds the longest value, so short ones write little past their end.
+    const done = inline for (.{ 8, 16, 32, 64, widest_window }) |window| {
+        if (longest <= window) break copyWindows(window, region, src, &pos, ends[0..whole], start);
+    } else 0;
+    var written: usize = if (done > 0) ends[done - 1] - start else 0;
+    for (ends[done..whole]) |*end| {
         const len = std.mem.readInt(u32, src[pos..][0..4], .little);
         pos += 4;
         copyBytes(region[written..][0..len], src[pos..][0..len]);
@@ -75,6 +83,27 @@ pub fn decodeByteArrays(
         end.* = @intCast(start + written);
     }
     return .{ .values = whole, .bytes = pos };
+}
+
+/// Values of at most this many bytes are copied as whole windows.
+const widest_window = 128;
+
+/// Copies values of at most `window` bytes, each as `window` bytes that the next value writes
+/// over, so that no copy depends on a length. Stops at a value whose window would pass the end
+/// of `src`, and returns how many it took. `region` has room for a window after the last value.
+fn copyWindows(comptime window: usize, region: []u8, src: []const u8, pos: *usize, ends: []u32, start: usize) usize {
+    var from = pos.*;
+    defer pos.* = from;
+    var written: usize = 0;
+    for (ends, 0..) |*end, i| {
+        if (src.len - from < 4 + window) return i;
+        const len = std.mem.readInt(u32, src[from..][0..4], .little);
+        region[written..][0..window].* = src[from + 4 ..][0..window].*;
+        from += 4 + @as(usize, len);
+        written += len;
+        end.* = @intCast(start + written);
+    }
+    return ends.len;
 }
 
 test "[unit] - [plain]: decodes byte arrays into one buffer with end offsets" {
