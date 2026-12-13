@@ -505,13 +505,7 @@ fn adoptDictionary(node: *Node, batch: *const batch_mod.ColumnChunk, rows: usize
     if (batch.bytes.items.len < ends[count]) return error.InvalidMetadata;
     node.dict_offsets = @as([*]const i32, @ptrCast(ends.ptr))[0 .. count + 1];
     node.dict_values = batch.bytes.items[0..ends[count]];
-    if (node.value == .utf8) {
-        // Every entry is whole UTF-8, so no entry starts inside a character.
-        if (!utf8.isValid(node.dict_values)) return error.InvalidArray;
-        for (ends[1..count]) |end| {
-            if (end < node.dict_values.len and node.dict_values[end] & 0xc0 == 0x80) return error.InvalidArray;
-        }
-    }
+    if (node.value == .utf8) try checkCharacters(node.dict_values, ends[0..count]);
 }
 
 /// Creates the descriptors after the data is filled. The root descriptor is the
@@ -1314,9 +1308,7 @@ fn collectLeaves(node: *const Node, columns: []usize, leaves: []*const Node) voi
 }
 
 /// Checks that every value of a UTF-8 leaf in `column` is valid UTF-8, in one
-/// pass over its bytes. The bytes of the whole range are valid UTF-8, and every
-/// value starts at a byte that is not a continuation byte, so each value is a
-/// sequence of whole characters.
+/// pass over its bytes.
 fn checkUtf8(column: Column) Error!void {
     if (column.slot == column.slot_end) return;
     const batch = column.batch;
@@ -1325,10 +1317,18 @@ fn checkUtf8(column: Column) Error!void {
     const start = offsets[0];
     const end = offsets[offsets.len - 1];
     if (end < start or batch.bytes.items.len < end) return error.InvalidMetadata;
-    const bytes = batch.bytes.items[start..end];
+    try checkCharacters(batch.bytes.items[start..end], offsets[0 .. offsets.len - 1]);
+}
+
+/// Checks that values which lie side by side in `bytes` are valid UTF-8. The bytes are, and no
+/// value starts at a continuation byte, so each is a sequence of whole characters. `starts`
+/// has the offset of each value, from that of the first byte on.
+fn checkCharacters(bytes: []const u8, starts: []const u32) Error!void {
+    // Every byte of ASCII is a character.
+    if (bits.isAscii(bytes)) return;
     if (!utf8.isValid(bytes)) return error.InvalidArray;
-    for (offsets[1 .. offsets.len - 1]) |offset| {
-        const at = offset - start;
+    for (starts) |start| {
+        const at = start - starts[0];
         if (at < bytes.len and bytes[at] & 0xc0 == 0x80) return error.InvalidArray;
     }
 }
