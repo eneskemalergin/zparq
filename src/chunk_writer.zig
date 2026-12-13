@@ -129,6 +129,49 @@ pub const Group = struct { rows: u64, bytes: u64 };
 /// front of a page's payload. v2 headers record them; a v1 page has no use for them.
 const Sections = struct { repetition: usize = 0, definition: usize = 0 };
 
+/// A data page before its compression. The first `prefix` bytes are the level sections of a v2
+/// page, which stay uncompressed.
+const Body = struct { encoding: metadata.Encoding, sections: Sections = .{}, prefix: usize = 0, size: usize = 0 };
+
+/// The compressed forms of the open page that its trial made, and of the dictionary that it
+/// begins, so that none is compressed again to be written. They hold until the page is written.
+const Kept = struct {
+    with: Form = .{},
+    without: Form = .{},
+    dictionary: Form = .{},
+
+    const Form = struct {
+        /// Null when the form is not kept.
+        body: ?Body = null,
+        stored: std.ArrayList(u8) = .empty,
+
+        /// Pages of long texts are compressed again. To keep them would cost more memory than
+        /// the time is worth, and their trials are few.
+        const most = 256 * 1024;
+
+        fn keep(form: *Form, allocator: std.mem.Allocator, body: Body, stored: []const u8) error{OutOfMemory}!void {
+            form.body = null;
+            form.stored.clearRetainingCapacity();
+            if (stored.len > most) return;
+            try form.stored.ensureTotalCapacityPrecise(allocator, stored.len);
+            form.stored.appendSliceAssumeCapacity(stored);
+            form.body = body;
+        }
+    };
+
+    fn deinit(kept: *Kept, allocator: std.mem.Allocator) void {
+        kept.with.stored.deinit(allocator);
+        kept.without.stored.deinit(allocator);
+        kept.dictionary.stored.deinit(allocator);
+    }
+
+    fn forget(kept: *Kept) void {
+        kept.with.body = null;
+        kept.without.body = null;
+        kept.dictionary.body = null;
+    }
+};
+
 /// Finished pages that wait for their place in the file. They lie one behind the other,
 /// whichever chunks they are of, in blocks. So they take their own bytes and a part of one
 /// block, and none is moved when others arrive. The blocks stay for the next row group, since
@@ -206,6 +249,7 @@ pub const FileOutput = struct {
     payload: std.Io.Writer.Allocating,
     header: std.Io.Writer.Allocating,
     compressed: std.Io.Writer.Allocating,
+    kept: Kept = .{},
     encoder: codec.Encoder,
     /// Definition levels of a flat page with nulls, and dictionary indices of a page of numbers.
     levels: std.ArrayList(u8) = .empty,
@@ -239,6 +283,7 @@ pub const FileOutput = struct {
         out.payload.deinit();
         out.header.deinit();
         out.compressed.deinit();
+        out.kept.deinit(allocator);
         out.encoder.deinit(allocator);
         out.levels.deinit(allocator);
         out.indices.deinit(allocator);
@@ -305,12 +350,6 @@ pub const FileOutput = struct {
         };
         out.compressed.writer.end = prefix + size;
         return out.compressed.written();
-    }
-
-    /// The bytes that `payload` takes in the file.
-    fn storedSize(out: *FileOutput, compression: codec.Compression, payload: []const u8) Error!usize {
-        if (compression.codec == .uncompressed or payload.len == 0) return payload.len;
-        return (try out.compress(compression, payload, .{}, 0)).len;
     }
 
     /// The fields of a page header other than its sizes and checksum.
@@ -1089,6 +1128,14 @@ pub const ChunkWriter = struct {
         if (!asked) return .keep;
         // If nothing follows, only a page that can do without the dictionary has a choice.
         if (if (ahead == 0) !first else indices.len < least_weighed) return .keep;
+        if (chunk.leaf.width() == null) try chunk.spellOut(out, indices);
+        if (first and new == indices.len) {
+            // The dictionary holds the values of the page once more, and needs their indices on
+            // top. Those to come look as new, so no trial can speak for it.
+            chunk.tried = true;
+            chunk.dropped = true;
+            return .drop;
+        }
         const share = (try chunk.trial(out, indices)).share(ahead, first);
         chunk.clear = share < 0.9;
         chunk.weigh_at = 4 * chunk.values;
@@ -1097,34 +1144,42 @@ pub const ChunkWriter = struct {
         return if (share <= 1) .keep else if (first) .drop else .end;
     }
 
-    /// The open page with the dictionary and without, whose indices these are. The page holds
-    /// its values as PLAIN bytes afterwards.
+    /// The open page, which holds its values as PLAIN bytes, with the dictionary and without.
+    /// `indices` are those of its values.
     fn trial(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32) Error!dict_encoding.Trial {
         const dictionary = &chunk.dictionary;
         const earlier = dictionary.earlier;
-        if (chunk.leaf.width() == null) try chunk.spellOut(out, indices);
         // Values are numbered as they come, so the largest index of a half tells how many had.
         const half = @max(earlier.count, dict_encoding.maxIndex(indices[0 .. (indices.len + 1) / 2]) + 1);
-        out.payload.clearRetainingCapacity();
-        try out.payload.ensureTotalCapacityPrecise(4 * indices.len + 64);
-        try dict_encoding.encodeIndices(&out.payload.writer, indices, dictionary.len());
-        const with = try out.storedSize(chunk.leaf.compression, out.payload.written());
+        const with = try chunk.sizeAs(out, indices, .rle_dictionary, std.math.maxInt(usize));
         return .{
             .values = indices.len,
             .new = .{ half - earlier.count, dictionary.len() - half },
             .plain = try chunk.sizeWithout(out),
             .indices = with,
-            .added = try out.storedSize(chunk.leaf.compression, dictionary.plain.items[earlier.bytes..]),
+            .added = try chunk.sizeOfAdded(out),
         };
+    }
+
+    /// What the values that the open page adds to the dictionary take in the file.
+    fn sizeOfAdded(chunk: *ChunkWriter, out: *FileOutput) Error!usize {
+        const from = chunk.dictionary.earlier.bytes;
+        const added = chunk.dictionary.plain.items[from..];
+        if (chunk.leaf.compression.codec == .uncompressed or added.len == 0) return added.len;
+        const stored = try out.compress(chunk.leaf.compression, added, .{}, 0);
+        // The dictionary of a chunk that ends with this page.
+        if (from == 0) try out.kept.dictionary.keep(out.allocator, .{ .encoding = .plain, .size = added.len }, stored);
+        return stored.len;
     }
 
     /// What the open page, whose values are its PLAIN bytes, takes in the file without a
     /// dictionary. If the leaf leaves the encoding open, it is settled by this page.
     fn sizeWithout(chunk: *ChunkWriter, out: *FileOutput) Error!usize {
-        if (chunk.leaf.encoding) |given| return chunk.sizeAs(out, given);
+        const any = std.math.maxInt(usize);
+        if (chunk.leaf.encoding) |given| return chunk.sizeAs(out, &.{}, given, any);
         chunk.tried = true;
         chunk.encoding = .plain;
-        var least = try chunk.sizeAs(out, .plain);
+        var least = try chunk.sizeAs(out, &.{}, .plain, any);
         // PLAIN values are read fastest, so another encoding has to save a twentieth of them.
         var below = least - least / 20;
         const others: []const metadata.Encoding = switch (chunk.leaf.physical_type) {
@@ -1136,7 +1191,7 @@ pub const ChunkWriter = struct {
             else => unreachable,
         };
         for (others) |encoding| {
-            const size = try chunk.sizeAs(out, encoding);
+            const size = try chunk.sizeAs(out, &.{}, encoding, below);
             if (size >= below) continue;
             chunk.encoding = encoding;
             least = size;
@@ -1145,11 +1200,43 @@ pub const ChunkWriter = struct {
         return least;
     }
 
-    fn sizeAs(chunk: *ChunkWriter, out: *FileOutput, encoding: metadata.Encoding) Error!usize {
-        if (encoding == .plain) return out.storedSize(chunk.leaf.compression, chunk.page.plain.bytes());
+    /// What the open page takes in the file with `indices`, or without any in `encoding`. The
+    /// page is kept in this form if it takes less than `below`.
+    fn sizeAs(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32, encoding: metadata.Encoding, below: usize) Error!usize {
+        const body = try chunk.build(out, indices, encoding);
+        if (chunk.leaf.compression.codec == .uncompressed) return body.size;
+        const stored = try chunk.compressed(out, body);
+        const form = if (indices.len > 0) &out.kept.with else &out.kept.without;
+        if (stored.len < below) try form.keep(out.allocator, body, stored);
+        return stored.len;
+    }
+
+    /// Writes the levels of the open page to the payload, and its values behind them: as
+    /// `indices`, if there are any, or in `encoding`. PLAIN values stay in the page.
+    fn build(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32, encoding: metadata.Encoding) Error!Body {
+        const page = &chunk.page;
+        const leaf = chunk.leaf;
+        // Levels take up to three bytes each, and indices four, whatever the encoding makes of
+        // them. An allocation that fails inside a write would come out as `WriteFailed`.
         out.payload.clearRetainingCapacity();
-        try chunk.encodeValues(out, encoding);
-        return out.storedSize(chunk.leaf.compression, out.payload.written());
+        try out.payload.ensureTotalCapacityPrecise(6 * page.entries + 4 * indices.len + 64);
+        const prefixed = out.options.page_version == .v1;
+        var body: Body = .{ .encoding = encoding };
+        if (leaf.max_repetition_level > 0) body.sections.repetition = try writeLevels(&out.payload, page.repetition.items, leaf.max_repetition_level, prefixed);
+        if (leaf.isNested()) {
+            body.sections.definition = try writeLevels(&out.payload, page.definition.items, leaf.max_definition_level, prefixed);
+        } else if (leaf.max_definition_level > 0) body.sections.definition = try chunk.writeValidity(out, prefixed);
+        if (!prefixed) body.prefix = body.sections.repetition + body.sections.definition;
+        if (indices.len > 0) {
+            try dict_encoding.encodeIndices(&out.payload.writer, indices, chunk.dictionary.len());
+        } else if (encoding != .plain) try chunk.encodeValues(out, encoding);
+        body.size = out.payload.written().len + if (encoding == .plain) page.plain.len() else 0;
+        return body;
+    }
+
+    /// The page that `build` made, as it is stored.
+    fn compressed(chunk: *ChunkWriter, out: *FileOutput, body: Body) Error![]const u8 {
+        return out.compress(chunk.leaf.compression, out.payload.written(), if (body.encoding == .plain) chunk.page.plain else .{}, body.prefix);
     }
 
     /// Puts the byte arrays that `indices` stand for into the open page as PLAIN bytes.
@@ -1181,32 +1268,16 @@ pub const ChunkWriter = struct {
         const leaf = chunk.leaf;
         // A page of few values says little of those to come, and is PLAIN.
         if (chunk.encoding == null and !chunk.indexed and page.values >= @as(usize, if (ends) 1 else least_weighed)) _ = try chunk.sizeWithout(out);
-        // Levels take up to three bytes each, and indices four, whatever the encoding makes of
-        // them. An allocation that fails inside a write would come out as `WriteFailed`.
-        out.payload.clearRetainingCapacity();
-        try out.payload.ensureTotalCapacityPrecise(6 * page.entries + 4 * indices.len + 64);
-        const prefixed = out.options.page_version == .v1;
-        var sections: Sections = .{};
-        if (leaf.max_repetition_level > 0) sections.repetition = try writeLevels(&out.payload, page.repetition.items, leaf.max_repetition_level, prefixed);
-        if (leaf.isNested()) {
-            sections.definition = try writeLevels(&out.payload, page.definition.items, leaf.max_definition_level, prefixed);
-        } else if (leaf.max_definition_level > 0) sections.definition = try chunk.writeValidity(out, prefixed);
         const encoding: metadata.Encoding = if (indices.len > 0) .rle_dictionary else if (chunk.indexed) .plain else chunk.encoding orelse .plain;
-        if (indices.len > 0) {
-            try dict_encoding.encodeIndices(&out.payload.writer, indices, chunk.dictionary.len());
-            // The next page needs the room again, unless its values are byte arrays.
-            if (leaf.width() == null) page.plain.list.clearAndFree(out.allocator) else page.plain.list.clearRetainingCapacity();
-        } else if (encoding != .plain) {
-            try chunk.encodeValues(out, encoding);
-            page.plain.list.clearRetainingCapacity();
-        }
-        const payload = out.payload.written();
-        const uncompressed = payload.len + page.plain.len();
-        const prefix = if (prefixed) 0 else sections.repetition + sections.definition;
-        const compressed = leaf.compression.codec != .uncompressed;
-        const stored: [2][]const u8 = if (compressed) .{ try out.compress(leaf.compression, payload, page.plain, prefix), &.{} } else .{ payload, page.plain.bytes() };
-        const header = try out.pageHeader(.data, .{ .entries = page.entries, .rows = page.rows, .nulls = page.bounds.nulls, .encoding = encoding, .sections = sections, .compressed = compressed }, uncompressed, stored);
-        try chunk.addRaw(header.len + uncompressed);
+        const form = if (indices.len > 0) &out.kept.with else &out.kept.without;
+        const kept = if (form.body) |body| body.encoding == encoding else false;
+        const body = if (kept) form.body.? else try chunk.build(out, indices, encoding);
+        // The next page needs the room again, unless its values are byte arrays.
+        if (indices.len > 0 and leaf.width() == null) page.plain.list.clearAndFree(out.allocator) else if (encoding != .plain) page.plain.list.clearRetainingCapacity();
+        const compresses = leaf.compression.codec != .uncompressed;
+        const stored: [2][]const u8 = if (kept) .{ form.stored.items, &.{} } else if (compresses) .{ try chunk.compressed(out, body), &.{} } else .{ out.payload.written(), page.plain.bytes() };
+        const header = try out.pageHeader(.data, .{ .entries = page.entries, .rows = page.rows, .nulls = page.bounds.nulls, .encoding = encoding, .sections = body.sections, .compressed = compresses }, body.size, stored);
+        try chunk.addRaw(header.len + body.size);
         chunk.encodings.add(encoding);
         const size = header.len + stored[0].len + stored[1].len;
         try chunk.recordPage(out, if (chunk.waits) chunk.waiting_bytes else out.position, size);
@@ -1220,6 +1291,7 @@ pub const ChunkWriter = struct {
             } else try chunk.waiting.append(out.allocator, span);
             chunk.waiting_bytes += size;
         } else try out.write(&parts);
+        out.kept.forget();
         page.clear(leaf);
         chunk.dictionary.newPage();
     }
@@ -1270,7 +1342,9 @@ pub const ChunkWriter = struct {
     fn dictionaryPage(chunk: *ChunkWriter, out: *FileOutput) Error![2][]const u8 {
         const values = chunk.dictionary.plain.items;
         const compression = chunk.leaf.compression;
-        const stored = if (compression.codec == .uncompressed) values else try out.compress(compression, values, .{}, 0);
+        const kept = &out.kept.dictionary;
+        const is_kept = if (kept.body) |body| body.size == values.len else false;
+        const stored = if (is_kept) kept.stored.items else if (compression.codec == .uncompressed) values else try out.compress(compression, values, .{}, 0);
         const header = try out.pageHeader(.dictionary, .{ .entries = chunk.dictionary.len() }, values.len, .{ stored, &.{} });
         try chunk.addRaw(header.len + values.len);
         return .{ header, stored };
