@@ -19,11 +19,11 @@ duckdb-all-null-zstd-v2.parquet	pass
 duckdb-columns-only.parquet	pass	
 duckdb-constant-snappy-v1.parquet	pass	
 duckdb-constant-zstd-v2.parquet	pass	
-duckdb-flat-brotli-v2.parquet	both-column-error	DuckDB stores INT32 differences of 33 bits, which the delta encoding of a 32-bit column cannot hold; PyArrow refuses the two columns as well
+duckdb-flat-brotli-v2.parquet	peer-column-error	DuckDB stores INT32 differences of 33 bits; zparq reads the two columns as DuckDB does and as the version 1 file holds them, parquet-rs and PyArrow refuse them
 duckdb-flat-gzip-v1.parquet	pass	
-duckdb-flat-lz4-v2.parquet	both-column-error	DuckDB stores INT32 differences of 33 bits, which the delta encoding of a 32-bit column cannot hold; PyArrow refuses the two columns as well
+duckdb-flat-lz4-v2.parquet	peer-column-error	DuckDB stores INT32 differences of 33 bits; zparq reads the two columns as DuckDB does and as the version 1 file holds them, parquet-rs and PyArrow refuse them
 duckdb-flat-none-v1.parquet	pass	
-duckdb-flat-snappy-v2.parquet	both-column-error	DuckDB stores INT32 differences of 33 bits, which the delta encoding of a 32-bit column cannot hold; PyArrow refuses the two columns as well
+duckdb-flat-snappy-v2.parquet	peer-column-error	DuckDB stores INT32 differences of 33 bits; zparq reads the two columns as DuckDB does and as the version 1 file holds them, parquet-rs and PyArrow refuse them
 duckdb-flat-zstd-v1.parquet	pass	
 duckdb-long-lists-snappy-v1.parquet	pass	
 duckdb-long-lists-zstd-v2.parquet	pass	
