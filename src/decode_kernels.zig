@@ -29,30 +29,63 @@ pub fn lowMask(len: usize) u64 {
 
 /// Writes BYTE_STREAM_SPLIT values into the slots of `region`. Lane `b` of
 /// the page is the `total` bytes at `b * total`, and this step's present values
-/// start at `base` within each lane. Each lane is read in order and written
-/// at stride `width`; a null slot takes zero bytes.
+/// start at `base` within each lane. A null slot takes zero bytes.
 pub fn splitStreams(comptime width: usize, region: []u8, body: []const u8, total: usize, base: usize, present: usize, validity: ?BitRange) void {
     const Slot = [width]u8;
     const out: []Slot = @as([*]Slot, @ptrCast(region.ptr))[0 .. region.len / width];
-    if (validity) |range| {
-        // Slot by slot: each slot reads the next value of every lane, or
-        // keeps none of them. The index stops at the last present value,
-        // so a null slot reads a value it then clears.
-        if (present == 0) return bits.fillBytes(region, 0);
-        var k: usize = 0;
-        for (out, 0..) |*slot, i| {
-            const bit: u8 = @intFromBool(range.get(i));
-            const keep = @as(u8, 0) -% bit;
-            const at = base + @min(k, present - 1);
-            inline for (0..width) |lane| slot[lane] = body[lane * total + at] & keep;
-            k += bit;
+    const range = validity orelse return joinLanes(width, out[0..present], body, total, base);
+    var dense: [64]Slot = undefined;
+    var at = base;
+    var i: usize = 0;
+    while (i < out.len) : (i += 64) {
+        const slots = out[i..][0..@min(64, out.len - i)];
+        const word = bits.load64(range.bits, range.start + i) & lowMask(slots.len);
+        const count = @popCount(word);
+        if (count == slots.len) {
+            joinLanes(width, slots, body, total, at);
+        } else {
+            joinLanes(width, dense[0..count], body, total, at);
+            scatterWord(width, slots, dense[0..count], word);
         }
-    } else {
-        for (0..width) |lane| {
-            const stream = body[lane * total + base ..][0..present];
-            for (out, stream) |*slot, byte| slot[lane] = byte;
-        }
+        at += count;
     }
+    std.debug.assert(at == base + present);
+}
+
+/// Puts the bytes of each value together, which lie at `at` and after in the lanes.
+fn joinLanes(comptime width: usize, out: [][width]u8, body: []const u8, total: usize, at: usize) void {
+    const block = 16;
+    var i: usize = 0;
+    if (width == 2 or width == 4 or width == 8) while (i + block <= out.len) : (i += block) {
+        const Lane = @Vector(block, u8);
+        var lanes: [width]Lane = undefined;
+        // Loaded and stored as vectors. Of arrays the compiler makes moves of single bytes.
+        inline for (&lanes, 0..) |*lane, b| lane.* = bits.loadAs(Lane, body[b * total + at + i ..][0..block]);
+        // Zipping each lane with the one half of all lanes away, as often as the width can be
+        // halved, leaves the bytes of the values in their order.
+        inline for (0..comptime std.math.log2(width)) |_| {
+            const before = lanes;
+            inline for (0..width / 2) |b| {
+                lanes[2 * b] = @shuffle(u8, before[b], before[b + width / 2], zipped(0));
+                lanes[2 * b + 1] = @shuffle(u8, before[b], before[b + width / 2], zipped(block / 2));
+            }
+        }
+        inline for (lanes, 0..) |lane, b| bits.storeAs(Lane, std.mem.sliceAsBytes(out[i..][0..block])[b * block ..][0..block], lane);
+    };
+    for (0..width) |b| {
+        const lane = body[b * total + at ..][0..out.len];
+        for (out[i..], lane[i..]) |*slot, byte| slot[b] = byte;
+    }
+}
+
+/// The places that zip eight bytes from `first` on of two vectors: one of each in turn.
+fn zipped(comptime first: i32) [16]i32 {
+    var places: [16]i32 = undefined;
+    for (0..8) |k| {
+        places[2 * k] = first + k;
+        places[2 * k + 1] = ~(first + @as(i32, k));
+    }
+    return places;
 }
 
 /// `splitStreams` for any width, one slot at a time. Kept as the reference
@@ -90,29 +123,37 @@ pub fn scatterWidth(comptime width: usize, region: []u8, dense: []const u8, vali
     const in: []const Slot = @as([*]const Slot, @ptrCast(dense.ptr))[0 .. dense.len / width];
     var k: usize = 0;
     var i: usize = 0;
-    while (i < out.len) {
-        const take = @min(64, out.len - i);
-        const mask = lowMask(take);
-        const word = bits.load64(validity.bits, validity.start + i) & mask;
-        if (word == mask) {
-            @memcpy(out[i..][0..take], in[k..][0..take]);
-            k += take;
-        } else if (word == 0) {
-            bits.fillBytes(std.mem.sliceAsBytes(out[i..][0..take]), 0);
-        } else {
-            var w = word;
-            for (out[i..][0..take]) |*slot| {
-                if (w & 1 == 1) {
-                    slot.* = in[k];
-                    k += 1;
-                } else {
-                    slot.* = @splat(0);
-                }
-                w >>= 1;
-            }
-        }
-        i += take;
+    while (i < out.len) : (i += 64) {
+        const slots = out[i..][0..@min(64, out.len - i)];
+        const word = bits.load64(validity.bits, validity.start + i) & lowMask(slots.len);
+        const count = @popCount(word);
+        if (count == slots.len) @memcpy(slots, in[k..][0..count]) else scatterWord(width, slots, in[k..][0..count], word);
+        k += count;
     }
+}
+
+/// Writes the values of `dense` to the slots that `word` marks, bit `i` for slot `i`, and zeroes
+/// the others. Every slot reads a value, and a null one keeps none of its bytes, so that nothing
+/// depends on where the nulls are.
+fn scatterWord(comptime width: usize, slots: [][width]u8, dense: []const [width]u8, word: u64) void {
+    if (dense.len == 0) return bits.fillBytes(std.mem.sliceAsBytes(slots), 0);
+    var k: usize = 0;
+    var w = word;
+    for (slots) |*slot| {
+        const bit: u8 = @truncate(w & 1);
+        slot.* = masked(width, dense[@min(k, dense.len - 1)], bit);
+        k += bit;
+        w >>= 1;
+    }
+}
+
+/// `entry` if `bit` is 1, and zeros if it is 0. A value that fills a register is masked as a number.
+inline fn masked(comptime width: usize, entry: [width]u8, bit: u8) [width]u8 {
+    if (width == 4 or width == 8) {
+        const Word = @Int(.unsigned, width * 8);
+        return @bitCast(@as(Word, @bitCast(entry)) & (@as(Word, 0) -% bit));
+    }
+    return @as(@Vector(width, u8), entry) & @as(@Vector(width, u8), @splat(@as(u8, 0) -% bit));
 }
 
 pub fn scatterAny(width: usize, region: []u8, dense: []const u8, validity: BitRange) void {
@@ -132,7 +173,6 @@ pub fn scatterAny(width: usize, region: []u8, dense: []const u8, validity: BitRa
 /// the slots of `region`, one validity word (64 slots) at a time.
 pub fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_count: usize, decoder: *rle.Decoder, present: usize, validity: ?BitRange) Error!void {
     const Slot = [width]u8;
-    const Word = @Int(.unsigned, width * 8);
     const out: []Slot = @as([*]Slot, @ptrCast(region.ptr))[0 .. region.len / width];
     const entries: [*]const Slot = @ptrCast(dict.ptr);
     // Decoded indices are buf[pos..have]. Every index stored in `buf` was
@@ -169,20 +209,13 @@ pub fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_
         } else if (mask == 0) {
             bits.fillBytes(std.mem.sliceAsBytes(chunk), 0);
         } else {
-            // Branch-free: every slot reads its entry, and a null slot keeps
-            // none of its bytes. A slot that fills a register is masked as a number.
+            // Every slot reads an entry, as in `scatterWord`.
             var k: usize = pos;
             var w = mask;
             for (chunk) |*slot| {
-                const present_bit: u8 = @intCast(w & 1);
-                if (width == 4 or width == 8) {
-                    const entry: Word = @bitCast(entries[buf[k]]);
-                    slot.* = @bitCast(entry & (@as(Word, 0) -% present_bit));
-                } else {
-                    const entry: @Vector(width, u8) = entries[buf[k]];
-                    slot.* = entry & @as(@Vector(width, u8), @splat(@as(u8, 0) -% present_bit));
-                }
-                k += present_bit;
+                const bit: u8 = @truncate(w & 1);
+                slot.* = masked(width, entries[buf[k]], bit);
+                k += bit;
                 w >>= 1;
             }
         }
@@ -244,17 +277,19 @@ pub fn gatherDense(comptime width: usize, region: []u8, dict: []const u8, dict_c
 }
 
 /// Moves dense byte-array end offsets to their slots. A null slot ends where
-/// the previous slot ends.
+/// the previous slot ends, so every slot ends with the last value up to it.
 pub fn expandEnds(ends: []u32, present: usize, previous_end: u32, validity: BitRange) void {
     var dense = present;
-    var i = validity.len;
-    while (i > 0) {
-        i -= 1;
-        if (validity.get(i)) {
-            dense -= 1;
-            ends[i] = ends[dense];
-        } else {
-            ends[i] = if (dense > 0) ends[dense - 1] else previous_end;
+    var end = validity.len;
+    while (end > 0) {
+        const count = if (end % 64 == 0) 64 else end % 64;
+        end -= count;
+        const word = bits.load64(validity.bits, validity.start + end);
+        var i = count;
+        while (i > 0) {
+            i -= 1;
+            ends[end + i] = if (dense > 0) ends[dense - 1] else previous_end;
+            dense -= @as(u1, @truncate(word >> @intCast(i)));
         }
     }
 }
