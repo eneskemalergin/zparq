@@ -34,7 +34,7 @@ Five changes need action:
 
 - **Zstd by default** (`WriterOptions.compression`): files are compressed with Zstd at level 3. They are much smaller than those without a codec, and take longer to write and read. Before, the default was no codec.
 - **Dictionaries by default** (`WriterOptions.dictionary`): the new policy `.auto` gives every type that can have a dictionary one, but only in the column chunks that it makes smaller. Files are smaller, most of all those written without a codec, and those with a codec are usually faster to read. Before, the default was a dictionary for byte arrays alone, whether it paid or not.
-- **Speed and memory** (`RecordBatchReader`, `RecordWriter`, `BufferedWriter`): reading and writing take less memory and less time, most of all for files that DuckDB wrote, for lists, for Snappy pages, for delta encodings, and for writes with a codec.
+- **Speed and memory** (`RecordBatchReader`, `RecordWriter`, `BufferedWriter`): reading and writing take less memory and less time, most of all for files that DuckDB wrote, for lists and structs, for Snappy pages, for delta encodings and split floats, and for writes with a codec.
 - **Large Snappy pages** (`RecordBatchReader`, `ColumnCursor`):
   - A damaged page of 128 KiB or more that has no checksum can give the rows before the damage first, and then the error.
   - A view of a page of that size has at most 4,096 rows.
