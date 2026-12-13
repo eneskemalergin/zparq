@@ -718,7 +718,7 @@ for mode in "${modes[@]}"; do
       validate_shards random random --seed "$seed" --cases "$random_cases" --
       parallel_stage random-peers "$python" "$bin/parquet-rs-dump" "$safe/bin/validate" "$safe/bin/zparq-dump" -- "$python" -B "$checks/random_check.py" --validate "$safe/bin/validate" --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" --directory "$output/random" --seed "$seed"
       for (( part = 0; part < jobs; part++ )); do
-        parallel_stage "foreign-$((part + 1))" "$python" "$safe/lib/libzparq_interop.so" -- env POLARS_MAX_THREADS=1 "$python" -B "$checks/foreign_check.py" --library "$safe/lib/libzparq_interop.so" --directory "$output/foreign-$((part + 1))" --seed "$seed" --cases "$foreign_cases" --part "$part/$jobs"
+        parallel_stage "foreign-$((part + 1))" "$python" "$safe/lib/libzparq_interop.so" -- "$python" -B "$checks/foreign_check.py" --library "$safe/lib/libzparq_interop.so" --directory "$output/foreign-$((part + 1))" --seed "$seed" --cases "$foreign_cases" --part "$part/$jobs"
       done
       parallel_stage sources "$safe/bin/validate" -- "$safe/bin/validate" sources "${fixtures[@]}" "${shape_files[@]}" "${inputs[@]}"
       parallel_stage allocators "$safe/bin/validate" -- "$safe/bin/validate" allocators "${fixtures[@]}" "${inputs[@]}"

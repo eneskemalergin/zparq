@@ -18,7 +18,7 @@ from pathlib import Path
 import struct
 import subprocess
 
-import duckdb
+from single_thread import connect, duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -624,8 +624,7 @@ def main():
         "fixed": pa.array([None if i % 7 == 0 else bytes([(i >> 8) & 0xFF, i & 0xFF, 0x5A]) for i in indices], pa.binary(3)),
     })
     cases = []
-    connection = duckdb.connect()
-    connection.execute("SET threads=1")
+    connection = connect()
     expected_rows_plain = list(zip(*(column.to_pylist() for column in table.columns)))
     for name, options in (
         ("plain", {"compression": "none", "use_dictionary": False}),

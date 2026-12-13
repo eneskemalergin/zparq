@@ -111,7 +111,7 @@ validation/
   validate.zig        in-process checks: leaks, corrupt, sources, allocators, single-stream (and its own tests)
   random.zig, random/ random tables, written and read back
   adapters/           dump, rewrite, record-write, ingest, stream (the default reader's Arrow stream, for real), ipc-write and ipc-rewrite (Arrow IPC streams and files), annotation (the UTF-8 rule both writers share), and the C Data library the checks drive
-  checks/             comparators and their self-tests, the record identity check, the Arrow equality helper and the DuckDB row difference (equality.py), the dump runners (dumps.py), the random tables of zparq and of other writers (random_check.py, foreign_check.py), the installer test, the features check, the real-file checks (real_data.py), and the peers on the real files (real_peers.py)
+  checks/             comparators and their self-tests, the record identity check, the Arrow equality helper and the DuckDB row difference (equality.py), the dump runners (dumps.py), the random tables of zparq and of other writers (random_check.py, foreign_check.py), the limit of one thread for their libraries (single_thread.py), the installer test, the features check, the real-file checks (real_data.py), and the peers on the real files (real_peers.py)
   conformance/        expected.tsv (corpus outcomes), expected-record.tsv (default-reader overrides), differ.tsv (zparq's output for recorded differs), features.tsv (feature to checks)
   mutate/rules.tsv    explained disagreements on damaged files
   real/expected.tsv   the real-world files: recorded outcome and bounds

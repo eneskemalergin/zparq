@@ -19,7 +19,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-import duckdb
+from single_thread import connect, duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -240,8 +240,7 @@ def main():
     if args.parquet_rs_dump is None:
         parser.error("--parquet-rs-dump is needed to compare the outputs with parquet-rs")
     args.directory.mkdir(parents=True, exist_ok=True)
-    connection = duckdb.connect()
-    connection.execute("SET threads=1")
+    connection = connect()
     results = []
     for number, source in enumerate(inputs):
         source = source.resolve()

@@ -5,7 +5,7 @@ import ctypes as c
 import gc
 from pathlib import Path
 
-import duckdb
+from single_thread import connect  # before Polars
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -173,8 +173,7 @@ def check_large_stream(library):
                     assert values_column.type == expected_type, values_column.type
                     values = values_column.to_pylist()
                 else:
-                    connection = duckdb.connect()
-                    connection.execute("SET threads=1")
+                    connection = connect()
                     values = [row[0] for row in connection.from_arrow(records).fetchall()]
                     connection.close()
                 if values != expected:
@@ -211,8 +210,7 @@ def check_dictionary_stream(library):
                     chunk.validate(full=True)
                 values = [value for chunk in column.chunks for value in chunk.dictionary_decode().to_pylist()]
             else:
-                connection = duckdb.connect()
-                connection.execute("SET threads=1")
+                connection = connect()
                 values = [row[0] for row in connection.from_arrow(records).fetchall()]
                 connection.close()
             if values != expected:
@@ -251,8 +249,7 @@ def check_view_stream(library):
                     chunk.validate(full=True)
                 values = column.to_pylist()
             else:
-                connection = duckdb.connect()
-                connection.execute("SET threads=1")
+                connection = connect()
                 values = [row[0] for row in connection.from_arrow(records).fetchall()]
                 connection.close()
             if values != expected:
@@ -293,8 +290,7 @@ def check_file_stream(library):
                     chunk.validate(full=True)
                 read = list(zip(table.column("n").to_pylist(), table.column("url").to_pylist()))
             elif consumer == "duckdb":
-                connection = duckdb.connect()
-                connection.execute("SET threads=1")
+                connection = connect()
                 read = [tuple(row) for row in connection.from_arrow(records).fetchall()]
                 connection.close()
             else:

@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import duckdb
+from single_thread import connect
 import pyarrow as pa
 import pyarrow.parquet as pq
 from compare_pyarrow import compare_rows, exit_status, expected_leaves, physical_values, unscaled_decimal, validate_block, validate_column
@@ -71,7 +71,7 @@ class ComparisonTests(unittest.TestCase):
             first, second = Path(directory, "a.parquet"), Path(directory, "b.parquet")
             pq.write_table(pa.table({"x": pa.array([1, 2, 2], pa.int32())}), first)
             pq.write_table(pa.table({"x": pa.array([1, 2, 2], pa.int32())}), second)
-            connection = duckdb.connect()
+            connection = connect()
             self.assertEqual(row_difference(connection, first, second), 0)
             pq.write_table(pa.table({"x": pa.array([1, 2, 3], pa.int32())}), second)
             self.assertEqual(row_difference(connection, first, second), 2)

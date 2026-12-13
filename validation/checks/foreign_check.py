@@ -22,7 +22,7 @@ import struct
 import subprocess
 import sys
 
-import duckdb
+from single_thread import connect, duckdb  # before Polars
 import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -218,8 +218,7 @@ def write_duckdb(draw, table, path):
         "ROW_GROUP_SIZE": draw.choice([100, 2048, 122_880]),
         "DICTIONARY_SIZE_LIMIT": draw.choice([1, 10, 1000]),
     }
-    connection = duckdb.connect()
-    connection.execute("SET threads = 1")
+    connection = connect()
     connection.register("source", table)
     connection.execute(f"COPY source TO '{path}' (FORMAT PARQUET, {', '.join(f'{name} {value}' for name, value in options.items())})")
     connection.close()
@@ -341,7 +340,7 @@ def judge(library, path, rows, written):
     except (pa.ArrowException, OSError, ValueError) as error:
         return None, f"zparq fails: {error}"
     try:
-        if same_table(pq.read_table(path), mine):
+        if same_table(pq.read_table(path, use_threads=False), mine):
             return "as PyArrow reads them", None
         doubt = "PyArrow reads something else"
     except (pa.ArrowException, OSError) as error:

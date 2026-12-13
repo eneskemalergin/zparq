@@ -9,7 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 import subprocess
 
-import duckdb
+from single_thread import connect
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -59,8 +59,7 @@ def main():
     library.zparq_read_group.restype = c.c_int
     library.zparq_read_columns.argtypes = [c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t), c.c_size_t, c.POINTER(Array), c.POINTER(Schema)]
     library.zparq_read_columns.restype = c.c_int
-    connection = duckdb.connect()
-    connection.execute("SET threads=1")
+    connection = connect()
     checked = 0
     for name, table in tables():
         for empty in (False, True):

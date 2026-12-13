@@ -311,10 +311,9 @@ def with_index_pyarrow(source: str, destination: str, page_version: str = "1.0")
             writer.write_table(table, row_group_size=size)
 
 
-def with_index_duckdb(duckdb, source: str, destination: str) -> None:
+def with_index_duckdb(connect, source: str, destination: str) -> None:
     rows = pq.ParquetFile(source).metadata.num_rows
-    connection = duckdb.connect()
-    connection.execute("PRAGMA threads=1")
+    connection = connect()
     connection.execute(f"COPY (SELECT * FROM read_parquet('{source}')) TO '{destination}' (FORMAT PARQUET, COMPRESSION 'snappy', ROW_GROUP_SIZE {max(1024, rows // 4)})")
     connection.close()
 
@@ -435,9 +434,9 @@ def main() -> int:
     files = files[shard::shards] if args.claims is None else sorted(files, key=lambda path: (-os.path.getsize(path), path))
     os.makedirs(args.directory, exist_ok=True)
     try:
-        import duckdb
+        from single_thread import connect
     except ImportError:
-        duckdb = None
+        connect = None
     failures = checked = skipped = unfilterable = 0
     for source in files:
         if args.claims is not None and not claim(args.claims, source):
@@ -466,8 +465,8 @@ def main() -> int:
                 ("pyarrow-v2-index", functools.partial(with_index_pyarrow, page_version="2.0")),
                 ("zparq-index", functools.partial(with_index_zparq, args.rewrite)),
             ]
-            if duckdb is not None:
-                variants.append(("duckdb-index", functools.partial(with_index_duckdb, duckdb)))
+            if connect is not None:
+                variants.append(("duckdb-index", functools.partial(with_index_duckdb, connect)))
         for label, make in variants:
             destination = os.path.join(args.directory, f"{name}-{label}.parquet")
             try:

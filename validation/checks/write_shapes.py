@@ -22,18 +22,15 @@ import argparse
 import datetime
 import decimal
 import math
-import os
 from pathlib import Path
 import random
 import subprocess
 import sys
 
-os.environ.setdefault("POLARS_MAX_THREADS", "1")
-
-import duckdb  # noqa: E402
-import polars as pl  # noqa: E402
-import pyarrow as pa  # noqa: E402
-import pyarrow.parquet as pq  # noqa: E402
+from single_thread import connect  # before Polars
+import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 CODECS = ("none", "snappy", "gzip", "brotli", "zstd", "lz4")
 WORDS = ("", "a", "zinc", "zincate", "zincates", "Ærø", "naïve", "Привет", "Ελλάδα", "עברית", "العربية", "हिन्दी", "ไทย", "日本語", "한국어", "中文字符",
@@ -199,8 +196,7 @@ def write_ipc(directory, tables):
 
 
 def write_duckdb(directory, tables):
-    connection = duckdb.connect()
-    connection.execute("SET threads=1")
+    connection = connect()
     plain = pa.table({name: column for name, column in zip(tables["flat"].column_names, tables["flat"].columns) if name in tables["scalars"]})
     sources = {"flat": plain, "nested": tables["nested"], **{name: table for name, table in tables["edges"].items() if name not in ("names", "wide")}}
     codecs = {"none": "uncompressed", "lz4": "lz4_raw"}

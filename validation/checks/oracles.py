@@ -798,7 +798,7 @@ def duckdb_verdicts(compare_pyarrow, request):
     DuckDB's rows are cut at zparq's row-group counts (request group_rows); a table
     whose row count is not their sum differs on every column. A file DuckDB refuses
     is refused on every column."""
-    import duckdb
+    from single_thread import duckdb
 
     wanted = {(group, column): record for group, column, record in request["columns"]}
     rows = request["group_rows"]

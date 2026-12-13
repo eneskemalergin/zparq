@@ -16,7 +16,7 @@ from equality import equal_values, row_difference
 
 
 def main():
-    import duckdb
+    from single_thread import connect, duckdb
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ingest", required=True, type=Path)
@@ -31,8 +31,7 @@ def main():
     if args.group_rows <= 0 or any(size <= 0 for size in batch_sizes):
         parser.error("batch and group sizes must be positive")
     args.directory.mkdir(parents=True, exist_ok=True)
-    connection = duckdb.connect()
-    connection.execute("SET threads=1")
+    connection = connect()
     results = []
 
     def verify(source, expected, columns, groups, target, command, kind):
