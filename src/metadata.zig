@@ -247,11 +247,13 @@ pub const Statistics = struct {
 
 pub const IndexLocation = struct { offset: i64, length: i32 };
 
-pub const ColumnChunk = struct {
+/// What the footer says about one column chunk: the format's `ColumnChunk` with its
+/// `ColumnMetaData`.
+pub const ColumnMetaData = struct {
     /// Set when the chunk's data lives in another file.
     file_path: ?[]const u8 = null,
-    /// False when the chunk has no plaintext `ColumnMetaData`, which is the
-    /// case for an encrypted column.
+    /// False when the footer has no plaintext metadata of the chunk, which is
+    /// the case for an encrypted column.
     has_metadata: bool = false,
     /// True when the chunk's `path_in_schema` differs from the schema leaf path.
     /// The column is refused when it is read; the file still opens.
@@ -289,7 +291,7 @@ pub const RowGroup = struct {
     file_offset: ?i64 = null,
     total_compressed_size: ?i64 = null,
     ordinal: ?i16 = null,
-    columns: []ColumnChunk,
+    columns: []ColumnMetaData,
     /// The order the writer declared for the rows, or empty. It is not checked against them.
     sorting_columns: []SortingColumn = &.{},
 };
@@ -333,7 +335,8 @@ pub const Error = error{
 
 /// Parses a footer. `allocator` should be an arena: partial state is not
 /// freed on error. Every allocation is charged to `limits.max_metadata_bytes`
-/// before it is made, and a parse past that budget returns `MetadataTooLarge`.
+/// before it is made. A parse past that budget, or a schema of more than
+/// `limits.max_schema_elements` nodes, returns `MetadataTooLarge`.
 pub fn parse(backing: std.mem.Allocator, footer: []const u8, limits: Limits) Error!FileMetaData {
     var budget: budget_mod.Budget = .{ .used = 0, .limit = limits.max_metadata_bytes };
     var charged: budget_mod.Allocator = .{ .backing = backing, .budget = &budget };
@@ -369,7 +372,7 @@ fn parseCharged(allocator: std.mem.Allocator, footer: []const u8, limits: Limits
             const list = try r.readListBegin();
             if (list.elem != .@"struct") return error.InvalidThrift;
             if (list.len == 0) return error.InvalidSchema;
-            if (list.len > limits.max_schema_elements) return error.InvalidSchema;
+            if (list.len > limits.max_schema_elements) return error.MetadataTooLarge;
             const nodes = try allocator.alloc(SchemaNode, list.len);
             for (nodes) |*node| node.* = try parseSchemaElement(&r);
             meta.schema = nodes;
@@ -825,7 +828,7 @@ fn parseRowGroup(allocator: std.mem.Allocator, r: *thrift.Reader, columns: []con
             const list = try r.readListBegin();
             if (list.elem != .@"struct") return error.InvalidThrift;
             if (list.len != columns.len) return error.InvalidMetadata;
-            const chunks = try allocator.alloc(ColumnChunk, list.len);
+            const chunks = try allocator.alloc(ColumnMetaData, list.len);
             for (chunks, columns) |*chunk, column| chunk.* = try parseColumnChunk(r, column.path);
             group.columns = chunks;
             seen_columns = true;
@@ -856,10 +859,10 @@ fn parseRowGroup(allocator: std.mem.Allocator, r: *thrift.Reader, columns: []con
     return group;
 }
 
-fn parseColumnChunk(r: *thrift.Reader, path: []const []const u8) Error!ColumnChunk {
+fn parseColumnChunk(r: *thrift.Reader, path: []const []const u8) Error!ColumnMetaData {
     try r.enter();
     defer r.depth -= 1;
-    var chunk: ColumnChunk = .{};
+    var chunk: ColumnMetaData = .{};
     var offset_index_offset: ?i64 = null;
     var offset_index_length: ?i32 = null;
     var column_index_offset: ?i64 = null;
@@ -906,7 +909,7 @@ fn parseColumnChunk(r: *thrift.Reader, path: []const []const u8) Error!ColumnChu
 
 /// `path` is the leaf's name path in the schema. The chunk's copy of it is
 /// checked against it; a mismatch is recorded, and the column is refused when read.
-fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnChunk, path: []const []const u8) Error!void {
+fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnMetaData, path: []const []const u8) Error!void {
     try r.enter();
     defer r.depth -= 1;
     var seen: u8 = 0;
@@ -1075,7 +1078,7 @@ test "[failure] - [column metadata]: flags a path_in_schema that differs from th
     // bytes at offset 4. The schema leaf path is ["x"].
     const bytes = [_]u8{ 0x15, 0x02, 0x29, 0x18, 0x01, 'y', 0x15, 0x00, 0x16, 0x04, 0x26, 0x14, 0x26, 0x08, 0x00 };
     var r = thrift.Reader.init(&bytes);
-    var chunk: ColumnChunk = .{};
+    var chunk: ColumnMetaData = .{};
     const path = [_][]const u8{"x"};
     try parseColumnMetaData(&r, &chunk, &path);
     try std.testing.expect(chunk.path_mismatch);
@@ -1084,7 +1087,7 @@ test "[failure] - [column metadata]: flags a path_in_schema that differs from th
 test "[unit] - [column metadata]: accepts a path_in_schema that matches the schema" {
     const bytes = [_]u8{ 0x15, 0x02, 0x29, 0x18, 0x01, 'y', 0x15, 0x00, 0x16, 0x04, 0x26, 0x14, 0x26, 0x08, 0x00 };
     var r = thrift.Reader.init(&bytes);
-    var chunk: ColumnChunk = .{};
+    var chunk: ColumnMetaData = .{};
     const path = [_][]const u8{"y"};
     try parseColumnMetaData(&r, &chunk, &path);
     try std.testing.expect(!chunk.path_mismatch);
@@ -1352,8 +1355,22 @@ test "[unit] - [column metadata]: skips the key-value pairs of a column chunk" {
         0x16, 0x00, // data_page_offset: 0
         0x00,
     });
-    var chunk: ColumnChunk = .{};
+    var chunk: ColumnMetaData = .{};
     try parseColumnMetaData(&r, &chunk, &path);
     try std.testing.expectEqual(@as(i64, 4), chunk.num_values);
     try std.testing.expectEqual(@as(usize, 0), r.remaining());
+}
+
+test "[failure] - [schema]: refuses a nesting depth past the limit" {
+    // A chain of one-child groups above one leaf. The leaf sits at depth 63 in the
+    // first schema and at depth 64 in the second, and the limit is 64 levels.
+    const root: SchemaNode = .{ .name = "schema", .num_children = 1 };
+    const group: SchemaNode = .{ .name = "g", .num_children = 1, .repetition = .required };
+    const leaf: SchemaNode = .{ .name = "x", .physical_type = .int32, .repetition = .required };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var shallow = [_]SchemaNode{root} ++ @as([63]SchemaNode, @splat(group)) ++ [_]SchemaNode{leaf};
+    _ = try buildColumns(arena.allocator(), &shallow, .{});
+    var deep = [_]SchemaNode{root} ++ @as([64]SchemaNode, @splat(group)) ++ [_]SchemaNode{leaf};
+    try std.testing.expectError(error.SchemaTooDeep, buildColumns(arena.allocator(), &deep, .{}));
 }

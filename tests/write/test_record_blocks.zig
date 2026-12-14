@@ -54,7 +54,7 @@ fn randomOptions(random: std.Random) zparq.writer.RecordWriterOptions {
     return .{
         .max_group_rows = if (random.boolean()) 1 << 20 else random.intRangeAtMost(usize, 1, 300),
         .writer = .{
-            .compression = ([_]zparq.metadata.Codec{ .snappy, .snappy, .zstd, .lz4_raw, .uncompressed })[random.uintLessThan(usize, 5)],
+            .compression = ([_]zparq.Codec{ .snappy, .snappy, .zstd, .lz4_raw, .uncompressed })[random.uintLessThan(usize, 5)],
             .page_version = random.enumValue(zparq.writer.PageVersion),
             .dictionary = random.enumValue(zparq.writer.DictionaryPolicy),
             .max_dictionary_page_bytes = random.intRangeAtMost(usize, 8, 400),

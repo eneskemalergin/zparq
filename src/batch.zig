@@ -30,6 +30,10 @@ pub const Layout = enum {
 /// `repetitionLevels` return the levels for callers that rebuild deeper
 /// nesting themselves. Booleans are stored as an LSB-first bitmap. Byte
 /// arrays are stored as `valueCount() + 1` offsets into one byte buffer.
+///
+/// `nullCount`, `valueCount`, and `rowCount` give the counts, and `values`, `byteArray`,
+/// `boolean`, and `isNull` the slots. The fields after `len` are how the batch stores them.
+/// A caller sets them to fill a batch for a writer, and otherwise leaves them alone.
 pub const ColumnChunk = struct {
     physical_type: PhysicalType = .boolean,
     /// Byte width of FIXED_LEN_BYTE_ARRAY values, otherwise 0.
@@ -117,6 +121,12 @@ pub const ColumnChunk = struct {
     pub fn dictionaryEntry(batch: *const ColumnChunk, index: u32) []const u8 {
         std.debug.assert(batch.dictionary and index + 1 < batch.dict_offsets.items.len);
         return batch.bytes.items[batch.dict_offsets.items[index]..batch.dict_offsets.items[index + 1]];
+    }
+
+    /// Number of level entries without a value, as the format counts nulls: the null rows of a
+    /// flat column, and the null elements, empty lists, and null lists of a repeated one.
+    pub fn nullCount(batch: *const ColumnChunk) usize {
+        return batch.null_entries;
     }
 
     /// Number of value slots.

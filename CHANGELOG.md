@@ -6,7 +6,7 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-Five changes need action:
+Six changes need action:
 
 - **Remove the build option `snappy`.** A build that still passes `-Dsnappy`, or `.snappy` to `b.dependency`, stops with an error.
 - **Write files again that hold a dictionary view.** Versions 0.1.0 and 0.2.0 wrote wrong values without an error when `Writer` got a view of one of `dictionary_fields` without nulls, and its own dictionary was off or had passed `max_dictionary_page_bytes`.
@@ -17,6 +17,11 @@ Five changes need action:
 - **Name the codec and the dictionaries if a program relies on how its files are stored.** Two defaults of `WriterOptions` changed.
   - Files are compressed with Zstd. Set `compression` to `.uncompressed` for readers without it.
   - Columns of numbers have a dictionary where one pays, and strings none where it does not. Set `dictionary` to `.byte_arrays` for the encodings of 0.2.0.
+- **Rename what a program calls by an old name, and look at the errors it handles by name.** The names and errors of the API have one form each now.
+  - `RowGroupError` is `RecordBatchError`, and `metadata.ColumnChunk` is `metadata.ColumnMetaData`.
+  - `metadata.PhysicalType`, `LogicalType`, `ConvertedType`, `Repetition`, `Encoding`, and `Codec` are at the top of the module alone, as `zparq.Codec`.
+  - A writer refuses an option with `InvalidOptions`, not `InvalidSchema`, and a footer past its limit with `FooterTooLarge`, not `MetadataTooLarge`.
+  - `UnsupportedFormat` is `UnsupportedType`.
 
 ### Added
 
@@ -28,6 +33,8 @@ Five changes need action:
 - **Page index for repeated columns:** every column with an order gets a ColumnIndex and an OffsetIndex. The pages of a repeated column then start at a record.
 - **Row order:** `WriterOptions.sorting_columns` declares the columns the rows are sorted by, and `metadata.RowGroup.sorting_columns` gives those of a file.
 - **Filters on columns inside structs:** a `predicate.Term` names a leaf by `column` in place of a top-level `field`, which is optional now.
+- **Names for error sets:** `CursorError`, `RecordBatchError`, and `arrow.Error` name the errors of the cursors, of the record batches, and of the Arrow exchange.
+- **Null count of a column** (`ColumnChunk.nullCount`): the level entries without a value, as the format counts them.
 - **Files inside files:** `openFileRegion` opens a Parquet file at an offset of another file, such as a member of an uncompressed ZIP archive.
 
 ### Changed
@@ -53,9 +60,19 @@ Five changes need action:
 - **Small packed values:** levels and dictionary indices of up to 4 bits are unpacked eight at a time from one load. Files of lists read 4% faster.
 - **Decimals:** decimals of up to 8 bytes are widened to Arrow's 16 without a test for each value. A file with four such columns reads 3% faster.
 - **Page checksums:** libdeflate computes them, for reading and writing. Uncompressed files whose pages carry checksums, as zparq writes them, read 3 to 7 times faster.
+- **Errors with one meaning each:**
+  - A writer that refuses an option fails with `InvalidOptions`, and one that refuses a schema with `InvalidSchema`. Before, both were `InvalidSchema`, which is also the error of a damaged file.
+  - A level that a codec does not have fails with `InvalidOptions`, also for a codec without levels. Before, that one failed with `UnsupportedCompression`.
+  - `max_footer_bytes` and `max_row_groups` of a writer fail with `FooterTooLarge`, as `max_footer_bytes` of a reader does.
+  - `limits.max_schema_elements` fails with `MetadataTooLarge`, not `InvalidSchema`.
+  - An Arrow type that `RecordWriter` does not write fails with `UnsupportedType`, as in Arrow IPC, not `UnsupportedFormat`.
+  - `readRowGroupFields` fails with `InvalidOptions` for a field listed twice, `setKeyValue` for text that is not UTF-8, and `appendLeaf` with `InvalidState` in a writer without a nested schema. Before, all three were `InvalidSchema`.
+- **Large row groups** (`BufferedWriter`): a group may have more than 4 GiB or 2^32 rows, as with `RecordWriter`.
+- **Footer entry of a column chunk** (`metadata.ColumnMetaData`): it has a name of its own. `ColumnChunk` is the decoded values alone.
 
 ### Removed
 
+- **Internals among the public names:** `arrow.Records`, `writer.isText`, `writer.holdsCounts`, and of `metadata` the functions `parse`, `buildColumns`, `parseStatistics`, `convertedOf`, `pathEquals`, and `findColumn`. `openBuffer` parses a footer, and `Reader.findColumn` finds a column.
 - **Snappy library** (`-Dsnappy`): a build no longer downloads snappy 1.2.2, compiles C++, or links libsnappy.
 
 ### Fixed

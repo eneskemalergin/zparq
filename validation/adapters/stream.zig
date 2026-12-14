@@ -413,21 +413,12 @@ fn stream(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, options: 
     }
 }
 
-/// Prints the footer's length and the bytes its parsed metadata takes. The
-/// memory formula's F term is the parsed size, which exceeds the footer's bytes.
+/// Prints the footer's length and what an open reader holds for it: its bytes and their
+/// parsed form, which are F in the memory formula.
 fn footerReport(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, writer: *std.Io.Writer) !void {
-    const size = try file.length(io);
-    var tail: [8]u8 = undefined;
-    _ = try file.readPositionalAll(io, &tail, size - 8);
-    const footer_len: usize = std.mem.readInt(u32, tail[0..4], .little);
-    const footer = try allocator.alloc(u8, footer_len);
-    defer allocator.free(footer);
-    _ = try file.readPositionalAll(io, footer, size - 8 - footer_len);
-    const memory = try allocator.alloc(u8, 4 * footer_len + (1 << 20));
-    defer allocator.free(memory);
-    var bump = std.heap.FixedBufferAllocator.init(memory);
-    _ = try zparq.metadata.parse(bump.allocator(), footer, .{});
-    try writer.print("footer_bytes={d} parsed_bytes={d}\n", .{ footer_len, bump.end_index });
+    var reader = try zparq.openFile(allocator, io, file, .{});
+    defer reader.deinit();
+    try writer.print("footer_bytes={d} held_bytes={d}\n", .{ reader.footer_len, reader.arena.queryCapacity() });
 }
 
 /// `args[0]` is the command name; the options and operands follow it.

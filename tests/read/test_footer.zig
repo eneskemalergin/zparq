@@ -229,29 +229,17 @@ test "[integration] - [footer]: a wrong file row count reads as the sum of the r
     try std.testing.expectEqual(@as(usize, 8), batch.rowCount());
 }
 
-test "[failure] - [schema]: refuses a nesting depth past the limit" {
-    // A chain of one-child groups above one leaf. The leaf sits at depth 63 in the
-    // first schema and at depth 64 in the second, and the limit is 64 levels.
-    const root: zparq.metadata.SchemaNode = .{ .name = "schema", .num_children = 1 };
-    const group: zparq.metadata.SchemaNode = .{ .name = "g", .num_children = 1, .repetition = .required };
-    const leaf: zparq.metadata.SchemaNode = .{ .name = "x", .physical_type = .int32, .repetition = .required };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var shallow = [_]zparq.metadata.SchemaNode{root} ++ @as([63]zparq.metadata.SchemaNode, @splat(group)) ++ [_]zparq.metadata.SchemaNode{leaf};
-    _ = try zparq.metadata.buildColumns(arena.allocator(), &shallow, .{});
-    var deep = [_]zparq.metadata.SchemaNode{root} ++ @as([64]zparq.metadata.SchemaNode, @splat(group)) ++ [_]zparq.metadata.SchemaNode{leaf};
-    try std.testing.expectError(error.SchemaTooDeep, zparq.metadata.buildColumns(arena.allocator(), &deep, .{}));
-}
-
 test "[failure] - [footer]: frees partial state on every allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, openAndClose, .{@as([]const u8, flat_plain)});
     try std.testing.checkAllAllocationFailures(std.testing.allocator, openAndClose, .{@as([]const u8, nested)});
 }
 
-test "[failure] - [footer]: refuses parsed metadata past its budget" {
-    // A 64-byte budget cannot hold the nested schema's tables, and the default
-    // budget reads the same bytes.
+test "[failure] - [footer]: refuses parsed metadata past its limits" {
+    // A 64-byte budget cannot hold the nested schema's tables, nor two elements its
+    // schema, and the default limits read the same bytes.
     var options: zparq.ReaderOptions = .{ .limits = .{ .max_metadata_bytes = 64 } };
+    try std.testing.expectError(error.MetadataTooLarge, zparq.openBuffer(std.testing.allocator, nested, options));
+    options.limits = .{ .max_schema_elements = 2 };
     try std.testing.expectError(error.MetadataTooLarge, zparq.openBuffer(std.testing.allocator, nested, options));
     options.limits = .{};
     var reader = try zparq.openBuffer(std.testing.allocator, nested, options);
@@ -271,33 +259,31 @@ fn expectErrorMembers(comptime Set: type, names: []const []const u8) !void {
     }
 }
 
-test "[unit] - [public API]: the open and read error sets name the errors the API reference lists" {
+test "[unit] - [public API]: each error set names the errors the API reference lists" {
     try expectErrorMembers(zparq.OpenError, &.{ "InvalidMagic", "Truncated", "Encrypted", "FooterTooLarge" });
     try expectErrorMembers(zparq.ReadError, &.{ "RowGroupOutOfRange", "ColumnOutOfRange", "InvalidMetadata", "ChunkTooLarge", "IndexTooLarge" });
+    try expectErrorMembers(zparq.CursorError, &.{ "InvalidOptions", "OutputTooLarge", "CursorFailed" });
+    try expectErrorMembers(zparq.RecordBatchError, &.{ "InvalidOptions", "RowOutOfRange", "InvalidPredicate", "DictionaryUnsupported", "ViewUnsupported" });
+    try expectErrorMembers(zparq.arrow.Error, &.{ "DenseLayout", "UnsupportedNesting", "UnsupportedType" });
+    try expectErrorMembers(zparq.writer.WriteError, &.{ "InvalidSchema", "InvalidOptions", "InvalidState", "PageTooLarge", "FooterTooLarge" });
+    try expectErrorMembers(zparq.writer.BufferedWriteError, &.{ "InvalidOptions", "GroupTooLarge" });
+    try expectErrorMembers(zparq.writer.RecordWriteError, &.{ "InvalidArray", "UnsupportedType", "GroupTooLarge", "StreamFailed" });
 }
 
-/// The footer bytes of a Parquet file, found from its trailing length.
-fn footerOf(comptime file: []const u8) []const u8 {
-    const len = std.mem.readInt(u32, file[file.len - 8 ..][0..4], .little);
-    return file[file.len - 8 - len .. file.len - 8];
-}
-
-const FooterSeed = struct { footer: []const u8 };
-
-fn damageFooter(seed: FooterSeed, smith: *std.testing.Smith) anyerror!void {
-    var copy: [4096]u8 = undefined;
-    const footer = copy[0..seed.footer.len];
-    @memcpy(footer, seed.footer);
+/// Opens a copy of `nested` whose footer has up to four damaged bytes.
+fn damageFooter(_: void, smith: *std.testing.Smith) anyerror!void {
+    var copy = nested[0..nested.len].*;
+    const len = std.mem.readInt(u32, copy[copy.len - 8 ..][0..4], .little);
+    const footer = copy[copy.len - 8 - len .. copy.len - 8];
     for (0..smith.valueRangeAtMost(u8, 0, 4)) |_| {
         footer[smith.valueRangeLessThan(u32, 0, @intCast(footer.len))] = smith.value(u8);
     }
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    _ = zparq.metadata.parse(arena.allocator(), footer, .{}) catch {};
+    var reader = zparq.openBuffer(std.testing.allocator, &copy, .{}) catch return;
+    reader.deinit();
 }
 
-test "[fuzz] - [footer]: damaged footers parse to metadata or a named error without a crash" {
-    try std.testing.fuzz(FooterSeed{ .footer = footerOf(nested) }, damageFooter, .{
+test "[fuzz] - [footer]: damaged footers open or fail with a named error without a crash" {
+    try std.testing.fuzz({}, damageFooter, .{
         .corpus = &.{ "", "\x00\x01\x02\x03", "\xff\xfe\x00\x00\x10\x20\x30\x40" },
     });
 }

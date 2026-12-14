@@ -22,7 +22,7 @@ The bytes break the Parquet or Arrow format, or contradict themselves.
 
 - `InvalidMagic`: the file does not start or end with `PAR1`. A file of 12 bytes or more that was cut short loses its closing magic, so it fails here, at open, before any column is read.
 - `Truncated`: the file is shorter than its footer says, or than the 12 bytes of magic and length that every Parquet file has. It also covers a read that runs past the end of the source, as when a file is shortened after it was opened.
-- `InvalidMetadata`, `InvalidThrift`, `InvalidSchema`: the footer or a page header does not parse, or describes a schema that cannot be. From a writer, `InvalidSchema` means the schema or the options you gave.
+- `InvalidMetadata`, `InvalidThrift`, `InvalidSchema`: the footer or a page header does not parse, or describes a schema that cannot be. From a writer, `InvalidSchema` means the schema you gave.
 - `CorruptPage`: a page's contents disagree with its header or with the pages around it, such as a dictionary page after data pages.
 - `PageChecksumMismatch`: the page's CRC-32 does not match its stored bytes.
 - `CorruptCompressedData`, `DecompressedSizeMismatch`: a compressed page does not decompress, or decompresses to a size other than its header declares.
@@ -38,17 +38,18 @@ The file is valid, but it uses something zparq does not read or write. [Coverage
 - `UnsupportedEncoding`, `UnsupportedCompression`, `UnsupportedPage`, `UnsupportedPhysicalType`: an encoding, codec, page type, or physical type that zparq does not decode.
 - `UnsupportedLogicalType`, `UnsupportedNesting`: an annotation that zparq does not convert, a legacy list shape, or a repeated leaf given to a call that takes only flat ones.
 - `DictionaryUnsupported`, `ViewUnsupported`, `UnsupportedPredicate`: a `RecordBatchReader` option or filter term asks for something its field cannot give ([Record batches](Record-Batches#byte-arrays-as-dictionaries-or-views), [Filters and pruning](Filters-and-Pruning#terms)).
-- `UnsupportedFormat`, `UnsupportedType`: an Arrow format that the record writer, or a type that the IPC reader and writer, does not handle.
+- `UnsupportedType`: a type that a writer does not write, or that the Arrow import or Arrow IPC does not handle.
 - `DictionaryReplacement`: an IPC file asked to hold a second, different dictionary for a field.
 
 ## The call is wrong
 
 The arguments, the options, or the order of calls break the contract.
 
-- `InvalidOptions`, `ColumnOutOfRange`, `RowGroupOutOfRange`, `RowOutOfRange`, `InvalidPredicate`: options or indices that cannot apply to this file.
+- `InvalidOptions`: an option of a reader or a writer that is out of its range, names a column that is not there, or asks for what its column does not have, and a field listed twice.
+- `ColumnOutOfRange`, `RowGroupOutOfRange`, `RowOutOfRange`, `InvalidPredicate`: indices or filter terms that cannot apply to this file.
 - `TypeMismatch`: `values(T)` with a `T` that is not the column's physical type. `NotRepeated`: `listView` on a flat column.
-- `InvalidArray`, `InvalidBatch`, `InvalidSchema`: input to a writer that does not match its schema, such as a null in a required column or a string that is not UTF-8. `readRowGroupFields` also returns `InvalidSchema` for a field index listed twice.
-- `InvalidState`, `RowCountMismatch`: writer calls out of order, or a column that ended after the wrong number of rows.
+- `InvalidArray`, `InvalidBatch`, `InvalidSchema`: input to a writer that does not match its schema, such as a null in a required column or a string that is not UTF-8.
+- `InvalidState`, `RowCountMismatch`: writer calls out of order, a call that this writer does not take, or a column that ended after the wrong number of rows.
 - `OffsetOverflow`: the byte arrays of an Arrow array, or the rows written at a time, take more bytes than their 32-bit offsets reach. `DictionaryTooLarge`: a batch of a field read as a dictionary has more values than 32-bit indices.
 - `CompressionFailed`: the codec's library refused to compress a page, as LZ4 does when it has almost 2 GiB.
 - The limit errors: `OutputTooLarge`, `DecodeTooLarge`, `PageTooLarge`, `ChunkTooLarge`, `HeaderTooLarge`, `IndexTooLarge`, `FooterTooLarge`, `MetadataTooLarge`, `BodyTooLarge`, `GroupTooLarge`, and `SchemaTooDeep` for `limits.max_nesting`. Each one names the limit that was reached. [Memory and limits](Memory-and-Limits) lists every limit with its error and its default.

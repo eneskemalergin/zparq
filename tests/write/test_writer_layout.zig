@@ -103,13 +103,13 @@ test "[failure] - [writer metadata]: text that is not UTF-8 and text past the fo
     defer output.deinit();
     var writer = try Writer.init(gpa, &output.writer, &Pair.fields, .{ .max_footer_bytes = 2048 });
     defer writer.deinit();
-    try std.testing.expectError(error.InvalidSchema, writer.setKeyValue("k", "\xff"));
-    try std.testing.expectError(error.InvalidSchema, writer.setKeyValue("\xc3", "v"));
-    try std.testing.expectError(error.MetadataTooLarge, writer.setKeyValue("k", comptime support.repeat("v", 2048)));
+    try std.testing.expectError(error.InvalidOptions, writer.setKeyValue("k", "\xff"));
+    try std.testing.expectError(error.InvalidOptions, writer.setKeyValue("\xc3", "v"));
+    try std.testing.expectError(error.FooterTooLarge, writer.setKeyValue("k", comptime support.repeat("v", 2048)));
     // A refused pair leaves the writer usable, and pairs that fit one by one count together.
     try writer.setKeyValue("k", comptime support.repeat("v", 1200));
     try writer.setKeyValue("l", comptime support.repeat("v", 1200));
-    try std.testing.expectError(error.MetadataTooLarge, writer.finish());
+    try std.testing.expectError(error.FooterTooLarge, writer.finish());
 }
 
 fn metadataOnce(allocator: std.mem.Allocator) !void {
@@ -175,7 +175,7 @@ test "[unit] - [writer order]: each row group declares the sorting columns" {
     defer reader.deinit();
     try std.testing.expectEqual(@as(usize, 2), reader.metadata.row_groups.len);
     for (reader.metadata.row_groups) |group| try std.testing.expectEqualSlices(zparq.metadata.SortingColumn, &order, group.sorting_columns);
-    try std.testing.expectError(error.InvalidSchema, Writer.init(gpa, &output.writer, &Pair.fields, .{ .sorting_columns = &.{.{ .column = 2 }} }));
+    try std.testing.expectError(error.InvalidOptions, Writer.init(gpa, &output.writer, &Pair.fields, .{ .sorting_columns = &.{.{ .column = 2 }} }));
 }
 
 test "[unit] - [writer columns]: a column's own encoding is used, with its dictionary only when asked for" {
@@ -299,15 +299,13 @@ test "[failure] - [writer columns]: settings that name no column or do not fit i
         &.{.{ .path = "b", .encoding = .delta_binary_packed }},
         &.{.{ .path = "b", .dictionary = true }},
     };
-    for (refused) |columns| try std.testing.expectError(error.InvalidSchema, Writer.init(gpa, &output.writer, &fields, .{ .columns = columns }));
-    // A level that the codec does not have, and codecs that take none or are not written.
-    try std.testing.expectError(error.InvalidSchema, Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{.{ .path = "n", .compression_level = 23 }} }));
-    try std.testing.expectError(error.InvalidSchema, Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{.{ .path = "n", .compression = .brotli, .compression_level = 12 }} }));
-    for ([_]zparq.writer.ColumnOptions{
-        .{ .path = "n", .compression = .lzo },
-        .{ .path = "n", .compression = .snappy, .compression_level = 1 },
-    }) |column| try std.testing.expectError(error.UnsupportedCompression, Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{column} }));
-    try std.testing.expectError(error.UnsupportedCompression, Writer.init(gpa, &output.writer, &fields, .{ .compression = .uncompressed, .columns = &.{.{ .path = "n", .compression_level = 3 }} }));
+    for (refused) |columns| try std.testing.expectError(error.InvalidOptions, Writer.init(gpa, &output.writer, &fields, .{ .columns = columns }));
+    // A level that the codec does not have, a codec that has none, and one that is not written.
+    try std.testing.expectError(error.InvalidOptions, Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{.{ .path = "n", .compression_level = 23 }} }));
+    try std.testing.expectError(error.InvalidOptions, Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{.{ .path = "n", .compression = .brotli, .compression_level = 12 }} }));
+    try std.testing.expectError(error.InvalidOptions, Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{.{ .path = "n", .compression = .snappy, .compression_level = 1 }} }));
+    try std.testing.expectError(error.InvalidOptions, Writer.init(gpa, &output.writer, &fields, .{ .compression = .uncompressed, .columns = &.{.{ .path = "n", .compression_level = 3 }} }));
+    try std.testing.expectError(error.UnsupportedCompression, Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{.{ .path = "n", .compression = .lzo }} }));
     try std.testing.expectEqual(@as(usize, 0), output.written().len);
     var writer = try Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{ .{ .path = "b", .encoding = .rle, .dictionary = false }, .{ .path = "s", .encoding = .delta_byte_array } } });
     writer.deinit();

@@ -22,6 +22,14 @@ const schema = [_]zparq.metadata.SchemaNode{
     .{ .name = "x", .repetition = .optional, .physical_type = .double },
 };
 
+/// The type and the levels of each leaf of `schema`.
+const leaves = [_]zparq.ColumnChunk{
+    .{ .physical_type = .int64 },
+    .{ .physical_type = .byte_array, .max_definition_level = 1 },
+    .{ .physical_type = .int32, .max_definition_level = 3, .max_repetition_level = 1, .element_definition_level = 2 },
+    .{ .physical_type = .double, .max_definition_level = 2 },
+};
+
 // What each row holds, by its number in the file.
 
 fn nameOf(row: usize) ?[]const u8 {
@@ -66,15 +74,12 @@ fn append(batch: *zparq.ColumnChunk, definition: u16, repetition: u16, value: ?[
 fn writeFile(options: zparq.writer.WriterOptions) ![]u8 {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const leaves = try zparq.metadata.buildColumns(arena.allocator(), &schema, .{});
     var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, options);
     defer writer.deinit();
     for (0..groups) |group| {
         try writer.beginRowGroup(group_rows);
         for (leaves, 0..) |leaf, column| {
-            var batch: zparq.ColumnChunk = .{ .physical_type = leaf.physical_type, .max_definition_level = leaf.max_definition_level, .max_repetition_level = leaf.max_repetition_level, .element_definition_level = leaf.element_definition_level };
+            var batch = leaf;
             defer batch.deinit(gpa);
             for (group * group_rows..(group + 1) * group_rows) |row| switch (column) {
                 0 => try append(&batch, 0, 0, std.mem.asBytes(&@as(i64, @intCast(row)))),

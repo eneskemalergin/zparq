@@ -31,7 +31,7 @@ pub const BufferedWriter = struct {
     /// Borrows fields, names, and sink until deinit. Uses the same primitive
     /// schema as Writer.init; nested or dense input is rejected by append.
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const writer_mod.Field, options: BufferedWriterOptions) WriteError!BufferedWriter {
-        if (options.max_group_rows == 0 or options.max_group_rows > std.math.maxInt(u32) or options.max_group_bytes == 0 or options.max_group_bytes > std.math.maxInt(u32)) return error.InvalidSchema;
+        if (options.max_group_rows == 0 or options.max_group_rows > std.math.maxInt(i64) or options.max_group_bytes == 0) return error.InvalidOptions;
         var minimum: usize = 0;
         var base: usize = 0;
         for (fields) |field| {
@@ -43,7 +43,7 @@ pub const BufferedWriter = struct {
             minimum = std.math.add(usize, minimum, width + 1) catch return error.InvalidSchema;
             if (field.physical_type == .byte_array) base = std.math.add(usize, base, 4) catch return error.InvalidSchema;
         }
-        if (minimum == 0 or base >= options.max_group_bytes or minimum > options.max_group_bytes - base) return error.InvalidSchema;
+        if (base >= options.max_group_bytes or minimum > options.max_group_bytes - base) return error.InvalidOptions;
         var writer = try writer_mod.Writer.init(allocator, sink, fields, options.writer);
         errdefer writer.deinit();
         const group: chunk_writer.OpenGroup = try .init(&writer.output, writer.columns);

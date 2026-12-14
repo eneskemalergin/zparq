@@ -37,7 +37,7 @@ const NestedRows = batch_mod.NestedRows;
 const Order = stats_mod.Order;
 const Compact = thrift.Writer;
 
-pub const Error = std.Io.Writer.Error || error{ OutOfMemory, PageTooLarge, MetadataTooLarge, CompressionFailed, UnsupportedCompression };
+pub const Error = std.Io.Writer.Error || error{ OutOfMemory, PageTooLarge, FooterTooLarge, CompressionFailed, UnsupportedCompression };
 
 /// What the trial of a page showed about its column. The chunks of the next row groups go by
 /// it, since a trial in each costs much where chunks are short.
@@ -293,8 +293,8 @@ pub const FileOutput = struct {
     /// Writes `parts` to the sink.
     pub fn write(out: *FileOutput, parts: []const []const u8) Error!void {
         for (parts) |part| {
-            out.position = std.math.add(u64, out.position, part.len) catch return error.MetadataTooLarge;
-            if (out.position > std.math.maxInt(i64)) return error.MetadataTooLarge;
+            out.position = std.math.add(u64, out.position, part.len) catch return error.FooterTooLarge;
+            if (out.position > std.math.maxInt(i64)) return error.FooterTooLarge;
             try out.sink.writeAll(part);
         }
     }
@@ -302,9 +302,9 @@ pub const FileOutput = struct {
     /// Makes room for the records of a row group of `leaves` chunks, so that ending it cannot
     /// fail half way.
     pub fn reserveGroup(out: *FileOutput, leaves: usize) Error!void {
-        const needed = std.math.add(usize, out.chunks.items.len, leaves) catch return error.MetadataTooLarge;
-        const bytes = std.math.mul(usize, needed, @sizeOf(Chunk)) catch return error.MetadataTooLarge;
-        if (out.groups.items.len >= out.options.max_row_groups or bytes > out.options.max_footer_bytes) return error.MetadataTooLarge;
+        const needed = std.math.add(usize, out.chunks.items.len, leaves) catch return error.FooterTooLarge;
+        const bytes = std.math.mul(usize, needed, @sizeOf(Chunk)) catch return error.FooterTooLarge;
+        if (out.groups.items.len >= out.options.max_row_groups or bytes > out.options.max_footer_bytes) return error.FooterTooLarge;
         try out.chunks.ensureTotalCapacity(out.allocator, needed);
         try out.groups.ensureUnusedCapacity(out.allocator, 1);
     }
@@ -312,8 +312,8 @@ pub const FileOutput = struct {
     /// Ends a row group whose `leaves` chunks are in the file.
     pub fn endGroup(out: *FileOutput, rows: u64, leaves: usize) Error!void {
         var bytes: u64 = 0;
-        for (out.chunks.items[out.chunks.items.len - leaves ..]) |chunk| bytes = std.math.add(u64, bytes, chunk.raw_size) catch return error.MetadataTooLarge;
-        if (bytes > std.math.maxInt(i64)) return error.MetadataTooLarge;
+        for (out.chunks.items[out.chunks.items.len - leaves ..]) |chunk| bytes = std.math.add(u64, bytes, chunk.raw_size) catch return error.FooterTooLarge;
+        if (bytes > std.math.maxInt(i64)) return error.FooterTooLarge;
         out.groups.appendAssumeCapacity(.{ .rows = rows, .bytes = bytes });
         out.emptyStore();
     }
@@ -1319,7 +1319,7 @@ pub const ChunkWriter = struct {
             chunk.has_dictionary = true;
         }
         chunk.data_offset = out.position;
-        for (chunk.pages.items) |*entry| entry.offset = std.math.add(u64, entry.offset, out.position) catch return error.MetadataTooLarge;
+        for (chunk.pages.items) |*entry| entry.offset = std.math.add(u64, entry.offset, out.position) catch return error.FooterTooLarge;
         for (chunk.waiting.items) |span| try chunk.copyWaiting(out, span);
         chunk.waiting.clearRetainingCapacity();
         chunk.waits = false;
@@ -1327,8 +1327,8 @@ pub const ChunkWriter = struct {
 
     fn copyWaiting(chunk: *const ChunkWriter, out: *FileOutput, span: PageStore.Span) Error!void {
         _ = chunk;
-        out.position = std.math.add(u64, out.position, span.len) catch return error.MetadataTooLarge;
-        if (out.position > std.math.maxInt(i64)) return error.MetadataTooLarge;
+        out.position = std.math.add(u64, out.position, span.len) catch return error.FooterTooLarge;
+        if (out.position > std.math.maxInt(i64)) return error.FooterTooLarge;
         try out.store.write(out.sink, span);
     }
 
@@ -1388,8 +1388,8 @@ pub const ChunkWriter = struct {
     }
 
     fn addRaw(chunk: *ChunkWriter, bytes: usize) Error!void {
-        chunk.raw = std.math.add(u64, chunk.raw, bytes) catch return error.MetadataTooLarge;
-        if (chunk.raw > std.math.maxInt(i64)) return error.MetadataTooLarge;
+        chunk.raw = std.math.add(u64, chunk.raw, bytes) catch return error.FooterTooLarge;
+        if (chunk.raw > std.math.maxInt(i64)) return error.FooterTooLarge;
     }
 
     /// Folds the finished page into the chunk and, for a leaf with an order, keeps its index
@@ -1409,7 +1409,7 @@ pub const ChunkWriter = struct {
                 entry.lo_key = stats_mod.boundKey(bounds, false);
                 entry.hi_key = stats_mod.boundKey(bounds, true);
             }
-            if (out.indexed_pages * @sizeOf(PageEntry) + out.bound_bytes.items.len >= out.options.max_footer_bytes) return error.MetadataTooLarge;
+            if (out.indexed_pages * @sizeOf(PageEntry) + out.bound_bytes.items.len >= out.options.max_footer_bytes) return error.FooterTooLarge;
             try chunk.pages.append(out.allocator, entry);
             out.indexed_pages += 1;
         }

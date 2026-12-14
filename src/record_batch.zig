@@ -122,11 +122,6 @@ pub const default_decode_leaf_bytes = 4 * 1024 * 1024;
 
 pub const Error = page_reader.Error || record.Error || metadata.Error || predicate.Error || error{ InvalidOptions, OutputTooLarge, CursorFailed, IndexTooLarge, RowOutOfRange };
 
-/// Errors of `readRowGroup` and `readRowGroupFields`. A group over its budget
-/// fails with `OutputTooLarge`, `PageTooLarge`, or `DecodeTooLarge`, and an
-/// invalid selection with `InvalidSchema`.
-pub const RowGroupError = Error;
-
 /// The error of an index parse: `IndexTooLarge` when its parsed form went past
 /// the index budget, and the parser's own error otherwise.
 fn indexError(err: metadata.Error, budget: *const budget_mod.Budget) Error {
@@ -1163,26 +1158,27 @@ const group_bytes = 1 << 30;
 /// field, in schema order. The result releases independently of the reader,
 /// and `allocator` must outlive it. A group over the group budget fails with
 /// `OutputTooLarge`; see `readRowGroupFields`.
-pub fn readRowGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize) RowGroupError!arrow.Export {
+pub fn readRowGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize) Error!arrow.Export {
     return readGroup(allocator, reader, group, null, group_bytes);
 }
 
 /// Reads one row group with the top-level fields `fields`, in the order given.
-/// Indices must be distinct, and only their physical leaves are decoded. An
-/// empty selection returns the row count with no fields. Schema annotations are
-/// validated before projection, including annotations on excluded fields. The
-/// group is one batch: when its logical output exceeds the group budget, the
-/// call fails with `OutputTooLarge` and returns no part of the group.
-pub fn readRowGroupFields(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: []const usize) RowGroupError!arrow.Export {
+/// A field listed twice fails with `InvalidOptions`, and only the leaves of the
+/// listed ones are decoded. An empty selection returns the row count with no
+/// fields. Schema annotations are validated before projection, including
+/// annotations on excluded fields. The group is one batch: when its logical
+/// output exceeds the group budget, the call fails with `OutputTooLarge` and
+/// returns no part of the group.
+pub fn readRowGroupFields(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: []const usize) Error!arrow.Export {
     for (fields, 0..) |field, i| {
-        if (std.mem.indexOfScalar(usize, fields[0..i], field) != null) return error.InvalidSchema;
+        if (std.mem.indexOfScalar(usize, fields[0..i], field) != null) return error.InvalidOptions;
     }
     return readGroup(allocator, reader, group, fields, group_bytes);
 }
 
 /// Reads group `group` as one batch under `budget`. `fields` null selects every
 /// field. A group without rows, or an empty selection, has no batch to return.
-fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: ?[]const usize, budget: usize) RowGroupError!arrow.Export {
+fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: ?[]const usize, budget: usize) Error!arrow.Export {
     if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
     const rows = std.math.cast(usize, reader.metadata.row_groups[group].num_rows) orelse return error.OffsetOverflow;
     if (rows == 0 or (fields != null and fields.?.len == 0)) return readEmptyGroup(allocator, reader, group, fields);

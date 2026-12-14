@@ -507,7 +507,7 @@ test "[failure] - [record writer]: a dictionary-encoded field is refused" {
     var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
     var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
     defer sink_bytes.deinit();
-    try std.testing.expectError(error.UnsupportedFormat, zparq.writer.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{}));
+    try std.testing.expectError(error.UnsupportedType, zparq.writer.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{}));
 }
 
 test "[failure] - [record writer]: unsupported Arrow formats are refused by name" {
@@ -518,7 +518,7 @@ test "[failure] - [record writer]: unsupported Arrow formats are refused by name
         var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
         var sink_bytes: std.Io.Writer.Allocating = .init(gpa);
         defer sink_bytes.deinit();
-        try std.testing.expectError(error.UnsupportedFormat, zparq.writer.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{}));
+        try std.testing.expectError(error.UnsupportedType, zparq.writer.RecordWriter.init(gpa, &sink_bytes.writer, &root, .{}));
     }
 }
 

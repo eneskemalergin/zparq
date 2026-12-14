@@ -162,8 +162,8 @@ pub const WriterOptions = struct {
     /// and retained page storage for fewer page headers and compressor resets.
     coalesce_pages: bool = false,
     max_page_rows: usize = 8192,
-    /// At least the size of one value of each column, or of the length of a byte array, and
-    /// 14 bytes for its levels.
+    /// The uncompressed bytes at which a page ends. At least the size of one value of each
+    /// column, or of the length of a byte array, and 14 bytes for its levels.
     max_page_bytes: usize = 1024 * 1024,
     max_row_groups: usize = 65_536,
     max_footer_bytes: usize = 64 * 1024 * 1024,
@@ -185,7 +185,7 @@ pub const WriterOptions = struct {
     max_bound_bytes: usize = 4096,
 };
 
-pub const WriteError = chunk_writer.Error || error{ InvalidSchema, InvalidBatch, InvalidState, RowCountMismatch, UnsupportedType, UnsupportedNesting };
+pub const WriteError = chunk_writer.Error || error{ InvalidSchema, InvalidOptions, InvalidBatch, InvalidState, RowCountMismatch, UnsupportedType, UnsupportedNesting };
 
 pub const Writer = struct {
     allocator: std.mem.Allocator,
@@ -216,9 +216,10 @@ pub const Writer = struct {
     /// `init` for `fields`, whose paths in a nested schema are those of `leaves`.
     fn open(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, leaves: ?[]const metadata.Column, options: WriterOptions) WriteError!Writer {
         _ = try checked(.{ .codec = options.compression, .level = options.compression_level });
-        if (fields.len == 0 or fields.len > std.math.maxInt(i32) or options.max_page_rows == 0 or options.max_page_rows > std.math.maxInt(i32) or options.max_page_bytes > std.math.maxInt(i32)) return error.InvalidSchema;
-        if (options.truncate_bounds == 0) return error.InvalidSchema;
-        if (options.max_dictionary_page_bytes == 0 or options.max_dictionary_page_bytes > std.math.maxInt(i32)) return error.InvalidSchema;
+        if (options.max_page_rows == 0 or options.max_page_rows > std.math.maxInt(i32) or options.max_page_bytes > std.math.maxInt(i32)) return error.InvalidOptions;
+        if (options.truncate_bounds == 0) return error.InvalidOptions;
+        if (options.max_dictionary_page_bytes == 0 or options.max_dictionary_page_bytes > std.math.maxInt(i32)) return error.InvalidOptions;
+        if (fields.len == 0 or fields.len > std.math.maxInt(i32)) return error.InvalidSchema;
         for (fields, 0..) |field, i| {
             if (field.name.len == 0 or field.name.len > std.math.maxInt(i32)) return error.InvalidSchema;
             for (fields[0..i]) |other| if (std.mem.eql(u8, field.name, other.name)) return error.InvalidSchema;
@@ -228,9 +229,9 @@ pub const Writer = struct {
                 else => return error.UnsupportedType,
             }
             if (field.utf8 and field.physical_type != .byte_array) return error.InvalidSchema;
-            if (options.max_page_bytes < 14 + @max(4, field.physical_type.fixedWidth(field.type_length) orelse 4)) return error.InvalidSchema;
+            if (options.max_page_bytes < 14 + @max(4, field.physical_type.fixedWidth(field.type_length) orelse 4)) return error.InvalidOptions;
         }
-        for (options.sorting_columns) |sorting| if (sorting.column >= fields.len) return error.InvalidSchema;
+        for (options.sorting_columns) |sorting| if (sorting.column >= fields.len) return error.InvalidOptions;
         const columns = try describeLeaves(allocator, fields, leaves, options);
         errdefer allocator.free(columns);
         var output: FileOutput = try .init(allocator, sink, options, columns);
@@ -292,8 +293,8 @@ pub const Writer = struct {
     pub fn setKeyValue(writer: *Writer, key: []const u8, value: ?[]const u8) WriteError!void {
         if (writer.state != .ready and writer.state != .group) return error.InvalidState;
         const text: []const u8 = value orelse "";
-        if (!utf8.isValid(key) or !utf8.isValid(text)) return error.InvalidSchema;
-        if (key.len +| text.len > writer.output.options.max_footer_bytes) return error.MetadataTooLarge;
+        if (!utf8.isValid(key) or !utf8.isValid(text)) return error.InvalidOptions;
+        if (key.len +| text.len > writer.output.options.max_footer_bytes) return error.FooterTooLarge;
         const copied: ?[]const u8 = if (value != null) try writer.allocator.dupe(u8, text) else null;
         errdefer if (copied) |bytes| writer.allocator.free(bytes);
         for (writer.key_values.items) |*pair| if (std.mem.eql(u8, pair.key, key)) {
@@ -344,7 +345,7 @@ pub const Writer = struct {
     /// the page limits has a page of its own. Otherwise the limits may split a record.
     pub fn appendLeaf(writer: *Writer, batch: *const batch_mod.ColumnChunk) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
-        const leaves = writer.leaves orelse return error.InvalidSchema;
+        const leaves = writer.leaves orelse return error.InvalidState;
         const leaf = leaves[writer.column];
         if (batch.layout != .spaced or batch.dictionary or batch.physical_type != leaf.physical_type or batch.max_definition_level != leaf.max_definition_level or batch.max_repetition_level != leaf.max_repetition_level or batch.element_definition_level != leaf.element_definition_level) return error.InvalidBatch;
         if (batch.physical_type == .fixed_len_byte_array and batch.type_length != leaf.type_length) return error.InvalidBatch;
@@ -440,22 +441,22 @@ pub const Writer = struct {
         var schema_bytes: usize = 128;
         var group_bytes: usize = 64;
         for (writer.fields) |field| {
-            schema_bytes = std.math.add(usize, schema_bytes, field.name.len + 64) catch return error.MetadataTooLarge;
-            group_bytes = std.math.add(usize, group_bytes, field.name.len + 128) catch return error.MetadataTooLarge;
+            schema_bytes = std.math.add(usize, schema_bytes, field.name.len + 64) catch return error.FooterTooLarge;
+            group_bytes = std.math.add(usize, group_bytes, field.name.len + 128) catch return error.FooterTooLarge;
         }
         if (writer.schema) |schema| for (schema) |node| {
-            schema_bytes = std.math.add(usize, schema_bytes, node.name.len + 128) catch return error.MetadataTooLarge;
+            schema_bytes = std.math.add(usize, schema_bytes, node.name.len + 128) catch return error.FooterTooLarge;
         };
         if (writer.leaves) |leaves| for (leaves) |leaf| {
-            for (leaf.path) |name| group_bytes = std.math.add(usize, group_bytes, name.len + 16) catch return error.MetadataTooLarge;
+            for (leaf.path) |name| group_bytes = std.math.add(usize, group_bytes, name.len + 16) catch return error.FooterTooLarge;
         };
         for (writer.key_values.items) |pair| {
-            schema_bytes = std.math.add(usize, schema_bytes, pair.key.len + (if (pair.value) |value| value.len else 0) + 32) catch return error.MetadataTooLarge;
+            schema_bytes = std.math.add(usize, schema_bytes, pair.key.len + (if (pair.value) |value| value.len else 0) + 32) catch return error.FooterTooLarge;
         }
-        group_bytes = std.math.add(usize, group_bytes, std.math.mul(usize, out.options.sorting_columns.len, 16) catch return error.MetadataTooLarge) catch return error.MetadataTooLarge;
-        const groups_bytes = std.math.mul(usize, group_bytes, out.groups.items.len) catch return error.MetadataTooLarge;
-        const footer_capacity = std.math.add(usize, schema_bytes, groups_bytes) catch return error.MetadataTooLarge;
-        if (footer_capacity > out.options.max_footer_bytes) return error.MetadataTooLarge;
+        group_bytes = std.math.add(usize, group_bytes, std.math.mul(usize, out.options.sorting_columns.len, 16) catch return error.FooterTooLarge) catch return error.FooterTooLarge;
+        const groups_bytes = std.math.mul(usize, group_bytes, out.groups.items.len) catch return error.FooterTooLarge;
+        const footer_capacity = std.math.add(usize, schema_bytes, groups_bytes) catch return error.FooterTooLarge;
+        if (footer_capacity > out.options.max_footer_bytes) return error.FooterTooLarge;
         try out.header.ensureTotalCapacityPrecise(footer_capacity);
         out.header.clearRetainingCapacity();
         var compact: Compact = .{ .out = &out.header.writer };
@@ -479,8 +480,8 @@ pub const Writer = struct {
             }
         }
         var rows: u64 = 0;
-        for (out.groups.items) |group| rows = std.math.add(u64, rows, group.rows) catch return error.MetadataTooLarge;
-        if (rows > std.math.maxInt(i64)) return error.MetadataTooLarge;
+        for (out.groups.items) |group| rows = std.math.add(u64, rows, group.rows) catch return error.FooterTooLarge;
+        if (rows > std.math.maxInt(i64)) return error.FooterTooLarge;
         try compact.long(3, @intCast(rows));
         try compact.field(4, 9);
         try compact.list(out.groups.items.len, 12);
@@ -533,7 +534,7 @@ pub const Writer = struct {
                 }
             }
             try compact.stop();
-            if (out.header.written().len > out.options.max_footer_bytes) return error.MetadataTooLarge;
+            if (out.header.written().len > out.options.max_footer_bytes) return error.FooterTooLarge;
         }
         if (writer.key_values.items.len > 0) {
             try compact.field(5, 9);
@@ -559,7 +560,7 @@ pub const Writer = struct {
         }
         try compact.stop();
         const footer = out.header.written();
-        if (footer.len > out.options.max_footer_bytes or footer.len > std.math.maxInt(u32)) return error.MetadataTooLarge;
+        if (footer.len > out.options.max_footer_bytes or footer.len > std.math.maxInt(u32)) return error.FooterTooLarge;
         var length: [4]u8 = undefined;
         std.mem.writeInt(u32, &length, @intCast(footer.len), .little);
         try out.write(&.{ footer, &length, "PAR1" });
@@ -647,7 +648,7 @@ pub const Writer = struct {
     /// returns where it went.
     fn emitIndex(writer: *Writer) WriteError!Location {
         const bytes = writer.output.header.written();
-        if (bytes.len > std.math.maxInt(i32)) return error.MetadataTooLarge;
+        if (bytes.len > std.math.maxInt(i32)) return error.FooterTooLarge;
         const location: Location = .{ .offset = writer.output.position, .length = bytes.len };
         try writer.output.write(&.{bytes});
         return location;
@@ -708,23 +709,23 @@ fn describeLeaves(allocator: std.mem.Allocator, fields: []const Field, leaves: ?
         .compression = .{ .codec = options.compression, .level = options.compression_level },
     };
     for (options.columns, 0..) |column, k| {
-        for (options.columns[0..k]) |earlier| if (std.mem.eql(u8, earlier.path, column.path)) return error.InvalidSchema;
+        for (options.columns[0..k]) |earlier| if (std.mem.eql(u8, earlier.path, column.path)) return error.InvalidOptions;
         var found: ?usize = null;
         for (fields, 0..) |field, i| {
             const path: []const []const u8 = if (leaves) |known| known[i].path else &.{field.name};
             if (!metadata.pathEquals(path, column.path)) continue;
-            if (found != null) return error.InvalidSchema;
+            if (found != null) return error.InvalidOptions;
             found = i;
         }
-        const index = found orelse return error.InvalidSchema;
+        const index = found orelse return error.InvalidOptions;
         const leaf = &result[index];
         if (column.encoding) |encoding| {
-            if (!hasEncoding(fields[index].physical_type, encoding)) return error.InvalidSchema;
+            if (!hasEncoding(fields[index].physical_type, encoding)) return error.InvalidOptions;
             leaf.encoding = encoding;
             leaf.dictionary = false;
         }
         if (column.dictionary) |wanted| {
-            if (wanted and !dictionaryEnabled(.all, fields[index])) return error.InvalidSchema;
+            if (wanted and !dictionaryEnabled(.all, fields[index])) return error.InvalidOptions;
             leaf.dictionary = wanted;
             leaf.weighs = false;
         }
@@ -738,11 +739,8 @@ fn describeLeaves(allocator: std.mem.Allocator, fields: []const Field, leaves: ?
 }
 
 /// `compression`, if pages can be written with it.
-fn checked(compression: codec.Compression) error{ UnsupportedCompression, InvalidSchema }!codec.Compression {
-    compression.check() catch |err| return switch (err) {
-        error.UnsupportedCompression => error.UnsupportedCompression,
-        error.LevelOutOfRange => error.InvalidSchema,
-    };
+fn checked(compression: codec.Compression) error{ UnsupportedCompression, InvalidOptions }!codec.Compression {
+    try compression.check();
     return compression;
 }
 

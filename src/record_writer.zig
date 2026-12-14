@@ -24,7 +24,7 @@ pub const RecordWriterOptions = struct {
     max_group_bytes: usize = 64 * 1024 * 1024,
 };
 
-pub const WriteError = writer_mod.WriteError || arrow.Error || error{ GroupTooLarge, InvalidOptions, StreamFailed };
+pub const WriteError = writer_mod.WriteError || arrow.Error || error{ GroupTooLarge, StreamFailed };
 
 /// Rows of a flat leaf that are converted at a time when Arrow has another form for them.
 const converted_rows = 8192;

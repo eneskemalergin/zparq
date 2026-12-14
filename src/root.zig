@@ -8,17 +8,46 @@ const bits = @import("bits.zig");
 const codec = @import("codec.zig");
 const decode = @import("decode.zig");
 const dictionary = @import("encoding/dictionary.zig");
+const metadata_mod = @import("metadata.zig");
 const page = @import("page.zig");
 const plain = @import("encoding/plain.zig");
 const reader = @import("reader.zig");
+const record_batch = @import("record_batch.zig");
 const rle = @import("rle.zig");
+const stream = @import("stream.zig");
 const thrift = @import("thrift.zig");
+const writer_mod = @import("writer.zig");
 
 /// The package version, from build.zig.zon. Written files name it in
 /// `created_by` as `zparq version X.Y.Z`.
 pub const version: []const u8 = @import("build_options").version;
 
-pub const metadata = @import("metadata.zig");
+/// The types of a file's footer and of its page index, and the parsers of the bytes that
+/// `Reader.indexBytes` returns. The rest of `metadata.zig` is internal.
+pub const metadata = struct {
+    pub const FileMetaData = metadata_mod.FileMetaData;
+    pub const SchemaNode = metadata_mod.SchemaNode;
+    pub const Column = metadata_mod.Column;
+    pub const RowGroup = metadata_mod.RowGroup;
+    pub const ColumnMetaData = metadata_mod.ColumnMetaData;
+    pub const EncodingSet = metadata_mod.EncodingSet;
+    pub const Statistics = metadata_mod.Statistics;
+    pub const SortingColumn = metadata_mod.SortingColumn;
+    pub const KeyValue = metadata_mod.KeyValue;
+    pub const ColumnOrder = metadata_mod.ColumnOrder;
+    pub const Decimal = metadata_mod.Decimal;
+    pub const Time = metadata_mod.Time;
+    pub const TimeUnit = metadata_mod.TimeUnit;
+    pub const Integer = metadata_mod.Integer;
+    pub const Geography = metadata_mod.Geography;
+    pub const IndexLocation = metadata_mod.IndexLocation;
+    pub const PageLocation = metadata_mod.PageLocation;
+    pub const ColumnIndex = metadata_mod.ColumnIndex;
+    pub const parseOffsetIndex = metadata_mod.parseOffsetIndex;
+    pub const parseColumnIndex = metadata_mod.parseColumnIndex;
+    pub const Limits = metadata_mod.Limits;
+    pub const Error = metadata_mod.Error;
+};
 const arrow_mod = @import("arrow.zig");
 
 /// Arrow C Data types and the exchange functions. The rest of `arrow.zig` is internal.
@@ -27,7 +56,7 @@ pub const arrow = struct {
     pub const Schema = arrow_mod.Schema;
     pub const Stream = arrow_mod.Stream;
     pub const Export = arrow_mod.Export;
-    pub const Records = arrow_mod.Records;
+    pub const Error = arrow_mod.Error;
     pub const exportBatch = arrow_mod.exportBatch;
     pub const importArray = arrow_mod.importArray;
     pub const exportRecordStream = arrow_mod.exportRecordStream;
@@ -44,10 +73,29 @@ pub const predicate = struct {
     pub const Term = predicate_mod.Term;
     pub const Error = predicate_mod.Error;
 };
-pub const writer = @import("writer.zig");
-pub const readRowGroup = @import("record_batch.zig").readRowGroup;
-pub const readRowGroupFields = @import("record_batch.zig").readRowGroupFields;
-pub const RowGroupError = @import("record_batch.zig").RowGroupError;
+
+/// The writers and their options. The rest of `writer.zig` is internal.
+pub const writer = struct {
+    pub const Writer = writer_mod.Writer;
+    pub const WriterOptions = writer_mod.WriterOptions;
+    pub const WriteError = writer_mod.WriteError;
+    pub const Field = writer_mod.Field;
+    pub const ColumnOptions = writer_mod.ColumnOptions;
+    pub const DictionaryPolicy = writer_mod.DictionaryPolicy;
+    pub const PageVersion = writer_mod.PageVersion;
+    pub const Encodings = writer_mod.Encodings;
+    pub const IntegerEncoding = writer_mod.IntegerEncoding;
+    pub const ByteArrayEncoding = writer_mod.ByteArrayEncoding;
+    pub const FloatEncoding = writer_mod.FloatEncoding;
+    pub const FixedLenEncoding = writer_mod.FixedLenEncoding;
+    pub const BooleanEncoding = writer_mod.BooleanEncoding;
+    pub const BufferedWriter = writer_mod.BufferedWriter;
+    pub const BufferedWriterOptions = writer_mod.BufferedWriterOptions;
+    pub const BufferedWriteError = writer_mod.BufferedWriteError;
+    pub const RecordWriter = writer_mod.RecordWriter;
+    pub const RecordWriterOptions = writer_mod.RecordWriterOptions;
+    pub const RecordWriteError = writer_mod.RecordWriteError;
+};
 
 pub const Reader = reader.Reader;
 pub const ReaderOptions = reader.ReaderOptions;
@@ -60,21 +108,25 @@ pub const ReadColumnOptions = reader.ReadColumnOptions;
 pub const ReadError = reader.ReadError;
 pub const ColumnChunk = batch.ColumnChunk;
 pub const Layout = batch.Layout;
-pub const ColumnCursor = @import("stream.zig").ColumnCursor;
-pub const ColumnCursorOptions = @import("stream.zig").ColumnCursorOptions;
-pub const ColumnView = @import("stream.zig").ColumnView;
-pub const ColumnDictionary = @import("stream.zig").ColumnDictionary;
-pub const RecordBatchReader = @import("record_batch.zig").RecordBatchReader;
-pub const RecordBatch = @import("record_batch.zig").RecordBatch;
-pub const RecordBatchReaderOptions = @import("record_batch.zig").RecordBatchReaderOptions;
-pub const RowRange = @import("record_batch.zig").RowRange;
+pub const ColumnCursor = stream.ColumnCursor;
+pub const ColumnCursorOptions = stream.ColumnCursorOptions;
+pub const ColumnView = stream.ColumnView;
+pub const ColumnDictionary = stream.ColumnDictionary;
+pub const CursorError = stream.Error;
+pub const RecordBatchReader = record_batch.RecordBatchReader;
+pub const RecordBatch = record_batch.RecordBatch;
+pub const RecordBatchReaderOptions = record_batch.RecordBatchReaderOptions;
+pub const RowRange = record_batch.RowRange;
+pub const RecordBatchError = record_batch.Error;
+pub const readRowGroup = record_batch.readRowGroup;
+pub const readRowGroupFields = record_batch.readRowGroupFields;
 
-pub const PhysicalType = metadata.PhysicalType;
-pub const LogicalType = metadata.LogicalType;
-pub const ConvertedType = metadata.ConvertedType;
-pub const Repetition = metadata.Repetition;
-pub const Encoding = metadata.Encoding;
-pub const Codec = metadata.Codec;
+pub const PhysicalType = metadata_mod.PhysicalType;
+pub const LogicalType = metadata_mod.LogicalType;
+pub const ConvertedType = metadata_mod.ConvertedType;
+pub const Repetition = metadata_mod.Repetition;
+pub const Encoding = metadata_mod.Encoding;
+pub const Codec = metadata_mod.Codec;
 
 test {
     _ = @import("encoding/delta.zig");
@@ -93,7 +145,7 @@ test {
     std.testing.refAllDecls(@import("utf8.zig"));
     std.testing.refAllDecls(decode);
     std.testing.refAllDecls(dictionary);
-    std.testing.refAllDecls(metadata);
+    std.testing.refAllDecls(metadata_mod);
     std.testing.refAllDecls(plain);
     std.testing.refAllDecls(predicate_mod);
     std.testing.refAllDecls(page);
@@ -101,5 +153,5 @@ test {
     std.testing.refAllDecls(@import("record_writer.zig"));
     std.testing.refAllDecls(rle);
     std.testing.refAllDecls(thrift);
-    std.testing.refAllDecls(writer);
+    std.testing.refAllDecls(writer_mod);
 }

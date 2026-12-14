@@ -1033,7 +1033,7 @@ fn sameView(a: zparq.ColumnView, b: zparq.ColumnView) bool {
 }
 
 fn sameBatch(a: *const zparq.ColumnChunk, b: *const zparq.ColumnChunk) bool {
-    if (a.physical_type != b.physical_type or a.len != b.len or a.null_entries != b.null_entries) return false;
+    if (a.physical_type != b.physical_type or a.len != b.len or a.nullCount() != b.nullCount()) return false;
     if (a.valueCount() != b.valueCount()) return false;
     if (!std.mem.eql(u8, std.mem.sliceAsBytes(a.definitionLevels() orelse &.{}), std.mem.sliceAsBytes(b.definitionLevels() orelse &.{}))) return false;
     if (!std.mem.eql(u8, std.mem.sliceAsBytes(a.repetitionLevels() orelse &.{}), std.mem.sliceAsBytes(b.repetitionLevels() orelse &.{}))) return false;

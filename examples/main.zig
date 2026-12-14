@@ -39,7 +39,7 @@ fn operand(args: []const [:0]const u8, index: usize) error{InvalidArgument}![]co
 fn levels(gpa: std.mem.Allocator, out: Out, reader: *zparq.Reader) !void {
     var batch = try reader.readColumn(gpa, 0, 0, .{});
     defer batch.deinit(gpa);
-    try out.print("rows={d} entries={d} slots={d} nulls={d}\n", .{ batch.rowCount(), batch.len, batch.valueCount(), batch.null_entries });
+    try out.print("rows={d} entries={d} slots={d} nulls={d}\n", .{ batch.rowCount(), batch.len, batch.valueCount(), batch.nullCount() });
     try out.print("definition:", .{});
     for (batch.definitionLevels().?) |level| try out.print(" {d}", .{level});
     try out.print("\nrepetition:", .{});

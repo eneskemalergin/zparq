@@ -303,14 +303,14 @@ class Layout:
         self.groups = metadata.num_row_groups
         self.leaves = metadata.num_columns
         self.largest = [0] * self.leaves
-        # F is the parsed footer, which zparq-stream reports; its bytes are smaller.
+        # F is what an open reader holds for the footer, which zparq-stream reports.
         report = subprocess.run(
             [str(binary), "--footer", str(path)], capture_output=True, text=True, timeout=TIMEOUT, env=ZPARQ_ENV
         )
         fields = dict(part.split("=") for part in report.stdout.split())
-        if report.returncode or "parsed_bytes" not in fields:
+        if report.returncode or "held_bytes" not in fields:
             raise Failure(f"no footer report for {path.name}: {report.stdout.strip()[:120]!r}")
-        self.footer = int(fields["parsed_bytes"])
+        self.footer = int(fields["held_bytes"])
         with open(path, "rb") as handle:
             for group in range(self.groups):
                 row_group = metadata.row_group(group)
@@ -327,7 +327,7 @@ class Layout:
         self.stored = sum(self.largest)
 
     def bound(self):
-        """The peak RSS bound of wiki/Memory-and-Limits.md under the default limits: the parsed
+        """The peak RSS bound of wiki/Memory-and-Limits.md under the default limits: the
         footer (F), the stored pages (S) and headers (H) of every leaf, the
         per-leaf stream state (L), the decode and output budgets, and the slack."""
         return (

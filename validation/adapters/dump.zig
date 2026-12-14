@@ -279,7 +279,7 @@ const Leaf = struct {
             for (0..batch.valueCount()) |i| try leaf.appendSlot(batch, i);
             leaf.rows += batch.rowCount();
             leaf.entries += batch.len;
-            leaf.nulls += batch.null_entries;
+            leaf.nulls += batch.nullCount();
             try leaf.definitions.appendSlice(allocator, batch.definitionLevels() orelse return error.MissingLevels);
             try leaf.repetitions.appendSlice(allocator, batch.repetitionLevels() orelse return error.MissingLevels);
             return;
@@ -319,7 +319,7 @@ const Leaf = struct {
 
 fn writeBatch(writer: *std.Io.Writer, batch: *const zparq.ColumnChunk) !void {
     try writer.print(",\"physical\":{d},\"rows\":{d},\"entries\":{d},\"nulls\":{d},\"values\":[", .{
-        compat.enumToInt(batch.physical_type), batch.rowCount(), batch.len, batch.null_entries,
+        compat.enumToInt(batch.physical_type), batch.rowCount(), batch.len, batch.nullCount(),
     });
     for (0..batch.valueCount()) |i| {
         if (i != 0) try writer.writeByte(',');

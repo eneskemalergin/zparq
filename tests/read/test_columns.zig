@@ -24,7 +24,7 @@ fn expectValidity(batch: *const zparq.ColumnChunk, expected: []const bool) !void
         try std.testing.expectEqual(!present, batch.isNull(i));
         nulls += @intFromBool(!present);
     }
-    try std.testing.expectEqual(nulls, batch.null_entries);
+    try std.testing.expectEqual(nulls, batch.nullCount());
 }
 
 fn expectFlatColumns(bytes: []const u8) !void {
@@ -41,7 +41,7 @@ fn expectFlatColumns(bytes: []const u8) !void {
     {
         var batch = try reader.readColumn(gpa, 0, 1, .{});
         defer batch.deinit(gpa);
-        try std.testing.expectEqual(@as(usize, 0), batch.null_entries);
+        try std.testing.expectEqual(@as(usize, 0), batch.nullCount());
         try support.expectValues(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try batch.values(i32));
         try std.testing.expectError(error.TypeMismatch, batch.values(i64));
     }
@@ -210,7 +210,7 @@ test "[regression] - [columns]: DuckDB-written copies read every value" {
         var batch = try reader.readColumn(gpa, 0, 2, .{});
         defer batch.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 105), batch.len);
-        try std.testing.expectEqual(@as(usize, 64), batch.null_entries);
+        try std.testing.expectEqual(@as(usize, 64), batch.nullCount());
         try std.testing.expectEqual(want.len, batch.valueCount());
         for (want, 0..) |entry, e| {
             try std.testing.expectEqual(entry == null, batch.isNull(e));
@@ -226,7 +226,7 @@ test "[integration] - [plain columns]: dense layout keeps only present values" {
     var batch = try reader.readColumn(gpa, 0, 2, .{ .layout = .dense });
     defer batch.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 8), batch.len);
-    try std.testing.expectEqual(@as(usize, 2), batch.null_entries);
+    try std.testing.expectEqual(@as(usize, 2), batch.nullCount());
     try support.expectValues(i64, &.{ 10, -30, 40, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
 
     try reader.readColumnInto(gpa, 0, 5, .{ .layout = .dense }, &batch);
@@ -244,7 +244,7 @@ test "[integration] - [nested columns]: lists get one slot per element and row o
     defer batch.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 7), batch.len);
     try std.testing.expectEqual(@as(usize, 4), batch.rowCount());
-    try std.testing.expectEqual(@as(usize, 3), batch.null_entries);
+    try std.testing.expectEqual(@as(usize, 3), batch.nullCount());
     try std.testing.expectEqualSlices(u16, &.{ 3, 3, 0, 1, 3, 2, 3 }, batch.definitionLevels().?);
     try std.testing.expectEqualSlices(u16, &.{ 0, 1, 0, 0, 0, 1, 1 }, batch.repetitionLevels().?);
     try support.expectValues(i32, &.{ 1, 2, 3, 0, 4 }, try batch.values(i32));
@@ -613,7 +613,7 @@ test "[integration] - [columns]: a parquet-mr 1.2.8 file may end a page in its p
     var batch = try reader.readColumn(gpa, 0, 1, .{});
     defer batch.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 4), batch.len);
-    try std.testing.expectEqual(@as(usize, 2), batch.null_entries);
+    try std.testing.expectEqual(@as(usize, 2), batch.nullCount());
 }
 
 /// Opens `bytes` with `options` and reads every column of every row group
@@ -668,7 +668,7 @@ test "[integration] - [columns]: dictionary v2 pages preserve nulls across row g
     for (expected, dense, 0..) |spaced_values, dense_values, group| {
         try reader.readColumnInto(gpa, group, 0, .{}, &batch);
         try support.expectValues(i64, spaced_values, try batch.values(i64));
-        try std.testing.expectEqual(spaced_values.len - dense_values.len, batch.null_entries);
+        try std.testing.expectEqual(spaced_values.len - dense_values.len, batch.nullCount());
         if (group < 2) try std.testing.expect(batch.isNull(1));
         try reader.readColumnInto(gpa, group, 0, .{ .layout = .dense }, &batch);
         try support.expectValues(i64, dense_values, try batch.values(i64));
@@ -826,7 +826,7 @@ fn openChunk(
     @memcpy(bytes[0..chunk.len], chunk);
     @memset(bytes[chunk.len..], 0);
     const columns = try memory.dupe(zparq.metadata.Column, &.{column});
-    const chunks = try memory.dupe(zparq.metadata.ColumnChunk, &.{.{
+    const chunks = try memory.dupe(zparq.metadata.ColumnMetaData, &.{.{
         .has_metadata = true,
         .physical_type = column.physical_type,
         .codec = codec,
@@ -1189,7 +1189,7 @@ test "[integration] - [columns]: skips an index page between data pages and keep
     defer batch.deinit(gpa);
 
     try std.testing.expectEqual(@as(usize, 16), batch.rowCount());
-    try std.testing.expectEqual(2 * values.null_entries, batch.null_entries);
+    try std.testing.expectEqual(2 * values.nullCount(), batch.nullCount());
     for (0..16) |i| {
         try std.testing.expectEqual(values.isNull(i % 8), batch.isNull(i));
         if (!batch.isNull(i)) try std.testing.expectEqualStrings(values.byteArray(i % 8), batch.byteArray(i));
@@ -1222,7 +1222,7 @@ test "[integration] - [columns]: an index page after a chunk's last values ends 
     defer batch.deinit(gpa);
 
     try std.testing.expectEqual(values.rowCount(), batch.rowCount());
-    try std.testing.expectEqual(values.null_entries, batch.null_entries);
+    try std.testing.expectEqual(values.nullCount(), batch.nullCount());
     for (0..batch.rowCount()) |i| {
         try std.testing.expectEqual(values.isNull(i), batch.isNull(i));
         if (!batch.isNull(i)) try std.testing.expectEqualStrings(values.byteArray(i), batch.byteArray(i));
@@ -1254,7 +1254,7 @@ test "[integration] - [columns]: an index page before the first data page is ski
     var batch = try reader.readColumn(gpa, 0, column, .{});
     defer batch.deinit(gpa);
     try std.testing.expectEqual(expected.rowCount(), batch.rowCount());
-    try std.testing.expectEqual(expected.null_entries, batch.null_entries);
+    try std.testing.expectEqual(expected.nullCount(), batch.nullCount());
     for (0..batch.rowCount()) |i| {
         try std.testing.expectEqual(expected.isNull(i), batch.isNull(i));
         if (!batch.isNull(i)) try std.testing.expectEqualStrings(expected.byteArray(i), batch.byteArray(i));

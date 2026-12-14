@@ -10,7 +10,7 @@ The reader's options apply to everything read through it, cursors and streams in
 | ----------------------------- | --------- | ------------------ |
 | `max_footer_bytes`            | 64 MiB    | `FooterTooLarge`   |
 | `limits.max_metadata_bytes`   | 256 MiB   | `MetadataTooLarge` |
-| `limits.max_schema_elements`  | 1,000,000 | `InvalidSchema`    |
+| `limits.max_schema_elements`  | 1,000,000 | `MetadataTooLarge` |
 | `limits.max_nesting`          | 64        | `SchemaTooDeep`    |
 | `max_index_bytes`             | 64 MiB    | `IndexTooLarge`    |
 | `max_uncompressed_page_bytes` | 64 MiB    | `PageTooLarge`     |
@@ -78,17 +78,17 @@ A group over a budget fails with its error and returns none of its rows. Read su
 
 Writer limits bound the file's pages, its footer, and its row groups. They apply to every writer that takes the option.
 
-| Option                      | Default | Error              |
-| --------------------------- | ------- | ------------------ |
-| `max_page_rows`             | 8,192   | `InvalidSchema`    |
-| `max_page_bytes`            | 1 MiB   | `PageTooLarge`     |
-| `max_dictionary_page_bytes` | 1 MiB   | `none`             |
-| `max_bound_bytes`           | 4,096   | `none`             |
-| `max_row_groups`            | 65,536  | `MetadataTooLarge` |
-| `max_footer_bytes`          | 64 MiB  | `MetadataTooLarge` |
+| Option                      | Default | Error            |
+| --------------------------- | ------- | ---------------- |
+| `max_page_rows`             | 8,192   | `none`           |
+| `max_page_bytes`            | 1 MiB   | `PageTooLarge`   |
+| `max_dictionary_page_bytes` | 1 MiB   | `none`           |
+| `max_bound_bytes`           | 4,096   | `none`           |
+| `max_row_groups`            | 65,536  | `FooterTooLarge` |
+| `max_footer_bytes`          | 64 MiB  | `FooterTooLarge` |
 
 - The group limits are `max_group_rows` and `max_group_bytes`. `BufferedWriter` defaults to 65,536 rows and 64 MiB, and `RecordWriter` to 1,048,576 root records and 64 MiB. A row or record over `max_group_bytes` fails with `GroupTooLarge`.
-- `max_page_rows` and `max_page_bytes` must be at most 2^31 - 1, the largest count a page header stores. `max_page_bytes` must also be at least 14 more than the size of a value of each column, or 18 for a byte array. `init` fails with `InvalidSchema` otherwise. Page limits split a larger append across pages. A repeated record that alone exceeds them gets a page of its own, as large as it is ([Writing files](Writing-Files#statistics-and-the-page-index)). Only a single value larger than `max_page_bytes` fails, with `PageTooLarge`. With `coalesce_pages`, small appends to a `Writer` share pages.
+- `max_page_rows` and `max_page_bytes` must be at most 2^31 - 1, the largest count a page header stores. `max_page_bytes` must also be at least 14 more than the size of a value of each column, or 18 for a byte array. `init` fails with `InvalidOptions` otherwise. Page limits split a larger append across pages. A repeated record that alone exceeds them gets a page of its own, as large as it is ([Writing files](Writing-Files#statistics-and-the-page-index)). Only a single value larger than `max_page_bytes` fails, with `PageTooLarge`. With `coalesce_pages`, small appends to a `Writer` share pages.
 - No writer holds rows. Each value goes into its column's open page during the call, and a page is compressed when it is full. What a writer does hold:
   - **Finished pages that cannot be written yet,** compressed. A row group's columns follow each other in the file, so `RecordWriter` and `BufferedWriter` hold the pages of all columns but the first until the group ends. This is most of their memory, and it is the compressed size of a row group. The first column's pages, and those of every column of a `Writer`, wait for their dictionary only.
   - **One open page for each column,** of at most `max_page_rows` and `max_page_bytes`. `Writer` has one column open at a time, and the other two have all of them.

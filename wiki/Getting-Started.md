@@ -73,7 +73,7 @@ pub fn main(init: std.process.Init) !void {
     for (reader.metadata.columns, 0..) |column, index| {
         try reader.readColumnInto(init.gpa, 0, index, .{}, &batch);
         for (column.path, 0..) |part, i| try out.interface.print("{s}{s}", .{ if (i == 0) "" else ".", part });
-        try out.interface.print(" rows={d} nulls={d}\n", .{ batch.rowCount(), batch.null_entries });
+        try out.interface.print(" rows={d} nulls={d}\n", .{ batch.rowCount(), batch.nullCount() });
     }
     try out.interface.flush();
 }

@@ -131,7 +131,7 @@ pub const Export = struct {
     }
 };
 
-pub const Error = error{ UnsupportedType, UnsupportedNesting, UnsupportedFormat, DenseLayout, InvalidArray, InvalidSchema, DecimalOutOfRange, OutOfMemory, OffsetOverflow };
+pub const Error = error{ UnsupportedType, UnsupportedNesting, DenseLayout, InvalidArray, InvalidSchema, DecimalOutOfRange, OutOfMemory, OffsetOverflow };
 
 const ArrayOwner = struct {
     allocator: std.mem.Allocator,
@@ -396,7 +396,7 @@ pub fn fillViews(views: []u8, offsets: []const i32, data: []const u8) void {
 /// with or without a zone (a zone makes the timestamp UTC-adjusted); decimal128;
 /// fixed-size binary; UTF-8 and binary with 32-bit or 64-bit offsets, and UTF-8
 /// and binary views. Other formats, including dictionary and null arrays, fail
-/// with `UnsupportedFormat`.
+/// with `UnsupportedType`.
 pub const Records = struct {
     arena: std.heap.ArenaAllocator,
     root: *Node,
@@ -599,7 +599,7 @@ pub fn flatRows(records: *const Records, allocator: std.mem.Allocator, batch: *b
 /// Values `first..first + count` of `child`, the array of a primitive node whose store
 /// `lendsRows` names, as rows that lie in it.
 fn lendRows(node: *const Node, child: *const Array, first: usize, count: usize) Error!batch_mod.FlatRows {
-    if (child.dictionary != null) return error.UnsupportedFormat;
+    if (child.dictionary != null) return error.UnsupportedType;
     const stop = try checkedAdd(first, count);
     const bitmap: []const u8 = if (validityBitmap(child)) |raw| raw[0 .. (try checkedAdd(stop, 7)) / 8] else &.{};
     const nulls = if (bitmap.len == 0) 0 else count - bits.count(bitmap, first, count);
@@ -735,7 +735,7 @@ const Builder = struct {
 
     fn node(builder: *Builder, source: *const Schema, parent_rep: u16) Error!*Node {
         const format = try formatOf(source);
-        if (source.dictionary != null) return error.UnsupportedFormat;
+        if (source.dictionary != null) return error.UnsupportedType;
         const name_text = if (source.name) |name| std.mem.span(name) else "";
         if (name_text.len == 0) return error.InvalidSchema;
         const name = try builder.arena.dupe(u8, name_text);
@@ -760,7 +760,7 @@ const Builder = struct {
             if (entries.kind != .structure or entries.nullable or entries.children.len != 2) return error.UnsupportedNesting;
             if (entries.children[0].nullable) return error.UnsupportedNesting;
         } else if (std.mem.startsWith(u8, format, "+")) {
-            return error.UnsupportedFormat;
+            return error.UnsupportedType;
         } else {
             try primitive(format, result);
             try extension(source, result);
@@ -813,7 +813,7 @@ fn primitive(format: []const u8, node: *Node) Error!void {
             'm' => .millis,
             'u' => .micros,
             'n' => .nanos,
-            else => return error.UnsupportedFormat,
+            else => return error.UnsupportedType,
         };
         const zone = format[4..];
         return set(node, .int64, 0, .{ .timestamp = .{ .unit = unit, .adjusted_to_utc = zone.len != 0 } }, .fixed, 8);
@@ -825,20 +825,20 @@ fn primitive(format: []const u8, node: *Node) Error!void {
     if (std.mem.eql(u8, format, "vu")) return set(node, .byte_array, 0, .string, .view, 0);
     if (std.mem.eql(u8, format, "vz")) return set(node, .byte_array, 0, null, .view, 0);
     if (std.mem.startsWith(u8, format, "w:")) {
-        const width = std.fmt.parseInt(u31, format[2..], 10) catch return error.UnsupportedFormat;
-        if (width == 0) return error.UnsupportedFormat;
+        const width = std.fmt.parseInt(u31, format[2..], 10) catch return error.UnsupportedType;
+        if (width == 0) return error.UnsupportedType;
         return set(node, .fixed_len_byte_array, @intCast(width), null, .fixed, width);
     }
     if (std.mem.startsWith(u8, format, "d:")) {
         const rest = format[2..];
-        const comma = std.mem.indexOfScalar(u8, rest, ',') orelse return error.UnsupportedFormat;
-        const precision = std.fmt.parseInt(i32, rest[0..comma], 10) catch return error.UnsupportedFormat;
-        const scale = std.fmt.parseInt(i32, rest[comma + 1 ..], 10) catch return error.UnsupportedFormat;
-        if (precision < 1 or precision > 38 or scale < 0 or scale > precision) return error.UnsupportedFormat;
+        const comma = std.mem.indexOfScalar(u8, rest, ',') orelse return error.UnsupportedType;
+        const precision = std.fmt.parseInt(i32, rest[0..comma], 10) catch return error.UnsupportedType;
+        const scale = std.fmt.parseInt(i32, rest[comma + 1 ..], 10) catch return error.UnsupportedType;
+        if (precision < 1 or precision > 38 or scale < 0 or scale > precision) return error.UnsupportedType;
         const width = decimalBytes(@intCast(precision));
         return set(node, .fixed_len_byte_array, @intCast(width), .{ .decimal = .{ .precision = precision, .scale = scale } }, .decimal, width);
     }
-    return error.UnsupportedFormat;
+    return error.UnsupportedType;
 }
 
 fn integer(bit_width: u8, signed: bool) metadata.LogicalType {
@@ -985,7 +985,7 @@ pub fn shredBlock(records: *const Records, allocator: std.mem.Allocator, leaves:
 
 /// `shredNode` for the entries `given` of `node`'s parent, all at once.
 fn shredLanes(block: *Block, node: *const Node, array: *const Array, given: Lanes, depth: usize) (Error || error{BlockTooLarge})!void {
-    if (array.dictionary != null) return error.UnsupportedFormat;
+    if (array.dictionary != null) return error.UnsupportedType;
     const base = try offsetOf(array);
     if (base >= absent or given.limit >= absent - base) return error.BlockTooLarge;
     const records = block.shred.records;
@@ -1291,7 +1291,7 @@ inline fn appendPrefixed(list: *std.ArrayList(u8), bytes: []const u8) void {
 /// one entry per element; its first element carries `rep`, the others the
 /// element level.
 fn shredNode(ctx: *Shred, node: *const Node, array: *const Array, row: usize, def: u16, rep: u16) Error!void {
-    if (array.dictionary != null) return error.UnsupportedFormat;
+    if (array.dictionary != null) return error.UnsupportedType;
     const index = (try offsetOf(array)) + row;
     if (!validAt(array, index)) {
         if (!node.nullable) return error.InvalidArray;
@@ -1601,7 +1601,7 @@ fn decimalRun(comptime width: usize, dst: []u8, source: []const u8, present: ?[*
 fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, leaf: usize, child: *const Array, first: usize, count: usize) Error!usize {
     const column = records.columns[leaf];
     const node = records.leaf_nodes[leaf];
-    if (child.dictionary != null) return error.UnsupportedFormat;
+    if (child.dictionary != null) return error.UnsupportedType;
     const nullable = column.max_definition_level > 0;
     const bitmap = validityBitmap(child);
     const first_value = batch.value_count;
@@ -1634,7 +1634,7 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
             switch (node.store) {
                 .decimal => switch (width) {
                     inline 1...16 => |known| try decimalRun(known, dst, source, present, first),
-                    else => return error.UnsupportedFormat,
+                    else => return error.UnsupportedType,
                 },
                 .widen_i8 => widenRun(i8, dst, source),
                 .widen_u8 => widenRun(u8, dst, source),

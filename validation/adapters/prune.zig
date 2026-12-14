@@ -20,7 +20,7 @@ const zparq = @import("zparq");
 const predicate = zparq.predicate;
 
 /// The physical type of a leaf and whether its integer annotation is unsigned.
-const Kind = struct { physical: zparq.metadata.PhysicalType, unsigned: bool };
+const Kind = struct { physical: zparq.PhysicalType, unsigned: bool };
 
 /// Whether the annotation of a schema node makes its integers unsigned.
 fn unsignedAnnotation(node: zparq.metadata.SchemaNode) bool {

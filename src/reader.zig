@@ -79,7 +79,7 @@ const legacy_chunk_padding = 100;
 
 /// Where a column chunk lies in the file, validated against its metadata.
 pub const ChunkSpan = struct {
-    chunk: metadata.ColumnChunk,
+    chunk: metadata.ColumnMetaData,
     /// The chunk's first page: its dictionary page when it has one.
     start: u64,
     /// The chunk's declared end. A page must start before it.
@@ -225,7 +225,7 @@ pub const Reader = struct {
         }
     }
 
-    /// Finds a leaf column by dotted path, such as `"point.x"`.
+    /// The index of the leaf column at a dotted path, such as `"point.x"`, or null.
     pub fn findColumn(reader: *const Reader, dotted_path: []const u8) ?usize {
         return metadata.findColumn(reader.metadata.columns, dotted_path);
     }

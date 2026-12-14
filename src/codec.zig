@@ -174,12 +174,13 @@ pub const Compression = struct {
     /// Zstd level or Brotli quality; null selects the codec's default.
     level: ?i32 = null,
 
-    /// Fails for a codec that is not written, and for a level that the codec does not take.
-    pub fn check(compression: Compression) error{ UnsupportedCompression, LevelOutOfRange }!void {
+    /// Fails with `UnsupportedCompression` for a codec that is not written, and with
+    /// `InvalidOptions` for a level that the codec does not take.
+    pub fn check(compression: Compression) error{ UnsupportedCompression, InvalidOptions }!void {
         if (!isSupported(compression.codec)) return error.UnsupportedCompression;
         const level = compression.level orelse return;
-        const range = levelRange(compression.codec) orelse return error.UnsupportedCompression;
-        if (level < range.min or level > range.max) return error.LevelOutOfRange;
+        const range = levelRange(compression.codec) orelse return error.InvalidOptions;
+        if (level < range.min or level > range.max) return error.InvalidOptions;
     }
 };
 
@@ -481,12 +482,12 @@ test "[edge] - [encoder]: every level bound of a codec decodes to its input" {
             try std.testing.expectEqualStrings(text, &out);
         }
         for ([_]i32{ case.levels[0] - 1, case.levels[1] + 1 }) |level| {
-            try std.testing.expectError(error.LevelOutOfRange, (Compression{ .codec = case.codec, .level = level }).check());
+            try std.testing.expectError(error.InvalidOptions, (Compression{ .codec = case.codec, .level = level }).check());
         }
     }
     for ([_]metadata.Codec{ .uncompressed, .snappy, .gzip, .lz4, .lz4_raw }) |codec| {
         try (Compression{ .codec = codec }).check();
-        try std.testing.expectError(error.UnsupportedCompression, (Compression{ .codec = codec, .level = 1 }).check());
+        try std.testing.expectError(error.InvalidOptions, (Compression{ .codec = codec, .level = 1 }).check());
     }
     try std.testing.expectError(error.UnsupportedCompression, (Compression{ .codec = .lzo }).check());
 }

@@ -51,7 +51,7 @@ fn compareRows(reader: *zparq.Reader, expected: *const zparq.ColumnChunk, group:
         offset += view.len;
     }
     try std.testing.expectEqual(expected.rowCount(), offset);
-    try std.testing.expectEqual(expected.null_entries, nulls);
+    try std.testing.expectEqual(expected.nullCount(), nulls);
     try std.testing.expectEqual(@as(?zparq.ColumnView, null), try cursor.next());
 }
 

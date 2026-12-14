@@ -151,7 +151,7 @@ A row group ends at its root-record or byte limit, whichever comes first, and a 
 - `d:P,S`, with a precision P from 1 to 38, becomes DECIMAL with precision P and scale S, in the narrowest fixed-length array that holds P digits. `+l` and `+L` become the standard three-level LIST, and `+m` a MAP whose key is not null.
 - A child with Arrow's nullable flag becomes OPTIONAL. A null in a required child fails with `error.InvalidArray`.
 - A timestamp with any zone is written as UTC-adjusted, and its zone name is not stored. Times are written as UTC-adjusted.
-- Dictionary arrays, null arrays, and every other format fail at `init` with `error.UnsupportedFormat`.
+- Dictionary arrays, null arrays, and every other format fail at `init` with `error.UnsupportedType`.
 
 ## Options
 
@@ -172,7 +172,7 @@ These options change the bytes of the file. The size limits on pages, groups, an
 | `page_index`        | `true`          | ColumnIndex and OffsetIndex |
 | `truncate_bounds`   | `null`          | cuts long byte bounds       |
 
-- **Codecs.** [Coverage](Coverage#encodings-and-codecs) lists the codecs. `compression_level` takes a Zstd level from 1 to 22 or a Brotli quality from 0 to 11. The defaults are Zstd 3 and Brotli 4. A level on a codec that has none fails with `error.UnsupportedCompression`.
+- **Codecs.** [Coverage](Coverage#encodings-and-codecs) lists the codecs. `compression_level` takes a Zstd level from 1 to 22 or a Brotli quality from 0 to 11. The defaults are Zstd 3 and Brotli 4. A level that the codec does not have fails with `error.InvalidOptions`.
 - **Which codec.** It depends on where the file goes:
   - `zstd`, the default, makes the smallest files for the time it takes, so it suits files that are kept, sent, or read over a network. A level above 3 takes much longer to write and saves a few percent. The level hardly changes how fast a file is read.
   - `lz4_raw` and `snappy` make larger files that are written and read faster, for files that are often read from a fast disk. The two are close to each other. More readers know Snappy, since it is older in the format.
@@ -210,7 +210,7 @@ These options change the bytes of the file. The size limits on pages, groups, an
   - `dictionary` turns the column's dictionary on or off.
   - `compression` names its codec, and `compression_level` the level. Without a level, a codec named here has its default. Measured numbers that hardly shrink are read faster without a codec, and the other columns keep theirs.
   - From Arrow, the elements of a list are `name.list.element`, or whatever name the Arrow child has in place of `element`, and the parts of a map are `name.key_value.key` and `name.key_value.value`.
-  - A path that names no leaf, or an encoding or a dictionary that the leaf's type does not have, fails at `init` with `error.InvalidSchema`. A codec or a level fails there as it does for the file.
+  - A path that names no leaf, or an encoding or a dictionary that the leaf's type does not have, fails at `init` with `error.InvalidOptions`. A codec or a level fails there as it does for the file.
 - **Row order.** `sorting_columns` declares in each row group the columns that your rows are sorted by, each by its leaf index, with `descending` and `nulls_first`. Readers may rely on it. The writer does not check it.
 
 ## Key-value metadata
@@ -223,7 +223,7 @@ try writer.finish();
 ```
 
 - Call it any time before `finish`, so a value can be one that only the written rows give. A second value for a key replaces the first, and a null value stores the key alone.
-- Both strings are copied. They must be UTF-8, or the call fails with `error.InvalidSchema`, and they count toward `max_footer_bytes`.
+- Both strings are copied. They must be UTF-8, or the call fails with `error.InvalidOptions`, and they count toward `max_footer_bytes`.
 - zparq writes no pair of its own. PyArrow keeps an Arrow schema under `ARROW:schema`; copying that pair to a file with other columns misleads it.
 
 ## Statistics and the page index

@@ -452,17 +452,19 @@ test "[failure] - [writer]: rejects invalid UTF-8 before emission and bounds met
     var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .utf8 = true }}, .{ .max_row_groups = 1 });
     defer writer.deinit();
     try writer.beginRowGroup(8);
+    // Leaves go to a writer that was opened with a nested schema.
+    try std.testing.expectError(error.InvalidState, writer.appendLeaf(&valid));
     try std.testing.expectError(error.InvalidBatch, writer.appendColumn(.{ .batch = &invalid, .offset = 0, .len = 8 }));
     try std.testing.expectEqual(@as(usize, 4), output.written().len);
     try writer.appendColumn(.{ .batch = &valid, .offset = 0, .len = 8 });
     try writer.endColumn();
-    try std.testing.expectError(error.MetadataTooLarge, writer.beginRowGroup(1));
+    try std.testing.expectError(error.FooterTooLarge, writer.beginRowGroup(1));
     try writer.finish();
 
     var bounded = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array }}, .{ .max_footer_bytes = 1 });
     defer bounded.deinit();
-    try std.testing.expectError(error.MetadataTooLarge, bounded.beginRowGroup(1));
-    try std.testing.expectError(error.MetadataTooLarge, bounded.finish());
+    try std.testing.expectError(error.FooterTooLarge, bounded.beginRowGroup(1));
+    try std.testing.expectError(error.FooterTooLarge, bounded.finish());
     try std.testing.expectError(error.InvalidState, bounded.finish());
 }
 
@@ -490,17 +492,17 @@ test "[failure] - [writer init]: rejects invalid schemas and options before writ
         .{ .fields = &.{.{ .name = "", .physical_type = .int32 }}, .options = .{}, .expected = error.InvalidSchema },
         .{ .fields = &.{.{ .name = "f", .physical_type = .fixed_len_byte_array }}, .options = .{}, .expected = error.InvalidSchema },
         .{ .fields = &.{.{ .name = "x", .physical_type = .int32, .utf8 = true }}, .options = .{}, .expected = error.InvalidSchema },
-        .{ .fields = &.{int32}, .options = .{ .max_page_rows = 0 }, .expected = error.InvalidSchema },
+        .{ .fields = &.{int32}, .options = .{ .max_page_rows = 0 }, .expected = error.InvalidOptions },
         // A page holds a value of every column: its bytes, and 14 for its levels.
-        .{ .fields = &.{int32}, .options = .{ .max_page_bytes = 17 }, .expected = error.InvalidSchema },
-        .{ .fields = &.{ int32, .{ .name = "f", .physical_type = .fixed_len_byte_array, .type_length = 40 } }, .options = .{ .max_page_bytes = 53 }, .expected = error.InvalidSchema },
-        .{ .fields = &.{int32}, .options = .{ .compression = .lz4, .compression_level = 1 }, .expected = error.UnsupportedCompression },
+        .{ .fields = &.{int32}, .options = .{ .max_page_bytes = 17 }, .expected = error.InvalidOptions },
+        .{ .fields = &.{ int32, .{ .name = "f", .physical_type = .fixed_len_byte_array, .type_length = 40 } }, .options = .{ .max_page_bytes = 53 }, .expected = error.InvalidOptions },
+        .{ .fields = &.{int32}, .options = .{ .compression = .lz4, .compression_level = 1 }, .expected = error.InvalidOptions },
         .{ .fields = &.{int32}, .options = .{ .compression = .lzo }, .expected = error.UnsupportedCompression },
-        .{ .fields = &.{int32}, .options = .{ .compression = .gzip, .compression_level = 1 }, .expected = error.UnsupportedCompression },
-        .{ .fields = &.{int32}, .options = .{ .compression = .snappy, .compression_level = 1 }, .expected = error.UnsupportedCompression },
-        .{ .fields = &.{int32}, .options = .{ .compression = .zstd, .compression_level = 0 }, .expected = error.InvalidSchema },
-        .{ .fields = &.{int32}, .options = .{ .compression = .zstd, .compression_level = 23 }, .expected = error.InvalidSchema },
-        .{ .fields = &.{int32}, .options = .{ .compression = .brotli, .compression_level = 12 }, .expected = error.InvalidSchema },
+        .{ .fields = &.{int32}, .options = .{ .compression = .gzip, .compression_level = 1 }, .expected = error.InvalidOptions },
+        .{ .fields = &.{int32}, .options = .{ .compression = .snappy, .compression_level = 1 }, .expected = error.InvalidOptions },
+        .{ .fields = &.{int32}, .options = .{ .compression = .zstd, .compression_level = 0 }, .expected = error.InvalidOptions },
+        .{ .fields = &.{int32}, .options = .{ .compression = .zstd, .compression_level = 23 }, .expected = error.InvalidOptions },
+        .{ .fields = &.{int32}, .options = .{ .compression = .brotli, .compression_level = 12 }, .expected = error.InvalidOptions },
     };
     for (cases) |case| {
         var storage: [8]u8 = undefined;
@@ -707,9 +709,10 @@ test "[failure] - [buffered writer]: rejects zero group limits, nested and dense
     const fields = [_]zparq.writer.Field{.{ .name = "x", .physical_type = .int32 }};
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    try std.testing.expectError(error.InvalidSchema, zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_rows = 0 }));
-    try std.testing.expectError(error.InvalidSchema, zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_bytes = 0 }));
-    var writer = try zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{});
+    try std.testing.expectError(error.InvalidOptions, zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_rows = 0 }));
+    try std.testing.expectError(error.InvalidOptions, zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_bytes = 0 }));
+    // A group may be larger than 4 GiB, as it may for `RecordWriter`.
+    var writer = try zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_rows = 1 << 33, .max_group_bytes = 1 << 33 });
     defer writer.deinit();
     try std.testing.expectError(error.UnsupportedNesting, writer.writeBatch(&.{.{ .batch = &repeated, .offset = 0, .len = 4 }}));
     try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{.{ .batch = &dense, .offset = 0, .len = 8 }}));
@@ -1921,7 +1924,7 @@ test "[integration] - [nested writer]: value encodings keep levels and records" 
 
 test "[failure] - [writer]: refuses each logical type it cannot write before any output" {
     // Each annotation is one the writer does not produce, so the schema is refused before the magic.
-    const annotations = [_]zparq.metadata.LogicalType{
+    const annotations = [_]zparq.LogicalType{
         .{ .variant = null },
         .{ .geometry = null },
         .{ .geography = .{ .crs = null, .algorithm = null } },

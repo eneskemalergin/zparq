@@ -807,7 +807,7 @@ test "[integration] - [Arrow records]: projects reordered fields without decodin
     var projected = try zparq.readRowGroupFields(gpa, &reader, 0, &.{1});
     defer projected.deinit();
     try std.testing.expectEqual(@as(i64, 1), projected.array.n_children);
-    try std.testing.expectError(error.InvalidSchema, zparq.readRowGroupFields(gpa, &reader, 0, &.{ 1, 1 }));
+    try std.testing.expectError(error.InvalidOptions, zparq.readRowGroupFields(gpa, &reader, 0, &.{ 1, 1 }));
     try std.testing.expectError(error.ColumnOutOfRange, zparq.readRowGroupFields(gpa, &reader, 0, &.{2}));
     var empty = try zparq.readRowGroupFields(gpa, &reader, 0, &.{});
     defer empty.deinit();

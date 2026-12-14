@@ -133,7 +133,7 @@ How each Arrow type moves: out of a Parquet file (through the record stream or `
 
 - Views and dictionaries come out of Parquet only for flat byte-array fields named in `view_fields` and `dictionary_fields` ([Record batches](Record-Batches#byte-arrays-as-dictionaries-or-views)).
 - `*` Large types come out of Parquet with the `large_offsets` option of `RecordBatchReader` ([Record batches](Record-Batches#as-arrow)). The default output keeps 32-bit offsets.
-- Duration, interval, union, fixed-size list, run-end encoded, and list view arrays are refused everywhere. In IPC they fail with `UnsupportedType`. Null arrays are refused by `RecordWriter` and IPC. The null arrays that Parquet produces are UNKNOWN columns. Delta dictionaries are refused in IPC.
+- Duration, interval, union, fixed-size list, run-end encoded, and list view arrays are refused everywhere. They fail with `UnsupportedType`, and so do null arrays in `RecordWriter` and IPC. The null arrays that Parquet produces are UNKNOWN columns. Delta dictionaries are refused in IPC.
 - Arrow date64 and time32 in seconds are refused by `RecordWriter`, because Parquet's TIME has no seconds unit.
 
 ## How it is checked
