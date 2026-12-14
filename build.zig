@@ -39,8 +39,8 @@ pub fn build(b: *std.Build) void {
     const fmt = b.addFmt(.{ .paths = fmt_paths, .check = true });
     b.step("fmt", "Fail when src/, tests/, examples/, or the build files are not zig fmt clean").dependOn(&fmt.step);
 
-    // The example programs of the wiki pages, built against this module and installed
-    // in zig-out/bin. They are not part of the package: a consumer does not need them.
+    // The example programs of the wiki, built against this module and installed in zig-out. They
+    // are not part of the package: a consumer does not need them.
     const examples = b.step("examples", "Build the example programs of the wiki pages against this module");
     for ([_]struct { name: []const u8, root: []const u8 }{
         .{ .name = "examples", .root = "examples/main.zig" },
@@ -57,6 +57,17 @@ pub fn build(b: *std.Build) void {
         });
         examples.dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
+    const library = b.addLibrary(.{
+        .name = "example",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/library.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zparq", .module = module }},
+        }),
+    });
+    examples.dependOn(&b.addInstallArtifact(library, .{}).step);
 
     const test_step = b.step("test", "Run the unit tests in src/ and tests/");
     if (suite != .public) {
