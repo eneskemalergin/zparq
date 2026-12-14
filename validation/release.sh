@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The release checks of one tree: the format and the unit tests in Debug and the fast
-# mode on every listed compiler, the compilers side by side; the consumer build on every
+# mode on every listed compiler, one after the other; the consumer build on every
 # compiler but the first; and `run.sh release` at the full real-world tier. What passed
 # with the same inputs is not run again (run.sh). The peers and the bench measure other
 # readers and speed, not correctness, and run on request.
@@ -59,15 +59,10 @@ compiler() {
   # Zig 0.17 names the fast mode `fast`; earlier releases name it `ReleaseFast`.
   fast=ReleaseFast
   case $("$zig" version) in 0.1[0-6].*) ;; *) fast=fast ;; esac
-  step "test-$zig-debug" "$zig" build test -j3 --summary all
-  step "test-$zig-fast" "$zig" build test -j3 "-Doptimize=$fast" --summary all
+  step "test-$zig-debug" "$zig" build test -j2 --summary all
+  step "test-$zig-fast" "$zig" build test -j2 "-Doptimize=$fast" --summary all
 }
-# Two compilers at a time, three jobs each.
-for zig in "${zigs[@]}"; do
-  while [ "$(jobs -rp | wc -l)" -ge 2 ]; do wait -n; done
-  if [ $dry_run -eq 1 ]; then compiler "$zig"; else compiler "$zig" & fi
-done
-wait
+for zig in "${zigs[@]}"; do compiler "$zig"; done
 for zig in "${zigs[@]:1}"; do
   step "consumer-$zig" env ZPARQ_ZIG="$zig" bash validation/run.sh consumer --output "$output/run-consumer-$zig"
 done

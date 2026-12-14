@@ -50,7 +50,7 @@ def build(tree: Path, prefix: Path) -> Path:
     zig = os.environ.get("ZPARQ_ZIG", "zig")
     minor = int(run(zig, "version", capture_output=True, text=True).stdout.split(".")[1])
     fast = "fast" if minor >= 17 else "ReleaseFast"
-    run(zig, "build", "-j4", f"-Doptimize={fast}", "-p", prefix, "--cache-dir", ROOT / "validation/.zig-cache", cwd=tree / "validation")
+    run(zig, "build", "-j2", f"-Doptimize={fast}", "-p", prefix, "--cache-dir", ROOT / "validation/.zig-cache", cwd=tree / "validation")
     return prefix / "bin"
 
 

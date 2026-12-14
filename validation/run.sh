@@ -48,7 +48,7 @@
 #   --seed N         seed of the random tables and of the damaged files (default: one
 #                    drawn from the built program)
 #   --duration S     seconds of fuzzing (default 10)
-#   --jobs N         stages that run side by side, and build jobs (default 6)
+#   --jobs N         stages that run side by side, and build jobs (default 2)
 #   --memory GIB     memory for the stages that run side by side, shared out
 #                    among the jobs (default 6); each job also gets one core
 #   --deep           the exhaustive form of every check: each damaged byte and failed
@@ -84,7 +84,7 @@ checks="$validation/checks"
 bin="$root/tools/bin"
 # The Zig command that builds the validation packages: ZPARQ_ZIG (default zig).
 zig=${ZPARQ_ZIG:-zig}
-output="" seed="" duration=10 jobs=6 memory=6 strict=0 bless=0 tier="" deep=0 fresh=0
+output="" seed="" duration=10 jobs=2 memory=6 strict=0 bless=0 tier="" deep=0 fresh=0
 modes=() inputs=()
 
 usage() { sed -n '2,/^set -uo/{/^set -uo/!p}' "$0" | sed 's/^# \{0,1\}//'; }

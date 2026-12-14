@@ -236,15 +236,9 @@ fn unpack8(comptime width: comptime_int, comptime T: type, bytes: []const u8, ou
     }
 }
 
-/// Decodes `count` one-bit values into `out` starting at bit `start`, and
-/// returns how many are 1. A run value above 1 returns `error.CorruptPage`.
+/// Decodes the next `count` one-bit values into `out` starting at bit `start`,
+/// and returns how many are 1. A run value above 1 returns `error.CorruptPage`.
 /// The decoder must have been initialized with bit width 1.
-pub fn decodeBitmap(bytes: []const u8, count: usize, out: []u8, start: usize) Error!usize {
-    var d = try Decoder.init(bytes, 1);
-    return decodeBitsFrom(&d, out, start, count);
-}
-
-/// Resumable form of `decodeBitmap`: decodes the next `count` one-bit values.
 pub fn decodeBitsFrom(d: *Decoder, out: []u8, start: usize, count: usize) Error!usize {
     var done: usize = 0;
     var ones: usize = 0;
@@ -816,7 +810,7 @@ test "[edge] - [level runs]: zero bytes after the last value are padding" {
     try checkCount(&group, 1, 3);
 }
 
-test "[property] - [rle hybrid]: decodeBitmap matches the value decoder" {
+test "[property] - [rle hybrid]: decodeBitsFrom matches the value decoder" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
@@ -845,8 +839,11 @@ test "[property] - [rle hybrid]: decodeBitmap matches the value decoder" {
         var reference = try Decoder.init(encoded[0..len], 1);
         try reference.decode(u8, want[0..values]);
         const start = random.uintAtMost(usize, 7);
+        const split = random.uintAtMost(usize, values);
         @memset(&got, 0);
-        const ones = try decodeBitmap(encoded[0..len], values, &got, start);
+        var decoder = try Decoder.init(encoded[0..len], 1);
+        var ones = try decodeBitsFrom(&decoder, &got, start, split);
+        ones += try decodeBitsFrom(&decoder, &got, start + split, values - split);
         var expected_ones: usize = 0;
         for (want[0..values], 0..) |value, i| {
             try std.testing.expectEqual(value == 1, (got[(start + i) / 8] >> @intCast((start + i) % 8)) & 1 == 1);
