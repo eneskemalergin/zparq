@@ -122,27 +122,25 @@ The API reference, with every lifetime, limit, and error, is [`docs/api.md`](doc
 
 ## Benchmarks
 
-Each reader streams every field of each real-world file under its default options, with one thread, and its values are checked against zparq's before it is timed. On the 12 files long enough to time, zparq takes this share of the fastest other reader's time and peak memory, in one run where every reader's values matched:
+Each reader streams every field of each real-world file under its default options, with one thread, and its values are checked against zparq's before it is timed. On the 8 files long enough to time, zparq takes this share of the fastest other reader's time and peak memory:
 
 | File                    | Fastest other reader | Time | Peak |
 | ----------------------- | -------------------- | ---: | ---: |
-| yellow_tripdata_2024-01 | parquet-rs           | 0.72 | 1.27 |
-| yellow_tripdata_2023-06 | parquet-rs           | 0.76 | 1.08 |
-| hits_1                  | ClickHouse           | 0.72 | 0.16 |
-| hits_2                  | parquet-rs           | 0.68 | 0.77 |
-| hits_3                  | ClickHouse           | 0.74 | 0.16 |
-| hits_1x6                | ClickHouse           | 0.88 | 0.06 |
-| matrix-brotli-v1        | Arrow C++            | 0.85 | 0.38 |
-| columns-1000            | Arrow C++            | 0.70 | 0.40 |
-| lineitem_sf0_1_duckdb   | parquet-rs           | 0.56 | 1.22 |
-| lineitem_sf1_duckdb     | ClickHouse           | 0.72 | 0.19 |
-| orders_sf1_duckdb       | parquet-rs           | 0.59 | 1.15 |
-| lineitem_sf1_pyarrow    | ClickHouse           | 0.82 | 0.07 |
+| yellow_tripdata_2024-01 | parquet-rs           | 0.74 | 0.71 |
+| yellow_tripdata_2023-06 | parquet-rs           | 0.59 | 0.73 |
+| hits_1                  | ClickHouse           | 0.67 | 0.06 |
+| hits_2                  | ClickHouse           | 0.75 | 0.05 |
+| hits_3                  | ClickHouse           | 0.60 | 0.06 |
+| hits_1x6                | ClickHouse           | 0.73 | 0.02 |
+| lineitem_sf1_duckdb     | parquet-rs           | 0.63 | 0.17 |
+| lineitem_sf1_pyarrow    | ClickHouse           | 0.68 | 0.03 |
 
 - Under 1 favors zparq. The other readers are Arrow C++, parquet-rs, PyArrow, DuckDB, Polars, DataFusion, and ClickHouse; `bash validation/run.sh peers` runs the comparison ([validation/README.md](validation/README.md)).
-- zparq is the fastest reader on every file. parquet-rs has the lowest peak memory of the other readers on every file; zparq's peak is below it on six files and above it on six, by up to 27%.
-- Timings on a loaded machine move between runs: in the run before this one, zparq took 0.55 to 0.91 of the fastest other reader's time.
-- zparq runs with glibc's huge pages and a 32 MiB mmap threshold (`GLIBC_TUNABLES`, [validation/README.md](validation/README.md)), which shorten its time and raise its peak; the other readers run with their own defaults.
+- zparq is the fastest reader of every file, with the lowest peak memory. parquet-rs, the leanest of the others, needs 1.4 to 6 times as much.
+- Every reader runs with the memory allocator it ships with, under its default settings.
+- zparq is built for the processor of the machine, which is Zig's default, and the other readers to run on many processors. Built for any x86-64 processor, zparq takes 5 to 10% longer and is still the fastest reader of every file.
+- A time is the processor time of the reading process, without that of its start. A file that zparq reads in under 0.1 s is left out, since the start of some readers takes several times that.
+- Timings move between runs: in a second one, zparq took 0.56 to 0.80 of the fastest other reader's time.
 - [`bench/`](bench/README.md) times zparq's readers column by column against Arrow C++, parquet-rs, zig-parquet, parquet-glib, PyArrow, and DuckDB, each case's output checked first.
 
 ## Status and limits

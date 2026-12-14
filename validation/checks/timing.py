@@ -1,7 +1,7 @@
 """Timing of the reader processes for the real-world checks.
 
 `sampled` runs a process and samples its resident memory while it runs, which
-gives its time and its peak; `timed` gives the wall time of a plain run. The
+gives its times and its peak; `timed` gives the wall time of a plain run. The
 number formats of the checks are here too, so each stage reports alike.
 """
 
@@ -14,9 +14,10 @@ TIMEOUT = 1800
 
 
 class Sampled:
-    def __init__(self, returncode, wall, peak_kib, rss_kib, output):
+    def __init__(self, returncode, wall, processor, peak_kib, rss_kib, output):
         self.returncode = returncode
         self.wall = wall
+        self.processor = processor
         self.peak_kib = peak_kib
         self.rss_kib = rss_kib
         self.output = output
@@ -45,18 +46,17 @@ def _sample(pid, marker):
     return fields.get("VmRSS", 0), fields.get("VmHWM", 0)
 
 
-def sampled(argv, interval=0.005, env=None):
-    """Runs ARGV with environment ENV (the caller's when None) and samples its RSS
-    every INTERVAL seconds once it runs, and more often at first, so that a run of a
-    few milliseconds is seen too. The peak is the highest kernel high-water mark
-    seen, which only ever rises."""
+def sampled(argv, interval=0.005):
+    """Runs ARGV and samples its RSS every INTERVAL seconds once it runs, and more
+    often at first, so that a run of a few milliseconds is seen too. The peak is the
+    highest kernel high-water mark seen, which only ever rises."""
     start = time.perf_counter()
     marker = b"".join(os.fsencode(part) + b"\0" for part in argv)
     rss, peak, pause = [], 0, interval / 32
     with tempfile.TemporaryFile() as output:
-        proc = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT, env=env)
+        proc = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT)
         while True:
-            done, status, _ = os.wait4(proc.pid, os.WNOHANG)
+            done, status, usage = os.wait4(proc.pid, os.WNOHANG)
             if done:
                 break
             sample = _sample(proc.pid, marker)
@@ -69,12 +69,12 @@ def sampled(argv, interval=0.005, env=None):
         wall = time.perf_counter() - start
         output.seek(0)
         text = output.read().decode(errors="replace")
-    return Sampled(proc.returncode, wall, max([peak] + rss), rss, text)
+    return Sampled(proc.returncode, wall, usage.ru_utime + usage.ru_stime, max([peak] + rss), rss, text)
 
 
-def timed(argv, env=None):
+def timed(argv):
     start = time.perf_counter()
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=env)
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT)
     return time.perf_counter() - start, proc
 
 

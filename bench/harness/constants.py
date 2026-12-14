@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 import shutil
-import sys
 from pathlib import Path
 
 SCHEMA_VERSION = 1
@@ -12,10 +11,6 @@ SCHEMA_VERSION = 1
 CHECKER_VERSION = 4
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-
-# The Python helpers the tools share; this module is stdlib only.
-sys.path.insert(0, str(ROOT / "tools" / "peers" / "py"))
-from parquet_common import ALLOCATOR_TUNABLES  # noqa: E402
 
 BENCH = ROOT / "bench"
 
@@ -43,12 +38,6 @@ TIMING_LOCK_WAIT_S = 1200
 
 # The only PATH a measured process sees; see environment.bench_env.
 MEASURED_PATH = "/usr/local/bin:/usr/bin:/bin"
-
-# The prefix of every zparq reader's command. zebrac has no per-command
-# environment, so env sets glibc's allocator tunables (huge pages and a 32 MiB mmap
-# threshold) and then execs the reader.
-# The peers run without it. See bench/README.md.
-ZPARQ_LAUNCHER = ["/usr/bin/env", f"GLIBC_TUNABLES={ALLOCATOR_TUNABLES}"]
 
 DEFAULT_ZEBRAC = shutil.which("zebrac") or "zebrac"
 

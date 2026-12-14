@@ -93,12 +93,12 @@ Each reduction is a sum modulo 2^64 of per-value terms: the integer values, the 
 
 A reader takes the reduction of a column from its physical and Arrow types, so any column name works. The exception is DuckDB, whose SQL names the four standard columns.
 
-Four startup baselines run in every case's batch: `startup-native` (a program that returns at once), `startup-zparq` (the same program behind the launcher that sets zparq's environment), `startup-pyarrow` (interpreter start and the PyArrow imports of its reader), and `startup-duckdb`. They are output group `startup`. The report lists them apart, does not rank them, and does not check them.
+Three startup baselines run in every case's batch: `startup-native` (a program that returns at once), `startup-pyarrow` (interpreter start and the PyArrow imports of its reader), and `startup-duckdb`. They are output group `startup`. The report lists them apart, does not rank them, and does not check them.
 
 Each row shows two figures derived from the baselines, after the mean, median, minimum, and coefficient of variation:
 
-- `per scan ms`: the row's mean minus the `startup-native` mean of the same batch (`startup-zparq` for a zparq row), divided by the repeat count. It is the cost of one scan with the process start removed. For a Python row it still holds the interpreter start, because the native baseline is the one subtracted; the `startup %` column shows the share of its own runtime's baseline.
-- `startup %`: the row's own baseline over the row's mean. For zparq that is `startup-zparq`, for another native reader `startup-native`, and for PyArrow and DuckDB their interpreter baseline.
+- `per scan ms`: the row's mean minus the `startup-native` mean of the same batch, divided by the repeat count. It is the cost of one scan with the process start removed. For a Python row it still holds the interpreter start, because the native baseline is the one subtracted; the `startup %` column shows the share of its own runtime's baseline.
+- `startup %`: the row's own baseline over the row's mean. For a native reader that is `startup-native`, and for PyArrow and DuckDB their interpreter baseline.
 
 Both figures compare fresh rows of one batch only, so a cached row shows `-`.
 
@@ -108,10 +108,10 @@ Each row shows the mean, the median, the minimum, and the coefficient of variati
 
 ## Fairness
 
-- Compiled readers are release builds: Zig ReleaseFast, Cargo `--release`, `-O3` for C and C++. They are single-threaded. DuckDB sets `threads=1`. PyArrow runs with one CPU thread and one I/O thread (`pyarrow.set_cpu_count(1)` and `pyarrow.set_io_thread_count(1)`) and reads with `use_threads=False`.
+- Compiled readers are release builds: Zig ReleaseFast, Cargo `--release`, `-O3` for C and C++. Zig builds zparq and zig-parquet for the processor of the machine, its default. The other readers are built to run on many processors, and Arrow C++ picks some of its vector code when it runs. They are single-threaded. DuckDB sets `threads=1`. PyArrow runs with one CPU thread and one I/O thread (`pyarrow.set_cpu_count(1)` and `pyarrow.set_io_thread_count(1)`) and reads with `use_threads=False`.
 - Measured processes get a fixed environment: `PATH` is `/usr/local/bin:/usr/bin:/bin`, and the locale and the OpenMP, OpenBLAS, and MKL thread counts are set to 1. No other variable is passed on, so the shell's `PATH`, `HOME`, `TMPDIR`, user names, `PYTHONPATH`, `LD_PRELOAD`, and compiler flags do not change a result or its identity. The build keeps the caller's `PATH`, because `zig` may live outside the fixed one.
 - `ZPARQ_ZIG` names the Zig command that builds `bench/scan` (default `zig`). The build uses the fast release mode in that compiler's spelling: `fast` in Zig 0.17, `ReleaseFast` in Zig 0.16.
-- zparq's readers run through `/usr/bin/env GLIBC_TUNABLES=glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=33554432`, because their large page bodies are fresh allocations: huge pages fault them in more cheaply, and a 32 MiB mmap threshold keeps freed bodies below it in the heap for reuse. zebrac gives a whole batch one environment, so the setting reaches zparq's rows only, and the peers keep theirs. The launcher adds one exec to each zparq process; the `startup-zparq` baseline runs the same launcher, and zparq's rows subtract it per scan.
+- Every reader runs with the allocator that it ships with, under its default settings. The fixed environment passes no `GLIBC_TUNABLES` on.
 - Input modes differ. DuckDB, `arrow-cpp-batches`, and the zparq file variants open the path and read it positionally. The other tools read the whole file into memory first, and their RSS includes it.
 - Every report records the host, kernel, governor, CPU, memory, compiler, and reader versions. The load is read before and after each timed batch, and both values are printed. The harness installs nothing, pins no CPU, and drops no cache.
 - A tool that fails during timing fails only its own row. Its samples are marked failed, and the other tools in the batch still complete.

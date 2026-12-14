@@ -22,7 +22,6 @@ from .constants import (
     STANDARD_CODECS,
     STANDARD_ENCODINGS,
     TOOLS_BIN,
-    ZPARQ_LAUNCHER,
 )
 from .model import Capabilities, Case, HarnessError, Tool
 
@@ -227,7 +226,7 @@ def make_tools(args: argparse.Namespace) -> list[Tool]:
             tools.append(Tool(
                 id=reader.id, label=reader.label, family=reader.family, output=reader.output,
                 capabilities=reader.caps,
-                command_prefix=[*ZPARQ_LAUNCHER, str(NATIVE_BINARY), *reader.flags],
+                command_prefix=[str(NATIVE_BINARY), *reader.flags],
                 binary=NATIVE_BINARY, build_cmd=native_build, build_key="zparq", build_cwd=NATIVE_CWD,
                 compiler_cmd=[zig, "version"], source_paths=NATIVE_SOURCES, notes=reader.notes,
             ))
@@ -250,10 +249,6 @@ def make_tools(args: argparse.Namespace) -> list[Tool]:
         baseline_tool(
             "startup-native", "startup: native process", Path("/bin/true"), ["/bin/true"],
             "Exec of a program that returns at once. The startup share of every native row.",
-        ),
-        baseline_tool(
-            "startup-zparq", "startup: zparq launcher", Path("/bin/true"), [*ZPARQ_LAUNCHER, "/bin/true"],
-            "The launcher that sets zparq's environment, then an exec of a program that returns at once. The startup share of every zparq row.",
         ),
         baseline_tool(
             "startup-pyarrow", "startup: Python with PyArrow", py, [str(py), "-c", "import pyarrow.parquet, pyarrow.compute"],

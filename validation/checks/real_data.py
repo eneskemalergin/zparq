@@ -67,7 +67,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "peers" / "py"))
-from parquet_common import ALLOCATOR_TUNABLES, buffer_view, page_header  # noqa: E402
+from parquet_common import buffer_view, page_header  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from timing import TIMEOUT, ratio_text, seconds_text, sampled, timed  # noqa: E402
@@ -104,26 +104,9 @@ class Failure(Exception):
 
 # --- zparq: the adapter's outcome and digests -------------------------------
 
-# A timed zparq process runs with the allocator tunables of parquet_common
-# (validation/README.md). A process whose peak is measured runs with the caller's
-# environment: the bound is the library's, and the tunables make glibc keep freed
-# pages that the library has returned. The peers' environments are not changed.
-
-
-def zparq_env():
-    """The environment of a zparq process: this one's, with the allocator tunables
-    appended to any GLIBC_TUNABLES already set."""
-    tunables = os.environ.get("GLIBC_TUNABLES")
-    value = f"{tunables}:{ALLOCATOR_TUNABLES}" if tunables else ALLOCATOR_TUNABLES
-    return {**os.environ, "GLIBC_TUNABLES": value}
-
-
-ZPARQ_ENV = zparq_env()
-
-
 def zparq_run(binary, path, digest=False):
     argv = [str(binary)] + (["--digest"] if digest else []) + [str(path)]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=ZPARQ_ENV)
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT)
     if proc.returncode != 0:
         raise Failure(f"zparq-stream exited {proc.returncode}: {proc.stderr.strip()[-300:]}")
     lines = proc.stdout.splitlines()
@@ -140,7 +123,7 @@ def zparq_run(binary, path, digest=False):
 
 def zparq_rows(binary, path):
     """The row count of a stream that passes, from its outcome line."""
-    proc = subprocess.run([str(binary), str(path)], capture_output=True, text=True, timeout=TIMEOUT, env=ZPARQ_ENV)
+    proc = subprocess.run([str(binary), str(path)], capture_output=True, text=True, timeout=TIMEOUT)
     head = proc.stdout.splitlines()[0] if proc.stdout else ""
     for field in head.split():
         if field.startswith("rows="):
@@ -305,7 +288,7 @@ class Layout:
         self.largest = [0] * self.leaves
         # F is what an open reader holds for the footer, which zparq-stream reports.
         report = subprocess.run(
-            [str(binary), "--footer", str(path)], capture_output=True, text=True, timeout=TIMEOUT, env=ZPARQ_ENV
+            [str(binary), "--footer", str(path)], capture_output=True, text=True, timeout=TIMEOUT
         )
         fields = dict(part.split("=") for part in report.stdout.split())
         if report.returncode or "held_bytes" not in fields:
@@ -485,8 +468,8 @@ def stage_memory(args):
     return 1 if problems else 0
 
 
-def startup_seconds(argv, env=None):
-    return statistics.median(timed(argv, env)[0] for _ in range(STARTUP_RUNS))
+def startup_seconds(argv):
+    return statistics.median(timed(argv)[0] for _ in range(STARTUP_RUNS))
 
 
 def repeat_count(zparq, path, zparq_startup, python_startup):
@@ -494,7 +477,7 @@ def repeat_count(zparq, path, zparq_startup, python_startup):
     each reader, with its startup removed, is timed; the faster one sets the
     count, so that both readers' samples last about SAMPLE_SECONDS. The count
     only sets the length of a sample: the per-stream ratio does not depend on it."""
-    ours = timed([str(zparq), str(path)], ZPARQ_ENV)[0] - zparq_startup
+    ours = timed([str(zparq), str(path)])[0] - zparq_startup
     theirs = timed([sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(path)])[0] - python_startup
     single = max(min(ours, theirs), MIN_SINGLE_SECONDS)
     return min(MAX_REPEAT, max(1, round(SAMPLE_SECONDS / single)))
@@ -506,7 +489,7 @@ EXTRA_ROUNDS = 4
 
 def stage_time(args):
     problems = checks = 0
-    zparq_startup = startup_seconds([str(args.zparq), str(args.fixture)], ZPARQ_ENV)
+    zparq_startup = startup_seconds([str(args.zparq), str(args.fixture)])
     python_startup = startup_seconds([sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(args.fixture)])
     rows, missing = selected_rows(args)
     for name in missing:
@@ -536,7 +519,7 @@ def stage_time(args):
                 order = ["zparq", "pyarrow"] if round_ % 2 == 0 else ["pyarrow", "zparq"]
                 for reader in order:
                     if reader == "zparq":
-                        wall, proc = timed([str(args.zparq), "--repeat", str(repeats), str(path)], ZPARQ_ENV)
+                        wall, proc = timed([str(args.zparq), "--repeat", str(repeats), str(path)])
                         if proc.returncode or not proc.stdout.startswith("pass "):
                             raise Failure(f"zparq-stream failed in round {round_}")
                         ours.append((wall - zparq_startup) / repeats)
@@ -639,7 +622,7 @@ def stage_cold(args):
                         if reader == "zparq"
                         else [sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(path)]
                     )
-                    wall, proc = timed(argv, ZPARQ_ENV if reader == "zparq" else None)
+                    wall, proc = timed(argv)
                     if proc.returncode or (reader == "zparq" and not proc.stdout.startswith("pass ")):
                         raise Failure(f"{reader} failed in round {round_}")
                     warm_pages = residency(path)[0]
@@ -739,7 +722,7 @@ def zparq_dictionary_fields(binary, path, indices):
     """The digests of every field of PATH from zparq's stream, with the fields
     INDICES exported as dictionary arrays."""
     argv = [str(binary), "--digest", "--dictionary", ",".join(str(index) for index in indices), str(path)]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=ZPARQ_ENV)
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT)
     lines = proc.stdout.splitlines()
     if proc.returncode != 0 or not lines or not lines[0].startswith("pass "):
         raise Failure(f"zparq-stream with dictionary fields: {(lines[0] if lines else proc.stderr.strip())[:200]!r}")
@@ -796,7 +779,7 @@ def stage_dictionary_cost(args):
     python_startup = statistics.median(
         timed([sys.executable, "-I", "-B", __file__, "pyarrow-stream", str(args.fixture)])[0] for _ in range(3)
     )
-    zparq_startup = statistics.median(timed([str(args.zparq), str(args.fixture)], ZPARQ_ENV)[0] for _ in range(3))
+    zparq_startup = statistics.median(timed([str(args.zparq), str(args.fixture)])[0] for _ in range(3))
     rows, missing = selected_rows(args)
     for name in missing:
         problems += 1
@@ -836,7 +819,7 @@ def stage_dictionary_cost(args):
                 order = ["zparq", "pyarrow"] if round_ % 2 == 0 else ["pyarrow", "zparq"]
                 for reader in order:
                     if reader == "zparq":
-                        wall, proc = timed(zparq_argv, ZPARQ_ENV)
+                        wall, proc = timed(zparq_argv)
                         if proc.returncode:
                             raise Failure(f"zparq-stream failed in round {round_}")
                         ours_times.append(wall - zparq_startup)
@@ -872,7 +855,7 @@ def zparq_view_fields(binary, path, indices):
     """The digests of every field of PATH from zparq's stream, with the fields
     INDICES exported as binary or utf-8 view arrays."""
     argv = [str(binary), "--digest", "--views", ",".join(str(index) for index in indices), str(path)]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, env=ZPARQ_ENV)
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT)
     lines = proc.stdout.splitlines()
     if proc.returncode != 0 or not lines or not lines[0].startswith("pass "):
         raise Failure(f"zparq-stream with view fields: {(lines[0] if lines else proc.stderr.strip())[:200]!r}")

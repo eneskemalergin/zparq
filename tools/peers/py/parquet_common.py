@@ -2,15 +2,9 @@
 
 Standard library only, so the benchmark harness can import it without PyArrow.
 
-- ALLOCATOR_TUNABLES: the glibc settings zparq's processes run with.
 - buffer_view: the bytes of an Arrow buffer, for digests.
 - thrift_struct and page_header: the Thrift compact reader of a page header.
 """
-
-# zparq's large page bodies are fresh allocations: huge pages fault them in more
-# cheaply, and a 32 MiB mmap threshold serves bodies below it from the heap, which
-# keeps freed memory for the next page instead of unmapping it.
-ALLOCATOR_TUNABLES = "glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=33554432"
 
 
 def buffer_view(buffer, size):

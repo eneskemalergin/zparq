@@ -9,13 +9,13 @@
 # fastest_ratio_max bounds zparq's time over the fastest peer's time in the same
 # batch of runs, one thread each, for the files that validation/real/peers.tsv times
 # (a dash: not timed). Bound: the higher of two measured batches, times a quarter over.
-yellow_tripdata_2024-01.parquet	pass	0.32	0.85	-	0.95
-yellow_tripdata_2023-06.parquet	pass	0.30	0.83	-	1.00
+yellow_tripdata_2024-01.parquet	pass	0.32	0.85	-	0.93
+yellow_tripdata_2023-06.parquet	pass	0.30	0.83	-	0.87
 green_tripdata_2024-01.parquet	pass	0.27	-	-	-
-hits_1.parquet	pass	0.23	0.79	-	0.92
-hits_2.parquet	pass	0.20	0.89	-	0.92
-hits_3.parquet	pass	0.26	0.91	-	0.94
-hits_1x6.parquet	pass	0.08	0.72	-	1.14
+hits_1.parquet	pass	0.23	0.79	-	0.83
+hits_2.parquet	pass	0.20	0.89	-	0.94
+hits_3.parquet	pass	0.26	0.91	-	0.78
+hits_1x6.parquet	pass	0.08	0.72	-	0.97
 imdb_train.parquet	pass	0.15	1.23	-	-
 events-nested-200k.parquet	pass	0.37	1.45	-	-
 events-nested-1m.parquet	pass	0.30	1.24	-	-
@@ -26,17 +26,17 @@ matrix-snappy-v1.parquet	pass	0.25	0.90	-	-
 matrix-gzip-v1.parquet	pass	0.25	0.78	-	-
 matrix-zstd-v2.parquet	pass	0.26	-	-	-
 matrix-lz4-raw-v2.parquet	pass	0.28	-	-	-
-matrix-brotli-v1.parquet	pass	0.26	1.17	-	1.06
+matrix-brotli-v1.parquet	pass	0.26	1.17	-	-
 matrix-zstd-nodict-v2.parquet	pass	0.20	1.06	-	-
 matrix-snappy-oldpages.parquet	pass	0.28	0.91	-	-
 columns-1.parquet	pass	-	-	-	-
 columns-20.parquet	pass	0.24	-	-	-
 columns-100.parquet	pass	0.22	-	-	-
-columns-1000.parquet	pass	0.45	4.79	-	0.88
-lineitem_sf0_1_duckdb.parquet	pass	0.64	1.07	-	0.70
+columns-1000.parquet	pass	0.45	4.79	-	-
+lineitem_sf0_1_duckdb.parquet	pass	0.64	1.07	-	-
 orders_sf0_1_duckdb.parquet	pass	0.52	-	-	-
-lineitem_sf1_duckdb.parquet	pass	0.36	0.80	-	1.00
-orders_sf1_duckdb.parquet	pass	0.55	1.02	-	0.79
-lineitem_sf1_pyarrow.parquet	pass	0.12	0.61	-	1.03
+lineitem_sf1_duckdb.parquet	pass	0.36	0.80	-	0.79
+orders_sf1_duckdb.parquet	pass	0.55	1.02	-	-
+lineitem_sf1_pyarrow.parquet	pass	0.12	0.61	-	1.01
 lineitem_sf10_duckdb.parquet	pass	0.08	0.72	-	1.06
 stream-100m.parquet	pass	0.03	0.74	0.75	1.06

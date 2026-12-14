@@ -17,17 +17,19 @@ and every FIELD line must be equal. Each peer's outcome is recorded in
 validation/real/peers.tsv, and a refusal is recorded as the refusal's text.
 
 time: one thread each. The readers run in an order that rotates from round to
-round, in one batch, so their ratios compare within the batch. Each run's
-startup, measured on a small generated file, is subtracted. Gated: each peer's
-time ratio to zparq lies between its recorded bounds, its peak memory stays
-under its recorded ratio, and zparq's time stays under the recorded ratio to the
-fastest peer (validation/real/expected.tsv, fastest_ratio_max).
+round, in one batch, so their ratios compare within the batch. A run's time is
+its processor time, user and system, so that other work on the machine does not
+count. Each reader's startup, measured on a small generated file, is subtracted.
+Gated: each peer's time ratio to zparq lies between its recorded bounds, its
+peak memory stays under its recorded ratio, and zparq's time stays under the
+recorded ratio to the fastest peer (validation/real/expected.tsv,
+fastest_ratio_max).
 
-time --default-threads: the same runs with each tool's own thread count. Report
-only; the caller sets the CPU quota the tools may use.
+time --default-threads: the same runs with each tool's own thread count, by the
+wall clock. Report only; the caller sets the CPU quota the tools may use.
 
 Peak memory is the high-water mark of each process, interpreter and libraries
-included. The time is the wall clock of the process less its startup.
+included.
 """
 
 import argparse
@@ -40,7 +42,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from real_data import ZPARQ_ENV, Failure  # noqa: E402
+from real_data import Failure  # noqa: E402
 from timing import ratio_text, seconds_text, sampled  # noqa: E402
 
 import pyarrow as pa  # noqa: E402
@@ -54,16 +56,14 @@ TIMEOUT = 1800
 
 
 class Peer:
-    """One reader: time(path) and default(path) are argv lists for the timed runs, digest(path) for values.
-    ENV is the environment of its processes; None inherits the caller's."""
+    """One reader: time(path) and default(path) are argv lists for the timed runs, digest(path) for values."""
 
-    def __init__(self, name, time, digest, default=None, prints=True, env=None):
+    def __init__(self, name, time, digest, default=None, prints=True):
         self.name = name
         self.time = time
         self.digest = digest
         self.default = default or time
         self.prints = prints
-        self.env = env
 
     def ok(self, run):
         if run.returncode:
@@ -97,7 +97,6 @@ def peer_table(bin_dir, zparq):
             "zparq",
             lambda path: [str(zparq), str(path)],
             lambda path: [str(zparq), "--digest", str(path)],
-            env=ZPARQ_ENV,
         ),
         Peer(
             "arrow-cpp",
@@ -169,7 +168,7 @@ def rows_count(line):
 
 def digest_outcome(peer, path):
     """The digests of one reader: ("pass", lines), or ("refused", the reader's error name)."""
-    proc = subprocess.run(peer.digest(path), capture_output=True, text=True, timeout=TIMEOUT, env=peer.env)
+    proc = subprocess.run(peer.digest(path), capture_output=True, text=True, timeout=TIMEOUT)
     if proc.returncode:
         raise Failure(f"exit {proc.returncode}: {proc.stderr.strip()[-300:]}")
     lines = proc.stdout.splitlines()
@@ -259,15 +258,20 @@ def startup_fixture(directory):
     return path
 
 
+def seconds_of(run, default):
+    """Processor time with one thread, and the wall clock with a reader's own threads."""
+    return run.wall if default else run.processor
+
+
 def startup_of(peer, fixture, default, runs=3):
-    """The median wall time of the reader on the small fixture: its startup."""
-    walls = []
+    """The median time of the reader on the small fixture: its startup."""
+    times = []
     for _ in range(runs):
-        run = sampled((peer.default if default else peer.time)(fixture), env=peer.env)
+        run = sampled((peer.default if default else peer.time)(fixture))
         if not peer.ok(run):
             raise Failure(f"{peer.name} failed on the startup fixture")
-        walls.append(run.wall)
-    return statistics.median(walls)
+        times.append(seconds_of(run, default))
+    return statistics.median(times)
 
 
 def time_file(peers, path, rounds, startup, default):
@@ -277,12 +281,12 @@ def time_file(peers, path, rounds, startup, default):
     for round_ in range(rounds):
         start = round_ % len(peers)
         for peer in peers[start:] + peers[:start]:
-            run = sampled((peer.default if default else peer.time)(path), env=peer.env)
+            run = sampled((peer.default if default else peer.time)(path))
             if not peer.ok(run):
                 raise Failure(f"{peer.name} failed in round {round_}: exit {run.returncode}")
             if not run.rss_kib:
                 raise Failure(f"{peer.name} ended before its first sample; the peak is not measured")
-            times[peer.name].append(run.wall - startup[peer.name])
+            times[peer.name].append(seconds_of(run, default) - startup[peer.name])
             peaks[peer.name].append(run.peak_kib)
     return {name: (statistics.median(times[name]), statistics.median(peaks[name])) for name in times}
 
