@@ -8,7 +8,7 @@ bash validation/run.sh dev                   # development: quick real-world fil
 bash validation/run.sh                       # integration
 bash validation/run.sh conformance mutate    # several modes in one run
 bash validation/run.sh real                  # real-world files (needs the real-data peer)
-bash validation/run.sh peers                 # the peers on the real-world files (needs them installed)
+bash validation/run.sh peers                 # the values of seven other readers (needs them installed)
 bash validation/run.sh release               # everything but the peers
 bash validation/run.sh release --deep        # the exhaustive form of every check
 bash validation/run.sh -- extra.parquet      # add files to the value, leak, and source checks
@@ -20,7 +20,7 @@ bash validation/run.sh -- extra.parquet      # add files to the value, leak, and
 - **When a change is complete:** `bash validation/run.sh release`. A stage whose inputs did not change since it passed is not run again, so the run costs what the change touches.
 - **Before a release:** `bash validation/release.sh`, which adds the format check and the unit tests on every compiler in `ZPARQ_RELEASE_ZIGS` (for example `"zig016 zig017"`), the `consumer` mode on every compiler but the first, and the full tier's long files; `--dry-run` lists the steps.
 - **After a change to bounds checks or to a parser:** `--deep`, once.
-- **After a change to `tools/` or the corpus, or for the published table:** `peers`. It times other readers, so it says nothing new about a change to zparq. To compare two versions of zparq, run [`bench/compare.py`](../bench/README.md#compare-two-versions).
+- **After a change to `tools/` or the corpus:** `peers`. It compares other readers with zparq, so it says nothing new about a change to zparq. Their times are in [bench](../bench/README.md), and `bench/compare.py` compares two versions of zparq.
 
 ## Stages and jobs
 
@@ -32,7 +32,7 @@ Some checks feed damaged files to other readers that abort on them. The runs set
 
 ## Modes
 
-- **dev**: the ReleaseSafe and ReleaseFast builds, then `real-selftest`, `real-values`, `real-memory`, `conformance`, and `conformance-record` side by side, with `bench-test` (the harness tests of [bench](../bench/README.md)), `stats` (the `nan_count` statistics of the parquet-testing file `floating_orders_nan_count.parquet`), `record-writer-1` to `record-writer-N` (the quick round trip, its files split between the jobs), `ipc` (Arrow IPC streams and files), and `prune` (the pruning check on the pruning fixture; the `integration` mode runs it on the quick tier), and `real-work`, all at the quick tier. The corpus sweeps (`corpus-single-stream`, `corpus-leaks`, `corpus-corrupt`, `corpus-sources`) and the robustness modes are not in `dev`.
+- **dev**: the ReleaseSafe and ReleaseFast builds, then `real-selftest`, `real-values`, `real-memory`, `conformance`, and `conformance-record` side by side, with `bench-report` (the tables in `README.md`, [bench](../bench/README.md), and the wiki against the stored results), `stats` (the `nan_count` statistics of the parquet-testing file `floating_orders_nan_count.parquet`), `record-writer-1` to `record-writer-N` (the quick round trip, its files split between the jobs), `ipc` (Arrow IPC streams and files), and `prune` (the pruning check on the pruning fixture; the `integration` mode runs it on the quick tier), and `real-work`, all at the quick tier. The corpus sweeps (`corpus-single-stream`, `corpus-leaks`, `corpus-corrupt`, `corpus-sources`) and the robustness modes are not in `dev`.
 - **integration** (default):
   - `selftest`: the comparators' negative controls (a changed value, a moved null, changed levels, a crash, a float's sign of zero, and a changed or dropped line of a record dump must each fail), the features table, and the validator's own tests (`zig build validate-test`).
   - `unit-baseline`: the unit tests built for the oldest processor of the architecture (`-Dcpu=baseline`), for which the vector code compiles to other instructions.
@@ -72,15 +72,13 @@ Some checks feed damaged files to other readers that abort on them. The runs set
   - `real-time` (only with `--deep`): each file with a recorded time bound, in rounds alternating with PyArrow's `iter_batches` (one thread; three rounds, and up to four more for a file that is over its bound). A sample streams the file as many times as make the faster reader's sample about half a second (`zparq-stream --repeat N` and `pyarrow-stream --repeat N`, the same N for both readers), and each stream's time is the sample's time less the reader's startup on a small fixture, divided by N. The median ratio must be under the recorded bound. A file with no time bound is not timed. It holds the lock `/var/tmp/zparq-real-time.lock`, as each timed batch of the bench does, so timing runs from different checkouts on one machine wait for each other instead of overlapping; a stage waits at most 20 minutes for it and then fails, naming the lock. Never start `run.sh` itself under that lock: its timing stages would wait on their own parent.
 
   A file whose recorded outcome is a refusal (`refused:NAME`) passes when it still refuses with that error; its memory and time are then not measured. A file recorded as `pass` is measured and must meet its bounds. Any other outcome fails the stage and names the table row to update.
-- **peers**: the peers of `tools/peers` on the real-world files of the tier, each streaming every column, with `zparq-stream` as the reference. The peers must be installed. `release` does not run this mode: its outcomes change with the peers and the corpus, not with zparq. The timed stages take the machine-wide lock and run alone, as `real-time` does:
-  - `real-peers-values`: over the files of the tier, every peer of `tools/peers` (Arrow C++, parquet-rs, PyArrow, DuckDB, Polars, DataFusion, ClickHouse) streams every column to Arrow batches; its digests must equal `zparq-stream`'s, and each peer's outcome must be the one recorded in `real/peers.tsv`. A file with nested fields has no digest, so its peers are recorded as `unsupported:nested`; a file that `zparq-stream` refuses under the default options is recorded as `refused:NAME` for each peer.
-  - `real-peers`: the same readers timed in one batch over the same files, one thread each, in rotating order, under a one-core quota and the machine-wide timing lock. A time is the processor time of the process less that of its startup, so other work on the machine does not count. Each peer's time ratio to zparq and peak ratio must lie within the bounds recorded in `real/peers.tsv`. `zparq-stream`'s time must stay under the recorded ratio to the fastest peer (`fastest_ratio_max` in `real/expected.tsv`).
-  - `real-peers-default`: the same runs with each tool's default threads by the wall clock, under a two-core quota. It reports the table and is not gated.
+- **peers**: the peers of `tools/peers` on the real-world files of the tier, each streaming every column, with `zparq-stream` as the reference. The peers must be installed. `release` does not run this mode: its outcomes change with the peers and the corpus, not with zparq:
+  - `real-peers-values`: over the files of the tier, every peer of `tools/peers` (Arrow C++, parquet-rs, PyArrow, DuckDB, Polars, DataFusion, ClickHouse) streams every column to Arrow batches; its digests must equal `zparq-stream`'s, and each peer's outcome must be the one recorded in `real/peers.tsv`. A file with nested fields has no digest, so its peers are recorded as `unsupported:nested`.
   - `real-dictionary-values`: each byte-array field, exported as a dictionary (`--dictionary`), has the digests of PyArrow's `read_dictionary` values, decoded. The other fields have the plain digests.
   - `real-dictionary-cost` (only with `--deep`): the dictionary export's peak against PyArrow's `read_dictionary` peak, under the same bound and growth check as `real-memory`, and its time against PyArrow's dictionary read in alternating rounds, under the same lock as `real-time`. Its bounds are in `real/dictionary.tsv`.
   - `real-view-values`: each byte-array field, exported as a view array (`--views`), has the digests of PyArrow's plain values. The other fields have the plain digests. The interop check (integration mode) reads a view stream through PyArrow and DuckDB.
 
-The adapters and the validator are built ReleaseSafe, so undefined behavior in zparq becomes a crash a check sees. The stages that measure a reader (`real-work`, `real-memory`, `real-time`, `real-dictionary-cost`, `real-cold`, and the `peers` stages) use a ReleaseFast build of the stream adapter (`real-build`), so they measure the build users run. Builds go to `validation/zig-out/`.
+The adapters and the validator are built ReleaseSafe, so undefined behavior in zparq becomes a crash a check sees. The stages that measure a reader (`real-work`, `real-memory`, `real-time`, `real-dictionary-cost`, `real-cold`, and `real-peers-values`) use a ReleaseFast build of the stream adapter (`real-build`), so they measure the build users run. Builds go to `validation/zig-out/`.
 
 `ZPARQ_ZIG` names the Zig command that builds them (default `zig`, for example `ZPARQ_ZIG=zig017`). The run passes the optimize mode in the spelling of that compiler: Zig 0.17 names them `safe` and `fast`, Zig 0.16 `ReleaseSafe` and `ReleaseFast`.
 
@@ -115,7 +113,7 @@ validation/
   conformance/        expected.tsv (corpus outcomes), expected-record.tsv (default-reader overrides), differ.tsv (zparq's output for recorded differs), features.tsv (feature to checks)
   mutate/rules.tsv    explained disagreements on damaged files
   real/expected.tsv   the real-world files: recorded outcome and bounds
-  real/peers.tsv      each peer's recorded outcome and time and peak ratio bounds, per real-world file
+  real/peers.tsv      each peer's recorded outcome, per real-world file
   consumer/           the project that depends on zparq as a user's would, and expected.txt, its whole output on nested.parquet
   unit/               the timing test runner
 ```

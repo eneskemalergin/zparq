@@ -20,16 +20,16 @@ from stream_common import BATCH_ROWS, Consumer, file_order, parse_args  # noqa: 
 
 
 def main():
-    digest, default_threads, wanted, path = parse_args(sys.argv[1:], __doc__)
+    args = parse_args(sys.argv[1:], __doc__)
     config = SessionConfig().with_batch_size(BATCH_ROWS)
-    if not default_threads:
+    if not args.default_threads:
         config = config.with_target_partitions(1)
-    frame = SessionContext(config).read_parquet(path)
-    names = file_order(frame.schema().names, wanted)
-    if wanted is not None:
+    frame = SessionContext(config).read_parquet(args.path)
+    names = file_order(frame.schema().names, args.columns)
+    if args.columns is not None:
         # Quoted, so DataFusion keeps the names' case instead of folding them.
         frame = frame.select(*[col('"' + name.replace('"', '""') + '"') for name in names])
-    consumer = Consumer(names, digest)
+    consumer = Consumer(names, args.digest)
     for batch in pa.RecordBatchReader.from_stream(frame):
         consumer.feed(batch)
     consumer.report()

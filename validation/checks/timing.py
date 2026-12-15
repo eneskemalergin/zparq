@@ -1,7 +1,7 @@
 """Timing of the reader processes for the real-world checks.
 
 `sampled` runs a process and samples its resident memory while it runs, which
-gives its times and its peak; `timed` gives the wall time of a plain run. The
+gives its time and its peak; `timed` gives the wall time of a plain run. The
 number formats of the checks are here too, so each stage reports alike.
 """
 
@@ -14,10 +14,9 @@ TIMEOUT = 1800
 
 
 class Sampled:
-    def __init__(self, returncode, wall, processor, peak_kib, rss_kib, output):
+    def __init__(self, returncode, wall, peak_kib, rss_kib, output):
         self.returncode = returncode
         self.wall = wall
-        self.processor = processor
         self.peak_kib = peak_kib
         self.rss_kib = rss_kib
         self.output = output
@@ -56,7 +55,7 @@ def sampled(argv, interval=0.005):
     with tempfile.TemporaryFile() as output:
         proc = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT)
         while True:
-            done, status, usage = os.wait4(proc.pid, os.WNOHANG)
+            done, status = os.waitpid(proc.pid, os.WNOHANG)
             if done:
                 break
             sample = _sample(proc.pid, marker)
@@ -69,7 +68,7 @@ def sampled(argv, interval=0.005):
         wall = time.perf_counter() - start
         output.seek(0)
         text = output.read().decode(errors="replace")
-    return Sampled(proc.returncode, wall, usage.ru_utime + usage.ru_stime, max([peak] + rss), rss, text)
+    return Sampled(proc.returncode, wall, max([peak] + rss), rss, text)
 
 
 def timed(argv):

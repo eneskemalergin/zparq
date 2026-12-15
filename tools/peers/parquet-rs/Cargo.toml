@@ -16,6 +16,10 @@ path = "src/bin/parquet-rs-dump.rs"
 name = "parquet-rs-stream"
 path = "src/bin/parquet-rs-stream.rs"
 
+[[bin]]
+name = "parquet-rs-table"
+path = "src/bin/parquet-rs-table.rs"
+
 [dependencies]
 arrow-array = "57"
 arrow-schema = "57"

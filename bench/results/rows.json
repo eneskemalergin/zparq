@@ -1,0 +1,26 @@
+{
+ "machine": {"processor": "AMD Ryzen 9 3950X", "zig": "0.16.0", "tools": {"parquet-rs": "57.3.1", "arrow-cpp": "25.0.1", "pyarrow": "25.0.1", "duckdb": "1.5.5", "polars": "2.1.0", "datafusion": "55.0.0", "clickhouse": "26.8.46.6", "zig-parquet": "0.3.0"}},
+ "cases": {
+  "100 scattered": {"input": "single rows of 6 million order lines, all 16 columns, which touch one page in eight", "zparq": "cea9658", "rounds": 5, "lanes": {
+    "zparq": {"ms": 67.29, "wall_ms": 68.26, "start_ms": 1.16, "rounds_ms": [71.6, 69.6, 73.1, 68.5, 69.0], "instructions": 782108640, "peak_mib": 6.2},
+    "parquet-rs": {"ms": 72.38, "wall_ms": 74.06, "start_ms": 1.16, "rounds_ms": [75.5, 73.9, 73.5, 74.2, 74.3], "instructions": 721122215, "peak_mib": 8.6},
+    "pyarrow": {"ms": 1690.41, "wall_ms": 1725.81, "start_ms": 120.54, "rounds_ms": [1919.1, 1845.0, 1892.0, 1810.9, 1835.0], "instructions": 18966259090, "peak_mib": 441.3},
+    "duckdb": {"ms": 495.74, "wall_ms": 513.19, "start_ms": 178.46, "rounds_ms": [905.2, 712.9, 674.2, 732.4, 737.8], "instructions": 5073841398, "peak_mib": 156.3},
+    "polars": {"ms": 1283.75, "wall_ms": 1440.71, "start_ms": 227.63, "rounds_ms": [1684.9, 1665.7, 1511.4, 1591.9, 1630.5], "instructions": 6071838206, "peak_mib": 1383.1}
+  }},
+  "1,000 scattered": {"input": "the same, which touch three pages in four", "zparq": "cea9658", "rounds": 5, "lanes": {
+    "zparq": {"ms": 390.72, "wall_ms": 396.56, "start_ms": 1.15, "rounds_ms": [391.9, 416.8, 403.2, 392.1, 406.1], "instructions": 4612517797, "peak_mib": 6.2},
+    "parquet-rs": {"ms": 425.9, "wall_ms": 431.92, "start_ms": 1.13, "rounds_ms": [464.6, 430.3, 452.2, 427.0, 441.4], "instructions": 4211515889, "peak_mib": 8.4},
+    "pyarrow": {"ms": 1768.15, "wall_ms": 1792.68, "start_ms": 123.85, "rounds_ms": [1935.2, 1892.0, 2092.0, 2000.4, 1936.3], "instructions": 18984604524, "peak_mib": 439.3},
+    "duckdb": {"ms": 617.07, "wall_ms": 589.57, "start_ms": 157.37, "rounds_ms": [774.4, 812.0, 860.7, 831.1, 855.4], "instructions": 5893111689, "peak_mib": 158.8},
+    "polars": {"ms": 1114.69, "wall_ms": 1129.36, "start_ms": 220.62, "rounds_ms": [1335.3, 1341.7, 1510.0, 1424.6, 1340.3], "instructions": 6082477142, "peak_mib": 905.0}
+  }},
+  "a run of 100,000": {"input": "rows that follow each other, of the same file", "zparq": "cea9658", "rounds": 5, "lanes": {
+    "zparq": {"ms": 16.61, "wall_ms": 16.82, "start_ms": 1.3, "rounds_ms": [32.7, 18.4, 20.3, 17.9, 18.2], "instructions": 117207066, "peak_mib": 13.2},
+    "parquet-rs": {"ms": 31.13, "wall_ms": 31.69, "start_ms": 1.18, "rounds_ms": [34.3, 35.9, 37.1, 32.3, 32.6], "instructions": 185519766, "peak_mib": 21.8},
+    "pyarrow": {"ms": 331.8, "wall_ms": 334.0, "start_ms": 128.66, "rounds_ms": [581.6, 538.9, 469.7, 484.5, 460.5], "instructions": 3453607563, "peak_mib": 439.1},
+    "duckdb": {"ms": 112.59, "wall_ms": 112.32, "start_ms": 178.62, "rounds_ms": [349.8, 336.6, 296.7, 335.8, 291.2], "instructions": 1053370527, "peak_mib": 130.8},
+    "polars": {"ms": 44.31, "wall_ms": 44.3, "start_ms": 236.45, "rounds_ms": [349.2, 373.6, 339.3, 351.5, 280.8], "instructions": 144387977, "peak_mib": 144.8}
+  }}
+ }
+}

@@ -111,7 +111,7 @@ $ ./zig-out/bin/examples sum tests/data/pruning.parquet key
 rows=3000 nulls=423 sum=37771
 ```
 
-`values` gives the numbers of a page as one slice, so the compiler sees a plain loop. A column without nulls that is stored as it is comes straight from the page, without a copy ([Reading columns](Reading-Columns#page-by-page)).
+`values` gives the numbers of a page as one slice. Those of a column without nulls in the PLAIN encoding are read where they lie in the page, without a copy ([Reading columns](Reading-Columns#page-by-page)).
 
 ## Read rows by their position
 
@@ -322,7 +322,7 @@ fn open(path: []const u8, stream: *zparq.arrow.Stream) !*Source {
 }
 ```
 
-On the other side, a Python object with the method `__arrow_c_stream__` is all that PyArrow, DuckDB, and Polars ask for. This is `examples/read_library.py` without its error handling:
+On the other side, a Python object with the method `__arrow_c_stream__` is all that PyArrow, DuckDB, and Polars ask for. This is the heart of `examples/read_library.py`:
 
 ```python
 class File:

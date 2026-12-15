@@ -1,6 +1,6 @@
 # Installation
 
-zparq is a Zig package. It compiles into your program from source, and four C libraries that decompress pages come from your system. There is nothing to run and nothing to configure.
+zparq is a Zig package. It compiles into your program from source, and four C libraries for compressed pages come from your system. There is nothing to run and nothing to configure.
 
 ## What it needs
 
@@ -8,14 +8,14 @@ zparq is a Zig package. It compiles into your program from source, and four C li
 - Linux on x86-64. It is the platform that zparq is tested on.
 - The development packages of the codec libraries:
 
-  | Library    | Fedora             | Debian and Ubuntu | For                      |
-  | ---------- | ------------------ | ----------------- | ------------------------ |
-  | libzstd    | `libzstd-devel`    | `libzstd-dev`     | Zstd, also in Arrow IPC  |
-  | Brotli     | `brotli-devel`     | `libbrotli-dev`   | Brotli                   |
-  | LZ4        | `lz4-devel`        | `liblz4-dev`      | LZ4, also in Arrow IPC   |
-  | libdeflate | `libdeflate-devel` | `libdeflate-dev`  | Gzip and page checksums  |
+  | Library    | Fedora             | Debian and Ubuntu | For                     |
+  | ---------- | ------------------ | ----------------- | ----------------------- |
+  | libzstd    | `libzstd-devel`    | `libzstd-dev`     | Zstd                    |
+  | Brotli     | `brotli-devel`     | `libbrotli-dev`   | Brotli                  |
+  | LZ4        | `lz4-devel`        | `liblz4-dev`      | LZ4                     |
+  | libdeflate | `libdeflate-devel` | `libdeflate-dev`  | Gzip and page checksums |
 
-  All four are linked, whichever codecs your files use. Snappy needs no package: zparq has its own encoder and decoder.
+  All four are linked, whichever codecs your files use. Zstd and LZ4 also compress Arrow IPC. Snappy needs no package: zparq has its own encoder and decoder.
 
 ## Add it to a project
 
@@ -73,7 +73,7 @@ Zig builds for the processor of the machine it runs on. A program that you hand 
 zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux -Dcpu=x86_64_v3
 ```
 
-`x86_64_v3` is every processor with AVX2, which means most of them since 2015. `-Dcpu=baseline` runs on any x86-64 processor. zparq then reads files in 5 to 10% more time, since its loops use the widest vectors that the processor has.
+`x86_64_v3` is every processor with AVX2, which means most of them since 2015. `-Dcpu=baseline` runs on any x86-64 processor. zparq then reads files in 4 to 10% more time, since its loops use the widest vectors that the processor has.
 
 ## Check it
 

@@ -309,7 +309,7 @@ See [Errors](../wiki/Errors.md) and [Writing files](../wiki/Writing-Files.md#wri
 
 ## Stability
 
-Before 1.0, a minor release may change the API; [`CHANGELOG.md`](../CHANGELOG.md) lists each change. Within a release, the contracts above hold. A minor version may change the bytes zparq writes, but never so that other readers stop reading the same values.
+Before 1.0, any release may change the API; [`CHANGELOG.md`](../CHANGELOG.md) lists each change. Within a release, the contracts above hold. A new version may change the bytes zparq writes, but never so that other readers stop reading the same values.
 
 ## Not supported
 

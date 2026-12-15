@@ -25,7 +25,11 @@ failures=0
 check() {
   local name=$1
   shift
-  if "$@"; then printf 'pass\t%s\n' "$name"; else printf 'FAIL\t%s\n' "$name"; failures=$((failures + 1)); fi
+  if "$@"; then printf 'pass\t%s\n' "$name"; return; fi
+  printf 'FAIL\t%s\n' "$name"
+  # What the last installer run said, since its folder goes with the scratch root.
+  tail -n 6 -- "$scratch/out" 2>/dev/null | sed 's/^/    /'
+  failures=$((failures + 1))
 }
 install() { ZPARQ_TOOLS_LOCAL="$scratch/$1/local" ZPARQ_TOOLS_BIN="$scratch/$1/bin" bash "$root/tools/install.sh" "${@:2}"; }
 seed() { mkdir -p "$scratch/$1/local/sources" && cp -- "$archive" "$scratch/$1/local/sources/"; }
@@ -124,13 +128,13 @@ arrow_scanners_are_checked() {
 }
 check 'an arrow-cpp batches record scan that miscounts fails the arrow-cpp build' arrow_scanners_are_checked
 
-# The smoke check includes a file whose columns are not in the order the scanner names.
+# The smoke check reads some columns by their names, and compares every value with PyArrow's.
 zig_parquet_columns_by_name() {
   cp -- "$zig_parquet_archive" "$scratch/a/local/sources/" || return 1
   install a build zig-parquet 2>"$scratch/out" || return 1
   grep -q 'installed' "$scratch/out"
 }
-check 'zig-parquet scanners find columns by name and reduce by their type' zig_parquet_columns_by_name
+check 'the zig-parquet stream program finds columns by name' zig_parquet_columns_by_name
 
 # The identity of one peer, computed by a shell that sources the installer at TOOLS_DIR.
 identity_of() { bash -c 'source "$1/install.sh"; identity "$2"' _ "$1" "$2"; }
@@ -167,7 +171,7 @@ helper_edit_changes_its_users_only() {
 }
 check 'an edit to a helper only one recipe calls changes only that peer identity' helper_edit_changes_its_users_only
 
-# stream_smoke_run is called by four smoke checks and zig_parquet_zig by the zig-parquet build; each edit
+# stream_smoke_run is called by five smoke checks and zig_parquet_zig by the zig-parquet build; each edit
 # changes the identities of exactly its callers.
 shared_helper_edits_change_their_callers_only() {
   local base="$scratch/shared/tools" peer changed

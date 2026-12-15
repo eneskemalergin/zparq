@@ -2,10 +2,11 @@
 
 tools/install.sh runs this before it publishes an adapter. Each --stream takes a
 name and a quoted command; the command must print what stream_common.py prints.
-The fixture has 150,000 rows in three row groups, with nulls, empty strings,
+The fixture has 150,000 rows in two row groups, with nulls, empty strings,
 multi-byte text, dates, timestamps, and binary values. For the whole file and
 for a column subset, the adapter's FIELD lines must equal those that PyArrow
 gives for the same file, and a digest run must span at least three batches.
+--without names a column that a reader is known to get wrong; it is then left out.
 Needs PyArrow, and the stream_common module next to tools/peers/py.
 """
 
@@ -43,7 +44,10 @@ def write_fixture(path):
             "blob": pa.array([None if i % 23 == 0 else bytes([i % 256, (i // 256) % 256]) for i in rows], pa.binary()),
         }
     )
-    pq.write_table(table, path, row_group_size=60_000)
+    # The second row group fills more than one batch, so a reader can hand out slices of it.
+    with pq.ParquetWriter(path, table.schema) as writer:
+        writer.write_table(table.slice(0, 20_000))
+        writer.write_table(table.slice(20_000))
 
 
 def reference(path, wanted):
@@ -67,9 +71,10 @@ def run_adapter(command, path, wanted, digest):
     return result.stdout.splitlines()
 
 
-def check(name, command, path):
+def check(name, command, path, without):
     failures = []
-    for wanted in (None, SUBSET):
+    whole = ",".join(column for column in pq.read_schema(path).names if column != without) if without else None
+    for wanted in (whole, SUBSET):
         label = "all columns" if wanted is None else f"columns {wanted}"
         want = reference(path, wanted)
         lines = run_adapter(command, path, wanted, digest=True)
@@ -92,15 +97,21 @@ def check(name, command, path):
         if len(failures) == before:
             print(f"PASS {name}: {label}, {len(fields)} fields, digests equal to PyArrow's, {batches} batches")
     # The timed form reads the same file and reports the row count.
-    timed = run_adapter(command, path, None, digest=False)
+    timed = run_adapter(command, path, whole, digest=False)
     if not timed or not timed[0].startswith(f"pass rows={ROWS} batches="):
         failures.append(f"timed run: {timed[:1]!r}")
+    # A program that counts the bytes it reads must not read those of other rows with each batch.
+    # String views take up to half as much again as the table here.
+    read = sum(int(part[6:]) for line in timed[:1] for part in line.split() if part.startswith("bytes="))
+    if read > 1.6 * pq.read_table(path).nbytes:
+        failures.append(f"timed run: {read} bytes read, and the table has {pq.read_table(path).nbytes}")
     return failures
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--stream", action="append", nargs=2, metavar=("NAME", "COMMAND"), default=[])
+    parser.add_argument("--without", metavar="COLUMN")
     parser.add_argument("--fixture-dir", type=Path, required=True)
     args = parser.parse_args()
     if not args.stream:
@@ -112,7 +123,7 @@ def main():
     write_fixture(path)
     bad = 0
     for name, command in args.stream:
-        failures = check(name, command, path)
+        failures = check(name, command, path, args.without)
         for failure in failures:
             print(f"FAIL {name}: {failure}")
         bad += bool(failures)

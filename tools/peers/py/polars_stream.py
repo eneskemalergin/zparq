@@ -6,7 +6,7 @@ pyarrow table and split into its batches. One thread unless --default-threads,
 which keeps Polars' own default (one thread per CPU). The thread limit is read
 from the environment when Polars loads, so it is set before the import.
 
-    peer-python polars_stream.py [--digest] [--default-threads] [--columns A,B] FILE
+    peer-python polars_stream.py [--digest] [--default-threads] [--columns A,B] [--rows A:B,C:D] FILE
 """
 
 import os
@@ -23,11 +23,17 @@ from stream_common import BATCH_ROWS, Consumer, file_order, parse_args  # noqa: 
 
 
 def main():
-    digest, _, wanted, path = parse_args(sys.argv[1:], __doc__)
-    lazy = pl.scan_parquet(path)
-    names = file_order(lazy.collect_schema().names(), wanted)
+    args = parse_args(sys.argv[1:], __doc__, rows=True)
+    lazy = pl.scan_parquet(args.path)
+    names = file_order(lazy.collect_schema().names(), args.columns)
     lazy = lazy.select(names)
-    consumer = Consumer(names, digest)
+    if args.rows and len(args.rows) == 1:
+        first, end = args.rows[0]
+        lazy = lazy.slice(first, end - first)
+    elif args.rows:
+        rows = pl.Series([row for first, end in args.rows for row in range(first, end)], dtype=pl.UInt32)
+        lazy = lazy.with_row_index("row number").filter(pl.col("row number").is_in(rows.implode())).drop("row number")
+    consumer = Consumer(names, args.digest)
 
     def take(frame):
         for batch in frame.to_arrow().to_batches():

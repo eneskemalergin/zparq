@@ -3,7 +3,7 @@
 //! by its own name, so each name is a copy of this program:
 //!
 //!   zparq-dump, zparq-rewrite, zparq-record-write, zparq-ingest, zparq-stream,
-//!   zparq-ipc-write, zparq-ipc-rewrite, zparq-prune           the adapters
+//!   zparq-ipc-write, zparq-ipc-rewrite, zparq-prune, zparq-table  the adapters
 //!   validate                                                     leaks, corrupt, sources, single-stream
 //!
 //! Also `zparq-validate COMMAND OPERANDS...` runs any of them. A command reads
@@ -19,6 +19,7 @@ const prune = @import("adapters/prune.zig");
 const record_write = @import("adapters/record_write.zig");
 const rewrite = @import("adapters/rewrite.zig");
 const stream = @import("adapters/stream.zig");
+const table = @import("adapters/table.zig");
 const validate = @import("validate.zig");
 
 // In a safety build, Zig fills every new and every freed allocation. The memset that Zig
@@ -85,12 +86,16 @@ pub fn main(init: std.process.Init) !u8 {
         try prune.run(init, args);
         return 0;
     }
+    if (std.mem.eql(u8, command, "table")) {
+        try table.run(init, args);
+        return 0;
+    }
     return validate.run(init, args);
 }
 
 /// The adapter that a program of this name runs as, or null for any other name.
 fn adapterName(program: []const u8) ?[]const u8 {
-    inline for (.{ "dump", "rewrite", "record-write", "ingest", "stream", "ipc-write", "ipc-rewrite", "prune" }) |name| {
+    inline for (.{ "dump", "rewrite", "record-write", "ingest", "stream", "ipc-write", "ipc-rewrite", "prune", "table" }) |name| {
         if (std.mem.eql(u8, program, "zparq-" ++ name)) return name;
     }
     return null;

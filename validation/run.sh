@@ -4,9 +4,10 @@
 #   bash validation/run.sh [MODE...] [options] [-- INPUT.parquet...]
 #
 # Modes (default: integration):
-#   dev          the development check: the builds, the conformance outcomes, the bench
-#                harness's tests, and the quick real-world tier (its selftest, values,
-#                memory, and the instructions zparq executes against the recorded ones)
+#   dev          the development check: the builds, the conformance outcomes, the quick
+#                real-world tier (its selftest, values, memory, and the instructions zparq
+#                executes against the recorded ones), and whether the pages with benchmark
+#                tables hold those of the stored results
 #   integration  comparator self-tests, unit-test time budget, values against
 #                PyArrow and parquet-rs in the spaced layout and through the
 #                default reader (RecordBatchReader, at the default and at one
@@ -36,12 +37,10 @@
 #                are in validation/real/expected.tsv. The corpus is
 #                the installation named by ZPARQ_REAL_DATA, or else the one that
 #                tools/.local/installs/real-data/current points to when the run starts
-#   peers        the peers of tools/peers on the real-world files of the tier: each one's
-#                digests against zparq-stream's, its time and peak ratios to zparq, and
-#                zparq's time against the fastest peer (the timed runs take the machine-wide
-#                lock); a default-threads pass reports. Needs the peers installed
+#   peers        the values of seven other readers on the real-world files of the tier, each
+#                one's digests against zparq-stream's. Needs the peers installed
 #   release      all of the above but peers. The peers change only with tools/ and the
-#                corpus, so their own mode is for those, and for the published table
+#                corpus, so their own mode is for those. bench/ times them
 #
 # Options:
 #   --output DIR     run directory (default: a new one under tmp/validation/)
@@ -174,7 +173,7 @@ write_shapes() {
 [[ " ${modes[*]} " == *" dev "* || " ${modes[*]} " == *" integration "* || " ${modes[*]} " == *" conformance "* || " ${modes[*]} " == *" mutate "* ]] && { write_shapes || exit 1; }
 
 # Stages that do not run zparq's binaries: they run whatever the build failed.
-build_free="selftest unit-baseline unit-budget unit-seeds tools-check tools-test coverage consumer bench-test"
+build_free="selftest unit-baseline unit-budget unit-seeds tools-check tools-test coverage consumer bench-report"
 build_failed=0
 last_state=""
 
@@ -276,7 +275,7 @@ declare -A stage_trees=(
   [coverage]="src tests build.zig build.zig.zon validation/*.zig validation/build.zig.zon"
   [selftest]="src tests validation"
   [consumer]="src tests docs build.zig build.zig.zon CHANGELOG.md LICENSE NOTICE README.md validation/consumer"
-  [bench-test]="bench"
+  [bench-report]="bench README.md wiki"
   [tools-check]="tools"
   [tools-test]="tools validation/checks/tools_test.sh"
 )
@@ -570,15 +569,6 @@ real_dictionary_cost() {
   stage real-dictionary-cost "$real_dir/corpus.tsv" "$fast/bin/zparq-stream" -- timing_lock "${real_check[@]}" dictionary-cost --zparq "$fast/bin/zparq-stream" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/dictionary.tsv" --real "$real_dir" --fixture "$root/tests/data/flat_plain.parquet" --rounds 3 "${skip[@]}"
 }
 
-# The peers of tools/peers, each full-file streaming every column, over the files of
-# the tier. Outcomes and ratios are recorded in validation/real/peers.tsv; the timed pass
-# runs one thread each under a one-core quota, the default-threads pass reports under two.
-peer_setup() {
-  real_peers=("$python" -I -B "$checks/real_peers.py")
-  real_peer_args=(--zparq "$fast/bin/zparq-stream" --bin "$bin" --real "$real_dir" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --expected "$validation/real/expected.tsv" --peers-table "$validation/real/peers.tsv")
-  peer_requirements=("$real_dir/corpus.tsv" "$fast/bin/zparq-stream" "$bin/arrow-cpp-stream" "$bin/parquet-rs-stream" "$bin/clickhouse-local" "$bin/peer-python")
-}
-
 # The outcomes against the pinned corpus, in both layouts; $1 declares each stage.
 conformance_outcomes() {
   local bless_flag=()
@@ -673,7 +663,7 @@ for mode in "${modes[@]}"; do
       fast_build_stage
       conformance_outcomes parallel_stage
       real_checks parallel_stage
-      parallel_stage bench-test "$python" -- "$python" -B "$root/bench/bench_test.py"
+      parallel_stage bench-report "$root/bench/report.py" -- "$python" -I -B "$root/bench/report.py" --check
       parallel_stage stats "$corpus/data/floating_orders_nan_count.parquet" -- "$safe/bin/validate" stats "$corpus/data/floating_orders_nan_count.parquet"
       record_writer_stage
       ipc_stage "${record_fixtures[@]}"
@@ -766,10 +756,7 @@ for mode in "${modes[@]}"; do
     peers)
       real_setup
       fast_build_stage
-      peer_setup
-      stage real-peers-values "${peer_requirements[@]}" -- "${real_peers[@]}" values "${real_peer_args[@]}"
-      stage real-peers "${peer_requirements[@]}" -- timing_lock systemd-run --user --scope -q -p CPUQuota=100% -p MemoryMax=4G -- "${real_peers[@]}" time "${real_peer_args[@]}" --rounds 3
-      stage real-peers-default "${peer_requirements[@]}" -- timing_lock systemd-run --user --scope -q -p CPUQuota=200% -p MemoryMax=4G -- "${real_peers[@]}" time "${real_peer_args[@]}" --rounds 3 --default-threads
+      stage real-peers-values "$real_dir/corpus.tsv" "$bin/arrow-cpp-stream" "$bin/parquet-rs-stream" "$bin/clickhouse-local" "$python" -- "$python" -I -B "$checks/real_peers.py" --zparq "$fast/bin/zparq-stream" --bin "$bin" --real "$real_dir" --corpus "$real_dir/corpus.tsv" --tier "$real_tier" --peers-table "$validation/real/peers.tsv"
       ;;
   esac
 done

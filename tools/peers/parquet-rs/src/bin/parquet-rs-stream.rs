@@ -4,7 +4,9 @@
 //! check (the lines of stream_common.py), the bytes that zparq-stream's
 //! --digest output also prints.
 //!
-//!   parquet-rs-stream [--digest] [--columns A,B,...] FILE
+//!   parquet-rs-stream [--digest] [--columns A,B,...] [--rows A:B,C:D,...] FILE
+//!
+//! With --rows, only the rows at these ranges of the whole file are read, by the page index.
 //!
 //! Flat columns only. Single-threaded: the reader has no thread pool.
 
@@ -15,7 +17,7 @@ use std::process::ExitCode;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch, RecordBatchReader};
 use arrow_schema::DataType;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection};
 use parquet::arrow::ProjectionMask;
 use sha2::{Digest, Sha256};
 
@@ -127,22 +129,36 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn run(args: Vec<String>) -> Result<(), String> {
-    const USAGE: &str = "usage: parquet-rs-stream [--digest] [--columns A,B] FILE";
+    const USAGE: &str = "usage: parquet-rs-stream [--digest] [--columns A,B] [--rows A:B,C:D] FILE";
     let mut digest = false;
     let mut columns: Option<String> = None;
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
     let mut path: Option<String> = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--digest" => digest = true,
             "--columns" => columns = Some(args.next().ok_or(USAGE)?),
+            "--rows" => {
+                for part in args.next().ok_or(USAGE)?.split(',') {
+                    let (first, end) = part.split_once(':').ok_or(USAGE)?;
+                    ranges.push(first.parse().map_err(|_| USAGE)?..end.parse().map_err(|_| USAGE)?);
+                }
+            }
             _ => path = Some(arg),
         }
     }
     let path = path.ok_or(USAGE)?;
 
     let file = File::open(&path).map_err(|err| err.to_string())?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|err| err.to_string())?;
+    let options = ArrowReaderOptions::new().with_page_index(!ranges.is_empty());
+    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options).map_err(|err| err.to_string())?;
+    let builder = if ranges.is_empty() {
+        builder
+    } else {
+        let total = builder.metadata().file_metadata().num_rows() as usize;
+        builder.with_row_selection(RowSelection::from_consecutive_ranges(ranges.into_iter(), total))
+    };
     let builder = match columns {
         None => builder,
         Some(names) => {

@@ -1,235 +1,227 @@
-# Each peer on each file of the full tier (the quick, standard, and full corpus tiers):
-# the outcome of its digests against zparq-stream's (values); the bounds of its time
-# ratio to zparq (time_ratio_min, time_ratio_max) and of its peak ratio (peak_ratio_max).
-# validation/checks/real_peers.py reads this table.
+# Each peer on each flat file of the full tier (the quick, standard, and full corpus tiers): the
+# outcome of its digests against zparq-stream's. validation/checks/real_peers.py reads this table.
 #
 # values: pass (digests equal zparq-stream's), differs (the peer's values differ, for a
-# documented reason), refused:NAME (zparq-stream refuses the file under the default
-# options, so there is no zparq digest or time), unsupported:nested (the file has nested
-# fields, which have no digest). A '-' bound: the file is not timed, because its time is
-# under the noise of the startup (below 0.1 s for zparq) or it has no zparq time.
-# A timed file's bounds come from two batches of runs (three rounds each, one thread each):
-# the lower and the higher measured ratio, each moved out by a quarter; the peak bound is the
-# higher measured peak ratio, moved up by a quarter.
+# documented reason), unsupported:nested (the file has nested fields, which have no digest).
 #
 # DuckDB reads a timestamp[ms] column as microseconds, so its values differ on the
-# timeseries files; it is timed under that conversion.
+# timeseries files.
 #
-# file	peer	values	time_ratio_min	time_ratio_max	peak_ratio_max
-yellow_tripdata_2024-01.parquet	arrow-cpp	pass	1.24	2.17	7.84
-yellow_tripdata_2024-01.parquet	parquet-rs	pass	1.01	1.79	1.77
-yellow_tripdata_2024-01.parquet	pyarrow	pass	1.30	2.65	10.98
-yellow_tripdata_2024-01.parquet	duckdb	pass	1.88	4.01	7.50
-yellow_tripdata_2024-01.parquet	polars	pass	5.21	9.07	29.03
-yellow_tripdata_2024-01.parquet	datafusion	pass	1.33	2.86	12.17
-yellow_tripdata_2024-01.parquet	clickhouse	pass	1.63	3.10	19.31
-yellow_tripdata_2023-06.parquet	arrow-cpp	pass	1.37	3.89	6.59
-yellow_tripdata_2023-06.parquet	parquet-rs	pass	1.07	2.13	1.73
-yellow_tripdata_2023-06.parquet	pyarrow	pass	1.53	4.88	10.13
-yellow_tripdata_2023-06.parquet	duckdb	pass	2.12	4.41	6.77
-yellow_tripdata_2023-06.parquet	polars	pass	14.15	24.73	28.89
-yellow_tripdata_2023-06.parquet	datafusion	pass	1.38	2.39	11.17
-yellow_tripdata_2023-06.parquet	clickhouse	pass	1.71	2.93	17.45
-green_tripdata_2024-01.parquet	arrow-cpp	pass	-	-	-
-green_tripdata_2024-01.parquet	parquet-rs	pass	-	-	-
-green_tripdata_2024-01.parquet	pyarrow	pass	-	-	-
-green_tripdata_2024-01.parquet	duckdb	pass	-	-	-
-green_tripdata_2024-01.parquet	polars	pass	-	-	-
-green_tripdata_2024-01.parquet	datafusion	pass	-	-	-
-green_tripdata_2024-01.parquet	clickhouse	pass	-	-	-
-hits_1.parquet	arrow-cpp	pass	2.12	6.17	15.23
-hits_1.parquet	parquet-rs	pass	1.22	2.35	5.18
-hits_1.parquet	pyarrow	pass	2.39	4.75	19.85
-hits_1.parquet	duckdb	pass	2.89	5.09	11.29
-hits_1.parquet	polars	pass	2.77	5.92	41.18
-hits_1.parquet	datafusion	pass	1.51	2.82	17.21
-hits_1.parquet	clickhouse	pass	1.12	1.99	21.51
-hits_2.parquet	arrow-cpp	pass	1.98	3.98	18.21
-hits_2.parquet	parquet-rs	pass	1.15	2.00	4.62
-hits_2.parquet	pyarrow	pass	2.17	4.68	22.66
-hits_2.parquet	duckdb	pass	2.60	5.01	12.09
-hits_2.parquet	polars	pass	2.88	4.83	44.64
-hits_2.parquet	datafusion	pass	1.32	2.72	20.79
-hits_2.parquet	clickhouse	pass	1.00	1.78	25.17
-hits_3.parquet	arrow-cpp	pass	2.20	3.74	14.95
-hits_3.parquet	parquet-rs	pass	1.33	2.32	4.28
-hits_3.parquet	pyarrow	pass	2.41	5.39	17.96
-hits_3.parquet	duckdb	pass	3.43	5.90	11.35
-hits_3.parquet	polars	pass	3.51	5.98	40.23
-hits_3.parquet	datafusion	pass	1.56	3.19	15.83
-hits_3.parquet	clickhouse	pass	1.21	2.08	21.61
-hits_1x6.parquet	arrow-cpp	pass	2.32	3.98	51.14
-hits_1x6.parquet	parquet-rs	pass	1.35	2.25	6.36
-hits_1x6.parquet	pyarrow	pass	2.62	4.56	54.93
-hits_1x6.parquet	duckdb	pass	3.17	5.74	17.71
-hits_1x6.parquet	polars	pass	3.03	5.11	85.38
-hits_1x6.parquet	datafusion	pass	1.62	2.71	19.23
-hits_1x6.parquet	clickhouse	pass	0.97	1.71	57.73
-imdb_train.parquet	arrow-cpp	pass	-	-	-
-imdb_train.parquet	parquet-rs	pass	-	-	-
-imdb_train.parquet	pyarrow	pass	-	-	-
-imdb_train.parquet	duckdb	pass	-	-	-
-imdb_train.parquet	polars	pass	-	-	-
-imdb_train.parquet	datafusion	pass	-	-	-
-imdb_train.parquet	clickhouse	pass	-	-	-
-events-nested-200k.parquet	arrow-cpp	unsupported:nested	-	-	-
-events-nested-200k.parquet	parquet-rs	unsupported:nested	-	-	-
-events-nested-200k.parquet	pyarrow	unsupported:nested	-	-	-
-events-nested-200k.parquet	duckdb	unsupported:nested	-	-	-
-events-nested-200k.parquet	polars	unsupported:nested	-	-	-
-events-nested-200k.parquet	datafusion	unsupported:nested	-	-	-
-events-nested-200k.parquet	clickhouse	unsupported:nested	-	-	-
-events-nested-1m.parquet	arrow-cpp	unsupported:nested	-	-	-
-events-nested-1m.parquet	parquet-rs	unsupported:nested	-	-	-
-events-nested-1m.parquet	pyarrow	unsupported:nested	-	-	-
-events-nested-1m.parquet	duckdb	unsupported:nested	-	-	-
-events-nested-1m.parquet	polars	unsupported:nested	-	-	-
-events-nested-1m.parquet	datafusion	unsupported:nested	-	-	-
-events-nested-1m.parquet	clickhouse	unsupported:nested	-	-	-
-timeseries-100k.parquet	arrow-cpp	pass	-	-	-
-timeseries-100k.parquet	parquet-rs	pass	-	-	-
-timeseries-100k.parquet	pyarrow	pass	-	-	-
-timeseries-100k.parquet	duckdb	differs	-	-	-
-timeseries-100k.parquet	polars	pass	-	-	-
-timeseries-100k.parquet	datafusion	pass	-	-	-
-timeseries-100k.parquet	clickhouse	pass	-	-	-
-timeseries-1m.parquet	arrow-cpp	pass	-	-	-
-timeseries-1m.parquet	parquet-rs	pass	-	-	-
-timeseries-1m.parquet	pyarrow	pass	-	-	-
-timeseries-1m.parquet	duckdb	differs	-	-	-
-timeseries-1m.parquet	polars	pass	-	-	-
-timeseries-1m.parquet	datafusion	pass	-	-	-
-timeseries-1m.parquet	clickhouse	pass	-	-	-
-matrix-none-v1.parquet	arrow-cpp	pass	-	-	-
-matrix-none-v1.parquet	parquet-rs	pass	-	-	-
-matrix-none-v1.parquet	pyarrow	pass	-	-	-
-matrix-none-v1.parquet	duckdb	pass	-	-	-
-matrix-none-v1.parquet	polars	pass	-	-	-
-matrix-none-v1.parquet	datafusion	pass	-	-	-
-matrix-none-v1.parquet	clickhouse	pass	-	-	-
-matrix-snappy-v1.parquet	arrow-cpp	pass	-	-	-
-matrix-snappy-v1.parquet	parquet-rs	pass	-	-	-
-matrix-snappy-v1.parquet	pyarrow	pass	-	-	-
-matrix-snappy-v1.parquet	duckdb	pass	-	-	-
-matrix-snappy-v1.parquet	polars	pass	-	-	-
-matrix-snappy-v1.parquet	datafusion	pass	-	-	-
-matrix-snappy-v1.parquet	clickhouse	pass	-	-	-
-matrix-gzip-v1.parquet	arrow-cpp	pass	-	-	-
-matrix-gzip-v1.parquet	parquet-rs	pass	-	-	-
-matrix-gzip-v1.parquet	pyarrow	pass	-	-	-
-matrix-gzip-v1.parquet	duckdb	pass	-	-	-
-matrix-gzip-v1.parquet	polars	pass	-	-	-
-matrix-gzip-v1.parquet	datafusion	pass	-	-	-
-matrix-gzip-v1.parquet	clickhouse	pass	-	-	-
-matrix-zstd-v2.parquet	arrow-cpp	pass	-	-	-
-matrix-zstd-v2.parquet	parquet-rs	pass	-	-	-
-matrix-zstd-v2.parquet	pyarrow	pass	-	-	-
-matrix-zstd-v2.parquet	duckdb	pass	-	-	-
-matrix-zstd-v2.parquet	polars	pass	-	-	-
-matrix-zstd-v2.parquet	datafusion	pass	-	-	-
-matrix-zstd-v2.parquet	clickhouse	pass	-	-	-
-matrix-lz4-raw-v2.parquet	arrow-cpp	pass	-	-	-
-matrix-lz4-raw-v2.parquet	parquet-rs	pass	-	-	-
-matrix-lz4-raw-v2.parquet	pyarrow	pass	-	-	-
-matrix-lz4-raw-v2.parquet	duckdb	pass	-	-	-
-matrix-lz4-raw-v2.parquet	polars	pass	-	-	-
-matrix-lz4-raw-v2.parquet	datafusion	pass	-	-	-
-matrix-lz4-raw-v2.parquet	clickhouse	pass	-	-	-
-matrix-brotli-v1.parquet	arrow-cpp	pass	-	-	-
-matrix-brotli-v1.parquet	parquet-rs	pass	-	-	-
-matrix-brotli-v1.parquet	pyarrow	pass	-	-	-
-matrix-brotli-v1.parquet	duckdb	pass	-	-	-
-matrix-brotli-v1.parquet	polars	pass	-	-	-
-matrix-brotli-v1.parquet	datafusion	pass	-	-	-
-matrix-brotli-v1.parquet	clickhouse	pass	-	-	-
-matrix-zstd-nodict-v2.parquet	arrow-cpp	pass	-	-	-
-matrix-zstd-nodict-v2.parquet	parquet-rs	pass	-	-	-
-matrix-zstd-nodict-v2.parquet	pyarrow	pass	-	-	-
-matrix-zstd-nodict-v2.parquet	duckdb	pass	-	-	-
-matrix-zstd-nodict-v2.parquet	polars	pass	-	-	-
-matrix-zstd-nodict-v2.parquet	datafusion	pass	-	-	-
-matrix-zstd-nodict-v2.parquet	clickhouse	pass	-	-	-
-matrix-snappy-oldpages.parquet	arrow-cpp	pass	-	-	-
-matrix-snappy-oldpages.parquet	parquet-rs	pass	-	-	-
-matrix-snappy-oldpages.parquet	pyarrow	pass	-	-	-
-matrix-snappy-oldpages.parquet	duckdb	pass	-	-	-
-matrix-snappy-oldpages.parquet	polars	pass	-	-	-
-matrix-snappy-oldpages.parquet	datafusion	pass	-	-	-
-matrix-snappy-oldpages.parquet	clickhouse	pass	-	-	-
-columns-1.parquet	arrow-cpp	pass	-	-	-
-columns-1.parquet	parquet-rs	pass	-	-	-
-columns-1.parquet	pyarrow	pass	-	-	-
-columns-1.parquet	duckdb	pass	-	-	-
-columns-1.parquet	polars	pass	-	-	-
-columns-1.parquet	datafusion	pass	-	-	-
-columns-1.parquet	clickhouse	pass	-	-	-
-columns-20.parquet	arrow-cpp	pass	-	-	-
-columns-20.parquet	parquet-rs	pass	-	-	-
-columns-20.parquet	pyarrow	pass	-	-	-
-columns-20.parquet	duckdb	pass	-	-	-
-columns-20.parquet	polars	pass	-	-	-
-columns-20.parquet	datafusion	pass	-	-	-
-columns-20.parquet	clickhouse	pass	-	-	-
-columns-100.parquet	arrow-cpp	pass	-	-	-
-columns-100.parquet	parquet-rs	pass	-	-	-
-columns-100.parquet	pyarrow	pass	-	-	-
-columns-100.parquet	duckdb	pass	-	-	-
-columns-100.parquet	polars	pass	-	-	-
-columns-100.parquet	datafusion	pass	-	-	-
-columns-100.parquet	clickhouse	pass	-	-	-
-columns-1000.parquet	arrow-cpp	pass	-	-	-
-columns-1000.parquet	parquet-rs	pass	-	-	-
-columns-1000.parquet	pyarrow	pass	-	-	-
-columns-1000.parquet	duckdb	pass	-	-	-
-columns-1000.parquet	polars	pass	-	-	-
-columns-1000.parquet	datafusion	pass	-	-	-
-columns-1000.parquet	clickhouse	pass	-	-	-
-lineitem_sf0_1_duckdb.parquet	arrow-cpp	pass	-	-	-
-lineitem_sf0_1_duckdb.parquet	parquet-rs	pass	-	-	-
-lineitem_sf0_1_duckdb.parquet	pyarrow	pass	-	-	-
-lineitem_sf0_1_duckdb.parquet	duckdb	pass	-	-	-
-lineitem_sf0_1_duckdb.parquet	polars	pass	-	-	-
-lineitem_sf0_1_duckdb.parquet	datafusion	pass	-	-	-
-lineitem_sf0_1_duckdb.parquet	clickhouse	pass	-	-	-
-orders_sf0_1_duckdb.parquet	arrow-cpp	pass	-	-	-
-orders_sf0_1_duckdb.parquet	parquet-rs	pass	-	-	-
-orders_sf0_1_duckdb.parquet	pyarrow	pass	-	-	-
-orders_sf0_1_duckdb.parquet	duckdb	pass	-	-	-
-orders_sf0_1_duckdb.parquet	polars	pass	-	-	-
-orders_sf0_1_duckdb.parquet	datafusion	pass	-	-	-
-orders_sf0_1_duckdb.parquet	clickhouse	pass	-	-	-
-lineitem_sf1_duckdb.parquet	arrow-cpp	pass	2.14	4.06	27.94
-lineitem_sf1_duckdb.parquet	parquet-rs	pass	1.18	2.34	7.45
-lineitem_sf1_duckdb.parquet	pyarrow	pass	2.34	4.55	31.42
-lineitem_sf1_duckdb.parquet	duckdb	pass	2.91	5.55	16.20
-lineitem_sf1_duckdb.parquet	polars	pass	5.29	11.07	110.72
-lineitem_sf1_duckdb.parquet	datafusion	pass	2.60	5.31	33.83
-lineitem_sf1_duckdb.parquet	clickhouse	pass	1.21	2.22	43.52
-orders_sf1_duckdb.parquet	arrow-cpp	pass	-	-	-
-orders_sf1_duckdb.parquet	parquet-rs	pass	-	-	-
-orders_sf1_duckdb.parquet	pyarrow	pass	-	-	-
-orders_sf1_duckdb.parquet	duckdb	pass	-	-	-
-orders_sf1_duckdb.parquet	polars	pass	-	-	-
-orders_sf1_duckdb.parquet	datafusion	pass	-	-	-
-orders_sf1_duckdb.parquet	clickhouse	pass	-	-	-
-lineitem_sf1_pyarrow.parquet	arrow-cpp	pass	2.97	6.04	25.86
-lineitem_sf1_pyarrow.parquet	parquet-rs	pass	1.59	3.20	2.54
-lineitem_sf1_pyarrow.parquet	pyarrow	pass	3.23	5.81	30.01
-lineitem_sf1_pyarrow.parquet	duckdb	pass	2.72	5.24	13.97
-lineitem_sf1_pyarrow.parquet	polars	pass	1.94	3.45	18.42
-lineitem_sf1_pyarrow.parquet	datafusion	pass	1.61	3.09	14.76
-lineitem_sf1_pyarrow.parquet	clickhouse	pass	0.93	1.84	37.22
-lineitem_sf10_duckdb.parquet	arrow-cpp	pass	1.93	3.28	18.82
-lineitem_sf10_duckdb.parquet	parquet-rs	pass	0.96	1.67	1.07
-lineitem_sf10_duckdb.parquet	pyarrow	pass	2.31	3.87	19.31
-lineitem_sf10_duckdb.parquet	duckdb	pass	2.33	4.10	2.07
-lineitem_sf10_duckdb.parquet	polars	pass	3.91	6.79	11.79
-lineitem_sf10_duckdb.parquet	datafusion	pass	2.40	4.15	4.17
-lineitem_sf10_duckdb.parquet	clickhouse	pass	0.89	1.53	20.27
-stream-100m.parquet	arrow-cpp	pass	1.83	3.16	70.29
-stream-100m.parquet	parquet-rs	pass	0.93	1.55	0.97
-stream-100m.parquet	pyarrow	pass	2.28	3.95	72.28
-stream-100m.parquet	duckdb	pass	2.33	4.00	11.72
-stream-100m.parquet	polars	pass	3.07	5.11	20.53
-stream-100m.parquet	datafusion	pass	1.00	1.71	20.06
-stream-100m.parquet	clickhouse	pass	0.88	1.53	77.41
+# file	peer	values
+yellow_tripdata_2024-01.parquet	arrow-cpp	pass
+yellow_tripdata_2024-01.parquet	parquet-rs	pass
+yellow_tripdata_2024-01.parquet	pyarrow	pass
+yellow_tripdata_2024-01.parquet	duckdb	pass
+yellow_tripdata_2024-01.parquet	polars	pass
+yellow_tripdata_2024-01.parquet	datafusion	pass
+yellow_tripdata_2024-01.parquet	clickhouse	pass
+yellow_tripdata_2023-06.parquet	arrow-cpp	pass
+yellow_tripdata_2023-06.parquet	parquet-rs	pass
+yellow_tripdata_2023-06.parquet	pyarrow	pass
+yellow_tripdata_2023-06.parquet	duckdb	pass
+yellow_tripdata_2023-06.parquet	polars	pass
+yellow_tripdata_2023-06.parquet	datafusion	pass
+yellow_tripdata_2023-06.parquet	clickhouse	pass
+green_tripdata_2024-01.parquet	arrow-cpp	pass
+green_tripdata_2024-01.parquet	parquet-rs	pass
+green_tripdata_2024-01.parquet	pyarrow	pass
+green_tripdata_2024-01.parquet	duckdb	pass
+green_tripdata_2024-01.parquet	polars	pass
+green_tripdata_2024-01.parquet	datafusion	pass
+green_tripdata_2024-01.parquet	clickhouse	pass
+hits_1.parquet	arrow-cpp	pass
+hits_1.parquet	parquet-rs	pass
+hits_1.parquet	pyarrow	pass
+hits_1.parquet	duckdb	pass
+hits_1.parquet	polars	pass
+hits_1.parquet	datafusion	pass
+hits_1.parquet	clickhouse	pass
+hits_2.parquet	arrow-cpp	pass
+hits_2.parquet	parquet-rs	pass
+hits_2.parquet	pyarrow	pass
+hits_2.parquet	duckdb	pass
+hits_2.parquet	polars	pass
+hits_2.parquet	datafusion	pass
+hits_2.parquet	clickhouse	pass
+hits_3.parquet	arrow-cpp	pass
+hits_3.parquet	parquet-rs	pass
+hits_3.parquet	pyarrow	pass
+hits_3.parquet	duckdb	pass
+hits_3.parquet	polars	pass
+hits_3.parquet	datafusion	pass
+hits_3.parquet	clickhouse	pass
+hits_1x6.parquet	arrow-cpp	pass
+hits_1x6.parquet	parquet-rs	pass
+hits_1x6.parquet	pyarrow	pass
+hits_1x6.parquet	duckdb	pass
+hits_1x6.parquet	polars	pass
+hits_1x6.parquet	datafusion	pass
+hits_1x6.parquet	clickhouse	pass
+imdb_train.parquet	arrow-cpp	pass
+imdb_train.parquet	parquet-rs	pass
+imdb_train.parquet	pyarrow	pass
+imdb_train.parquet	duckdb	pass
+imdb_train.parquet	polars	pass
+imdb_train.parquet	datafusion	pass
+imdb_train.parquet	clickhouse	pass
+events-nested-200k.parquet	arrow-cpp	unsupported:nested
+events-nested-200k.parquet	parquet-rs	unsupported:nested
+events-nested-200k.parquet	pyarrow	unsupported:nested
+events-nested-200k.parquet	duckdb	unsupported:nested
+events-nested-200k.parquet	polars	unsupported:nested
+events-nested-200k.parquet	datafusion	unsupported:nested
+events-nested-200k.parquet	clickhouse	unsupported:nested
+events-nested-1m.parquet	arrow-cpp	unsupported:nested
+events-nested-1m.parquet	parquet-rs	unsupported:nested
+events-nested-1m.parquet	pyarrow	unsupported:nested
+events-nested-1m.parquet	duckdb	unsupported:nested
+events-nested-1m.parquet	polars	unsupported:nested
+events-nested-1m.parquet	datafusion	unsupported:nested
+events-nested-1m.parquet	clickhouse	unsupported:nested
+timeseries-100k.parquet	arrow-cpp	pass
+timeseries-100k.parquet	parquet-rs	pass
+timeseries-100k.parquet	pyarrow	pass
+timeseries-100k.parquet	duckdb	differs
+timeseries-100k.parquet	polars	pass
+timeseries-100k.parquet	datafusion	pass
+timeseries-100k.parquet	clickhouse	pass
+timeseries-1m.parquet	arrow-cpp	pass
+timeseries-1m.parquet	parquet-rs	pass
+timeseries-1m.parquet	pyarrow	pass
+timeseries-1m.parquet	duckdb	differs
+timeseries-1m.parquet	polars	pass
+timeseries-1m.parquet	datafusion	pass
+timeseries-1m.parquet	clickhouse	pass
+matrix-none-v1.parquet	arrow-cpp	pass
+matrix-none-v1.parquet	parquet-rs	pass
+matrix-none-v1.parquet	pyarrow	pass
+matrix-none-v1.parquet	duckdb	pass
+matrix-none-v1.parquet	polars	pass
+matrix-none-v1.parquet	datafusion	pass
+matrix-none-v1.parquet	clickhouse	pass
+matrix-snappy-v1.parquet	arrow-cpp	pass
+matrix-snappy-v1.parquet	parquet-rs	pass
+matrix-snappy-v1.parquet	pyarrow	pass
+matrix-snappy-v1.parquet	duckdb	pass
+matrix-snappy-v1.parquet	polars	pass
+matrix-snappy-v1.parquet	datafusion	pass
+matrix-snappy-v1.parquet	clickhouse	pass
+matrix-gzip-v1.parquet	arrow-cpp	pass
+matrix-gzip-v1.parquet	parquet-rs	pass
+matrix-gzip-v1.parquet	pyarrow	pass
+matrix-gzip-v1.parquet	duckdb	pass
+matrix-gzip-v1.parquet	polars	pass
+matrix-gzip-v1.parquet	datafusion	pass
+matrix-gzip-v1.parquet	clickhouse	pass
+matrix-zstd-v2.parquet	arrow-cpp	pass
+matrix-zstd-v2.parquet	parquet-rs	pass
+matrix-zstd-v2.parquet	pyarrow	pass
+matrix-zstd-v2.parquet	duckdb	pass
+matrix-zstd-v2.parquet	polars	pass
+matrix-zstd-v2.parquet	datafusion	pass
+matrix-zstd-v2.parquet	clickhouse	pass
+matrix-lz4-raw-v2.parquet	arrow-cpp	pass
+matrix-lz4-raw-v2.parquet	parquet-rs	pass
+matrix-lz4-raw-v2.parquet	pyarrow	pass
+matrix-lz4-raw-v2.parquet	duckdb	pass
+matrix-lz4-raw-v2.parquet	polars	pass
+matrix-lz4-raw-v2.parquet	datafusion	pass
+matrix-lz4-raw-v2.parquet	clickhouse	pass
+matrix-brotli-v1.parquet	arrow-cpp	pass
+matrix-brotli-v1.parquet	parquet-rs	pass
+matrix-brotli-v1.parquet	pyarrow	pass
+matrix-brotli-v1.parquet	duckdb	pass
+matrix-brotli-v1.parquet	polars	pass
+matrix-brotli-v1.parquet	datafusion	pass
+matrix-brotli-v1.parquet	clickhouse	pass
+matrix-zstd-nodict-v2.parquet	arrow-cpp	pass
+matrix-zstd-nodict-v2.parquet	parquet-rs	pass
+matrix-zstd-nodict-v2.parquet	pyarrow	pass
+matrix-zstd-nodict-v2.parquet	duckdb	pass
+matrix-zstd-nodict-v2.parquet	polars	pass
+matrix-zstd-nodict-v2.parquet	datafusion	pass
+matrix-zstd-nodict-v2.parquet	clickhouse	pass
+matrix-snappy-oldpages.parquet	arrow-cpp	pass
+matrix-snappy-oldpages.parquet	parquet-rs	pass
+matrix-snappy-oldpages.parquet	pyarrow	pass
+matrix-snappy-oldpages.parquet	duckdb	pass
+matrix-snappy-oldpages.parquet	polars	pass
+matrix-snappy-oldpages.parquet	datafusion	pass
+matrix-snappy-oldpages.parquet	clickhouse	pass
+columns-1.parquet	arrow-cpp	pass
+columns-1.parquet	parquet-rs	pass
+columns-1.parquet	pyarrow	pass
+columns-1.parquet	duckdb	pass
+columns-1.parquet	polars	pass
+columns-1.parquet	datafusion	pass
+columns-1.parquet	clickhouse	pass
+columns-20.parquet	arrow-cpp	pass
+columns-20.parquet	parquet-rs	pass
+columns-20.parquet	pyarrow	pass
+columns-20.parquet	duckdb	pass
+columns-20.parquet	polars	pass
+columns-20.parquet	datafusion	pass
+columns-20.parquet	clickhouse	pass
+columns-100.parquet	arrow-cpp	pass
+columns-100.parquet	parquet-rs	pass
+columns-100.parquet	pyarrow	pass
+columns-100.parquet	duckdb	pass
+columns-100.parquet	polars	pass
+columns-100.parquet	datafusion	pass
+columns-100.parquet	clickhouse	pass
+columns-1000.parquet	arrow-cpp	pass
+columns-1000.parquet	parquet-rs	pass
+columns-1000.parquet	pyarrow	pass
+columns-1000.parquet	duckdb	pass
+columns-1000.parquet	polars	pass
+columns-1000.parquet	datafusion	pass
+columns-1000.parquet	clickhouse	pass
+lineitem_sf0_1_duckdb.parquet	arrow-cpp	pass
+lineitem_sf0_1_duckdb.parquet	parquet-rs	pass
+lineitem_sf0_1_duckdb.parquet	pyarrow	pass
+lineitem_sf0_1_duckdb.parquet	duckdb	pass
+lineitem_sf0_1_duckdb.parquet	polars	pass
+lineitem_sf0_1_duckdb.parquet	datafusion	pass
+lineitem_sf0_1_duckdb.parquet	clickhouse	pass
+orders_sf0_1_duckdb.parquet	arrow-cpp	pass
+orders_sf0_1_duckdb.parquet	parquet-rs	pass
+orders_sf0_1_duckdb.parquet	pyarrow	pass
+orders_sf0_1_duckdb.parquet	duckdb	pass
+orders_sf0_1_duckdb.parquet	polars	pass
+orders_sf0_1_duckdb.parquet	datafusion	pass
+orders_sf0_1_duckdb.parquet	clickhouse	pass
+lineitem_sf1_duckdb.parquet	arrow-cpp	pass
+lineitem_sf1_duckdb.parquet	parquet-rs	pass
+lineitem_sf1_duckdb.parquet	pyarrow	pass
+lineitem_sf1_duckdb.parquet	duckdb	pass
+lineitem_sf1_duckdb.parquet	polars	pass
+lineitem_sf1_duckdb.parquet	datafusion	pass
+lineitem_sf1_duckdb.parquet	clickhouse	pass
+orders_sf1_duckdb.parquet	arrow-cpp	pass
+orders_sf1_duckdb.parquet	parquet-rs	pass
+orders_sf1_duckdb.parquet	pyarrow	pass
+orders_sf1_duckdb.parquet	duckdb	pass
+orders_sf1_duckdb.parquet	polars	pass
+orders_sf1_duckdb.parquet	datafusion	pass
+orders_sf1_duckdb.parquet	clickhouse	pass
+lineitem_sf1_pyarrow.parquet	arrow-cpp	pass
+lineitem_sf1_pyarrow.parquet	parquet-rs	pass
+lineitem_sf1_pyarrow.parquet	pyarrow	pass
+lineitem_sf1_pyarrow.parquet	duckdb	pass
+lineitem_sf1_pyarrow.parquet	polars	pass
+lineitem_sf1_pyarrow.parquet	datafusion	pass
+lineitem_sf1_pyarrow.parquet	clickhouse	pass
+lineitem_sf10_duckdb.parquet	arrow-cpp	pass
+lineitem_sf10_duckdb.parquet	parquet-rs	pass
+lineitem_sf10_duckdb.parquet	pyarrow	pass
+lineitem_sf10_duckdb.parquet	duckdb	pass
+lineitem_sf10_duckdb.parquet	polars	pass
+lineitem_sf10_duckdb.parquet	datafusion	pass
+lineitem_sf10_duckdb.parquet	clickhouse	pass
+stream-100m.parquet	arrow-cpp	pass
+stream-100m.parquet	parquet-rs	pass
+stream-100m.parquet	pyarrow	pass
+stream-100m.parquet	duckdb	pass
+stream-100m.parquet	polars	pass
+stream-100m.parquet	datafusion	pass
+stream-100m.parquet	clickhouse	pass

@@ -36,6 +36,7 @@
 
 **Compare**
 
+- [Performance](Performance)
 - [Comparing with other readers](Comparing-with-Other-Readers)
 - [References](References)
 

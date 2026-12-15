@@ -23,7 +23,7 @@
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-CHANGELOG-E05D44?style=flat-square" alt="Changelog"></a>
   <a href="wiki/Home.md"><img src="https://img.shields.io/badge/documentation-wiki-4B9D6E?style=flat-square" alt="Documentation"></a>
   <a href="docs/api.md"><img src="https://img.shields.io/badge/API-reference-0066CC?style=flat-square" alt="API reference"></a>
-  <a href="#benchmarks"><img src="https://img.shields.io/badge/benchmarks-7%20readers-0066CC?style=flat-square" alt="Benchmarks"></a>
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/benchmarks-9%20readers-0066CC?style=flat-square" alt="Benchmarks"></a>
 </p>
 
 <!-- markdownlint-enable MD041 -->
@@ -117,36 +117,49 @@ The [wiki](wiki/Home.md) has a program for each common job, and follows a file f
 - **Write:** [Writing files](wiki/Writing-Files.md), [Codecs and encodings](wiki/Codecs-and-Encodings.md), [Metadata and statistics](wiki/Metadata-and-Statistics.md)
 - **Exchange:** [Arrow exchange](wiki/Arrow-Exchange.md), [Arrow IPC](wiki/Arrow-IPC.md)
 - **Look things up:** [Memory and limits](wiki/Memory-and-Limits.md), [Errors](wiki/Errors.md), [Coverage](wiki/Coverage.md)
-- **Compare and develop:** [Comparing with other readers](wiki/Comparing-with-Other-Readers.md), [References](wiki/References.md), [For contributors](wiki/For-Contributors.md)
+- **Compare and develop:** [Performance](wiki/Performance.md), [Comparing with other readers](wiki/Comparing-with-Other-Readers.md), [References](wiki/References.md), [For contributors](wiki/For-Contributors.md)
 
 The API reference, with every lifetime, limit, and error, is [`docs/api.md`](docs/api.md).
 
 ## Benchmarks
 
-Each reader streams every field of each real-world file under its default options, with one thread, and its values are checked against zparq's before it is timed. On the 8 files long enough to time, zparq takes this share of the fastest other reader's time and peak memory:
+<p align="center">
+  <a href="bench/README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="wiki/assets/bench-jobs-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="wiki/assets/bench-jobs-light.png">
+      <img src="wiki/assets/bench-jobs-light.png" alt="Four jobs, reading a whole file, three columns, and some rows, and writing a table: a row for every other tool, with its time and its memory as multiples of zparq's" width="100%">
+    </picture>
+  </a>
+</p>
+<p align="center"><sub>Four jobs on one core of a Linux x86-64 machine (AMD Ryzen 9 3950X). Right of 1x, zparq is ahead: the other tool takes more time or more memory. A tool is timed only when its values equal zparq's. The <a href="bench/README.md">benchmarks</a> have every number.</sub></p>
 
-| File                    | Fastest other reader | Time | Peak |
-| ----------------------- | -------------------- | ---: | ---: |
-| yellow_tripdata_2024-01 | parquet-rs           | 0.74 | 0.71 |
-| yellow_tripdata_2023-06 | parquet-rs           | 0.59 | 0.73 |
-| hits_1                  | ClickHouse           | 0.67 | 0.06 |
-| hits_2                  | ClickHouse           | 0.75 | 0.05 |
-| hits_3                  | ClickHouse           | 0.60 | 0.06 |
-| hits_1x6                | ClickHouse           | 0.73 | 0.02 |
-| lineitem_sf1_duckdb     | parquet-rs           | 0.63 | 0.17 |
-| lineitem_sf1_pyarrow    | ClickHouse           | 0.68 | 0.03 |
+For whole files, zparq takes this share of the time and the peak memory of the fastest other reader. Under 1 favors zparq:
 
-- Under 1 favors zparq. The other readers are Arrow C++, parquet-rs, PyArrow, DuckDB, Polars, DataFusion, and ClickHouse; `bash validation/run.sh peers` runs the comparison ([validation/README.md](validation/README.md)).
-- zparq is the fastest reader of every file, with the lowest peak memory. parquet-rs, the leanest of the others, needs 1.4 to 6 times as much.
-- Every reader runs with the memory allocator it ships with, under its default settings.
-- zparq is built for the processor of the machine, which is Zig's default, and the other readers to run on many processors. Built for any x86-64 processor, zparq takes 5 to 10% longer and is still the fastest reader of every file.
-- A time is the processor time of the reading process, without that of its start. A file that zparq reads in under 0.1 s is left out, since the start of some readers takes several times that.
-- Timings move between runs: in a second one, zparq took 0.56 to 0.80 of the fastest other reader's time.
-- [`bench/`](bench/README.md) times zparq's readers column by column against Arrow C++, parquet-rs, zig-parquet, parquet-glib, PyArrow, and DuckDB, each case's output checked first.
+<!-- bench: fastest -->
+
+| File           | Fastest other reader | Time | Peak |
+| -------------- | -------------------- | ---: | ---: |
+| taxi           | DataFusion           | 0.70 | 0.10 |
+| taxi-2023      | DataFusion           | 0.71 | 0.11 |
+| clicks-1       | DataFusion           | 0.73 | 0.07 |
+| clicks-2       | DataFusion           | 0.72 | 0.06 |
+| clicks-3       | DataFusion           | 0.75 | 0.08 |
+| clicks-6m      | ClickHouse           | 0.78 | 0.02 |
+| orders-duckdb  | DataFusion           | 0.70 | 0.04 |
+| orders-pyarrow | ClickHouse           | 0.66 | 0.03 |
+
+<!-- bench end -->
+
+- The files are taxi rides of New York, web clicks from ClickHouse, and order lines of TPC-H. The other readers are parquet-rs, Arrow C++, PyArrow, DuckDB, Polars, DataFusion, ClickHouse, and, but for the clicks, zig-parquet.
+- <!-- bench: leanest --> parquet-rs, the leanest of the others, needs 1.4 to 6.0 times as much memory. <!-- bench end -->
+- Every tool is held to one thread, and has its own default settings otherwise. zparq is built for the processor of the machine, which is Zig's default, and the others to run on many. Built for any x86-64 processor, zparq takes 4 to 10% longer and is still the fastest reader of every file.
+- A time is the processor time of the process, without that of its start. From run to run, the shares move by up to a tenth.
+- [Performance](wiki/Performance.md) has the other jobs, and how memory follows the size of a file. [`bench/`](bench/README.md) has every number, and the commands to run it yourself.
 
 ## Status and limits
 
-zparq is in early development: version 0.2.0, single-threaded, and checked on Linux x86_64 only. Before 1.0, the API may change in any minor release, and [`CHANGELOG.md`](CHANGELOG.md) lists what each version changes; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A minor version may change the bytes zparq writes, but never so that other readers stop reading back the same values.
+zparq is in early development: version 0.2.0, single-threaded, and checked on Linux x86_64 only. Before 1.0, any release may change the API, and [`CHANGELOG.md`](CHANGELOG.md) lists what each version changes; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A new version may change the bytes zparq writes, but never so that other readers stop reading back the same values.
 
 Not supported:
 

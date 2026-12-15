@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(program);
-    for ([_][]const u8{ "zparq-dump", "zparq-rewrite", "zparq-record-write", "zparq-ingest", "zparq-stream", "zparq-ipc-write", "zparq-ipc-rewrite", "zparq-prune", "validate" }) |name| {
+    for ([_][]const u8{ "zparq-dump", "zparq-rewrite", "zparq-record-write", "zparq-ingest", "zparq-stream", "zparq-ipc-write", "zparq-ipc-rewrite", "zparq-prune", "zparq-table", "validate" }) |name| {
         b.getInstallStep().dependOn(&b.addInstallBinFile(program.getEmittedBin(), name).step);
     }
     b.installArtifact(b.addLibrary(.{

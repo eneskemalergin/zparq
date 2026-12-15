@@ -95,7 +95,7 @@ EOF
 recipe_parquet_rs_version() { printf '%s' "$PARQUET_RS_VERSION"; }
 recipe_parquet_rs_depends() { :; }
 recipe_parquet_rs_check_depends() { printf 'python\n'; }
-recipe_parquet_rs_programs() { printf 'parquet-rs-scan\nparquet-rs-dump\nparquet-rs-stream\n'; }
+recipe_parquet_rs_programs() { printf 'parquet-rs-scan\nparquet-rs-dump\nparquet-rs-stream\nparquet-rs-table\n'; }
 recipe_parquet_rs_adapter() { printf 'parquet-rs'; }
 recipe_parquet_rs_pins() { printf '%s\n' "$PARQUET_RS_VERSION"; rustc --version; }
 recipe_parquet_rs_build() {
@@ -106,7 +106,7 @@ recipe_parquet_rs_build() {
   copy_adapter parquet-rs "$work/adapter"
   (cd -- "$work/adapter" && CARGO_TARGET_DIR="$work/target" cargo build -q --release --locked -j "$JOBS")
   mkdir -p -- "$prefix/bin"
-  cp -- "$work/target/release/parquet-rs-scan" "$work/target/release/parquet-rs-dump" "$work/target/release/parquet-rs-stream" "$prefix/bin/"
+  cp -- "$work/target/release/parquet-rs-scan" "$work/target/release/parquet-rs-dump" "$work/target/release/parquet-rs-stream" "$work/target/release/parquet-rs-table" "$prefix/bin/"
 }
 recipe_parquet_rs_smoke() {
   local prefix=$1 work=$2 out
@@ -190,11 +190,11 @@ recipe_parquet_glib_smoke() {
   smoke_scanner "$work" parquet-glib "$prefix/bin/parquet-glib-scan"
 }
 
-# --- zig-parquet: another Zig reader, with its pure-Zig and its C codecs.
+# --- zig-parquet: another Zig reader, with its C codecs, which it names for the most speed.
 recipe_zig_parquet_version() { printf '%s' "$ZIG_PARQUET_VERSION"; }
 recipe_zig_parquet_depends() { :; }
 recipe_zig_parquet_check_depends() { printf 'python\n'; }
-recipe_zig_parquet_programs() { printf 'zig-parquet-scan\nzig-parquet-c-scan\n'; }
+recipe_zig_parquet_programs() { printf 'zig-parquet-stream\n'; }
 recipe_zig_parquet_adapter() { printf 'zig-parquet'; }
 # ZIG_PARQUET_ZIG names the compiler that builds it; by default the first of `zig`
 # and `zigXYY` (for example `zig017`) on PATH whose version is the pinned release.
@@ -211,7 +211,7 @@ zig_parquet_zig() {
   printf 'zig'
 }
 recipe_zig_parquet_build() {
-  local prefix=$1 work=$2 archive codecs zig_bin
+  local prefix=$1 work=$2 archive zig_bin
   zig_bin=$(zig_parquet_zig)
   require "$zig_bin" tar
   [[ $("$zig_bin" version) == "$ZIG_PARQUET_ZIG_VERSION" ]] || fail "zig-parquet builds with zig $ZIG_PARQUET_ZIG_VERSION; $zig_bin is $("$zig_bin" version)"
@@ -221,17 +221,12 @@ recipe_zig_parquet_build() {
   tar -xzf "$archive" -C "$work/zig-parquet-src" --strip-components=1 --wildcards 'zig-parquet-*/zig-parquet/*'
   copy_adapter zig-parquet "$work/adapter"
   mkdir -p -- "$prefix/bin"
-  for codecs in zig-only c-only; do
-    (cd -- "$work/adapter" && "$zig_bin" build -j"$JOBS" -Doptimize=ReleaseFast -Dcodecs="$codecs" --prefix "$work/out-$codecs" --cache-dir "$work/zig-cache")
-  done
-  cp -- "$work/out-zig-only/bin/zig-parquet-scan" "$prefix/bin/zig-parquet-scan"
-  cp -- "$work/out-c-only/bin/zig-parquet-scan" "$prefix/bin/zig-parquet-c-scan"
+  (cd -- "$work/adapter" && "$zig_bin" build -j"$JOBS" -Doptimize=ReleaseFast --prefix "$work/out" --cache-dir "$work/zig-cache")
+  cp -- "$work/out/bin/zig-parquet-stream" "$prefix/bin/"
 }
 recipe_zig_parquet_smoke() {
   local prefix=$1 work=$2
-  smoke_run "$(peer_python)" "$work" zig-parquet \
-    --scanner zig-parquet "$prefix/bin/zig-parquet-scan" \
-    --scanner zig-parquet-c "$prefix/bin/zig-parquet-c-scan"
+  stream_smoke_run "$(peer_python)" "$work" zig-parquet --stream zig-parquet "$prefix/bin/zig-parquet-stream" --without small  # it fills 16-bit arrays with 32-bit values
 }
 
 # --- clickhouse: clickhouse-local, from the pinned release binary. The binary

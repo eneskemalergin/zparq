@@ -1,8 +1,12 @@
 //! Streams every top-level field of a Parquet file through the default
 //! RecordBatchReader and its Arrow C Stream export, as a consumer reads it.
 //!
-//!   zparq-stream [--digest] [--decode-budget BYTES] [--repeat N] [--dictionary LIST] [--views LIST] FILE
+//!   zparq-stream [--digest] [--columns A,B] [--rows A:B,C:D] [--decode-budget BYTES] [--repeat N] [--dictionary LIST] [--views LIST] FILE
 //!   zparq-stream --footer FILE
+//!
+//! With --columns, only the top-level fields of these names are read, in file order.
+//! With --rows, only the rows from A up to B, and so on, counted over the whole file. The ranges
+//! rise and lie apart, and `gather` fills whole batches from them.
 //!
 //! With --dictionary, the listed top-level fields are exported in dictionary
 //! form, LIST being comma-separated field indices. Their digests and bytes are
@@ -350,10 +354,47 @@ fn walk(schema: *const arrow.Schema, array: *const arrow.Array, totals: *Totals)
 
 const Summary = struct { rows: u64 = 0, batches: u64 = 0, bytes: u64 = 0, largest: u64 = 0, sum: u64 = 0 };
 
-fn stream(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, options: zparq.RecordBatchReaderOptions, digest: bool, writer: *std.Io.Writer) !void {
+/// What to read of the file, as the command line says it. Empty text means all of it.
+const Choice = struct { columns: []const u8 = "", rows: []const u8 = "" };
+
+/// The ranges of `text`, counted over the whole file, as ranges of its row groups.
+fn rowRanges(allocator: std.mem.Allocator, groups: []const zparq.metadata.RowGroup, text: []const u8) !std.ArrayList(zparq.RowRange) {
+    var ranges: std.ArrayList(zparq.RowRange) = .empty;
+    errdefer ranges.deinit(allocator);
+    var parts = std.mem.tokenizeAny(u8, text, ":,");
+    var group: usize = 0;
+    var start: u64 = 0;
+    while (parts.next()) |part| {
+        var first = try std.fmt.parseInt(u64, part, 10);
+        const end = try std.fmt.parseInt(u64, parts.next() orelse return error.Usage, 10);
+        while (first < end) {
+            while (group < groups.len and first >= start + @as(u64, @intCast(groups[group].num_rows))) : (group += 1) start += @intCast(groups[group].num_rows);
+            if (group == groups.len) return error.RowOutOfRange;
+            const last = @min(end, start + @as(u64, @intCast(groups[group].num_rows)));
+            try ranges.append(allocator, .{ .group = group, .start = first - start, .end = last - start });
+            first = last;
+        }
+    }
+    return ranges;
+}
+
+fn stream(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, choice: Choice, options: zparq.RecordBatchReaderOptions, digest: bool, writer: *std.Io.Writer) !void {
     var reader = try zparq.openFile(allocator, io, file, .{});
     defer reader.deinit();
-    const records = try zparq.RecordBatchReader.init(allocator, &reader, options);
+    var selected: std.ArrayList(usize) = .empty;
+    defer selected.deinit(allocator);
+    var names = std.mem.tokenizeScalar(u8, choice.columns, ',');
+    while (names.next()) |name| try selected.append(allocator, reader.fieldIndex(name) orelse return error.NoSuchField);
+    std.mem.sort(usize, selected.items, {}, std.sort.asc(usize));
+    var chosen = options;
+    chosen.fields = selected.items;
+    var ranges = try rowRanges(allocator, reader.metadata.row_groups, choice.rows);
+    defer ranges.deinit(allocator);
+    if (choice.rows.len > 0) {
+        chosen.rows = ranges.items;
+        chosen.gather = true;
+    }
+    const records = try zparq.RecordBatchReader.init(allocator, &reader, chosen);
     var exported = arrow.exportRecordStream(records) catch |err| {
         var failed = records;
         failed.deinit();
@@ -429,6 +470,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     var footer_only = false;
     var decode_budget: ?usize = null;
     var repeat: usize = 1;
+    var choice: Choice = .{};
     var dictionary: []usize = &.{};
     var views: []usize = &.{};
     var path: ?[]const u8 = null;
@@ -438,6 +480,14 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
             digest = true;
         } else if (std.mem.eql(u8, args[index], "--footer")) {
             footer_only = true;
+        } else if (std.mem.eql(u8, args[index], "--columns")) {
+            index += 1;
+            if (index >= args.len) return error.Usage;
+            choice.columns = args[index];
+        } else if (std.mem.eql(u8, args[index], "--rows")) {
+            index += 1;
+            if (index >= args.len) return error.Usage;
+            choice.rows = args[index];
         } else if (std.mem.eql(u8, args[index], "--decode-budget")) {
             index += 1;
             if (index >= args.len) return error.Usage;
@@ -481,8 +531,8 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         // the last stream reports, so their own output is discarded.
         var discard_buffer: [64]u8 = undefined;
         var discard = std.Io.Writer.Discarding.init(&discard_buffer);
-        for (1..repeat) |_| stream(allocator, io, file, options, digest, &discard.writer) catch {};
-        stream(allocator, io, file, options, digest, writer) catch |err| {
+        for (1..repeat) |_| stream(allocator, io, file, choice, options, digest, &discard.writer) catch {};
+        stream(allocator, io, file, choice, options, digest, writer) catch |err| {
             try writer.print("refused {s}\n", .{@errorName(err)});
         };
     }

@@ -5,7 +5,7 @@ DuckDB's default (one thread per CPU). The batches come from
 to_arrow_reader, the Arrow export of the Python client. See stream_common.py
 for the output.
 
-    peer-python duckdb_stream.py [--digest] [--default-threads] [--columns A,B] FILE
+    peer-python duckdb_stream.py [--digest] [--default-threads] [--columns A,B] [--rows A:B,C:D] FILE
 """
 
 import os
@@ -23,14 +23,20 @@ def quote(name):
 
 
 def main():
-    digest, default_threads, wanted, path = parse_args(sys.argv[1:], __doc__)
+    args = parse_args(sys.argv[1:], __doc__, rows=True)
     con = duckdb.connect()
-    if not default_threads:
+    if not args.default_threads:
         con.execute("SET threads = 1")
-    names = file_order([row[0] for row in con.execute("DESCRIBE SELECT * FROM read_parquet(?)", [path]).fetchall()], wanted)
+    names = file_order([row[0] for row in con.execute("DESCRIBE SELECT * FROM read_parquet(?)", [args.path]).fetchall()], args.columns)
     sql = f"SELECT {', '.join(quote(name) for name in names)} FROM read_parquet(?)"
-    consumer = Consumer(names, digest)
-    reader = con.execute(sql, [path]).to_arrow_reader(BATCH_ROWS)
+    if args.rows:
+        if len(args.rows) == 1:
+            chosen = f"BETWEEN {args.rows[0][0]} AND {args.rows[0][1] - 1}"
+        else:
+            chosen = f"IN ({', '.join(str(row) for first, end in args.rows for row in range(first, end))})"
+        sql = sql.replace("(?)", "(?, file_row_number = true)") + f" WHERE file_row_number {chosen}"
+    consumer = Consumer(names, args.digest)
+    reader = con.execute(sql, [args.path]).to_arrow_reader(BATCH_ROWS)
     for batch in reader:
         consumer.feed(batch)
     consumer.report()

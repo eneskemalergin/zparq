@@ -1,55 +1,248 @@
 # Benchmarks
 
-Times zparq against other Parquet readers on selected columns, after checking that every compared reader produces the same reduction. A result is cached by its data, reader, measurement settings, and host, so a run measures only what changed. Timing uses zebrac; correctness beyond one reduction per case belongs to [validation](../validation/README.md).
+How long a job takes with zparq, in how much memory, and with the other readers and writers of Parquet. There is one suite for each job, every tool runs on one core, and a tool is timed only when it gives the same values as zparq.
 
-## Setup
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../wiki/assets/bench-jobs-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="../wiki/assets/bench-jobs-light.png">
+    <img src="../wiki/assets/bench-jobs-light.png" alt="Four jobs, reading a whole file, three columns, and some rows, and writing a table: a row for every other tool, with its time and its memory as multiples of zparq's" width="100%">
+  </picture>
+</p>
+<p align="center"><sub>Right of 1x, zparq is ahead: the other tool takes more time or more memory. A dot is the mean over the inputs of a job, and the bar behind it their range.</sub></p>
 
-The compared readers are installed and checked by [tools](../tools/README.md); the benchmark builds only zparq's own scanner, `bench/scan`.
+`figures.py` draws the figure and `report.py` writes the tables below, from the results in `results/`. Read the ratios: absolute times move with the machine.
+
+<!-- bench: machine -->
+
+Measured on one core of an AMD Ryzen 9 3950X: zparq at cea9658, built by Zig 0.16.0, parquet-rs 57.3.1, Arrow C++ 25.0.1, PyArrow 25.0.1, DuckDB 1.5.5, Polars 2.1.0, DataFusion 55.0.0, ClickHouse 26.8.46.6, zig-parquet 0.3.0.
+
+<!-- bench end -->
+
+## Read a whole file
+
+Every column of a file, as Arrow batches of 65,536 rows. The time of zparq, and that of the other readers as multiples of it:
+
+<!-- bench: read times -->
+
+| Input          | zparq (ms) | parquet-rs | Arrow C++ | PyArrow | DuckDB | Polars | DataFusion | ClickHouse | zig-parquet |
+| -------------- | ---------: | ---------: | --------: | ------: | -----: | -----: | ---------: | ---------: | ----------: |
+| taxi           |        178 |       1.5x |      1.7x |    1.9x |   2.5x |   2.7x |       1.4x |       2.2x |        8.1x |
+| taxi-2023      |        190 |       1.5x |      1.9x |    2.0x |   2.5x |   2.6x |       1.4x |       2.4x |        7.6x |
+| clicks-1       |        446 |       1.7x |      2.5x |    2.8x |   4.1x |   3.2x |       1.4x |       1.4x |           - |
+| clicks-2       |        401 |       1.7x |      2.9x |    2.9x |   3.4x |   3.2x |       1.4x |       1.5x |           - |
+| clicks-3       |        414 |       1.8x |      2.7x |    2.8x |   3.9x |   3.1x |       1.3x |       1.6x |           - |
+| clicks-6m      |      2,223 |       1.7x |      3.0x |    3.0x |   3.9x |   2.7x |       1.4x |       1.3x |           - |
+| orders-duckdb  |        421 |       1.7x |      2.9x |    3.0x |   3.3x |   3.7x |       1.4x |       1.6x |        7.5x |
+| orders-pyarrow |        484 |       2.5x |      4.3x |    4.4x |   3.7x |   2.2x |       1.8x |       1.5x |        7.3x |
+| mean           |          - |       1.8x |      2.6x |    2.8x |   3.4x |   2.9x |       1.4x |       1.7x |           - |
+
+<!-- bench end -->
+
+The peak memory of each process, in MiB:
+
+<!-- bench: read memory -->
+
+| Input          | zparq | parquet-rs | Arrow C++ | PyArrow | DuckDB | Polars | DataFusion | ClickHouse | zig-parquet |
+| -------------- | ----: | ---------: | --------: | ------: | -----: | -----: | ---------: | ---------: | ----------: |
+| taxi           |  22.9 |       32.7 |       144 |     204 |    139 |    537 |        226 |        325 |         259 |
+| taxi-2023      |  25.4 |       35.2 |       138 |     208 |    139 |    591 |        228 |        356 |         363 |
+| clicks-1       |  35.4 |        140 |       432 |     562 |    333 |  1,182 |        491 |        598 |           - |
+| clicks-2       |  32.6 |        125 |       474 |     584 |    312 |  1,168 |        540 |        665 |           - |
+| clicks-3       |  37.9 |        128 |       454 |     558 |    346 |  1,089 |        481 |        610 |           - |
+| clicks-6m      |  32.2 |        152 |     1,325 |   1,420 |    468 |  2,233 |        503 |      1,500 |           - |
+| orders-duckdb  |  15.7 |       93.6 |       352 |     397 |    235 |  1,402 |        426 |        547 |         381 |
+| orders-pyarrow |  15.2 |       31.4 |       320 |     372 |    173 |    229 |        185 |        468 |        50.6 |
+
+<!-- bench end -->
+
+The files. zig-parquet is not timed on the clicks: it fills arrays of 8- and 16-bit integers with 32-bit values, so its values differ there.
+
+<!-- bench: read inputs -->
+
+- **taxi**: 3.0 million rows of 19 columns, mostly numbers, Zstd.
+- **taxi-2023**: 3.3 million rows of the same columns in one row group, Zstd.
+- **clicks-1**: 1 million rows of 105 columns, Snappy.
+- **clicks-2**: 1 million rows of 105 columns, Snappy.
+- **clicks-3**: 1 million rows of 105 columns, Snappy.
+- **clicks-6m**: 6 million rows, those of clicks-1 six times, Snappy.
+- **orders-duckdb**: 6 million order lines, written by DuckDB, Snappy.
+- **orders-pyarrow**: 6 million order lines, written by PyArrow, Snappy.
+
+<!-- bench end -->
+
+- The taxi files are from the NYC Taxi and Limousine Commission, and the clicks from ClickHouse's web analytics set. The order lines are the `lineitem` table of TPC-H at scale 1.
+
+## Read three columns
+
+The same readers, for three columns of a file:
+
+<!-- bench: columns times -->
+
+| Input  | zparq (ms) | parquet-rs | Arrow C++ | PyArrow | DuckDB | Polars | DataFusion | ClickHouse | zig-parquet |
+| ------ | ---------: | ---------: | --------: | ------: | -----: | -----: | ---------: | ---------: | ----------: |
+| taxi   |       43.7 |       1.5x |      1.3x |    1.7x |   2.4x |   2.5x |       1.5x |       2.5x |        5.2x |
+| clicks |        312 |       1.7x |      2.6x |    2.7x |   2.8x |   2.4x |       1.5x |       1.2x |        5.3x |
+| orders |       57.0 |       5.1x |      8.5x |    9.1x |   4.4x |   2.2x |       3.3x |       2.0x |       16.0x |
+| mean   |          - |       2.3x |      3.1x |    3.4x |   3.1x |   2.4x |       2.0x |       1.8x |        7.6x |
+
+<!-- bench end -->
+
+In MiB:
+
+<!-- bench: columns memory -->
+
+| Input  | zparq | parquet-rs | Arrow C++ | PyArrow | DuckDB | Polars | DataFusion | ClickHouse | zig-parquet |
+| ------ | ----: | ---------: | --------: | ------: | -----: | -----: | ---------: | ---------: | ----------: |
+| taxi   |  10.6 |       14.4 |      70.9 |     122 |    112 |    185 |        165 |        230 |        36.8 |
+| clicks |  16.4 |       37.8 |       393 |     450 |    176 |    520 |        454 |        544 |        72.5 |
+| orders |  7.60 |       11.8 |       108 |     158 |    116 |    127 |        155 |        263 |        14.5 |
+
+<!-- bench end -->
+
+<!-- bench: columns inputs -->
+
+- **taxi**: a time, a distance, and a fare of 19 columns, 3.0 million rows.
+- **clicks**: an id, a time, and a text of 105 columns, 6 million rows.
+- **orders**: a price, a discount, and a date of 16 columns, 6 million rows.
+
+<!-- bench end -->
+
+## Read rows by their position
+
+Some rows of the order lines, by the readers that can seek, from a file that zparq wrote with a page index. PyArrow reads the whole row groups that hold them, and then takes the rows:
+
+<!-- bench: rows times -->
+
+| Input            | zparq (ms) | parquet-rs | PyArrow | DuckDB | Polars |
+| ---------------- | ---------: | ---------: | ------: | -----: | -----: |
+| 100 scattered    |       67.3 |       1.1x |   25.1x |   7.4x |  19.1x |
+| 1,000 scattered  |        391 |       1.1x |    4.5x |   1.6x |   2.9x |
+| a run of 100,000 |       16.6 |       1.9x |   20.0x |   6.8x |   2.7x |
+| mean             |          - |       1.3x |   13.1x |   4.3x |   5.3x |
+
+<!-- bench end -->
+
+In MiB:
+
+<!-- bench: rows memory -->
+
+| Input            | zparq | parquet-rs | PyArrow | DuckDB | Polars |
+| ---------------- | ----: | ---------: | ------: | -----: | -----: |
+| 100 scattered    |  6.20 |       8.60 |     441 |    156 |  1,383 |
+| 1,000 scattered  |  6.20 |       8.40 |     439 |    159 |    905 |
+| a run of 100,000 |  13.2 |       21.8 |     439 |    131 |    145 |
+
+<!-- bench end -->
+
+<!-- bench: rows inputs -->
+
+- **100 scattered**: single rows of 6 million order lines, all 16 columns, which touch one page in eight.
+- **1,000 scattered**: the same, which touch three pages in four.
+- **a run of 100,000**: rows that follow each other, of the same file.
+
+<!-- bench end -->
+
+## Read a table of another size
+
+The peak memory, in MiB, on the order lines at three sizes, as DuckDB wrote them. One round shows it, and the values are not compared here, since the digests of 60 million rows take minutes. `bash validation/run.sh peers --tier full` compares them, for all readers but zig-parquet:
+
+<!-- bench: growth memory -->
+
+| Input           | zparq | parquet-rs | Arrow C++ | PyArrow | DuckDB | Polars | DataFusion | ClickHouse | zig-parquet |
+| --------------- | ----: | ---------: | --------: | ------: | -----: | -----: | ---------: | ---------: | ----------: |
+| 600,000 rows    |  13.7 |       53.6 |       133 |     184 |    171 |    255 |        208 |        279 |         167 |
+| 6 million rows  |  15.6 |       93.4 |       352 |     398 |    205 |  1,397 |        470 |        543 |         380 |
+| 60 million rows |  15.2 |        114 |     2,202 |   2,263 |    246 |  1,383 |        488 |      2,439 |         412 |
+
+<!-- bench end -->
+
+## Write a table
+
+A table that is in memory, written to one file with Zstd at level 3 and row groups of up to 2^20 rows, for which zparq's limit of 64 MiB for a group is lifted. Everything else is what each writer does by default. zparq gives a column a dictionary where one pays, writes a page index, and gives each page a checksum. The time of loading the table is not in these:
+
+<!-- bench: write times -->
+
+| Input   | zparq (ms) | parquet-rs | PyArrow | DuckDB | Polars |
+| ------- | ---------: | ---------: | ------: | -----: | -----: |
+| taxi    |        669 |       1.9x |    1.5x |   2.5x |   1.9x |
+| orders  |        204 |       1.8x |    1.7x |   2.1x |   1.6x |
+| reviews |        208 |       1.1x |    0.9x |   1.1x |   1.0x |
+| events  |        370 |       1.8x |    1.7x |   2.8x |   1.8x |
+| mean    |          - |       1.6x |    1.4x |   2.0x |   1.5x |
+
+<!-- bench end -->
+
+The size of the file, in MB:
+
+<!-- bench: write sizes -->
+
+| Input   | zparq | parquet-rs | PyArrow | DuckDB | Polars |
+| ------- | ----: | ---------: | ------: | -----: | -----: |
+| taxi    |  46.5 |       46.4 |    46.5 |   45.4 |   59.7 |
+| orders  |  13.8 |       14.2 |    14.2 |   13.7 |   14.9 |
+| reviews |  12.6 |       12.5 |    12.6 |   12.4 |   12.6 |
+| events  |  15.0 |       15.7 |    15.7 |   14.6 |   20.3 |
+
+<!-- bench end -->
+
+The memory that the write takes on top of the table, in MiB:
+
+<!-- bench: write memory -->
+
+| Input   | zparq | parquet-rs | PyArrow | DuckDB | Polars |
+| ------- | ----: | ---------: | ------: | -----: | -----: |
+| taxi    |  21.9 |       31.7 |    43.0 |    479 |   91.3 |
+| orders  |  18.0 |       31.8 |    56.1 |    203 |   52.6 |
+| reviews |  3.70 |       25.8 |    11.8 |   90.1 |   51.1 |
+| events  |  18.6 |       30.1 |    39.9 |    436 |    187 |
+
+<!-- bench end -->
+
+<!-- bench: write inputs -->
+
+- **taxi**: 3.0 million rows of 19 columns, mostly numbers.
+- **orders**: 600,000 order lines, numbers and text.
+- **reviews**: 25,000 film reviews, long text.
+- **events**: 1 million rows with lists and structs.
+
+<!-- bench end -->
+
+## Choose a codec
+
+zparq alone, with every codec, and with the encodings `auto`. The page [Codecs and encodings](../wiki/Codecs-and-Encodings.md#what-a-codec-costs) has the table, with what follows from it.
+
+## How a number is taken
+
+- **The values first.** Each tool prints a digest of every column it reads, or zparq digests the file that it wrote, and all must be equal. A tool that differs stops the run.
+- **Everything is read.** A program around each reader takes its batches in turn and reads every byte of their rows once, as a consumer would. ClickHouse decodes into its own columns and hands none out.
+- **The calls.** `RecordBatchReader` in zparq, `ParquetRecordBatchReader` in parquet-rs, `GetRecordBatchReader` in Arrow C++, `iter_batches` in PyArrow, `to_arrow_reader` in DuckDB, `sink_batches` in Polars, the Arrow stream of a DataFrame in DataFusion, `columnBatches` in zig-parquet, and a query with the Null format in ClickHouse. A table is written by zparq's `RecordWriter`, the `ArrowWriter` of parquet-rs, PyArrow's `write_table`, DuckDB's `COPY`, and the `write_parquet` of Polars.
+- **One batch for each input.** zebrac, a batch runner, runs all tools of a case in complete rounds and in a changing order, so they see the same machine. The first round is a warm-up and does not count.
+- **Processor time.** `usage.zig` starts each tool and records its processor time, user and system, and its peak memory, of which the median of the rounds counts. Other work on the machine lengthens it too, but less than the time on the wall. The results have both, with the count of instructions.
+- **Without the start.** What a tool takes to read a file of eight rows, or to load the table that it writes, is measured in the same batch and taken away. The Python tools need 0.1 to 0.3 seconds before they read anything.
+- **The least of five rounds.** Other work on the machine can only add to a time. Over eight batches the least of five moved by 6 to 10%, and the median by 9 to 17%. The results keep every round.
+- **Equal terms.** Each tool is held to one thread and one core, and has the settings and the memory allocator it comes with otherwise. zparq is built for the processor of the machine, as Zig does by default. The others are built to run on many processors. Built like them, zparq takes 4 to 10% longer.
+
+## Run it
+
+The other tools, the real files, and zparq's own programs come first ([tools](../tools/README.md)):
 
 ```bash
-bash tools/install.sh build python parquet-rs arrow-cpp parquet-glib zig-parquet real-data
-python3 bench/bench.py status
+bash tools/install.sh build python parquet-rs arrow-cpp clickhouse zig-parquet real-data
+(cd validation && zig build -Doptimize=ReleaseFast -p zig-out/fast)   # `fast` on Zig 0.17
 ```
 
-`status` and `run` write the column-scan inputs under `data/bench/pyarrow/v1/` with the pinned PyArrow when no `benches_*.parquet` exists there. To write them by hand, run `tools/bin/peer-python bench/generate.py`. Rewriting identical bytes leaves the files and their caches alone.
-
-The large-page dictionary input is not written by default. `tools/bin/peer-python bench/generate.py --dictionary` writes `data/bench/dictionary/v1/dict_pages_1048576.parquet`, which the dictionary manifest reads. The real-data manifest reads the files that `real-data` installs, so it needs no generation.
-
-## Commands
+Then:
 
 ```bash
-python3 bench/bench.py status                      # readers, build state, versions, cases, exclusions
-python3 bench/bench.py run --build-only            # build bench/scan and report each tool's state
-python3 bench/bench.py run --dry-run               # what a run would build, reuse, and time
-python3 bench/bench.py run                         # check, then time what changed
-python3 bench/bench.py run --check-only            # reductions only, no timing
-python3 bench/bench.py run --case dict-benches_1048576-string --tool zparq --tool parquet-rs
-python3 bench/bench.py run --force-tool zparq     # retime one reader
-python3 bench/bench.py run --manifest bench/manifests/physical-compare.json
-python3 bench/bench.py run --manifest bench/manifests/real-data.json --tier zstd
-python3 bench/bench.py run --manifest bench/manifests/real-data.json --tier wide --tier bytes
-python3 bench/bench.py run --manifest bench/manifests/dictionary.json
-python3 bench/bench.py history --limit 10
-python3 bench/bench.py gc --keep-runs 20 --yes     # drop older reports and stale cache entries
-python3 bench/bench.py clean --yes                 # drop the caches, keep reports
-python3 bench/bench_test.py                        # the harness's own tests; validation/run.sh dev runs them too
+python3 bench/bench.py list                    # suites, inputs, and tools
+python3 bench/bench.py run                     # all of them, about 35 minutes
+python3 bench/bench.py run write --case taxi   # one input, about a minute
+python3 bench/report.py                        # the tables of this page, README.md, and the wiki
+python3 bench/figures.py                       # the figures, with ImageMagick
 ```
 
-Without a manifest, the harness reads every `benches_*.parquet` under `data/bench` with the columns `int64`, `float64`, `string`, and `bool`. [Manifests](manifests/README.md) select cases, tiers, and output groups.
-
-Settings come from the environment for `run`, and from the options of the same name. `status` uses the fixed defaults.
-
-| Variable         | Option             | Default | Sets                                            |
-| ---------------- | ------------------ | ------- | ----------------------------------------------- |
-| `REPEATS`        | `--repeats`        | 3       | scans per timed sample                          |
-| `WARMUP`         | `--warmup`         | 1       | unmeasured zebrac rounds                        |
-| `MIN_SAMPLES`    | `--min-samples`    | 5       | fewest measured samples                         |
-| `MAX_SAMPLES`    | `--max-samples`    | 8       | most measured samples                           |
-| `DURATION`       | `--duration`       | 2000    | sampling time, ms                               |
-| `TIMEOUT`        | `--timeout`        | 900     | one timed batch, s                              |
-| `CHECK_TIMEOUT`  | `--check-timeout`  | 180     | one check run, s                                |
-| `HELPER_TIMEOUT` | `--helper-timeout` | 120     | the reference helper and the input generator, s |
-| `BUILD_TIMEOUT`  | `--build-timeout`  | 1800    | one build, s                                    |
+`ZPARQ_ZIG` names the Zig command, `zig` by default. A run needs `zebrac` on the path, and a systemd user session, which holds each batch to one core and 8 GB. Timed runs take turns through the lock `/var/tmp/zparq-real-time.lock`.
 
 ## Compare two versions
 
@@ -61,102 +254,4 @@ python3 bench/compare.py v0.2.0          # against any revision
 python3 bench/compare.py HEAD~1 --seconds 20 --reads hits_1 --writes --snappy
 ```
 
-It builds both versions, runs them in turns on eight files read, four written with Zstd, and five written with Snappy and a dictionary on every column, and prints for each the times, their ratio, the ratio of the instructions, and the peak memory. Instructions do not vary with the load of the machine, so they settle a difference of a few percent that the times leave open. It times no other reader; `run` does.
-
-## Readers
-
-- `zparq`: dense values, preloaded input, reader reopened per scan.
-- `zparq-reuse`: dense values, positional file input, reader and batch reused.
-- `zparq-spaced`: spaced leaf values, positional file input, reader and batch reused.
-- `zparq-spaced-buffer`: spaced leaf values, preloaded input, reader and batch reused.
-- `zparq-stream`: spaced page views from the column cursor, buffers reused across groups and scans.
-- `zparq-arrow`: independently owned primitive Arrow arrays; strings export as binary.
-- `arrow-cpp-batches`: owned Arrow batches from Arrow C++, 65,536-row requests, page checksums on.
-- `zparq-records` and `arrow-cpp-batches-records`: the top-level fields of a record case, as one owned Arrow record batch per row group. Only record cases select them.
-- `zparq-fields`: the same fields as one record stream per file. One `RecordBatchReader` covers all selected fields, and every batch of its Arrow export is read. Compare it with the two record readers above.
-- `arrow-cpp`: dense values and definition levels from the libparquet column reader, from C++.
-- `parquet-rs`: Arrow record batches from parquet-rs.
-- `zig-parquet` and `zig-parquet-c`: Arrow arrays from zig-parquet with its Zig or its C codecs.
-- `parquet-glib` and `pyarrow`: Arrow tables through their bindings.
-- `duckdb`: an SQL aggregate, Python startup included.
-
-Each reader reports an output group (`dense_batch`, `spaced_leaf`, `dense_leaf_levels`, `arrow_array`, `arrow_table`, `record_batch`, `sql`). Compare within a group: a dense aggregate is not the same work as producing Arrow arrays. The `physical_column` manifest filter selects the spaced and the dense-with-levels groups together; it names an API family, not equal work.
-
-Each reduction is a sum modulo 2^64 of per-value terms: the integer values, the UTF-8 bytes of the strings, the true booleans, and the IEEE-754 bit patterns of the floats. Integer addition is exact in any order, so every reader's result is comparable and no reader needs a particular summation order.
-
-- `sum_i64_mod64`: the integer values.
-- `sum_f64_bit_patterns`: the bit patterns of the floats.
-- `utf8_bytes`: the byte length of each binary or string value.
-- `true_count`: the true booleans.
-- `bytes_sum_mod64`: every byte of each binary or string value. It reads the value bytes, where `utf8_bytes` only reads the lengths. A reader takes it through `--reduction bytes_sum_mod64`. DuckDB has no SQL aggregate over a value's bytes, so it is excluded from cases that select it.
-- `record_fields`: a record case's fields, each reduced by its type. Integers of every width sum their values, binary and string fields sum their lengths, floats add their bit patterns, and the nulls of all fields add up.
-
-A reader takes the reduction of a column from its physical and Arrow types, so any column name works. The exception is DuckDB, whose SQL names the four standard columns.
-
-Three startup baselines run in every case's batch: `startup-native` (a program that returns at once), `startup-pyarrow` (interpreter start and the PyArrow imports of its reader), and `startup-duckdb`. They are output group `startup`. The report lists them apart, does not rank them, and does not check them.
-
-Each row shows two figures derived from the baselines, after the mean, median, minimum, and coefficient of variation:
-
-- `per scan ms`: the row's mean minus the `startup-native` mean of the same batch, divided by the repeat count. It is the cost of one scan with the process start removed. For a Python row it still holds the interpreter start, because the native baseline is the one subtracted; the `startup %` column shows the share of its own runtime's baseline.
-- `startup %`: the row's own baseline over the row's mean. For a native reader that is `startup-native`, and for PyArrow and DuckDB their interpreter baseline.
-
-Both figures compare fresh rows of one batch only, so a cached row shows `-`.
-
-Times are whole-process wall time: startup, loading, metadata, decoding, and the reduction. One timed sample runs the scan `REPEATS` times in one process. Reuse variants amortize their setup across those scans; reopen variants do not, so the repeat count changes what a comparison measures.
-
-Each row shows the mean, the median, the minimum, and the coefficient of variation (standard deviation over mean) of zebrac's samples. zebrac keeps no per-sample list, so the report has no percentiles.
-
-## Fairness
-
-- Compiled readers are release builds: Zig ReleaseFast, Cargo `--release`, `-O3` for C and C++. Zig builds zparq and zig-parquet for the processor of the machine, its default. The other readers are built to run on many processors, and Arrow C++ picks some of its vector code when it runs. They are single-threaded. DuckDB sets `threads=1`. PyArrow runs with one CPU thread and one I/O thread (`pyarrow.set_cpu_count(1)` and `pyarrow.set_io_thread_count(1)`) and reads with `use_threads=False`.
-- Measured processes get a fixed environment: `PATH` is `/usr/local/bin:/usr/bin:/bin`, and the locale and the OpenMP, OpenBLAS, and MKL thread counts are set to 1. No other variable is passed on, so the shell's `PATH`, `HOME`, `TMPDIR`, user names, `PYTHONPATH`, `LD_PRELOAD`, and compiler flags do not change a result or its identity. The build keeps the caller's `PATH`, because `zig` may live outside the fixed one.
-- `ZPARQ_ZIG` names the Zig command that builds `bench/scan` (default `zig`). The build uses the fast release mode in that compiler's spelling: `fast` in Zig 0.17, `ReleaseFast` in Zig 0.16.
-- Every reader runs with the allocator that it ships with, under its default settings. The fixed environment passes no `GLIBC_TUNABLES` on.
-- Input modes differ. DuckDB, `arrow-cpp-batches`, and the zparq file variants open the path and read it positionally. The other tools read the whole file into memory first, and their RSS includes it.
-- Every report records the host, kernel, governor, CPU, memory, compiler, and reader versions. The load is read before and after each timed batch, and both values are printed. The harness installs nothing, pins no CPU, and drops no cache.
-- A tool that fails during timing fails only its own row. Its samples are marked failed, and the other tools in the batch still complete.
-- A lock on the cache prevents overlapping bench runs; commands have timeouts and are killed with their process group.
-- Each timed batch holds the machine-wide timing lock `/var/tmp/zparq-real-time.lock` (`--timing-lock`), the lock validation's timing stages hold, so timed runs from any checkout on the machine queue instead of overlapping. A batch waits at most 20 minutes for it; a lock that stays busy fails the run and names the lock. The wait is not part of the batch's timeout or its load readings.
-
-## Caches and reports
-
-Everything the harness writes is under `tmp/bench/`:
-
-- **Builds** of `bench/scan` are reused while its sources, the compiler, and the build environment are unchanged. A peer's identity is its installation receipt, so reinstalling it invalidates its results.
-- **Inputs** are identified by their size and the CRC32 of their Parquet footer, not by mtime. The footer holds the schema, the offsets and sizes of every page, and the statistics. It does not cover page bytes: a data-only change that keeps the footer is not seen, so use `--no-cache` after such a change.
-- **Results** are reused while the case, reader, measurement settings, environment, and host match. Each reused result is checked against the current reference before it is reported.
-- **Checks** are stored by case, reader, expected value, checker version, host, and timing repeat count. The check runs the timed command with the same repeat count.
-- **References** (the expected reduction of a case) are stored by case, checker version, PyArrow version, and the text of the reduction script.
-- **Reports**: each run writes `tmp/bench/reports/RUN/` (`report.md`, `report.json`, `raw/CASE.json`, the zebrac output of each case) and appends a line to `history.jsonl`. `report.json` holds every field of the run, including the host, tools, and cases.
-
-A failed check is never cached. `--no-cache` bypasses results, checks, and references for one run; `--force` ignores result entries only; `--rebuild` rebuilds `bench/scan`; `--ignore-host` reuses results across hosts on purpose. `gc --yes` also deletes cache entries written by another schema or checker version, and builds that no current tool produces.
-
-Ratios appear only between rows timed in the same zebrac batch. A row from an earlier run has no ratio in the "vs group" column; its change is shown in "vs earlier run".
-
-## Records
-
-`bench/scan --source file --reader records FILE FIELDS REPEATS` reads comma-separated top-level fields into one owned Arrow record per row group through `readRowGroupFields`; `tools/bin/arrow-cpp-batches --records` does the same with Arrow C++. `rows` counts records, `nulls` counts null cells across the fields, and `acc` combines their reductions modulo 2^64. Check such readers with `tools/peers/smoke.py --record-scanner NAME COMMAND --fixture-dir NEW_DIRECTORY`.
-
-`bench/scan --source file --reader fields FILE FIELDS REPEATS` is the stream form. One `RecordBatchReader` covers the selected fields, and `arrow.exportRecordStream` exports it once per file. Every exported batch is read and reduced in the same way. The field stream takes a 1 GiB decode budget: the default 64 MiB refuses the 105 leaves of the ClickBench `hits` file, because every leaf holds its decoded page.
-
-The record reductions follow the field types, not the names: `int16`, `uint16`, `int32`, and `int64` sum their values, binary and string fields sum their lengths, floats add their bit patterns, and booleans count the true values.
-
-The record comparison is timed by [manifests/records.json](manifests/records.json). A record case names its fields in its column, separated by commas. Its reference (`record_fields`) reduces each field as its scalar case does, adds the nulls of all fields, and adds the bit patterns of the float fields into the same sum modulo 2^64, as the scanners do. The reference reads one field at a time, so a wide file needs one column of memory at once.
-
-## Real-world and large-page inputs
-
-- [manifests/real-data.json](manifests/real-data.json) reads three public files that `tools/install.sh build real-data` installs under `tools/.local/installs/real-data/current/`. The NYC TLC yellow taxi file (January 2024, ZSTD, three row groups) has a double and an int64 column for the `zstd` tier. The ClickBench `hits_1` file (1,000,000 rows, 105 columns, SNAPPY) has its 105 fields as record cases in the `wide` tier, and its `Title` binary column in the `bytes` tier, where the bytes reduction and the length reduction read the same values. The six-times rewrite `hits_1x6` (6,000,000 rows, 18 row groups, 20,000-row pages) is the long wide case, also in `wide`.
-- [manifests/dictionary.json](manifests/dictionary.json) reads `data/bench/dictionary/v1/dict_pages_1048576.parquet`, written by `bench/generate.py --dictionary`. It has 1,048,576 rows: a string column of about 2^18 distinct values with nulls, and an int64 column of 2^20 distinct values. Each column chunk is one dictionary page and one data page, so single pages carry hundreds of thousands of values.
-
-The real-data cases are timed with their tiers, for example `--manifest bench/manifests/real-data.json --tier wide`. The wide and long cases read 105 columns, so their timed runs take longer than the scalar cases; a sample count below the default keeps them short (`--min-samples 3 --max-samples 3`).
-
-## Layout
-
-```text
-bench/
-  bench.py, bench_test.py   entry point and harness tests
-  generate.py               writes the Kikkon column-scan inputs (also run on demand)
-  harness/                  catalog, cases, caches, runner, reports, command line
-  manifests/                case selections
-  scan/                     zparq's scanner
-```
+It builds both versions, runs them in turns on eight files read, four written with Zstd, and five written with Snappy and a dictionary on every column, and prints for each the times, their ratio, the ratio of the instructions, and the peak memory. Instructions do not vary with the load of the machine, so they settle a difference of a few percent that the times leave open.

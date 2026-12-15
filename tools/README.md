@@ -10,19 +10,19 @@ bash tools/install.sh check all              # receipts, links, and smoke checks
 
 ## Peers
 
-- `python`: PyArrow, DuckDB, Polars, and DataFusion in a virtual environment on CPython 3.14; `tools/bin/peer-python` runs it. The reference readers, the writers of the test and benchmark inputs, and the Python stream adapters of the real-data peers (`peers/py/*_stream.py`). Every wheel is pinned by its SHA-256 in `python-requirements.txt`.
-- `parquet-rs`: `parquet-rs-scan`, `parquet-rs-dump`, and `parquet-rs-stream`, built from `peers/parquet-rs` with its `Cargo.lock`. The dump is validation's second, independent value oracle; the stream adapter reads every column as record batches.
+- `python`: PyArrow, DuckDB, Polars, and DataFusion in a virtual environment on CPython 3.14; `tools/bin/peer-python` runs it. The reference readers, the writers of the test and benchmark inputs, the Python stream adapters of the real-data peers (`peers/py/*_stream.py`), and the writers that the benchmarks time (`peers/py/table_write.py`). Every wheel is pinned by its SHA-256 in `python-requirements.txt`.
+- `parquet-rs`: `parquet-rs-scan`, `parquet-rs-dump`, `parquet-rs-stream`, and `parquet-rs-table`, built from `peers/parquet-rs` with its `Cargo.lock`. The dump is validation's second, independent value oracle; the stream adapter reads columns as record batches, and the table program writes a table from memory.
 - `arrow-cpp`: `arrow-cpp-scan`, `arrow-cpp-batches`, `arrow-cpp-rewrite`, and `arrow-cpp-stream`, built against the libparquet of the PyArrow wheel.
 - `clickhouse`: `clickhouse-local`, the release binary of a pinned ClickHouse LTS line, checked against its SHA-256 pin.
 - `parquet-glib`: `parquet-glib-scan`, against Arrow 23's C API from Fedora packages, extracted, not installed.
-- `zig-parquet`: `zig-parquet-scan` and `zig-parquet-c-scan`, with its Zig and its C codecs.
+- `zig-parquet`: `zig-parquet-stream`, which reads columns as record batches with its C codecs.
 - `parquet-testing`: the Apache Parquet test files, validation's conformance corpus.
 - `kcov`: line coverage of the unit tests, built against the system's libdw.
 - `real-data`: the real-world corpus, not programs. `peers/real-data/corpus.tsv` lists every file with its source, SHA-256, tier, use case, writer, codec, and row and field counts. Downloads (NYC TLC trips, ClickBench `hits` partitions, a text dataset with a revision-pinned URL) are fetched and checked against their pins. Generated files are written deterministically by `peers/real-data/corpus.py` with the pinned PyArrow and DuckDB (nested events, time series, a codec and page matrix, column counts, TPC-H lineitem and orders at scale factors 0.1 and 1, lineitem at 10, and a 100-million-row stream), and each is checked against its pin; `hits_1x6.parquet` is `hits_1` written six times by `make_long.py`. The files are linked from `.local/installs/real-data/current/`; `shape.py` checks each file's rows and fields. Validation's `real` mode and the benchmarks read them from there.
 
-Every scanner prints `rows=N nulls=N acc=N` for `FILE COLUMN REPEATS`. None of them uses more than one thread. The column-scan cases of the benchmarks follow the Kikkon/parquet-benchmark suite, a public comparison of Parquet readers: its row pattern, page-size split, and directory layout come from [write_parquet.py](https://github.com/Kikkon/parquet-benchmark/blob/main/write_parquet.py).
+Every scanner prints `rows=N nulls=N acc=N` for `FILE COLUMN REPEATS`. None of them uses more than one thread.
 
-The stream adapters read every column (or `--columns A,B`) as Arrow batches of 65,536 rows, and read every byte of every buffer. They print `pass rows=N batches=N`; with `--digest` they also print one `FIELD` line per column, the digests that validation's real-data check defines, so their output can be compared with `zparq-stream`'s. `--default-threads` keeps the tool's own thread count; without it each runs on one thread. `stream_smoke.py` checks each adapter against PyArrow's digests on a fixture of three row groups.
+The stream adapters read every column (or `--columns A,B`) as Arrow batches of 65,536 rows, and read every byte of a batch's rows once. A batch can be a slice of a larger array or share its strings with the batch before, and what belongs to other rows is not read. Those of the readers that can seek take `--rows A:B,C:D` as well, ranges of rows counted over the whole file. They print `pass rows=N batches=N`, and the Python ones the bytes they read; with `--digest` they also print one `FIELD` line per column, the digests that validation's real-data check defines, so their output can be compared with `zparq-stream`'s. `--default-threads` keeps the tool's own thread count; without it each runs on one thread. `stream_smoke.py` checks each adapter against PyArrow's digests on a fixture of two row groups.
 
 ## How an installation works
 

@@ -51,6 +51,7 @@ New here? [Install zparq](Installation), then follow [Getting started](Getting-S
 
 **Compare and develop**
 
+- [Performance](Performance): the time and memory of common jobs, beside other readers and writers.
 - [Comparing with other readers](Comparing-with-Other-Readers): when to take another one, and where values differ.
 - [References](References): the specifications behind it all.
 - [For contributors](For-Contributors): build, test, and measure a change.

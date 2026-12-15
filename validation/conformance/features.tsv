@@ -70,4 +70,4 @@ write: ENUM, JSON, and BSON annotations, from initSchema and from Arrow extensio
 read: ENUM and JSON as UTF-8, BSON as binary, on every read path	unit:[unit] - [Arrow records]: JSON and ENUM read as UTF-8 and BSON as binary, by annotation or converted type	unit:[failure] - [Arrow records]: JSON, ENUM, and BSON on a non-byte-array column are refused	conf:data/json.parquet	conf:data/bson.parquet	validation:conformance-record
 read: VARIANT, GEOMETRY, GEOGRAPHY, FILE, FINITE_VECTOR as their physical type	unit:[edge] - [Arrow records]: VARIANT, GEOMETRY, GEOGRAPHY, FILE, and FINITE_VECTOR read their physical type	conf:data/geospatial/geography-points.parquet	conf:shredded_variant/case-001.parquet	validation:conformance-record
 read: real-world corpus under default options (values, memory, time against PyArrow)	validation:real-values	validation:real-memory	validation:real-time
-read: every peer streams the real-world corpus with equal values	validation:real-peers-values	validation:real-peers
+read: every peer streams the real-world corpus with equal values	validation:real-peers-values

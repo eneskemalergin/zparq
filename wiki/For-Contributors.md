@@ -34,10 +34,11 @@ The comparisons need the other readers and the real files, about 8 GB in all. `t
 bash tools/install.sh build all
 ```
 
-There are three levels. A stage that passed is not run again until one of its inputs changes, so a small change costs its own stages:
+There are four commands. A stage that passed is not run again until one of its inputs changes, so a small change costs its own stages:
 
 - **`bash validation/run.sh dev`**, about a minute, while you work: the test corpus against parquet-rs, the small real files against PyArrow, and the instructions that 48 recorded runs take.
 - **`bash validation/run.sh release`**, ten to fifteen minutes, before a change is merged: also random tables, damaged files, failed allocations, leaks, and the files that zparq writes, read back by three readers.
+- **`bash validation/run.sh peers`**, after a change to `tools/`: the values of seven other readers on the real files.
 - **`--deep`** runs every check in its longest form, after a change to a parser or to a bounds check.
 
 `validation/README.md` describes each stage. A run leaves its logs in `tmp/validation/`.
@@ -48,10 +49,11 @@ Time alone misleads: the same program can take a tenth more or less from one bui
 
 ```sh
 python3 bench/compare.py main            # this tree against main, about a minute
-bash validation/run.sh peers             # zparq against seven readers on the real files
+python3 bench/bench.py run columns       # zparq beside the other readers, about two minutes
+python3 bench/report.py                  # the tables of README.md, bench/, and this wiki
 ```
 
-`compare.py` reads and writes a set of files with both versions in turns, and prints time, instructions, and peak memory. When a change is meant to cost or save work, `validation/checks/work.py --record` writes the new counts.
+`compare.py` reads and writes a set of files with both versions in turns, and prints time, instructions, and peak memory. When a change is meant to cost or save work, `validation/checks/work.py --record` writes the new counts. `bench/README.md` says how the [published numbers](Performance) are taken.
 
 ## Rules that a change keeps
 

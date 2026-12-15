@@ -1,6 +1,6 @@
 # Metadata and statistics
 
-A Parquet file says more about itself than its schema: pairs of text that a program stores with it, the order of its rows, and for each part of each column the smallest and largest value. Readers use the last two to skip what they do not need, so what stands there has to be right.
+A Parquet file says more about itself than its schema: pairs of text that a program stores with it, the order of its rows, and for each part of each column the smallest and largest value. Readers trust the last two to save a sort or to skip what they do not need, so what stands there has to be right.
 
 ## Key-value metadata
 
@@ -44,7 +44,7 @@ INT96 chunks get neither index.
 
 ## Long bounds
 
-A column of long texts has long bounds, twice for every page. `truncate_bounds` cuts BYTE_ARRAY bounds longer than that many bytes. The minimum keeps a prefix, and the maximum keeps a prefix with its last byte raised, so every value still lies between them. Both are marked inexact.
+A column of long texts has long bounds, twice for every page. `truncate_bounds` cuts BYTE_ARRAY bounds longer than that many bytes. The minimum keeps a prefix, and the maximum keeps a prefix with its last byte raised, so every value still lies between them. A bound that was cut is marked inexact.
 
 - Bounds of a STRING, ENUM, or JSON column are cut between two characters, and the maximum's last character is raised to the next one, so they are text as well.
 - A bound that has no shorter one is kept whole and exact, such as a maximum whose prefix is all `0xff` bytes, or a text whose first character is longer than the limit.

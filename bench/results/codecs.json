@@ -1,0 +1,93 @@
+{
+ "machine": {"processor": "AMD Ryzen 9 3950X", "zig": "0.16.0", "tools": {"parquet-rs": "57.3.1", "arrow-cpp": "25.0.1", "pyarrow": "25.0.1", "duckdb": "1.5.5", "polars": "2.1.0", "datafusion": "55.0.0", "clickhouse": "26.8.46.6", "zig-parquet": "0.3.0"}},
+ "cases": {
+  "taxi-write": {"input": "3.0 million rows of 19 columns, mostly numbers", "zparq": "cea9658", "rounds": 5, "lanes": {
+    "uncompressed": {"ms": 388.8, "wall_ms": 415.13, "start_ms": 427.96, "rounds_ms": [820.0, 893.4, 996.6, 827.6, 816.8], "instructions": 2972151880, "bytes": 79143822, "added_mib": 31.0},
+    "snappy": {"ms": 498.8, "wall_ms": 526.74, "start_ms": 439.61, "rounds_ms": [1001.0, 1164.9, 1081.0, 960.3, 938.4], "instructions": 3631821618, "bytes": 60577484, "added_mib": 24.8},
+    "lz4_raw": {"ms": 478.83, "wall_ms": 509.63, "start_ms": 449.53, "rounds_ms": [977.2, 1003.8, 1003.5, 940.1, 928.4], "instructions": 3866784473, "bytes": 60237150, "added_mib": 24.8},
+    "gzip": {"ms": 779.48, "wall_ms": 787.3, "start_ms": 441.19, "rounds_ms": [1378.5, 1305.7, 1223.6, 1220.7, 1372.2], "instructions": 6449304752, "bytes": 47920735, "added_mib": 19.8},
+    "zstd-1": {"ms": 675.63, "wall_ms": 685.88, "start_ms": 393.65, "rounds_ms": [1215.2, 1253.1, 1175.9, 1093.4, 1069.3], "instructions": 6098450038, "bytes": 49658004, "added_mib": 23.2},
+    "zstd-3": {"ms": 682.83, "wall_ms": 691.53, "start_ms": 403.64, "rounds_ms": [1086.5, 1463.1, 1227.4, 1257.1, 1347.1], "instructions": 7019920680, "bytes": 46523949, "added_mib": 21.9},
+    "zstd-9": {"ms": 2389.95, "wall_ms": 2410.53, "start_ms": 424.34, "rounds_ms": [2855.7, 3156.2, 2927.4, 2814.3, 3130.0], "instructions": 26147970666, "bytes": 46360088, "added_mib": 25.9},
+    "brotli-4": {"ms": 1668.3, "wall_ms": 1688.79, "start_ms": 424.94, "rounds_ms": [2161.2, 2287.6, 2414.2, 2112.2, 2093.2], "instructions": 14654292192, "bytes": 46335187, "added_mib": 30.1},
+    "zstd-3-auto": {"ms": 750.57, "wall_ms": 758.97, "start_ms": 446.21, "rounds_ms": [1252.8, 1406.9, 1314.7, 1235.1, 1196.8], "instructions": 7074257199, "bytes": 46523949, "added_mib": 21.4}
+  }},
+  "taxi-read": {"input": "3.0 million rows of 19 columns, mostly numbers", "zparq": "cea9658", "rounds": 5, "lanes": {
+    "uncompressed": {"ms": 92.29, "wall_ms": 93.52, "start_ms": 1.11, "rounds_ms": [96.6, 114.9, 93.4, 178.0, 137.2], "instructions": 736428024, "peak_mib": 11.7, "bytes": 79143822, "added_mib": 31.0},
+    "snappy": {"ms": 113.68, "wall_ms": 114.59, "start_ms": 1.14, "rounds_ms": [125.1, 114.8, 121.7, 190.8, 187.0], "instructions": 996932544, "peak_mib": 11.2, "bytes": 60577484, "added_mib": 24.8},
+    "lz4_raw": {"ms": 107.25, "wall_ms": 108.13, "start_ms": 1.13, "rounds_ms": [114.2, 108.4, 111.1, 213.1, 178.5], "instructions": 992230652, "peak_mib": 11.8, "bytes": 60237150, "added_mib": 24.7},
+    "gzip": {"ms": 233.69, "wall_ms": 235.95, "start_ms": 1.11, "rounds_ms": [234.8, 245.8, 320.0, 371.2, 293.2], "instructions": 1892033766, "peak_mib": 10.5, "bytes": 47920735, "added_mib": 19.6},
+    "zstd-1": {"ms": 192.33, "wall_ms": 193.84, "start_ms": 1.13, "rounds_ms": [193.5, 201.1, 244.8, 358.7, 240.7], "instructions": 1879666308, "peak_mib": 12.2, "bytes": 49658004, "added_mib": 23.3},
+    "zstd-3": {"ms": 206.26, "wall_ms": 208.73, "start_ms": 1.12, "rounds_ms": [207.4, 208.9, 220.3, 261.4, 245.5], "instructions": 2026627935, "peak_mib": 10.8, "bytes": 46523949, "added_mib": 21.4},
+    "zstd-9": {"ms": 198.38, "wall_ms": 199.7, "start_ms": 1.14, "rounds_ms": [213.4, 199.5, 216.7, 362.4, 316.6], "instructions": 1993414811, "peak_mib": 10.9, "bytes": 46360088, "added_mib": 26.2},
+    "brotli-4": {"ms": 400.27, "wall_ms": 403.67, "start_ms": 1.12, "rounds_ms": [416.8, 401.4, 435.4, 571.2, 518.9], "instructions": 3525825251, "peak_mib": 11.1, "bytes": 46335187, "added_mib": 29.9},
+    "zstd-3-auto": {"ms": 205.81, "wall_ms": 207.71, "start_ms": 1.13, "rounds_ms": [210.9, 216.1, 206.9, 371.6, 263.1], "instructions": 2026627969, "peak_mib": 10.9, "bytes": 46523949, "added_mib": 21.6}
+  }},
+  "orders-write": {"input": "600,000 order lines, numbers and text", "zparq": "cea9658", "rounds": 5, "lanes": {
+    "uncompressed": {"ms": 131.64, "wall_ms": 148.03, "start_ms": 96.02, "rounds_ms": [227.7, 231.1, 245.0, 242.9, 254.8], "instructions": 1007170095, "bytes": 29968947, "added_mib": 30.8},
+    "snappy": {"ms": 150.24, "wall_ms": 160.86, "start_ms": 97.66, "rounds_ms": [247.9, 254.8, 255.2, 275.5, 250.0], "instructions": 1170549708, "bytes": 17143098, "added_mib": 19.0},
+    "lz4_raw": {"ms": 151.76, "wall_ms": 163.71, "start_ms": 99.29, "rounds_ms": [251.0, 266.8, 259.0, 282.7, 265.8], "instructions": 1193577656, "bytes": 17851261, "added_mib": 19.8},
+    "gzip": {"ms": 217.94, "wall_ms": 221.28, "start_ms": 96.77, "rounds_ms": [314.7, 330.2, 323.1, 317.9, 320.5], "instructions": 2071292282, "bytes": 13844924, "added_mib": 17.0},
+    "zstd-1": {"ms": 183.18, "wall_ms": 184.17, "start_ms": 96.78, "rounds_ms": [281.1, 297.0, 306.6, 298.0, 280.0], "instructions": 1820917200, "bytes": 14019337, "added_mib": 18.7},
+    "zstd-3": {"ms": 202.06, "wall_ms": 203.54, "start_ms": 97.56, "rounds_ms": [299.6, 318.9, 333.4, 323.8, 305.1], "instructions": 2016847104, "bytes": 13773319, "added_mib": 18.0},
+    "zstd-9": {"ms": 826.59, "wall_ms": 831.46, "start_ms": 96.48, "rounds_ms": [929.8, 964.8, 969.4, 1001.1, 923.1], "instructions": 10543976210, "bytes": 13200385, "added_mib": 18.8},
+    "brotli-4": {"ms": 497.41, "wall_ms": 501.75, "start_ms": 98.19, "rounds_ms": [625.8, 600.3, 595.6, 600.9, 597.1], "instructions": 4230891241, "bytes": 13694881, "added_mib": 33.2},
+    "zstd-3-auto": {"ms": 213.84, "wall_ms": 214.59, "start_ms": 100.17, "rounds_ms": [314.0, 318.4, 337.8, 330.0, 342.9], "instructions": 2177126590, "bytes": 13161722, "added_mib": 17.1}
+  }},
+  "orders-read": {"input": "600,000 order lines, numbers and text", "zparq": "cea9658", "rounds": 5, "lanes": {
+    "uncompressed": {"ms": 37.16, "wall_ms": 37.73, "start_ms": 1.11, "rounds_ms": [43.1, 44.4, 38.3, 45.3, 40.8], "instructions": 231948754, "peak_mib": 16.2, "bytes": 29968947, "added_mib": 30.7},
+    "snappy": {"ms": 45.03, "wall_ms": 45.54, "start_ms": 1.14, "rounds_ms": [46.2, 49.8, 52.5, 50.7, 48.8], "instructions": 339861272, "peak_mib": 13.9, "bytes": 17143098, "added_mib": 18.8},
+    "lz4_raw": {"ms": 40.98, "wall_ms": 41.51, "start_ms": 1.13, "rounds_ms": [45.5, 43.5, 42.9, 42.1, 47.2], "instructions": 325728485, "peak_mib": 14.2, "bytes": 17851261, "added_mib": 19.8},
+    "gzip": {"ms": 66.57, "wall_ms": 68.8, "start_ms": 1.11, "rounds_ms": [71.1, 77.9, 68.4, 73.4, 67.7], "instructions": 547145876, "peak_mib": 14.1, "bytes": 13844924, "added_mib": 16.9},
+    "zstd-1": {"ms": 56.22, "wall_ms": 57.04, "start_ms": 1.13, "rounds_ms": [62.8, 62.3, 57.3, 60.6, 62.7], "instructions": 530151282, "peak_mib": 14.4, "bytes": 14019337, "added_mib": 18.6},
+    "zstd-3": {"ms": 57.02, "wall_ms": 58.08, "start_ms": 1.12, "rounds_ms": [61.4, 60.4, 60.3, 58.3, 58.1], "instructions": 582688309, "peak_mib": 12.9, "bytes": 13773319, "added_mib": 18.0},
+    "zstd-9": {"ms": 54.44, "wall_ms": 54.85, "start_ms": 1.14, "rounds_ms": [62.1, 62.4, 55.6, 59.7, 57.2], "instructions": 539142081, "peak_mib": 13.2, "bytes": 13200385, "added_mib": 18.8},
+    "brotli-4": {"ms": 103.79, "wall_ms": 104.67, "start_ms": 1.12, "rounds_ms": [112.5, 111.5, 104.9, 138.9, 111.8], "instructions": 936086709, "peak_mib": 14.7, "bytes": 13694881, "added_mib": 33.3},
+    "zstd-3-auto": {"ms": 55.74, "wall_ms": 56.77, "start_ms": 1.13, "rounds_ms": [64.5, 59.4, 57.0, 69.5, 56.9], "instructions": 585094771, "peak_mib": 12.9, "bytes": 13161722, "added_mib": 17.1}
+  }},
+  "reviews-write": {"input": "25,000 film reviews, long text", "zparq": "cea9658", "rounds": 5, "lanes": {
+    "uncompressed": {"ms": 17.1, "wall_ms": 45.4, "start_ms": 42.58, "rounds_ms": [60.7, 66.9, 68.4, 60.1, 59.7], "instructions": 39991174, "bytes": 33237956, "added_mib": 2.1},
+    "snappy": {"ms": 95.3, "wall_ms": 96.14, "start_ms": 41.41, "rounds_ms": [143.1, 144.1, 144.1, 137.0, 136.7], "instructions": 441879847, "bytes": 20484568, "added_mib": 2.7},
+    "lz4_raw": {"ms": 89.79, "wall_ms": 90.29, "start_ms": 41.96, "rounds_ms": [134.5, 147.4, 135.5, 132.1, 131.7], "instructions": 588343829, "bytes": 21061085, "added_mib": 2.4},
+    "gzip": {"ms": 178.69, "wall_ms": 180.04, "start_ms": 44.01, "rounds_ms": [233.4, 252.1, 226.5, 226.7, 222.7], "instructions": 1380344490, "bytes": 14044201, "added_mib": 2.7},
+    "zstd-1": {"ms": 128.49, "wall_ms": 129.06, "start_ms": 42.08, "rounds_ms": [176.8, 181.0, 171.6, 170.6, 174.3], "instructions": 1300565196, "bytes": 14196697, "added_mib": 3.1},
+    "zstd-3": {"ms": 209.95, "wall_ms": 211.19, "start_ms": 41.67, "rounds_ms": [350.9, 295.1, 256.5, 251.6, 253.5], "instructions": 1593857188, "bytes": 12575817, "added_mib": 3.8},
+    "zstd-9": {"ms": 803.34, "wall_ms": 808.28, "start_ms": 41.65, "rounds_ms": [943.1, 965.2, 864.7, 873.5, 845.0], "instructions": 8099221167, "bytes": 11596247, "added_mib": 12.7},
+    "brotli-4": {"ms": 610.68, "wall_ms": 614.26, "start_ms": 41.74, "rounds_ms": [664.8, 697.1, 669.5, 668.3, 652.4], "instructions": 4347347183, "bytes": 12799017, "added_mib": 11.1},
+    "zstd-3-auto": {"ms": 242.14, "wall_ms": 243.56, "start_ms": 41.1, "rounds_ms": [284.2, 300.1, 288.7, 291.8, 283.2], "instructions": 1827148255, "bytes": 12575817, "added_mib": 4.5}
+  }},
+  "reviews-read": {"input": "25,000 film reviews, long text", "zparq": "cea9658", "rounds": 5, "lanes": {
+    "uncompressed": {"ms": 13.26, "wall_ms": 13.78, "start_ms": 1.11, "rounds_ms": [14.4, 15.3, 16.7, 25.6, 22.6], "instructions": 32201818, "peak_mib": 14.8, "bytes": 33237956, "added_mib": 1.9},
+    "snappy": {"ms": 30.24, "wall_ms": 30.74, "start_ms": 1.14, "rounds_ms": [31.9, 31.4, 32.4, 35.4, 39.0], "instructions": 216656530, "peak_mib": 13.1, "bytes": 20484568, "added_mib": 2.6},
+    "lz4_raw": {"ms": 20.56, "wall_ms": 20.9, "start_ms": 1.13, "rounds_ms": [22.7, 25.1, 29.7, 21.7, 34.4], "instructions": 153019784, "peak_mib": 14.4, "bytes": 21061085, "added_mib": 2.6},
+    "gzip": {"ms": 51.36, "wall_ms": 51.96, "start_ms": 1.11, "rounds_ms": [53.9, 56.6, 54.8, 52.5, 56.3], "instructions": 461159103, "peak_mib": 14.4, "bytes": 14044201, "added_mib": 2.7},
+    "zstd-1": {"ms": 37.52, "wall_ms": 38.08, "start_ms": 1.13, "rounds_ms": [42.1, 40.0, 40.3, 38.6, 57.6], "instructions": 377168286, "peak_mib": 14.7, "bytes": 14196697, "added_mib": 2.7},
+    "zstd-3": {"ms": 42.26, "wall_ms": 42.81, "start_ms": 1.12, "rounds_ms": [46.2, 46.6, 45.0, 44.3, 43.4], "instructions": 509722720, "peak_mib": 14.4, "bytes": 12575817, "added_mib": 3.7},
+    "zstd-9": {"ms": 40.77, "wall_ms": 41.11, "start_ms": 1.14, "rounds_ms": [45.1, 41.9, 68.6, 42.9, 49.6], "instructions": 465027021, "peak_mib": 14.4, "bytes": 11596247, "added_mib": 12.7},
+    "brotli-4": {"ms": 103.8, "wall_ms": 105.06, "start_ms": 1.12, "rounds_ms": [120.3, 106.0, 108.1, 137.4, 104.9], "instructions": 923184275, "peak_mib": 16.2, "bytes": 12799017, "added_mib": 11.1},
+    "zstd-3-auto": {"ms": 44.38, "wall_ms": 45.12, "start_ms": 1.13, "rounds_ms": [46.7, 47.6, 45.5, 47.9, 49.5], "instructions": 509722763, "peak_mib": 14.4, "bytes": 12575817, "added_mib": 4.8}
+  }},
+  "events-write": {"input": "1 million rows with lists and structs", "zparq": "cea9658", "rounds": 5, "lanes": {
+    "uncompressed": {"ms": 281.44, "wall_ms": 310.8, "start_ms": 161.15, "rounds_ms": [442.6, 443.9, 491.5, 458.5, 472.7], "instructions": 2781837417, "bytes": 35988692, "added_mib": 29.3},
+    "snappy": {"ms": 298.36, "wall_ms": 309.35, "start_ms": 161.26, "rounds_ms": [533.5, 536.3, 547.2, 576.1, 459.6], "instructions": 3088178561, "bytes": 23542500, "added_mib": 22.0},
+    "lz4_raw": {"ms": 306.39, "wall_ms": 318.98, "start_ms": 166.0, "rounds_ms": [472.4, 518.1, 473.2, 479.0, 474.1], "instructions": 3156829606, "bytes": 23005954, "added_mib": 21.5},
+    "gzip": {"ms": 403.36, "wall_ms": 406.36, "start_ms": 158.96, "rounds_ms": [601.0, 570.6, 562.3, 590.0, 564.0], "instructions": 4191712797, "bytes": 16386914, "added_mib": 17.8},
+    "zstd-1": {"ms": 356.5, "wall_ms": 367.61, "start_ms": 157.98, "rounds_ms": [514.5, 529.6, 652.4, 557.9, 532.6], "instructions": 3986068289, "bytes": 15337771, "added_mib": 17.6},
+    "zstd-3": {"ms": 363.29, "wall_ms": 380.84, "start_ms": 165.21, "rounds_ms": [528.5, 561.1, 554.9, 545.2, 584.8], "instructions": 4210177175, "bytes": 15002846, "added_mib": 18.3},
+    "zstd-9": {"ms": 1140.95, "wall_ms": 1174.64, "start_ms": 164.12, "rounds_ms": [1357.0, 1320.9, 1326.1, 1320.9, 1305.1], "instructions": 15931989251, "bytes": 15608023, "added_mib": 16.8},
+    "brotli-4": {"ms": 728.21, "wall_ms": 748.44, "start_ms": 165.21, "rounds_ms": [893.4, 1197.3, 928.6, 959.5, 899.6], "instructions": 7476953328, "bytes": 15075355, "added_mib": 30.3},
+    "zstd-3-auto": {"ms": 306.32, "wall_ms": 307.24, "start_ms": 159.76, "rounds_ms": [467.1, 501.5, 516.4, 487.8, 466.1], "instructions": 3416286369, "bytes": 11332025, "added_mib": 15.7}
+  }},
+  "events-read": {"input": "1 million rows with lists and structs", "zparq": "cea9658", "rounds": 5, "lanes": {
+    "uncompressed": {"ms": 87.34, "wall_ms": 89.02, "start_ms": 1.11, "rounds_ms": [99.7, 88.4, 97.2, 125.5, 95.9], "instructions": 707516615, "peak_mib": 14.1, "bytes": 35988692, "added_mib": 29.3},
+    "snappy": {"ms": 107.79, "wall_ms": 109.16, "start_ms": 1.14, "rounds_ms": [126.7, 111.3, 108.9, 114.7, 126.1], "instructions": 822633937, "peak_mib": 13.7, "bytes": 23542500, "added_mib": 22.3},
+    "lz4_raw": {"ms": 122.63, "wall_ms": 124.15, "start_ms": 1.13, "rounds_ms": [133.1, 123.8, 134.9, 136.2, 129.4], "instructions": 826184566, "peak_mib": 13.9, "bytes": 23005954, "added_mib": 21.6},
+    "gzip": {"ms": 137.8, "wall_ms": 139.8, "start_ms": 1.11, "rounds_ms": [138.9, 167.7, 160.9, 174.6, 150.8], "instructions": 1159553103, "peak_mib": 14.2, "bytes": 16386914, "added_mib": 17.8},
+    "zstd-1": {"ms": 116.91, "wall_ms": 118.21, "start_ms": 1.13, "rounds_ms": [118.0, 167.7, 180.4, 151.7, 138.3], "instructions": 1147686857, "peak_mib": 14.2, "bytes": 15337771, "added_mib": 17.6},
+    "zstd-3": {"ms": 141.39, "wall_ms": 143.79, "start_ms": 1.12, "rounds_ms": [142.5, 152.4, 148.0, 154.4, 175.7], "instructions": 1147626550, "peak_mib": 13.9, "bytes": 15002846, "added_mib": 18.7},
+    "zstd-9": {"ms": 130.93, "wall_ms": 132.3, "start_ms": 1.14, "rounds_ms": [162.0, 135.1, 140.2, 132.1, 147.4], "instructions": 1268193858, "peak_mib": 13.0, "bytes": 15608023, "added_mib": 16.9},
+    "brotli-4": {"ms": 197.75, "wall_ms": 199.62, "start_ms": 1.12, "rounds_ms": [204.4, 212.9, 198.9, 244.0, 239.9], "instructions": 1951944158, "peak_mib": 15.9, "bytes": 15075355, "added_mib": 30.4},
+    "zstd-3-auto": {"ms": 92.31, "wall_ms": 93.37, "start_ms": 1.13, "rounds_ms": [93.4, 96.2, 117.4, 124.6, 109.7], "instructions": 847926124, "peak_mib": 14.0, "bytes": 11332025, "added_mib": 15.5}
+  }}
+ }
+}

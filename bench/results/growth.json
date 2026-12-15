@@ -1,0 +1,38 @@
+{
+ "machine": {"processor": "AMD Ryzen 9 3950X", "zig": "0.16.0", "tools": {"parquet-rs": "57.3.1", "arrow-cpp": "25.0.1", "pyarrow": "25.0.1", "duckdb": "1.5.5", "polars": "2.1.0", "datafusion": "55.0.0", "clickhouse": "26.8.46.6", "zig-parquet": "0.3.0"}},
+ "cases": {
+  "600,000 rows": {"input": "order lines at scale 0.1, written by DuckDB", "zparq": "cea9658", "rounds": 1, "lanes": {
+    "zparq": {"ms": 44.71, "wall_ms": 79.89, "start_ms": 1.15, "rounds_ms": [45.9], "instructions": 341067529, "peak_mib": 13.7},
+    "parquet-rs": {"ms": 87.8, "wall_ms": 189.0, "start_ms": 1.35, "rounds_ms": [89.2], "instructions": 516480439, "peak_mib": 53.6},
+    "arrow-cpp": {"ms": 118.17, "wall_ms": 265.83, "start_ms": 9.49, "rounds_ms": [127.7], "instructions": 1221036145, "peak_mib": 133.2},
+    "pyarrow": {"ms": 128.27, "wall_ms": 226.68, "start_ms": 111.68, "rounds_ms": [239.9], "instructions": 1213275753, "peak_mib": 183.5},
+    "duckdb": {"ms": 183.63, "wall_ms": 300.08, "start_ms": 156.71, "rounds_ms": [340.3], "instructions": 1343472184, "peak_mib": 171.1},
+    "polars": {"ms": 154.89, "wall_ms": 464.78, "start_ms": 210.32, "rounds_ms": [365.2], "instructions": 497915621, "peak_mib": 255.0},
+    "datafusion": {"ms": 65.27, "wall_ms": 281.27, "start_ms": 141.78, "rounds_ms": [207.0], "instructions": 384349497, "peak_mib": 208.4},
+    "clickhouse": {"ms": 116.2, "wall_ms": 396.65, "start_ms": 79.7, "rounds_ms": [195.9], "instructions": 474700278, "peak_mib": 278.9},
+    "zig-parquet": {"ms": 362.8, "wall_ms": 491.7, "start_ms": 0.74, "rounds_ms": [363.5], "instructions": 4502121090, "peak_mib": 166.6}
+  }},
+  "6 million rows": {"input": "the same at scale 1", "zparq": "cea9658", "rounds": 1, "lanes": {
+    "zparq": {"ms": 510.01, "wall_ms": 742.6, "start_ms": 1.15, "rounds_ms": [511.2], "instructions": 3437816278, "peak_mib": 15.6},
+    "parquet-rs": {"ms": 841.32, "wall_ms": 1497.79, "start_ms": 1.35, "rounds_ms": [842.7], "instructions": 5244484119, "peak_mib": 93.4},
+    "arrow-cpp": {"ms": 1427.49, "wall_ms": 2082.39, "start_ms": 9.49, "rounds_ms": [1437.0], "instructions": 12389079051, "peak_mib": 351.7},
+    "pyarrow": {"ms": 1419.8, "wall_ms": 2434.76, "start_ms": 111.68, "rounds_ms": [1531.5], "instructions": 12308014433, "peak_mib": 398.5},
+    "duckdb": {"ms": 1528.2, "wall_ms": 2487.66, "start_ms": 156.71, "rounds_ms": [1684.9], "instructions": 13487202681, "peak_mib": 205.3},
+    "polars": {"ms": 1795.88, "wall_ms": 3013.99, "start_ms": 210.32, "rounds_ms": [2006.2], "instructions": 5046360733, "peak_mib": 1397.4},
+    "datafusion": {"ms": 762.44, "wall_ms": 1218.75, "start_ms": 141.78, "rounds_ms": [904.2], "instructions": 3913141135, "peak_mib": 470.4},
+    "clickhouse": {"ms": 757.51, "wall_ms": 1212.96, "start_ms": 79.7, "rounds_ms": [837.2], "instructions": 4779678022, "peak_mib": 543.1},
+    "zig-parquet": {"ms": 3270.07, "wall_ms": 5452.14, "start_ms": 0.74, "rounds_ms": [3270.8], "instructions": 45277277090, "peak_mib": 380.5}
+  }},
+  "60 million rows": {"input": "the same at scale 10", "zparq": "cea9658", "rounds": 1, "lanes": {
+    "zparq": {"ms": 5555.03, "wall_ms": 6741.15, "start_ms": 1.15, "rounds_ms": [5556.2], "instructions": 35745790701, "peak_mib": 15.2},
+    "parquet-rs": {"ms": 7420.4, "wall_ms": 7639.18, "start_ms": 1.35, "rounds_ms": [7421.8], "instructions": 55186512046, "peak_mib": 113.5},
+    "arrow-cpp": {"ms": 13518.53, "wall_ms": 13940.03, "start_ms": 9.49, "rounds_ms": [13528.0], "instructions": 132331176459, "peak_mib": 2202.4},
+    "pyarrow": {"ms": 13372.21, "wall_ms": 18098.73, "start_ms": 111.68, "rounds_ms": [13483.9], "instructions": 131510978242, "peak_mib": 2263.3},
+    "duckdb": {"ms": 15799.64, "wall_ms": 24585.82, "start_ms": 156.71, "rounds_ms": [15956.3], "instructions": 137424665174, "peak_mib": 246.5},
+    "polars": {"ms": 10442.12, "wall_ms": 10706.84, "start_ms": 210.32, "rounds_ms": [10652.4], "instructions": 53384434243, "peak_mib": 1383.2},
+    "datafusion": {"ms": 7120.1, "wall_ms": 7395.84, "start_ms": 141.78, "rounds_ms": [7261.9], "instructions": 41872091488, "peak_mib": 488.5},
+    "clickhouse": {"ms": 6619.91, "wall_ms": 7439.32, "start_ms": 79.7, "rounds_ms": [6699.6], "instructions": 50157330826, "peak_mib": 2438.7},
+    "zig-parquet": {"ms": 34948.52, "wall_ms": 38108.03, "start_ms": 0.74, "rounds_ms": [34949.3], "instructions": 455590887392, "peak_mib": 411.7}
+  }}
+ }
+}
