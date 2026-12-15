@@ -55,4 +55,4 @@ zparq returns these levels unchanged, and from them builds the layout Arrow uses
 
 ## Statistics and the page index
 
-The footer can give every column chunk a null count and, when the column's type has an order, its minimum and maximum. The page index gives the same per page, with the row each page starts at. A reader that needs only `id` 2500 to 2600 can skip whole row groups by their statistics and whole pages by their index. [Filters and pruning](Filters-and-Pruning) shows which ones zparq skips in this file, and [Writing files](Writing-Files#statistics-and-the-page-index) says what zparq writes.
+The footer can give every column chunk a null count and, when the column's type has an order, its minimum and maximum. The page index gives the same per page, with the row each page starts at. A reader that needs only `id` 2500 to 2600 can skip whole row groups by their statistics and whole pages by their index. [Filters and pruning](Filters-and-Pruning) shows which ones zparq skips in this file, and [Metadata and statistics](Metadata-and-Statistics#the-page-index) says what zparq writes.

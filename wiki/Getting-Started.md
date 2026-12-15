@@ -1,59 +1,10 @@
 # Getting started
 
-In this walk-through you build a program that opens a Parquet file and prints each column's path, row count, and null count. It runs on two small files from the repository's `tests/data`.
+In this walk-through you build a program that opens a Parquet file and prints each column's path, row count, and null count, and then one that writes a file. It takes a project that depends on zparq ([Installation](Installation)). All runs here are made in a copy of the zparq repository, where `zig build examples` builds the programs into `zig-out/bin`.
 
-## 1. Install Zig and the codec libraries
+## Read every column
 
-zparq needs Zig 0.16.0 or 0.17.1. Its page codecs, all but Snappy, are the reference C libraries, linked from the system; on Fedora they are these packages:
-
-```sh
-sudo dnf install libzstd-devel brotli-devel lz4-devel libdeflate-devel
-```
-
-- `libzstd-devel`: Zstd pages, and Zstd buffers in Arrow IPC.
-- `brotli-devel`: Brotli pages.
-- `lz4-devel`: LZ4 and LZ4_RAW pages, and LZ4 frames in Arrow IPC.
-- `libdeflate-devel`: Gzip pages.
-
-Snappy needs no package: zparq has its own encoder and decoder.
-
-## 2. Add the dependency
-
-Point your `build.zig.zon` at a copy of the zparq repository:
-
-```zig
-.dependencies = .{
-    .zparq = .{ .path = "../zparq" },
-},
-```
-
-Then import its module in `build.zig`. This `build.zig` builds the program below:
-
-```zig
-const std = @import("std");
-
-pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
-    const zparq = b.dependency("zparq", .{ .target = target, .optimize = optimize });
-    const exe = b.addExecutable(.{
-        .name = "consumer",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "zparq", .module = zparq.module("zparq") }},
-        }),
-    });
-    b.installArtifact(exe);
-}
-```
-
-The module links libc and the codec libraries itself, so a program that imports it needs nothing more.
-
-## 3. Read every column
-
-`main.zig` opens the file named on the command line, reads each leaf column of the first row group into one reusable [`ColumnChunk`](Reading-Columns#the-columnchunk), and prints the column's path, row count, and null count:
+`main.zig` opens the file named on the command line, reads each leaf column of the first row group into one reusable [`ColumnChunk`](Reading-Columns#the-columnchunk), and prints what it holds:
 
 ```zig
 const std = @import("std");
@@ -79,11 +30,7 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-`openFile` reads the footer, and the file stays open and borrowed until `reader.deinit()` ([Inside a Parquet file](Inside-a-Parquet-File) explains what the footer holds). `openBuffer` opens a file that is in memory, and `openFileRegion` one that lies inside another file, by its offset and size, such as a member that a ZIP archive stores uncompressed. Each `readColumnInto` decodes one column chunk into `batch` and keeps the batch's buffers for the next column, so the batch grows only when a column needs more than any before it.
-
-## 4. Run it
-
-From the repository root, `zig build examples` builds this program as `zig-out/bin/consumer`, with the other example programs. The runs name the files of `tests/data` by path.
+`openFile` reads the footer, and the file stays open and borrowed until `reader.deinit()` ([Inside a Parquet file](Inside-a-Parquet-File) explains what the footer holds). Each `readColumnInto` decodes one column chunk into `batch` and keeps the batch's buffers for the next column, so the batch grows only when a column needs more than any before it.
 
 `flat_plain.parquet` holds eight rows of seven flat columns, written by PyArrow:
 
@@ -109,9 +56,31 @@ items.list.element rows=4 nulls=4
 
 The path names the leaf, the strings inside the list, not the list itself. Its null count is 4 although only two strings are null: the null list, the empty list, and the two null strings are each an entry without a value. [Inside a Parquet file](Inside-a-Parquet-File#levels) shows the six entries those four rows become.
 
+## Write a file
+
+A writer takes the rows, a sink to write to, and `finish()` at the end. This one gets a table of 10,000 rows that the program holds in slices, described as Arrow arrays ([the whole program](Recipes#write-a-table-that-your-program-holds)):
+
+```zig
+var writer = try zparq.writer.RecordWriter.init(init.gpa, &sink.interface, &schema, .{});
+defer writer.deinit();
+try writer.writeArray(&table);
+try writer.setKeyValue("station", "roof");
+try writer.finish();
+```
+
+```console
+$ ./zig-out/bin/examples write zig-out/readings.parquet
+$ ./zig-out/bin/consumer zig-out/readings.parquet
+time rows=10000 nulls=0
+sensor rows=10000 nulls=0
+temperature rows=10000 nulls=200
+```
+
+The file is a standard one: PyArrow, DuckDB, Polars, and parquet-rs read it to the same values.
+
 ## Where next
 
-- [Reading columns](Reading-Columns): the `ColumnChunk` this loop reads into, and the cursors that read a column page by page.
+- [Recipes](Recipes): a program for each common job, such as rows by position, a file inside a ZIP archive, or the rows in Python.
 - [Record batches](Record-Batches): several columns read together as rows, which most programs want.
 - [Filters and pruning](Filters-and-Pruning): skipping row groups and pages that a filter rules out.
-- [Writing files](Writing-Files): the other direction.
+- [Writing files](Writing-Files): the three writers, and which one takes what you have.

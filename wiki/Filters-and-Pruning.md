@@ -3,11 +3,9 @@
 A filter decides what a `RecordBatchReader` reads, not which rows it returns. zparq skips the row groups whose statistics rule the filter out, and the pages whose page index does, then returns every row of what is left. Dropping the rows that do not match is the caller's job.
 
 ```zig
-const terms = [_]zparq.predicate.Term{.{ .field = 0, .op = .{ .between = .{
-    .lo = .{ .signed = 2500 },
-    .hi = .{ .signed = 2600 },
-} } }};
-var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .filter = &terms });
+const terms = [_]zparq.predicate.Term{.{ .field = 0, .op = .{ .between = .{ .lo = .{ .signed = lo }, .hi = .{ .signed = hi } } } }};
+var stream = try zparq.RecordBatchReader.init(gpa, reader, .{ .fields = &.{0}, .filter = &terms });
+defer stream.deinit();
 ```
 
 ## What a filter skips
@@ -86,4 +84,4 @@ Pruning only leaves out data that cannot match. Where the file says too little, 
 ## Where next
 
 - [Record batches](Record-Batches): the batch rules a filtered stream keeps, such as never spanning two row ranges unless `gather` is set.
-- [Writing files](Writing-Files#statistics-and-the-page-index): the statistics and page index zparq writes, which make its own files prunable.
+- [Metadata and statistics](Metadata-and-Statistics#the-page-index): the statistics and page index zparq writes, which make its own files prunable.

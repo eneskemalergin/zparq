@@ -1,13 +1,13 @@
 # Record batches
 
-Most programs that read Parquet want rows: several columns of the same records, a few thousand at a time, without holding a whole row group. `RecordBatchReader` streams exactly that. It reads the fields you select across pages and row groups, flat and repeated alike, and hands out batches of whole root records.
+Most programs that read Parquet want rows: several columns of the same records, a few thousand at a time, without holding a whole row group. `RecordBatchReader` streams exactly that. It reads the fields you select across pages and row groups, flat and repeated alike, and hands out batches of whole root records: a root record is one row of the table, with every list and struct in it.
 
 ```zig
-var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .max_rows = 400 });
+var stream = try zparq.RecordBatchReader.init(gpa, reader, .{ .fields = &.{0}, .max_rows = max_rows });
 defer stream.deinit();
 while (try stream.next()) |batch| {
     const ids = try batch.columns[0].values(i64);
-    // batch.rows records; ids is valid until the next call
+    try out.print("rows={d} ids {d} to {d}\n", .{ batch.rows, ids[0], ids[ids.len - 1] });
 }
 ```
 
@@ -42,7 +42,7 @@ Each row group ends in a batch of 200, because a batch never spans two row group
 The rules:
 
 - A batch never splits a root record. A record of a repeated field that alone exceeds `max_output_bytes` fails with `error.OutputTooLarge`, and no fragment of it is returned.
-- A batch never spans two row groups. It never spans two row ranges of one row group that a [filter](Filters-and-Pruning) or `rows` selects either, unless [`gather`](#scattered-rows) is set.
+- A batch never spans two row groups. It never spans two row ranges of one row group that a [filter](Filters-and-Pruning) or `rows` selects either, unless [`gather`](Rows-by-Range#many-short-ranges) is set.
 - A batch is shorter than `max_rows` only when the output limit, the end of a row group, or the end of a row range ends it. Page boundaries never end a batch: the stream decodes across them as the batch needs.
 - Every selected field returns the same rows, so `batch.columns` stay aligned.
 
@@ -52,62 +52,10 @@ The rules:
 - `columns` lists leaf columns in place of fields, by the index that `reader.findColumn("point.x")` gives. The batch has the top-level fields they lie in, in the order they are first listed, and a struct or a list holds only the listed columns. The others are not read. Setting both `fields` and `columns` fails with `error.InvalidOptions`.
 - Arrow has no map without its keys or its values, so with only one of them listed `nextArray` and `arrowSchema` fail with `error.UnsupportedNesting`. `next` returns the column.
 - `row_groups` selects and orders row groups. `null` reads all of them.
-- `rows` selects ranges of rows instead, as below. Setting both fails with `error.InvalidOptions`.
+- `rows` selects ranges of rows instead ([Rows by range](Rows-by-Range)). Setting both fails with `error.InvalidOptions`.
 - `reader.fieldIndex(name)` returns the index of the top-level field with exactly that name, or null. A nested name such as `point.x` is not a top-level field.
 
 `init` checks the options, the selection, and the first row group's chunks at once. A bad option or index fails there, with `InvalidOptions`, `ColumnOutOfRange`, `RowGroupOutOfRange`, or `RowOutOfRange`.
-
-## Reading rows by range
-
-A `RowRange` is the rows of one row group from `start` up to `end`, which is not included. `selectRows` moves an open stream to other ranges, so a program that looks up many places of a file opens one stream:
-
-```zig
-var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .rows = &.{} });
-defer stream.deinit();
-for (places) |place| {
-    try stream.selectRows(&.{.{ .group = place.group, .start = place.first, .end = place.first + 20 }});
-    while (try stream.next()) |batch| {
-        // the 20 rows of this place, in one batch or more
-    }
-}
-```
-
-- The ranges are read in the order given, and a batch never spans two of them. They may overlap, go back, or be empty.
-- With an OffsetIndex, a range starts at the page that holds its first row. Without one, its column chunk is read from the start.
-- A range that starts later in a page that is open reads on in it, and a chunk's dictionary is kept while the ranges stay in the chunk. Ranges in rising order therefore unpack each page once.
-- The fields and the filter stay as they were given to `init`. A filter narrows the ranges.
-- A range outside its row group fails with `error.RowOutOfRange` and leaves the stream as it was. After any other error, `selectRows` makes the stream usable again, as `rewind` does.
-
-### Finding rows by one field
-
-`batchRange()` gives the rows that the last batch from `next`, `nextArray`, or `nextArrow` holds. A filter skips pages, so counting the rows of the batches would not tell. A program that looks for a value reads that one field, notes the ranges that match, and reads the other fields only there:
-
-```zig
-var keys = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{protein}, .filter = &filter });
-defer keys.deinit();
-while (try keys.next()) |batch| {
-    const range = keys.batchRange();
-    for (0..batch.rows) |i| {
-        if (!std.mem.eql(u8, batch.columns[0].byteArray(i), wanted)) continue;
-        try matches.append(gpa, .{ .group = range.group, .start = range.start + i, .end = range.start + i + 1 });
-    }
-}
-```
-
-Join matches that follow each other into one range before you pass them to `rows` or `selectRows`.
-
-### Scattered rows
-
-Each range has batches of its own, so ten thousand single rows are ten thousand batches. With `gather` a batch is filled from as many ranges as fit:
-
-```zig
-var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .rows = matches.items, .gather = true });
-```
-
-- A batch holds the rows of ranges that follow each other in one row group, in order. A range that goes back, or one of another row group, starts a new batch.
-- With a filter, the ranges are those that the filter leaves.
-- `batchRange()` then gives the first and the last row of the batch, and other rows may lie between them.
-- Each column drops the unwanted rows as it decodes a page, and skips the pages without wanted rows when it has an OffsetIndex.
 
 ## What a batch holds
 

@@ -24,7 +24,7 @@ zparq writes both from the struct arrays and C streams of [Arrow exchange](Arrow
 `ipc.StreamWriter` and `ipc.FileWriter` take a schema at `init` and write it at once. The example program turns every batch of `pruning.parquet` into an IPC file with Zstd-compressed buffers:
 
 ```zig
-var records = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_rows = 1000 });
+var records = try zparq.RecordBatchReader.init(gpa, reader, .{ .max_rows = 1000 });
 var stream = zparq.arrow.exportRecordStream(records) catch |err| {
     records.deinit();
     return err;
@@ -33,10 +33,10 @@ defer stream.release.?(&stream);
 var schema: zparq.arrow.Schema = .{};
 if (stream.get_schema.?(&stream, &schema) != 0) return error.OutOfMemory;
 defer schema.release.?(&schema);
-const file = try std.Io.Dir.cwd().createFile(io, "pruning.arrow", .{});
-defer file.close(io);
+const file = try std.Io.Dir.cwd().createFile(init.io, path, .{});
+defer file.close(init.io);
 var buffer: [64 * 1024]u8 = undefined;
-var sink = file.writerStreaming(io, &buffer);
+var sink = file.writerStreaming(init.io, &buffer);
 var writer = try zparq.ipc.FileWriter.init(gpa, &sink.interface, &schema, .{ .compression = .zstd });
 defer writer.deinit();
 try writer.writeStream(&stream);

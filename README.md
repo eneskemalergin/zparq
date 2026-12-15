@@ -110,13 +110,14 @@ This is `validation/consumer/main.zig`, which the validation suite builds agains
 
 ## Documentation
 
-The [wiki](wiki/Home.md) follows a file from its bytes to Arrow arrays and back, with runs on the repository's test files:
+The [wiki](wiki/Home.md) has a program for each common job, and follows a file from its bytes to Arrow arrays and back. Every program and every output in it was run on the repository's test files:
 
-- **Start:** [Getting started](wiki/Getting-Started.md), [Inside a Parquet file](wiki/Inside-a-Parquet-File.md)
-- **Read:** [Reading columns](wiki/Reading-Columns.md), [Record batches](wiki/Record-Batches.md), [Filters and pruning](wiki/Filters-and-Pruning.md)
+- **Start:** [Installation](wiki/Installation.md), [Getting started](wiki/Getting-Started.md), [Recipes](wiki/Recipes.md), [Inside a Parquet file](wiki/Inside-a-Parquet-File.md)
+- **Read:** [Reading columns](wiki/Reading-Columns.md), [Record batches](wiki/Record-Batches.md), [Rows by range](wiki/Rows-by-Range.md), [Filters and pruning](wiki/Filters-and-Pruning.md)
+- **Write:** [Writing files](wiki/Writing-Files.md), [Codecs and encodings](wiki/Codecs-and-Encodings.md), [Metadata and statistics](wiki/Metadata-and-Statistics.md)
 - **Exchange:** [Arrow exchange](wiki/Arrow-Exchange.md), [Arrow IPC](wiki/Arrow-IPC.md)
-- **Write:** [Writing files](wiki/Writing-Files.md)
 - **Look things up:** [Memory and limits](wiki/Memory-and-Limits.md), [Errors](wiki/Errors.md), [Coverage](wiki/Coverage.md)
+- **Compare and develop:** [Comparing with other readers](wiki/Comparing-with-Other-Readers.md), [References](wiki/References.md), [For contributors](wiki/For-Contributors.md)
 
 The API reference, with every lifetime, limit, and error, is [`docs/api.md`](docs/api.md).
 

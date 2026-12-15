@@ -29,16 +29,21 @@ The read options choose the layout. `.spaced`, the default and Arrow's layout, g
 A repeated column comes back with its levels and with one slot per list element. For `nested_strings.parquet`, whose four rows are `null`, `[]`, `[null]`, and `["a", null, "bb"]`:
 
 ```zig
-var batch = try reader.readColumn(gpa, 0, 0, .{});
-defer batch.deinit(gpa);
 var list = try batch.listView(gpa);
 defer list.deinit(gpa);
 for (0..list.len()) |row| {
-    if (list.isNull(row)) continue; // a null list
-    const span = list.slots(row);
-    for (span.start..span.end) |slot| {
-        if (!batch.isNull(slot)) consume(batch.byteArray(slot));
+    try out.print("row {d}: ", .{row});
+    if (list.isNull(row)) {
+        try out.print("null\n", .{});
+        continue;
     }
+    const span = list.slots(row);
+    try out.print("[", .{});
+    for (span.start..span.end) |slot| {
+        if (slot > span.start) try out.print(", ", .{});
+        if (batch.isNull(slot)) try out.print("null", .{}) else try out.print("\"{s}\"", .{batch.byteArray(slot)});
+    }
+    try out.print("]\n", .{});
 }
 ```
 
@@ -64,11 +69,11 @@ Six level entries, one per row for the first three rows and three for the last, 
 `ColumnCursor` reads a flat leaf one stored page at a time and hands out borrowed views of at most `max_rows` rows:
 
 ```zig
-var column = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 300 });
+var column = try zparq.ColumnCursor.init(reader, 0, 0, .{ .max_rows = max_rows });
 defer column.deinit();
 while (try column.next()) |view| {
     const ids = try view.values(i64);
-    // ids and view.isNull(i) are valid until the next call
+    try out.print("view rows={d} ids {d} to {d}\n", .{ view.len, ids[0], ids[ids.len - 1] });
 }
 ```
 
@@ -95,11 +100,14 @@ Each view here is one page. The cursor allowed 300 rows, but every view stopped 
 A repeated leaf is read one root record at a time: a `RecordBatchReader` with `max_rows = 1`. Each `next()` returns a batch of one record, and `columns[0].batch` holds all of that record's entries, even when they cross a page boundary. The batch is borrowed as a cursor view is.
 
 ```zig
-var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .max_rows = 1 });
+var stream = try zparq.RecordBatchReader.init(gpa, reader, .{ .fields = &.{0}, .max_rows = 1 });
 defer stream.deinit();
-while (try stream.next()) |batch| {
-    const record = batch.columns[0].batch; // one root record
-    consume(record);
+var n: usize = 0;
+while (try stream.next()) |batch| : (n += 1) {
+    const record = batch.columns[0].batch;
+    try out.print("record {d}: entries={d} definition:", .{ n, record.len });
+    for (record.definitionLevels().?) |level| try out.print(" {d}", .{level});
+    try out.print("\n", .{});
 }
 ```
 

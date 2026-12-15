@@ -154,6 +154,34 @@ def batches_and_pages(t):
     return f
 
 
+# The rows of the recipe `rows tests/data/pruning.parquet 997 1003`.
+FIRST, END = 997, 1003
+
+
+def row_range(t):
+    """Six rows on both sides of a row group boundary, and the pages of each column that hold them."""
+    f = Figure(t, width=740, height=230, xlim=(-420, 3040), ylim=(0, 10))
+    for name, y in (("id pages", 7.0), ("key pages", 5.4), ("name pages", 3.8)):
+        f.text(-40, y, name, t["ink2"], 12, "end", "middle")
+        for g in range(3):
+            starts = PAGE_STARTS[name.split()[0]][g] + [GROUP_ROWS]
+            for a, b in zip(starts, starts[1:]):
+                lo, hi = g * GROUP_ROWS + a, g * GROUP_ROWS + b
+                read = lo < END and hi > FIRST
+                fill = t["accent"] if read else t["cell"]
+                f.box(lo, hi, y - 0.55, y + 0.55, fill, stroke=t["bg"], width=1.5)
+                if read:
+                    f.text((lo + hi) / 2, y, f"{hi - lo}", f.ink_on(fill), 11, "middle", "middle", mono=True)
+    for g in range(4):
+        f.vline(g * GROUP_ROWS, 2.6, 8.1, t["ink2"], 1.2, "4 3")
+    for g in range(3):
+        f.text(g * GROUP_ROWS + GROUP_ROWS / 2, 9.1, f"row group {g}", t["ink"], 12, "middle", "middle")
+    f.vline((FIRST + END) / 2, 2.2, 8.4, t["ink"], 2.2)
+    f.text(1060, 2.2, "rows 997 to 1002", t["ink"], 12, "start", "middle")
+    f.axis(0, 3000, 1.3, ticks=range(0, 3001, 500))
+    return f
+
+
 # The filter `id between 2500 and 2600` against the statistics and the ColumnIndex.
 LO, HI = 2500, 2600
 
@@ -196,6 +224,7 @@ FIGURES = [
     ("file-layout", file_layout),
     ("levels", levels),
     ("batches-and-pages", batches_and_pages),
+    ("row-range", row_range),
     ("pruning", pruning),
 ]
 

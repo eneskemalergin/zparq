@@ -20,15 +20,37 @@ flowchart TB
 
 <p align="center"><sub><b>Figure 1.</b> The thick lines are the usual path: a file opened by a <code>Reader</code>, streamed as batches of whole records, handed out as Arrow arrays, and written back as Parquet.</sub></p>
 
-## What do you want to do?
+## Where to start
 
-- [Getting started](Getting-Started): build a program that reads every column of a file.
-- [Reading columns](Reading-Columns): read one column whole, or page by page.
-- [Record batches](Record-Batches): stream several columns as rows, in batches of whole records.
+New here? [Install zparq](Installation), then follow [Getting started](Getting-Started), which reads a file and writes one. If you came with a job, [Recipes](Recipes) probably has the program for it.
+
+**Read**
+
+- [Reading columns](Reading-Columns): one column, whole or page by page.
+- [Record batches](Record-Batches): several columns as rows, in batches of whole records.
+- [Rows by range](Rows-by-Range): any rows of a file, few or many, by their numbers.
 - [Filters and pruning](Filters-and-Pruning): skip the row groups and pages a filter rules out.
+
+**Write**
+
+- [Writing files](Writing-Files): the three writers, and which one takes what you have.
+- [Codecs and encodings](Codecs-and-Encodings): make files smaller, or faster to read.
+- [Metadata and statistics](Metadata-and-Statistics): what a file says about itself, and how readers use it.
+
+**Exchange**
+
 - [Arrow exchange](Arrow-Exchange): export arrays and streams to Arrow code, or import them.
 - [Arrow IPC](Arrow-IPC): write and read Arrow streams and files.
-- [Writing files](Writing-Files): write Parquet from columns, primitive batches, or Arrow arrays.
-- [Memory and limits](Memory-and-Limits): every buffer's limit, the error it returns, and what it leaves out.
 
-For background, [Inside a Parquet file](Inside-a-Parquet-File) explains the file's structure before any call, [Errors](Errors) lists the named failures, and [Coverage](Coverage) lists what zparq reads and writes.
+**Look things up**
+
+- [Inside a Parquet file](Inside-a-Parquet-File): the file's structure, before any call.
+- [Memory and limits](Memory-and-Limits): every buffer's limit, the error it returns, and what it leaves out.
+- [Errors](Errors): the named failures, and what each one leaves behind.
+- [Coverage](Coverage): what zparq reads and writes, and how that is checked.
+
+**Compare and develop**
+
+- [Comparing with other readers](Comparing-with-Other-Readers): when to take another one, and where values differ.
+- [References](References): the specifications behind it all.
+- [For contributors](For-Contributors): build, test, and measure a change.

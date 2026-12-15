@@ -39,11 +39,12 @@ sequenceDiagram
 `readRowGroup` rebuilds standard structs, three-level lists, and maps, including null parents, empty containers, and nullable elements, and maps the logical types to Arrow layouts. `logical_types.parquet` holds one column of each, written by PyArrow. The example program prints the Arrow name and format string of each field:
 
 ```zig
-var exported = try zparq.readRowGroup(gpa, &reader, 0);
+var exported = try zparq.readRowGroup(gpa, reader, 0);
 defer exported.deinit();
 const schema = exported.schema;
+try out.print("struct format={s} rows={d}\n", .{ std.mem.span(schema.format.?), exported.array.length });
 for (schema.children.?[0..@intCast(schema.n_children)]) |child| {
-    // std.mem.span(child.name.?), std.mem.span(child.format.?)
+    try out.print("  {s:<10} {s}\n", .{ std.mem.span(child.name.?), std.mem.span(child.format.?) });
 }
 ```
 
@@ -75,7 +76,7 @@ struct format=+s rows=4
 
 `arrow.importArray(allocator, &array, &schema)` copies a primitive array into a `ColumnChunk`. It accepts booleans (`b`), 32- and 64-bit integers, signed or unsigned (`i`, `I`, `l`, `L`), floats (`f`, `g`), binary and UTF-8, and their large forms (`z`, `u`, `Z`, `U`), binary and UTF-8 views (`vz`, `vu`), and fixed-size binary (`w:N`). Sliced and unaligned input is accepted. Integers keep their bits, so an unsigned array comes back as the same bits in a signed type. A null slot is empty.
 
-`importArray` does not take the producer's release responsibility. It borrows the buffers for the call, and the caller guarantees the pointers are readable. Metadata validation cannot prove that they are. Struct arrays go into a Parquet file through `RecordWriter`, as [Writing files](Writing-Files#from-arrow) describes.
+`importArray` does not take the producer's release responsibility. It borrows the buffers for the call, and the caller guarantees the pointers are readable. Metadata validation cannot prove that they are. Struct arrays go into a Parquet file through `RecordWriter`, as [Writing files](Writing-Files#from-arrow-recordwriter) describes.
 
 ## Who frees what
 

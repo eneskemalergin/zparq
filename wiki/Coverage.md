@@ -20,7 +20,7 @@ This page is the support matrix: what zparq reads and writes, by physical type, 
 
 ## Logical types
 
-Reading a column gives physical values, whatever the annotation. The annotation matters when values become Arrow arrays ([Arrow exchange](Arrow-Exchange#a-whole-row-group)) and when Arrow arrays become a file ([Writing files](Writing-Files#from-arrow)).
+Reading a column gives physical values, whatever the annotation. The annotation matters when values become Arrow arrays ([Arrow exchange](Arrow-Exchange#a-whole-row-group)) and when Arrow arrays become a file ([Writing files](Writing-Files#from-arrow-recordwriter)).
 
 | Annotation             | To Arrow | From Arrow |
 | ---------------------- | -------- | ---------- |
@@ -71,7 +71,7 @@ Reading a column gives physical values, whatever the annotation. The annotation 
 - PLAIN_DICTIONARY is the deprecated name of the same dictionary scheme. zparq writes RLE_DICTIONARY pages after a PLAIN dictionary page.
 - A BOOLEAN column's dictionary pages, in either dictionary encoding, and ALP pages are refused with `UnsupportedEncoding`.
 - BIT_PACKED is read only as the deprecated level encoding. As a value encoding it is refused.
-- Which encodings a writer uses, and for which types, is in [Writing files](Writing-Files#options).
+- Which encodings a writer uses, and for which types, is in [Codecs and encodings](Codecs-and-Encodings#encodings).
 
 | Codec        | Read | Write |
 | ------------ | ---- | ----- |

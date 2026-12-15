@@ -32,7 +32,11 @@ const fields = [_]zparq.writer.Field{
     .{ .name = "i64", .physical_type = .int64 },
     .{ .name = "s", .physical_type = .byte_array, .utf8 = true },
 };
-// views: one ColumnView per column, each covering the batch read with readColumnInto
+```
+
+Each column was read whole, with `readColumnInto`, and has a `ColumnView` over its batch. The writer takes the views of one row group at once:
+
+```zig
 var writer = try zparq.writer.Writer.init(gpa, &sink.interface, &fields, .{ .compression = .zstd, .page_version = .v2 });
 defer writer.deinit();
 try writer.writeBatch(&views);
@@ -62,13 +66,13 @@ same as the source columns: True
 
 - `writeBatch(views)` writes one row group from aligned views. An empty batch adds no group, and an empty file is still valid.
 - For more control, call `beginRowGroup(rows)`, then `appendColumn(view)` for each column, then `endColumn()` after exactly `rows` rows. Appends borrow their input only during the call, and pages are written as they fill. A dictionary-encoded chunk holds its pages until its dictionary is final ([Options](#options)).
-- Nested schemas and logical annotations use `initSchema` with a flattened Parquet schema, and `appendLeaf(&batch)` once per leaf. Batches hold complete root records in spaced layout. `max_page_rows` bounds the level entries of a page, which [ends at a record](#statistics-and-the-page-index). This path does not coalesce appends.
+- Nested schemas and logical annotations use `initSchema` with a flattened Parquet schema, and `appendLeaf(&batch)` once per leaf. Batches hold complete root records, the rows of the table with everything nested in them, in [spaced layout](Reading-Columns#the-columnchunk): one value slot for each row or list element, null or not. `max_page_rows` bounds the level entries of a page, which [ends at a record](Metadata-and-Statistics#the-page-index). This path does not coalesce appends.
 
 ## Small batches: BufferedWriter
 
 `BufferedWriter` adds small aligned batches to the open row group and encodes them during the call, so the caller can reuse its input at once. It ends a group when the group reaches its row or byte limit ([Memory and limits](Memory-and-Limits#writers)), or when `flush()` is called. A single row over the byte limit fails with `error.GroupTooLarge`.
 
-Nested and dense batches are refused, and the views must have equal lengths. `flush()` emits a partial group without finalizing the file. The wrapper owns its inner writer, so call its methods, not the inner writer's.
+Nested batches and those in dense layout, which leaves the nulls out, are refused, and the views must have equal lengths. `flush()` emits a partial group without finalizing the file. The wrapper owns its inner writer, so call its methods, not the inner writer's.
 
 ## From Arrow: RecordWriter
 
@@ -95,8 +99,12 @@ var element_arrays = [_]*arrow.Array{&value_array};
 var list_array: arrow.Array = .{ .length = 3, .n_buffers = 2, .buffers = &.{ null, &offsets }, .n_children = 1, .children = &element_arrays };
 var columns = [_]*arrow.Array{ &id_array, &list_array };
 const rows: arrow.Array = .{ .length = 3, .n_buffers = 1, .buffers = &.{null}, .n_children = 2, .children = &columns };
+```
 
-var writer = try zparq.writer.RecordWriter.init(gpa, &sink.interface, &schema, .{ .writer = .{ .compression = .snappy } });
+`rows` is a struct array with one child for each column, and a `RecordWriter` takes it as it is:
+
+```zig
+var writer = try zparq.writer.RecordWriter.init(init.gpa, &sink.interface, &schema, .{ .writer = .{ .compression = .snappy } });
 defer writer.deinit();
 try writer.writeArray(&rows);
 try writer.finish();
@@ -110,7 +118,7 @@ $ python3 -c "import pyarrow.parquet as pq; print(*pq.read_table('zig-out/lists.
 {'id': 3, 'numbers': [3.5, 4.5, 5.5]}
 ```
 
-`writeArray` returns when the rows are in the row group, so the same arrays can carry the next rows. A field of the schema holds nulls when its `flags` are 2.
+`writeArray` returns when the rows are in the row group, so the same arrays can carry the next rows. A field of the schema may hold nulls when its `flags` are 2.
 
 A row group ends at its root-record or byte limit, whichever comes first, and a record never spans two groups. `flush()` ends the current group early. The file does not depend on how the records are spread over the arrays. Peak memory grows with the compressed size of a group ([Memory and limits](Memory-and-Limits#writers)).
 
@@ -155,86 +163,11 @@ A row group ends at its root-record or byte limit, whichever comes first, and a 
 
 ## Options
 
-These options change the bytes of the file. The size limits on pages, groups, and the footer are in [Memory and limits](Memory-and-Limits#writers). `BufferedWriter` and `RecordWriter` pass them through.
+The defaults suit most files. What can be set, and where it is explained:
 
-| Option              | Default         | Sets                        |
-| ------------------- | --------------- | --------------------------- |
-| `compression`       | `.zstd`         | page codec                  |
-| `compression_level` | codec default   | codec level                 |
-| `page_version`      | `.v1`           | data page format            |
-| `dictionary`        | `.auto`         | columns with a dictionary   |
-| `encodings`         | PLAIN           | non-dictionary pages        |
-| `columns`           | none            | settings of single columns  |
-| `sorting_columns`   | none            | declared row order          |
-| `coalesce_pages`    | `false`         | join small appends          |
-| `checksums`         | `true`          | page CRC-32                 |
-| `statistics`        | `true`          | chunk statistics            |
-| `page_index`        | `true`          | ColumnIndex and OffsetIndex |
-| `truncate_bounds`   | `null`          | cuts long byte bounds       |
-
-- **Codecs.** [Coverage](Coverage#encodings-and-codecs) lists the codecs. `compression_level` takes a Zstd level from 1 to 22 or a Brotli quality from 0 to 11. The defaults are Zstd 3 and Brotli 4. A level that the codec does not have fails with `error.InvalidOptions`.
-- **Which codec.** It depends on where the file goes:
-  - `zstd`, the default, makes the smallest files for the time it takes, so it suits files that are kept, sent, or read over a network. A level above 3 takes much longer to write and saves a few percent. The level hardly changes how fast a file is read.
-  - `lz4_raw` and `snappy` make larger files that are written and read faster, for files that are often read from a fast disk. The two are close to each other. More readers know Snappy, since it is older in the format.
-  - `uncompressed` is the fastest for files that stay in memory or on a fast disk for a short time.
-  - `gzip` and `brotli` take longer than Zstd for files of the same size, and `lz4` is the deprecated form of `lz4_raw`. All three are there for readers that need them.
-  - A codec sees one page at a time. So a table with long stretches of similar rows, such as a sorted one, gets smaller with larger pages (`max_page_rows`), and a reader then decodes more to reach a few rows.
-- **Codec state.** Zstd keeps one context from the first page until `deinit`. Brotli creates an encoder for each page. Gzip writes one libdeflate level-1 member per page, and LZ4 one Hadoop frame per page.
-- **Checksums.** `checksums` covers the stored bytes of each page, and the reader checks them.
-- **Data page v2.** A v2 page stores its repetition and definition levels uncompressed, ahead of the values, which are compressed alone. Its header records the byte lengths of the level sections, the null count, the row count, and whether the values are compressed. The last is false for uncompressed output.
-- **Dictionaries.** A dictionary chunk starts with one PLAIN dictionary page, which holds each distinct value once, and its data pages hold indices into it. BOOLEAN and INT96 are never dictionary encoded. For the other types, `dictionary` decides:
-  - `auto`, the default, gives a column chunk a dictionary only as long as the chunk is smaller with it.
-  - `all` gives every chunk one, and `byte_arrays` those of BYTE_ARRAY columns, whether it makes them smaller or not.
-  - `off` gives none. `ColumnOptions.dictionary` turns the dictionary of one column on or off, whatever the policy.
-- **When a dictionary pays.** It makes a column larger when most of its values occur once, as identifiers and measured numbers do. This is how `auto` finds out:
-  - The writer compresses the first page of a chunk both ways, as indices and in the encoding that the column has without a dictionary. It also sees whether new values become rarer within the page, and so what the dictionary is worth to the pages after it. If it is not worth its size, the chunk has none.
-  - A later page is compressed both ways when the answer was close, or when most of its values are new. The dictionary ends there if it does not pay any longer.
-  - The chunks of the next seven row groups go by the answer, since a trial in each would cost much where row groups are short. They ask again if most values of a page are new.
-  - A chunk of one page that is tried gets the smaller form. For longer ones the answer is an estimate, so a chunk can end up a little larger than the smaller form would be. Pages with fewer than 256 values say too little and are not tried, so small appends to a `Writer` need `coalesce_pages`.
-- **The bound of a dictionary.** Once the dictionary passes `max_dictionary_page_bytes`, the page that crossed the bound stays dictionary encoded, and every later page of the chunk uses `encodings`. A page of byte arrays ends at the row that crosses the bound, so the dictionary passes it by the value of one row at most. A page of numbers is looked up as a whole, so there it can be the values of one page. Until the dictionary is final, the writer holds the chunk's pages. Statistics and page indexes describe the values, so they do not change where a dictionary ends.
-- **Value encodings.** `encodings` takes these values, for the physical types named:
-  - `integer`: `delta_binary_packed` or `byte_stream_split`, for INT32 and INT64.
-  - `byte_array`: `delta_length_byte_array` or `delta_byte_array`.
-  - `float`: `byte_stream_split`, for FLOAT and DOUBLE.
-  - `fixed_len_byte_array`: `delta_byte_array` or `byte_stream_split`.
-  - `boolean`: `rle`.
-
-  The delta encoders write blocks of 128 values in four miniblocks. `delta_byte_array` shares each value's prefix with the previous value, for fixed-width values too. A page with one of these encodings is collected as PLAIN bytes and encoded when the page ends.
-
-- **The smallest encoding.** `auto` for a kind of value, or `.encodings = .auto` for every kind, gives each column chunk the encoding that makes it smallest. Timestamps, counters, and sorted keys gain most.
-  - The writer tries the encodings on the first page of a chunk that has no dictionary, and with `dictionary: auto` it compares them with the dictionary too. The next seven row groups go by the answer. PLAIN is read fastest, so another encoding has to save 5%. A page of fewer than 256 values is not tried, unless no other follows.
-  - It tries `delta_binary_packed` for integers, `byte_stream_split` for FLOAT and DOUBLE, both delta encodings for byte arrays, `delta_byte_array` for fixed-length values, and `rle` for booleans.
-  - PyArrow, DuckDB, and parquet-rs read all of these. Some readers do not, so this is not the default. You can leave out the kind that a reader refuses.
-- **Single columns.** `columns` lists `ColumnOptions`, each with the `path` of a leaf, such as `point.mz`:
-  - `encoding` names the encoding of its values. It is used from the first page on, so the column's dictionary is off unless `dictionary` is true.
-  - `dictionary` turns the column's dictionary on or off.
-  - `compression` names its codec, and `compression_level` the level. Without a level, a codec named here has its default. Measured numbers that hardly shrink are read faster without a codec, and the other columns keep theirs.
-  - From Arrow, the elements of a list are `name.list.element`, or whatever name the Arrow child has in place of `element`, and the parts of a map are `name.key_value.key` and `name.key_value.value`.
-  - A path that names no leaf, or an encoding or a dictionary that the leaf's type does not have, fails at `init` with `error.InvalidOptions`. A codec or a level fails there as it does for the file.
-- **Row order.** `sorting_columns` declares in each row group the columns that your rows are sorted by, each by its leaf index, with `descending` and `nulls_first`. Readers may rely on it. The writer does not check it.
-
-## Key-value metadata
-
-`setKeyValue(key, value)` stores a pair of strings in the footer, on every writer. Formats built on Parquet keep their own facts there, and `reader.metadata.key_value_metadata` gives them back:
-
-```zig
-try writer.setKeyValue("spectrum_count", count_text);
-try writer.finish();
-```
-
-- Call it any time before `finish`, so a value can be one that only the written rows give. A second value for a key replaces the first, and a null value stores the key alone.
-- Both strings are copied. They must be UTF-8, or the call fails with `error.InvalidOptions`, and they count toward `max_footer_bytes`.
-- zparq writes no pair of its own. PyArrow keeps an Arrow schema under `ARROW:schema`; copying that pair to a file with other columns misleads it.
-
-## Statistics and the page index
-
-With the defaults, every column chunk carries its null count, for floats its NaN count, and its minimum and maximum when the column has an order and both bounds fit `max_bound_bytes`. Bounds follow the logical type. Integers compare as signed or unsigned. FLOAT, DOUBLE, and FLOAT16 columns use the IEEE 754 total order, so -0.0 sorts below +0.0: their bounds leave NaN out, and only when every value is NaN are they the smallest and largest NaN. Bytes compare unsigned, and decimals are signed big-endian numbers. INT96 columns carry null counts only, and their footer has no column orders.
-
-Each column chunk of an ordered type also gets a ColumnIndex and an OffsetIndex, written after the last row group. INT96 chunks get neither. These are what let a reader skip row groups and pages, zparq's own [filters](Filters-and-Pruning) included.
-
-An OffsetIndex names the row that each page starts with, so a page of a repeated leaf holds whole records: it ends at the last record that fits its limits, and a record that alone exceeds them gets a page of its own. Data page v2 requires the same. Only with `page_index` off and v1 pages do the limits split a long record.
-
-`truncate_bounds` cuts BYTE_ARRAY bounds longer than that many bytes. The minimum keeps a prefix, and the maximum keeps a prefix with its last byte raised. Both are marked inexact. Bounds of a STRING, ENUM, or JSON column are cut between two characters, and the maximum's last character is raised to the next one, so they are UTF-8 as well. A bound that has no shorter one is kept whole and exact, such as a maximum whose prefix is all `0xff` bytes, or a text whose first character is longer than the limit. Decimals and values of a fixed size are never cut. A bound still longer than `max_bound_bytes` is left out. Its chunk then has no ColumnIndex but keeps its OffsetIndex.
+- [Codecs and encodings](Codecs-and-Encodings): the codec, the dictionaries, the encodings, and settings of one column.
+- [Metadata and statistics](Metadata-and-Statistics): key-value pairs, the order of the rows, statistics, and the page index.
+- [Memory and limits](Memory-and-Limits#writers): the size of pages and row groups.
 
 ## Writer states and failures
 

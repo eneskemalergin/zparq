@@ -127,7 +127,7 @@ predicate.Term{ .column = leaf_index, .op = .is_null }
 - `Op` also has `lt`, `le`, `gt`, and `ge`, each with a `Literal`. `between` takes a `Range` of two. A `Literal` is `signed` (`i64`), `unsigned` (`u64`), `float` (`f64`), or `bytes` (`[]const u8`).
 - A term's errors are `predicate.Error`: `InvalidPredicate` and `UnsupportedPredicate`.
 
-See [Record batches](../wiki/Record-Batches.md) and [Filters and pruning](../wiki/Filters-and-Pruning.md).
+See [Record batches](../wiki/Record-Batches.md), [Rows by range](../wiki/Rows-by-Range.md), and [Filters and pruning](../wiki/Filters-and-Pruning.md).
 
 ## Whole row groups
 
@@ -196,7 +196,7 @@ rw.flush() / rw.finish() / rw.deinit()
 - **Copies** the schema, so the caller may release it after `init`. An array is borrowed only during `writeArray`, which encodes its rows into the open row group. `writeStream` leaves the stream to the caller.
 - **Fails with** `UnsupportedType` at `init` for an Arrow type it does not write, and `InvalidArray` for a null in a required child.
 
-See [Writing files](../wiki/Writing-Files.md).
+See [Writing files](../wiki/Writing-Files.md), [Codecs and encodings](../wiki/Codecs-and-Encodings.md), and [Metadata and statistics](../wiki/Metadata-and-Statistics.md).
 
 ## Arrow
 
