@@ -711,6 +711,31 @@ test "[failure] - [Arrow IPC]: a children pointer that is null while children ar
     try std.testing.expectError(error.InvalidSchema, zparq.ipc.StreamWriter.init(gpa, &no_children.writer, &counted, .{}));
 }
 
+test "[failure] - [Arrow IPC]: a child array shorter than what its parent uses is refused" {
+    const offsets = [_]i32{ 0, 1, 3 };
+    const values = [_]i32{ 7, 8, 9, 10 };
+    const list_buffers = [_]?*const anyopaque{ null, &offsets };
+    const value_buffers = [_]?*const anyopaque{ null, &values };
+    var number: zparq.arrow.Schema = .{ .format = "i", .name = "number", .flags = 0 };
+    var element = [_]*zparq.arrow.Schema{&number};
+    var list: zparq.arrow.Schema = .{ .format = "+l", .name = "list", .flags = 0, .n_children = 1, .children = &element };
+    var children = [_]*zparq.arrow.Schema{ &number, &list };
+    const root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 2, .children = &children };
+    for ([_][2]i64{ .{ 2, 3 }, .{ 1, 3 }, .{ 2, 2 }, .{ -1, 3 } }, 0..) |lengths, case| {
+        var number_array: zparq.arrow.Array = .{ .length = lengths[0], .n_buffers = 2, .buffers = &value_buffers };
+        var element_array: zparq.arrow.Array = .{ .length = lengths[1], .n_buffers = 2, .buffers = &value_buffers };
+        var elements = [_]*zparq.arrow.Array{&element_array};
+        var list_array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 2, .buffers = &list_buffers, .n_children = 1, .children = &elements };
+        var arrays = [_]*zparq.arrow.Array{ &number_array, &list_array };
+        const table: zparq.arrow.Array = .{ .length = 2, .n_buffers = 1, .n_children = 2, .children = &arrays };
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        var writer: zparq.ipc.StreamWriter = try .init(gpa, &output.writer, &root, .{});
+        defer writer.deinit();
+        try if (case == 0) writer.writeArray(&table) else std.testing.expectError(error.InvalidArray, writer.writeArray(&table));
+    }
+}
+
 test "[failure] - [Arrow IPC]: a view array without its sizes buffer is refused" {
     const validity = [_]u8{0x0f};
     var views: [16]u8 = @splat(0);

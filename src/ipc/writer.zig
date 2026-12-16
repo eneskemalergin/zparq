@@ -341,8 +341,10 @@ const Layout = struct {
 
     /// Lays out one field of `array` from physical index `start` over `length`
     /// values, and its children. A dictionary field writes its indices here and
-    /// queues its entries.
+    /// queues its entries. An array that holds fewer values is refused.
     fn add(self: *Layout, field: *const format.Field, array: *const arrow.Array, start: usize, length: usize) WriteError!void {
+        const held = try addOffset(try nonNegative(array.length), array.offset);
+        if (try checkedAdd(start, length) > held) return error.InvalidArray;
         const nulls = try nullCount(array, start, length);
         try self.nodes.append(self.allocator, .{ .length = @intCast(length), .null_count = @intCast(nulls) });
         if (field.dictionary) |dictionary| {

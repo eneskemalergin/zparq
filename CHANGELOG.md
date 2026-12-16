@@ -81,6 +81,7 @@ Six changes need action:
   - `appendColumn` refuses text that is not UTF-8 with `InvalidBatch` in a writer opened with `initSchema` too.
   - `appendColumn` and `appendLeaf` refuse a batch that holds fewer values than it counts, with `InvalidBatch` as well.
   - `init` refuses a page limit that a value of some column can never fit. Before, the first row failed.
+- **Broken Arrow arrays** (`ipc.StreamWriter`, `ipc.FileWriter`): an array with fewer values than its parent uses fails with `InvalidArray`. Before, the writer read past its end.
 
 ## [0.2.0] - 2026-11-26
 
