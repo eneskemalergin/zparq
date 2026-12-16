@@ -1,24 +1,14 @@
-//! An open file, the decoded values of its column chunks, and cursors over them.
+//! Opens a Parquet file that lies in memory or in a file, and reads its columns: a chunk at once,
+//! or a flat leaf page by page.
 //!
-//! Opens a Parquet file held in memory or behind a `std.Io.File`.
+//! A `Reader` borrows the bytes or the open file until `deinit`, and owns the parsed footer. A
+//! `ColumnChunk` owns its values and keeps the capacity of its buffers when it is filled again.
+//! After a failed read it may hold a part of them. A `ColumnCursor` borrows its reader, and what
+//! `next` returns is valid until the next call. After an error it gives `CursorFailed` until it is
+//! rewound or selects a chunk.
 //!
-//! A `Reader` owns its parsed metadata and decode scratch. With `openBuffer`
-//! it borrows the caller's bytes, which must stay unchanged until `deinit`.
-//! With `openFile` it reads the footer into memory it owns and later reads
-//! column chunks with positional reads; the caller keeps the file open until
-//! `deinit`.
-//!
-//! The decoded values of one leaf column chunk.
-//!
-//! A `ColumnChunk` owns its buffers and keeps their capacity when it is decoded
-//! into again, so a caller that reads many chunks into one batch allocates
-//! only when a chunk is larger than any before it.
-//!
-//! Incremental flat-leaf reads with reusable page storage.
-//!
-//! A cursor borrows its Reader and source until deinit. Returned views expire
-//! on the next call to next or deinit. Memory grows with the largest page and
-//! dictionary, not the row group; configured limits reject oversized pages.
+//! `LeafEntries`, `NestedRows`, and `FlatRows` are rows where they lie, on their way to a writer.
+//! They are internal, as is every `pub` name that `root.zig` leaves out.
 
 const std = @import("std");
 
@@ -29,32 +19,14 @@ const metadata = @import("metadata.zig");
 const file_magic = "PAR1";
 const encrypted_magic = "PARE";
 
-/// The whole-column decode budget when `ReaderOptions.max_decode_bytes` is null.
 pub const default_column_decode_bytes: usize = 1024 * 1024 * 1024;
 
-/// Footer, page, and optional per-column limits. These do not bound RSS.
 pub const ReaderOptions = struct {
     max_footer_bytes: u32 = 64 * 1024 * 1024,
-    /// Bytes of one ColumnIndex or OffsetIndex, read by filtered and seeked
-    /// streams. Its parsed form is charged to the same bound.
     max_index_bytes: usize = 64 * 1024 * 1024,
-    /// Applied to the declared uncompressed size of every page.
     max_uncompressed_page_bytes: u32 = 64 * 1024 * 1024,
-    /// Bytes a page header may take in a whole-column read. Cursors and streams
-    /// take their own `max_header_bytes`. A header holds its page's smallest and
-    /// largest value, which some writers store whole however long the text is.
     max_header_bytes: usize = 16 * 1024 * 1024,
-    /// Maximum stored chunk bytes read or borrowed. Compatibility padding
-    /// uses only the remaining budget. Unlimited by default.
     max_chunk_bytes: usize = std.math.maxInt(usize),
-    /// Maximum live requested bytes in ColumnChunk and decode scratch buffers,
-    /// including retained capacity and overlapping allocations during growth.
-    /// Excludes metadata, chunk bytes, allocator overhead, and the input. A
-    /// read from a file also holds one stored page outside it, bounded by
-    /// `max_uncompressed_page_bytes`.
-    /// An existing chunk above this limit must be freed before reuse. Null
-    /// selects `default_column_decode_bytes`, which bounds the reservation a chunk's
-    /// footer count asks for before any page is read.
     max_decode_bytes: ?usize = null,
     verify_checksums: bool = true,
     limits: metadata.Limits = .{},
@@ -83,27 +55,15 @@ pub const ReadError = decode.Error || std.Io.File.ReadPositionalError || error{
     HeaderTooLarge,
 };
 
-/// Bytes a legacy file's chunk may read past its declared end. parquet-mr
-/// before 1.2.9 left the dictionary page header out of `total_compressed_size`
-/// (PARQUET-816), so the last page of such a chunk can end this far past it.
 const legacy_chunk_padding = 100;
 
-/// Where a column chunk lies in the file, validated against its metadata.
 const ChunkSpan = struct {
     chunk: metadata.ColumnMetaData,
-    /// The chunk's first page: its dictionary page when it has one.
     start: u64,
-    /// The chunk's declared end. A page must start before it.
     declared: u64,
-    /// The last byte the chunk may read: `declared`, or `declared` plus the
-    /// legacy padding for a file that needs it.
     end: u64,
 };
 
-/// Whether a file written by `created_by` may end a page past its chunk's
-/// declared end. Only parquet-mr before 1.2.9 does, and a parquet-mr file
-/// that names no version is treated as one of them. Other writers' pages end
-/// inside their chunks, so a page that ends past the declared end is damaged.
 fn needsLegacyPadding(created_by: ?[]const u8) bool {
     const text = created_by orelse return false;
     if (!std.mem.startsWith(u8, text, "parquet-mr")) return false;
@@ -115,7 +75,6 @@ fn needsLegacyPadding(created_by: ?[]const u8) bool {
         var len: usize = 0;
         while (len < rest.len and std.ascii.isDigit(rest[len])) len += 1;
         part.* = std.fmt.parseInt(u32, rest[0..len], 10) catch |err| switch (err) {
-            // A component past u32 is above every legacy release.
             error.Overflow => return false,
             error.InvalidCharacter => 0,
         };
@@ -141,8 +100,6 @@ pub const Reader = struct {
         reader.* = undefined;
     }
 
-    /// Decodes leaf `column` of `row_group`. The caller owns the returned
-    /// batch and frees it with `ColumnChunk.deinit(allocator)`.
     pub fn readColumn(
         reader: *Reader,
         allocator: std.mem.Allocator,
@@ -156,9 +113,6 @@ pub const Reader = struct {
         return batch;
     }
 
-    /// Decodes leaf `column` of `row_group` into `batch`, reusing its
-    /// buffers. `allocator` must be the allocator that owns `batch`. On
-    /// failure the batch may contain partial data; it can be reused or freed.
     pub fn readColumnInto(
         reader: *Reader,
         allocator: std.mem.Allocator,
@@ -172,8 +126,6 @@ pub const Reader = struct {
         if (batch.rowCount() != rows) return error.InvalidMetadata;
     }
 
-    /// Validates the chunk of leaf `column` in `row_group` against the footer,
-    /// and returns where its bytes lie. Every reader of a chunk takes its span here.
     pub fn chunkSpan(reader: *const Reader, row_group: usize, column: usize) ReadError!ChunkSpan {
         const meta = &reader.metadata;
         if (row_group >= meta.row_groups.len) return error.RowGroupOutOfRange;
@@ -195,7 +147,6 @@ pub const Reader = struct {
 
         var start: u64 = @intCast(chunk.data_page_offset);
         if (chunk.dictionary_page_offset) |offset| {
-            // A chunk without values may leave its data page offset at 0 and hold only its dictionary.
             const unset_data = chunk.num_values == 0 and chunk.data_page_offset == 0;
             if (offset > 0 and (offset < chunk.data_page_offset or unset_data)) start = @intCast(offset);
         }
@@ -208,7 +159,6 @@ pub const Reader = struct {
         return .{ .chunk = chunk, .start = start, .declared = declared, .end = end };
     }
 
-    /// Offset where the footer starts: column chunks must end at or before it.
     fn dataEnd(reader: *const Reader) u64 {
         return switch (reader.source) {
             .buffer => |bytes| bytes.len - 8 - reader.footer_len,
@@ -216,9 +166,6 @@ pub const Reader = struct {
         };
     }
 
-    /// Returns the bytes of a ColumnIndex or OffsetIndex, which must lie before
-    /// the footer and within `max_index_bytes`. A file source reads them into
-    /// `buffer`; the caller parses them before the next call that reuses it.
     pub fn indexBytes(reader: *const Reader, buffer: *std.ArrayList(u8), location: metadata.IndexLocation) ReadError![]const u8 {
         if (location.offset < 0 or location.length < 0) return error.InvalidMetadata;
         const start: u64 = @intCast(location.offset);
@@ -236,19 +183,13 @@ pub const Reader = struct {
         }
     }
 
-    /// The index of the leaf column at a dotted path, such as `"point.x"`, or null.
     pub fn findColumn(reader: *const Reader, dotted_path: []const u8) ?usize {
         return metadata.findColumn(reader.metadata.columns, dotted_path);
     }
 
-    /// The index of the first top-level field named exactly `name`, as
-    /// `RecordBatchReaderOptions.fields` and the filter terms take it, or null.
-    /// A nested name such as `"point.x"` is not a top-level field.
     pub fn fieldIndex(reader: *const Reader, name: []const u8) ?usize {
         const schema = reader.metadata.schema;
         if (schema.len == 0) return null;
-        // The schema lists its nodes in pre-order, so each top-level field is
-        // followed by its subtree: count the nodes still owed to skip past it.
         var at: usize = 1;
         for (0..schema[0].num_children) |field| {
             if (at >= schema.len) return null;
@@ -268,21 +209,17 @@ const Source = union(enum) {
     file: FileSource,
 };
 
-/// A Parquet file of `size` bytes that starts at `start` in `file`. Offsets are the Parquet
-/// file's own.
 const FileSource = struct {
     io: std.Io,
     file: std.Io.File,
     start: u64,
     size: u64,
 
-    /// Fills `buffer` with the bytes from `offset` on.
     pub fn read(source: FileSource, buffer: []u8, offset: u64) (std.Io.File.ReadPositionalError || error{Truncated})!void {
         if (try source.file.readPositionalAll(source.io, buffer, source.start + offset) != buffer.len) return error.Truncated;
     }
 };
 
-/// Opens a file held in `bytes`. The reader borrows `bytes` until `deinit`.
 pub fn openBuffer(gpa: std.mem.Allocator, bytes: []const u8, options: ReaderOptions) OpenError!Reader {
     const footer_len = try checkTail(bytes.len, bytes[bytes.len -| 8..], options);
     if (!std.mem.eql(u8, bytes[0..4], file_magic)) return error.InvalidMagic;
@@ -301,18 +238,12 @@ pub fn openBuffer(gpa: std.mem.Allocator, bytes: []const u8, options: ReaderOpti
     };
 }
 
-/// Opens `file`, reading only its footer. The caller keeps `file` open until
-/// the reader's `deinit`.
 pub fn openFile(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, options: ReaderOptions) FileOpenError!Reader {
     return openFileRegion(gpa, io, file, 0, try file.length(io), options);
 }
 
-/// Opens the Parquet file that lies in `file` from `offset` on, `size` bytes long, such as a
-/// member that a ZIP archive stores uncompressed. The caller keeps `file` open until the
-/// reader's `deinit`. A region that ends past the end of `file` fails with `Truncated`.
 pub fn openFileRegion(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, offset: u64, size: u64, options: ReaderOptions) FileOpenError!Reader {
     const source: FileSource = .{ .io = io, .file = file, .start = offset, .size = size };
-    // Every offset inside the region is below `size`, so no later sum overflows either.
     _ = std.math.add(u64, offset, size) catch return error.Truncated;
     var tail: [8]u8 = undefined;
     if (size < tail.len) return error.Truncated;
@@ -337,10 +268,7 @@ pub fn openFileRegion(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off
     };
 }
 
-/// Validates the trailing magic and footer length of a file of `size` bytes
-/// whose last bytes are `tail`, and returns the footer length.
 fn checkTail(size: u64, tail: []const u8, options: ReaderOptions) OpenError!u32 {
-    // Leading magic, footer length, and trailing magic.
     if (size < 12 or tail.len < 8) {
         if (tail.len >= 4 and std.mem.eql(u8, tail[tail.len - 4 ..], encrypted_magic)) return error.Encrypted;
         return error.Truncated;
@@ -359,46 +287,19 @@ fn checkTail(size: u64, tail: []const u8, options: ReaderOptions) OpenError!u32 
 const PhysicalType = metadata.PhysicalType;
 
 pub const Layout = enum {
-    /// One value slot per row of a flat column, or per list element of a
-    /// repeated column. A null slot holds zero, an empty byte array, or zero
-    /// bytes. This is the Arrow layout.
     spaced,
-    /// One value slot per present value, in entry order.
     dense,
 };
 
-/// Decoded values of one leaf column for one row group.
-///
-/// A flat column has one level entry per row. With `.spaced`, value slot
-/// `i` is row `i` and `isNull(i)` tells whether it holds a value. A repeated
-/// column has one level entry per list element, empty list, or null list;
-/// with `.spaced` it has one slot per element, null elements included, and
-/// `listView` gives each row's range of slots. `definitionLevels` and
-/// `repetitionLevels` return the levels for callers that rebuild deeper
-/// nesting themselves. Booleans are stored as an LSB-first bitmap. Byte
-/// arrays are stored as `valueCount() + 1` offsets into one byte buffer.
-///
-/// `nullCount`, `valueCount`, and `rowCount` give the counts, and `values`, `byteArray`,
-/// `boolean`, and `isNull` the slots. The fields after `len` are how the batch stores them.
-/// A caller sets them to fill a batch for a writer, and otherwise leaves them alone.
 pub const ColumnChunk = struct {
     physical_type: PhysicalType = .boolean,
-    /// Byte width of FIXED_LEN_BYTE_ARRAY values, otherwise 0.
     type_length: u32 = 0,
     max_definition_level: u16 = 0,
     max_repetition_level: u16 = 0,
     element_definition_level: u16 = 0,
     layout: Layout = .spaced,
-    /// A BYTE_ARRAY batch in dictionary form. `value_bytes` holds one u32 index
-    /// per value slot into the dictionary, and `bytes` with `dict_offsets` hold
-    /// the dictionary entries. `offsets` then holds the cumulative output charge
-    /// of the slots, each slot's plain byte length plus its 4-byte index, so the
-    /// cost of a span reads it as it reads plain offsets. See `dictionaryLen`.
     dictionary: bool = false,
-    /// Level entries decoded. Equals the row count of a flat column.
     len: usize = 0,
-    /// Level entries without a value: null rows of a flat column; null
-    /// elements, empty lists, and null lists of a repeated column.
     null_entries: usize = 0,
     value_count: usize = 0,
     null_slots: usize = 0,
@@ -408,14 +309,9 @@ pub const ColumnChunk = struct {
     value_bytes: std.array_list.Aligned(u8, .@"16") = .empty,
     offsets: std.ArrayList(u32) = .empty,
     bytes: std.ArrayList(u8) = .empty,
-    /// Dictionary entry ends in `bytes`, with a leading 0, when `dictionary` is set.
     dict_offsets: std.ArrayList(u32) = .empty,
     def_levels: std.ArrayList(u16) = .empty,
     rep_levels: std.ArrayList(u16) = .empty,
-    /// The fixed-width values when they are read in place from a decoded page
-    /// instead of copied into `value_bytes`, which is then empty. Only a column
-    /// cursor's batch borrows, and only until it reads its next page; `clear`
-    /// drops the slice. `valueBytes` returns the values from either storage.
     borrowed_values: ?[]const u8 = null,
 
     pub fn deinit(batch: *ColumnChunk, allocator: std.mem.Allocator) void {
@@ -429,7 +325,6 @@ pub const ColumnChunk = struct {
         batch.* = undefined;
     }
 
-    /// Empties the batch and keeps its buffers. The column fields are kept.
     pub fn clear(batch: *ColumnChunk) void {
         batch.len = 0;
         batch.null_entries = 0;
@@ -446,17 +341,11 @@ pub const ColumnChunk = struct {
         batch.rep_levels.clearRetainingCapacity();
     }
 
-    /// The indices of a dictionary batch, one per value slot.
     pub fn dictionaryIndices(batch: *const ColumnChunk) []const u32 {
         std.debug.assert(batch.dictionary);
         return @as([*]const u32, @ptrCast(batch.value_bytes.items.ptr))[0 .. batch.value_bytes.items.len / 4];
     }
 
-    /// Entries of the dictionary that the first `rows` slots reference: 0 when
-    /// no slot among them holds a value. The window's dictionary takes entries
-    /// in first-use order, so the entries those slots reference are the first
-    /// ones, and the largest index among them, plus one, is their count. Null
-    /// slots hold index 0, which never exceeds that largest index.
     pub fn dictionaryLen(batch: *const ColumnChunk, rows: usize) usize {
         std.debug.assert(batch.dictionary and rows <= batch.value_count);
         if (rows == 0) return 0;
@@ -464,38 +353,27 @@ pub const ColumnChunk = struct {
         return largestIndex(batch.dictionaryIndices()[0..rows]) + 1;
     }
 
-    /// The bytes of dictionary entry `index`.
     pub fn dictionaryEntry(batch: *const ColumnChunk, index: u32) []const u8 {
         std.debug.assert(batch.dictionary and index + 1 < batch.dict_offsets.items.len);
         return batch.bytes.items[batch.dict_offsets.items[index]..batch.dict_offsets.items[index + 1]];
     }
 
-    /// Number of level entries without a value, as the format counts nulls: the null rows of a
-    /// flat column, and the null elements, empty lists, and null lists of a repeated one.
     pub fn nullCount(batch: *const ColumnChunk) usize {
         return batch.null_entries;
     }
 
-    /// Number of value slots.
     pub fn valueCount(batch: *const ColumnChunk) usize {
         return batch.value_count;
     }
 
-    /// Number of rows: level entries that start a new record.
     pub fn rowCount(batch: *const ColumnChunk) usize {
         return batch.row_count;
     }
 
-    /// The bytes of the fixed-width value slots, back to back: the batch's own
-    /// buffer, or the page bytes a column cursor's batch borrows.
     pub fn valueBytes(batch: *const ColumnChunk) []const u8 {
         return batch.borrowed_values orelse batch.value_bytes.items;
     }
 
-    /// Returns the fixed-width values as `T`. `T` may be the column's own
-    /// type or an integer of the same width and opposite signedness:
-    /// `i32` or `u32` for INT32, `i64` or `u64` for INT64, `f32` for FLOAT,
-    /// `f64` for DOUBLE, and `[12]u8` for INT96. The slice may be unaligned.
     pub fn values(batch: *const ColumnChunk, comptime T: type) error{TypeMismatch}![]align(1) const T {
         const expected: PhysicalType = switch (T) {
             i32, u32 => .int32,
@@ -511,36 +389,27 @@ pub const ColumnChunk = struct {
         return @as([*]align(1) const T, @ptrCast(bytes.ptr))[0..count];
     }
 
-    /// Returns whether value slot `i` is null. Always false for `.dense`.
     pub fn isNull(batch: *const ColumnChunk, i: usize) bool {
         std.debug.assert(i < batch.value_count);
         if (batch.null_slots == 0) return false;
         return !bits.get(batch.validity_bits.items, i);
     }
 
-    /// LSB-first bitmap with bit `i` set when slot `i` holds a value, or
-    /// null when no slot is null.
     pub fn validity(batch: *const ColumnChunk) ?[]const u8 {
         if (batch.null_slots == 0) return null;
         return batch.validity_bits.items;
     }
 
-    /// Returns value slot `i` of a BOOLEAN batch.
     pub fn boolean(batch: *const ColumnChunk, i: usize) bool {
         std.debug.assert(batch.physical_type == .boolean and i < batch.value_count);
         return bits.get(batch.value_bytes.items, i);
     }
 
-    /// Returns the LSB-first Boolean bitmap. Bit `i` corresponds to value slot
-    /// `i`, including null slots in a `.spaced` batch, whose bits are zero.
     pub fn booleanBitmap(batch: *const ColumnChunk) []const u8 {
         std.debug.assert(batch.physical_type == .boolean);
         return batch.value_bytes.items;
     }
 
-    /// Counts true bits in a BOOLEAN batch without visiting each slot. Null
-    /// slots are zero, so they do not contribute. Bits outside `valueCount()`
-    /// in the final byte are ignored.
     pub fn countTrue(batch: *const ColumnChunk) usize {
         const bytes = batch.booleanBitmap();
         std.debug.assert(bytes.len >= (batch.value_count + 7) / 8);
@@ -555,9 +424,6 @@ pub const ColumnChunk = struct {
         return total;
     }
 
-    /// Returns value slot `i` of a BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY batch.
-    /// The slice borrows from the batch. A dictionary batch has no byte
-    /// offsets of its own: use `dictionaryEntry` on its indices.
     pub fn byteArray(batch: *const ColumnChunk, i: usize) []const u8 {
         std.debug.assert(i < batch.value_count and !batch.dictionary);
         switch (batch.physical_type) {
@@ -570,34 +436,24 @@ pub const ColumnChunk = struct {
         }
     }
 
-    /// Byte-array offsets, `valueCount() + 1` entries starting at 0.
     pub fn byteArrayOffsets(batch: *const ColumnChunk) []const u32 {
         return batch.offsets.items;
     }
 
-    /// The bytes of every byte-array value, back to back.
     pub fn byteArrayData(batch: *const ColumnChunk) []const u8 {
         return batch.bytes.items;
     }
 
-    /// Definition level of each entry, or null for a flat column whose
-    /// maximum definition level is 0 or 1, where `isNull` carries the same
-    /// facts.
     pub fn definitionLevels(batch: *const ColumnChunk) ?[]const u16 {
         if (batch.max_definition_level <= 1 and batch.max_repetition_level == 0) return null;
         return batch.def_levels.items;
     }
 
-    /// Repetition level of each entry, or null for a flat column.
     pub fn repetitionLevels(batch: *const ColumnChunk) ?[]const u16 {
         if (batch.max_repetition_level == 0) return null;
         return batch.rep_levels.items;
     }
 
-    /// Builds row offsets into this batch's value slots for a column with
-    /// one level of repetition, such as `list<int32>`. Row `r` owns slots
-    /// `offsets[r]..offsets[r + 1]`. The caller owns the result and frees it
-    /// with `ListView.deinit`; the batch must outlive it.
     pub fn listView(batch: *const ColumnChunk, allocator: std.mem.Allocator) error{ NotRepeated, UnsupportedNesting, OutOfMemory }!ListView {
         if (batch.max_repetition_level == 0) return error.NotRepeated;
         if (batch.max_repetition_level > 1) return error.UnsupportedNesting;
@@ -608,8 +464,6 @@ pub const ColumnChunk = struct {
         errdefer allocator.free(row_bits);
         bits.fillBytes(row_bits, 0);
 
-        // A list is null when the entry stops above its repeated node; an
-        // entry at the repeated node's level or deeper is an element slot.
         const element_def = batch.element_definition_level;
         const slot_def = if (batch.layout == .spaced) element_def else batch.max_definition_level;
         var row: usize = 0;
@@ -635,15 +489,8 @@ pub const ColumnChunk = struct {
     }
 };
 
-/// Dictionary offsets of a dictionary with one empty entry, which a dictionary
-/// with no referenced entries presents so that index 0 stays in range.
 pub const empty_dictionary_offsets = [2]u32{ 0, 0 };
 
-/// Whether the levels of consecutive entries of a leaf describe lists. An entry at
-/// repetition level `r` adds an element to a list of the path's `r`th repeated node,
-/// so it and the entry before it both reach that node's definition level,
-/// `lists[r - 1]`. `previous` is the definition level of the entry before the first,
-/// or null when the first entry must start a record.
 pub fn levelsFormLists(lists: []const u16, repetition: []const u16, definition: []const u16, previous: ?u16) bool {
     if (repetition.len == 0) return true;
     if (previous == null and repetition[0] != 0) return false;
@@ -652,7 +499,6 @@ pub fn levelsFormLists(lists: []const u16, repetition: []const u16, definition: 
     for (lists, 1..) |element, depth| {
         const level: u16 = @intCast(depth);
         if (repetition[0] >= level and @min(previous orelse 0, definition[0]) < element) return false;
-        // How far any adding entry, or the one before it, falls short of `element`.
         var short: Levels = @splat(0);
         var i: usize = 1;
         while (i + width <= repetition.len) : (i += width) {
@@ -668,24 +514,13 @@ pub fn levelsFormLists(lists: []const u16, repetition: []const u16, definition: 
     return true;
 }
 
-/// The entries of one nested leaf, as the record writer shreds them: the levels
-/// of every entry, and the PLAIN bytes of the present values with no slot for a
-/// null or an empty list. A byte array is its 4-byte little-endian length and its
-/// bytes, as a PLAIN page stores it, so pages are made of these bytes without a
-/// slot-by-slot pass. A BOOLEAN takes a byte.
 pub const LeafEntries = struct {
     def_levels: std.ArrayList(u16) = .empty,
-    /// Empty for a leaf without repetition.
     rep_levels: std.ArrayList(u16) = .empty,
     plain: std.ArrayList(u8) = .empty,
-    /// Level entries.
     len: usize = 0,
-    /// Entries that start a root record.
     row_count: usize = 0,
-    /// Present values, the values in `plain`.
     values: usize = 0,
-    /// Bytes of the byte-array values without their length prefixes, bounded as
-    /// a byte-array batch bounds its byte buffer.
     value_bytes: usize = 0,
 
     pub fn deinit(entries: *LeafEntries, allocator: std.mem.Allocator) void {
@@ -695,7 +530,6 @@ pub const LeafEntries = struct {
         entries.* = undefined;
     }
 
-    /// Empties the entries and keeps the buffers' capacity.
     pub fn clear(entries: *LeafEntries) void {
         entries.def_levels.clearRetainingCapacity();
         entries.rep_levels.clearRetainingCapacity();
@@ -711,35 +545,25 @@ pub const LeafEntries = struct {
     }
 };
 
-/// Whole records of a nested leaf where they lie: the levels of each entry, and the PLAIN
-/// bytes of the values that are not null. A BOOLEAN takes one byte here.
 pub const NestedRows = struct {
     definition: []const u16,
-    /// Empty for a leaf without repetition.
     repetition: []const u16,
-    /// Entries that start a root record.
     rows: usize,
     values: usize,
     plain: []const u8,
 };
 
-/// Rows of a flat leaf where they lie, in a batch or in an Arrow array.
 pub const FlatRows = struct {
     len: usize,
     nulls: usize = 0,
-    /// Bit `validity_start + i` is set when row `i` has a value. Only read when there are nulls.
     validity: []const u8 = &.{},
     validity_start: usize = 0,
     values: union(enum) {
-        /// A slot of the leaf's width for each row. That of a null holds anything.
         fixed: []const u8,
-        /// Bit `start + i` is the value of row `i`.
         boolean: struct { bitmap: []const u8, start: usize },
-        /// The value of row `i` is `data[offsets[i]..offsets[i + 1]]`. The offsets ascend.
         bytes: struct { offsets: []align(1) const u32, data: []const u8 },
     },
 
-    /// Rows `offset..offset + len` of a spaced flat batch that is not in dictionary form.
     pub fn of(batch: *const ColumnChunk, offset: usize, len: usize) FlatRows {
         std.debug.assert(batch.layout == .spaced and !batch.dictionary and offset + len <= batch.value_count);
         return .{
@@ -758,7 +582,6 @@ pub const FlatRows = struct {
         };
     }
 
-    /// Rows `from..from + len` of these, for a leaf with values of `width` bytes.
     pub fn part(rows: FlatRows, width: usize, from: usize, len: usize) FlatRows {
         if (len == rows.len) return rows;
         var result = rows;
@@ -777,8 +600,6 @@ pub const FlatRows = struct {
         return rows.nulls > 0 and !bits.get(rows.validity, rows.validity_start + i);
     }
 
-    /// Bytes that the byte arrays of the `nulls` null rows among `from..from + len` cover,
-    /// which are usually none.
     pub fn nullBytes(rows: FlatRows, from: usize, len: usize, nulls: usize) usize {
         if (nulls == 0) return 0;
         const offsets = rows.values.bytes.offsets[from..];
@@ -795,8 +616,6 @@ pub const FlatRows = struct {
         return total;
     }
 
-    /// What the rows count for against the limit of a row group: two bytes for a level, one
-    /// for a validity, a slot for each value, and four bytes and its own for a byte array.
     pub fn logicalBytes(rows: FlatRows, nullable: bool) usize {
         return 3 * @as(usize, @intFromBool(nullable)) * rows.len + switch (rows.values) {
             .fixed => |slots| slots.len,
@@ -806,7 +625,6 @@ pub const FlatRows = struct {
     }
 };
 
-/// Whether no offset is smaller than the one before it.
 pub fn ascends(offsets: []align(1) const u32) bool {
     const Lanes = @Vector(16, u32);
     var falls: @Vector(16, bool) = @splat(false);
@@ -827,12 +645,8 @@ fn largestIndex(indices: []const u32) u32 {
     return largest;
 }
 
-/// Row offsets of a repeated column, built by `ColumnChunk.listView`.
 const ListView = struct {
-    /// `rows + 1` offsets into the batch's value slots.
     offsets: []u32,
-    /// Bit `r` set when row `r` holds a list (possibly empty); null when no
-    /// row's list is null.
     validity_bits: ?[]u8,
 
     pub fn deinit(view: *ListView, allocator: std.mem.Allocator) void {
@@ -845,13 +659,11 @@ const ListView = struct {
         return view.offsets.len - 1;
     }
 
-    /// Returns whether row `row`'s list is null, as opposed to empty.
     pub fn isNull(view: *const ListView, row: usize) bool {
         const row_bits = view.validity_bits orelse return false;
         return !bits.get(row_bits, row);
     }
 
-    /// Returns the range of value slots that row `row` owns.
     pub fn slots(view: *const ListView, row: usize) struct { start: usize, end: usize } {
         return .{ .start = view.offsets[row], .end = view.offsets[row + 1] };
     }
@@ -861,50 +673,35 @@ const ListView = struct {
 
 const PageReader = decode.PageReader;
 
-/// The decode budget of a cursor when `ColumnCursorOptions.max_decode_bytes` is null.
 const default_cursor_decode_bytes: usize = 64 * 1024 * 1024;
 
 pub const ColumnCursorOptions = struct {
     max_rows: usize = 65_536,
-    /// Logical output bytes, including validity and offsets, per returned view.
     max_output_bytes: usize = 8 * 1024 * 1024,
     max_stored_page_bytes: usize = 64 * 1024 * 1024,
-    /// Live requested page-output and decode scratch bytes, including capacity.
-    /// Excludes stored-page/header buffers, reader metadata, and caller input.
-    /// Null selects `default_cursor_decode_bytes`.
     max_decode_bytes: ?usize = null,
-    /// One page header. The buffer grows to what the longest header takes.
     max_header_bytes: usize = 16 * 1024 * 1024,
 };
 
 pub const CursorError = ReadError || error{ InvalidOptions, UnsupportedNesting, OutputTooLarge, HeaderTooLarge, CursorFailed };
 
-/// The dictionary of a dictionary view: `offsets` has one more entry than
-/// the dictionary has entries, and `bytes` holds the entries back to back.
 pub const ColumnDictionary = struct {
     offsets: []const u32,
     bytes: []const u8,
 };
 
-/// Borrowed row range of a spaced flat leaf. Storage belongs to the cursor.
-/// A dictionary batch (`ColumnChunk.dictionary`) is viewed through `indices` and
-/// `dictionary`; its `byteArray` values are the entries those indices name.
 pub const ColumnView = struct {
     batch: *const ColumnChunk,
     offset: usize,
     len: usize,
 
-    /// The dictionary indices of a dictionary view, one per row of the view.
     pub fn indices(view: ColumnView) ?[]const u32 {
         if (!view.batch.dictionary) return null;
         return view.batch.dictionaryIndices()[view.offset..][0..view.len];
     }
 
-    /// The entries of a dictionary view, which indices from `indices` name. A
-    /// view with no entry referenced has one empty entry, as the Arrow export does.
     pub fn dictionary(view: ColumnView) ?ColumnDictionary {
         if (!view.batch.dictionary) return null;
-        // A dictionary's entries are numbered from the batch's first slot.
         std.debug.assert(view.offset == 0);
         const entries = view.batch.dictionaryLen(view.len);
         if (entries == 0) return .{ .offsets = &empty_dictionary_offsets, .bytes = &.{} };
@@ -944,7 +741,6 @@ pub const ColumnView = struct {
         return bits.count(view.batch.booleanBitmap(), view.offset, view.len);
     }
 
-    /// Copies this view into independent storage, released with ColumnChunk.deinit.
     pub fn copy(view: ColumnView, allocator: std.mem.Allocator) error{ OutOfMemory, UnsupportedPhysicalType }!ColumnChunk {
         const source = view.batch;
         var result: ColumnChunk = .{
@@ -965,7 +761,6 @@ pub const ColumnView = struct {
             bits.copy(result.validity_bits.items, 0, source.validity_bits.items, view.offset, view.len);
         }
         if (source.dictionary) {
-            // The copy holds the values, not the indices, so it is a plain byte array.
             try result.offsets.append(allocator, 0);
             try result.offsets.ensureTotalCapacityPrecise(allocator, view.len + 1);
             for (0..view.len) |index| {
@@ -997,8 +792,6 @@ pub const ColumnCursor = struct {
     offset: usize = 0,
     failed: bool = false,
 
-    /// Allocations use the reader's allocator. Reader and input must outlive
-    /// the cursor. Separate cursors own independent scratch and may coexist.
     pub fn init(reader: *const Reader, row_group: usize, column_index: usize, options: ColumnCursorOptions) CursorError!ColumnCursor {
         var result = try initLeaf(reader, row_group, column_index, options);
         errdefer result.deinit();
@@ -1009,26 +802,18 @@ pub const ColumnCursor = struct {
     fn initLeaf(reader: *const Reader, row_group: usize, column_index: usize, options: ColumnCursorOptions) CursorError!ColumnCursor {
         if (options.max_rows == 0 or options.max_output_bytes == 0 or options.max_header_bytes == 0) return error.InvalidOptions;
         var pages = try PageReader.init(reader, row_group, column_index);
-        // Each window is one read from one page, and the page stays until the next
-        // window clears the batch, so a window may borrow its values from the page.
         pages.borrow_values = true;
         return .{ .pages = pages, .options = options };
     }
 
-    /// Restarts the same immutable column chunk, retaining all page buffers.
-    /// Invalidates outstanding views and clears a previous failure.
     pub fn rewind(cursor: *ColumnCursor) void {
         cursor.pages.rewind();
         cursor.offset = 0;
         cursor.failed = false;
     }
 
-    /// Selects another flat leaf on the same reader, retaining page buffers.
-    /// On validation failure the previous selection and views are unchanged.
     pub fn select(cursor: *ColumnCursor, group: usize, column: usize) CursorError!void {
         var replacement = try init(cursor.pages.reader, group, column, cursor.options);
-        // Checking an empty row group reads page headers into the replacement's own
-        // buffer, which the retained buffer replaces.
         replacement.pages.header_bytes.deinit(cursor.pages.reader.gpa);
         replacement.pages.scratch = cursor.pages.scratch;
         replacement.pages.batch = cursor.pages.batch;
@@ -1043,9 +828,6 @@ pub const ColumnCursor = struct {
         cursor.* = undefined;
     }
 
-    /// Returns at most max_rows and max_output_bytes without copying values.
-    /// A single oversized value returns OutputTooLarge. After any error, rewind,
-    /// select, or destroy the cursor; successfully returned earlier views were valid.
     pub fn next(cursor: *ColumnCursor) CursorError!?ColumnView {
         if (cursor.failed) return error.CursorFailed;
         errdefer cursor.failed = true;
@@ -1133,7 +915,6 @@ test "[property] - [levels]: an entry short of its list is found at every positi
         for (0..len) |at| {
             definition[at] = 0;
             defer definition[at] = 1;
-            // A record of one entry may have no list; every other entry here adds to one.
             const alone = len == 1;
             try std.testing.expectEqual(alone, levelsFormLists(&.{1}, repetition[0..len], definition[0..len], null));
         }
@@ -1141,8 +922,6 @@ test "[property] - [levels]: an entry short of its list is found at every positi
 }
 
 test "[failure] - [column cursor]: a page window cut short fails in the header or the payload" {
-    // The window end is private state, so the cut is set on the cursor. Through
-    // the public path a chunk can shorten the window only by its padding.
     const gpa = std.testing.allocator;
     const writer = @import("writer.zig");
     const values = [_]i64{ 1, 2, 3 };

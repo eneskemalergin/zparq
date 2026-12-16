@@ -1,13 +1,13 @@
-//! Memory whose size a file asks for: budgets that bound it, and huge pages that make large buffers cheap to fill.
+//! Memory whose size a file decides: budgets that bound it, and huge pages that make large buffers
+//! cheap to fill. Internal.
 //!
-//! A `Budget` counts the live bytes charged to one call. A `BudgetAllocator` wraps
-//! a backing allocator and charges every allocation, resize, and remap to its
-//! budget. A request past the limit is refused before the backing allocator
-//! runs, and `denied` records that the refusal came from the budget rather
-//! than from the backing allocator. Frees return their bytes to the budget; a
-//! free of bytes the budget never charged fills it, so that error refuses every
-//! later charge instead of raising the limit. The wrapper is for one call: it
-//! must not outlive the budget it names.
+//! A `BudgetAllocator` charges what it hands out to a `Budget`, and refuses a request past the
+//! limit before the allocator behind it runs. `denied` tells such a refusal from a lack of memory.
+//! A free of bytes that were never charged fills the budget, so a mistake refuses later charges and
+//! never raises the limit. The wrapper serves one call and must not outlive its budget.
+//!
+//! Huge pages are asked for only in memory of libc's allocator, since other allocators resize whole
+//! mappings, which the advice would split. The kernel may ignore it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -24,8 +24,6 @@ pub const Budget = struct {
         return !budget.denied;
     }
 
-    /// Returns `n` charged bytes. More than the budget holds means a block it
-    /// never charged was freed through it, and the budget counts as full.
     fn release(budget: *Budget, n: usize) void {
         budget.used = std.math.sub(usize, budget.used, n) catch budget.limit;
     }
@@ -41,7 +39,6 @@ pub const BudgetAllocator = struct {
         return .{ .ptr = owner, .vtable = &vtable };
     }
 
-    /// The allocator that `given` takes its memory from, without the budgets around it.
     pub fn backingOf(given: std.mem.Allocator) std.mem.Allocator {
         var inner = given;
         while (inner.vtable == &vtable) inner = @as(*const BudgetAllocator, @ptrCast(@alignCast(inner.ptr))).backing;
@@ -85,22 +82,15 @@ pub const BudgetAllocator = struct {
 
 const huge_page = 2 * 1024 * 1024;
 
-/// Whether `buffer` is so large that `adviseHugePages` may have found a huge page in it.
 pub fn mayHoldHugePages(buffer: []const u8) bool {
     return buffer.len >= huge_page;
 }
 
-/// Whether `allocator` is that of libc, whose `realloc` copies a buffer when the kernel will
-/// not move it. Advice about a part of a mapping splits the mapping, and other allocators
-/// take it for granted that the kernel resizes theirs whole.
 fn takesAdvice(allocator: std.mem.Allocator) bool {
     if (builtin.os.tag != .linux or !builtin.link_libc) return false;
     return BudgetAllocator.backingOf(allocator).vtable == std.heap.c_allocator.vtable;
 }
 
-/// Asks the kernel to back the whole huge pages inside `buffer`, which `allocator` gave, with
-/// huge pages, so that filling new memory takes one page fault per 2 MiB instead of 512. A
-/// kernel that ignores or refuses the advice leaves the buffer as it was.
 pub fn adviseHugePages(allocator: std.mem.Allocator, buffer: []u8) void {
     if (!takesAdvice(allocator)) return;
     const start = std.mem.alignForward(usize, @intFromPtr(buffer.ptr), huge_page);
@@ -117,8 +107,6 @@ test "[failure] - [budget]: a release of bytes never charged fills the budget in
     var budget: Budget = .{ .used = 0, .limit = 32 };
     var charged: BudgetAllocator = .{ .backing = fixed.allocator(), .budget = &budget };
     const gpa = charged.allocator();
-    // A block taken from the backing allocator and freed through the budget was
-    // never charged, so the budget cannot know what it holds any more.
     const stray = try fixed.allocator().alloc(u8, 8);
     gpa.free(stray);
     try std.testing.expectError(error.OutOfMemory, gpa.alloc(u8, 1));
@@ -134,10 +122,8 @@ test "[failure] - [budget]: an in-place resize counts its growth against the lim
 
     const bytes = try gpa.alloc(u8, 16);
     try std.testing.expectEqual(@as(usize, 16), budget.used);
-    // The block is the last one in the buffer, so it grows in place.
     try std.testing.expect(gpa.resize(bytes, 24));
     try std.testing.expectEqual(@as(usize, 24), budget.used);
-    // Growth past the limit is refused, and the block keeps its length.
     const grown: []u8 = bytes.ptr[0..24];
     try std.testing.expect(!gpa.resize(grown, 40));
     try std.testing.expectEqual(@as(usize, 24), budget.used);
@@ -162,7 +148,6 @@ test "[regression] - [memory]: a buffer that was advised can grow, whichever all
     for ([_]std.mem.Allocator{ std.heap.page_allocator, charged.allocator(), std.testing.allocator, std.heap.c_allocator }) |allocator| {
         var list: std.ArrayList(u8) = .empty;
         defer list.deinit(allocator);
-        // Sizes that hold a huge page inside, whatever the buffer's address.
         for ([_]usize{ 2 * size + 1, 3 * size, 5 * size }) |capacity| {
             try list.ensureTotalCapacityPrecise(allocator, capacity);
             adviseHugePages(allocator, list.allocatedSlice());

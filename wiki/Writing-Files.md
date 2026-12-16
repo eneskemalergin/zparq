@@ -88,11 +88,9 @@ var numbers: arrow.Schema = .{ .name = "numbers", .format = "+l", .n_children = 
 var fields = [_]*arrow.Schema{ &id, &numbers };
 const schema: arrow.Schema = .{ .format = "+s", .n_children = 2, .children = &fields };
 
-// Row i has the values from offsets[i] to offsets[i + 1], so the second row has none.
 const ids = [_]i64{ 1, 2, 3 };
 const offsets = [_]i32{ 0, 2, 2, 5 };
 const values = [_]f64{ 1.5, 2.5, 3.5, 4.5, 5.5 };
-// The first buffer of an array says which rows are null. Null for it means that none is.
 var id_array: arrow.Array = .{ .length = 3, .n_buffers = 2, .buffers = &.{ null, &ids } };
 var value_array: arrow.Array = .{ .length = 5, .n_buffers = 2, .buffers = &.{ null, &values } };
 var element_arrays = [_]*arrow.Array{&value_array};
@@ -101,7 +99,7 @@ var columns = [_]*arrow.Array{ &id_array, &list_array };
 const rows: arrow.Array = .{ .length = 3, .n_buffers = 1, .buffers = &.{null}, .n_children = 2, .children = &columns };
 ```
 
-`rows` is a struct array with one child for each column, and a `RecordWriter` takes it as it is:
+Row `i` of the list has the values from `offsets[i]` to `offsets[i + 1]`, so the second row has none. The first buffer of an array says which rows are null, and null in its place means that none is. `rows` is a struct array with one child for each column, and a `RecordWriter` takes it as it is:
 
 ```zig
 var writer = try zparq.writer.RecordWriter.init(init.gpa, &sink.interface, &schema, .{ .writer = .{ .compression = .snappy } });

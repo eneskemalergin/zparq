@@ -1,5 +1,6 @@
-//! Native Parquet leaf and record reading, writing, Arrow C Data exchange, and
-//! Arrow IPC.
+//! The public API of zparq: Parquet read and written by columns and by records, Arrow C Data
+//! exchange, and Arrow IPC. What a namespace leaves out of its file is internal. `docs/api.md`
+//! describes every name.
 
 const std = @import("std");
 
@@ -16,12 +17,8 @@ const snappy = @import("snappy.zig");
 const thrift = @import("thrift.zig");
 const writer_mod = @import("writer.zig");
 
-/// The package version, from build.zig.zon. Written files name it in
-/// `created_by` as `zparq version X.Y.Z`.
 pub const version: []const u8 = @import("build_options").version;
 
-/// The types of a file's footer and of its page index, and the parsers of the bytes that
-/// `Reader.indexBytes` returns. The rest of `metadata.zig` is internal.
 pub const metadata = struct {
     pub const FileMetaData = metadata_mod.FileMetaData;
     pub const SchemaNode = metadata_mod.SchemaNode;
@@ -47,7 +44,6 @@ pub const metadata = struct {
     pub const Error = metadata_mod.Error;
 };
 
-/// Arrow C Data types and the exchange functions. The rest of `arrow.zig` is internal.
 pub const arrow = struct {
     pub const Array = arrow_mod.Array;
     pub const Schema = arrow_mod.Schema;
@@ -60,8 +56,6 @@ pub const arrow = struct {
 };
 pub const ipc = @import("ipc.zig");
 
-/// The filter terms that `RecordBatchReaderOptions.filter` takes. The rest of
-/// `records.zig` is internal.
 pub const predicate = struct {
     pub const Literal = records.Literal;
     pub const Range = records.Range;
@@ -70,7 +64,6 @@ pub const predicate = struct {
     pub const Error = records.PredicateError;
 };
 
-/// The writers and their options. The rest of `writer.zig` is internal.
 pub const writer = struct {
     pub const Writer = writer_mod.Writer;
     pub const WriterOptions = writer_mod.WriterOptions;

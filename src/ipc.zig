@@ -1,67 +1,15 @@
-//! Arrow IPC streams and files: their writer and their reader, the messages and the flatbuffers
-//! these are made of, and the compression of bodies.
+//! Arrow IPC streams and files: a reader, a writer, the flatbuffer messages that both consist of,
+//! and the compression of bodies.
 //!
-//! Arrow IPC: the stream and file formats that Arrow implementations exchange,
-//! written from and read into the Arrow C Data descriptors that `arrow.zig`
-//! defines.
+//! The reader checks a message before it trusts it: its framing, extents, offsets, null counts,
+//! views, and dictionary indices. An array points into the body of its message, which is kept until
+//! the last array on it is released. A file is read as the stream that it contains, and has to hold
+//! as many messages as its footer counts.
 //!
-//! `StreamWriter` takes the same input as `RecordWriter`: a struct schema and
-//! struct arrays of rows. Each array becomes one record batch, and the stream
-//! ends with the end-of-stream marker. Buffers are written as they are in
-//! memory, with the alignment and rebasing the format needs, and no compute.
-//!
-//! Reads an Arrow IPC stream into the Arrow C Data descriptors of `arrow.zig`:
-//! the schema, then one struct array per record batch.
-//!
-//! Each message body is read into one owned allocation, and the descriptors of
-//! a batch point into it. Dictionaries are kept once per id and referenced by
-//! every batch that uses them, so their bodies are reference counted. Every
-//! descriptor holds one reference to its batch's block: a child moved out of
-//! its parent stays valid after the parent is released.
-//!
-//! Input is checked before it is trusted: message framing, metadata bounds,
-//! buffer extents, offsets, null counts, view references, and dictionary
-//! indices. A violation is a named error, and no partial array is returned.
-//!
-//! Writes an Arrow IPC stream from a C Data schema and the struct arrays of its
-//! rows, one record batch per array.
-//!
-//! Each array is laid out as IPC buffers in the order the format names them:
-//! fields in pre-order, and each field's validity, data, and child buffers.
-//! Sliced arrays are rebased in the output: validity bits are copied when
-//! their start is not a byte boundary, offsets are rebased when their base is
-//! above zero, and data buffers are written in place. A dictionary is written
-//! as its own dictionary batch before each record batch that uses it. A file
-//! holds one dictionary per field: a batch whose dictionary equals the written
-//! one writes none, and a different one is `DictionaryReplacement`. Views
-//! carry their data buffers, and the C Data sizes buffer is not written.
-//!
-//! Buffer pointers and extents come from the producer; the writer checks counts
-//! and nulls, not the contents of data buffers.
-//!
-//! Arrow IPC metadata: the tables of messages, schemas, record batches,
-//! dictionary batches, and footers, and the mapping between C Data format
-//! strings and IPC types.
-//!
-//! A `Field` tree is the schema both directions share: the writer builds it
-//! from a C Data schema, and the reader builds it from the schema message.
-//! The names and zones of a decoded tree are copied into the arena that
-//! `decodeFields` is given; the metadata they were read from may be freed.
-//!
-//! Flatbuffers as the Arrow IPC metadata uses them, without generated code.
-//!
-//! The builder writes from the end of the result toward its start, so an object
-//! is written after the objects it refers to, and every reference is a positive
-//! distance. An object is named by its mark: the count of bytes written when its
-//! first (lowest-address) byte was written. The reader checks every offset,
-//! length, and vtable entry against the buffer before it follows it.
-//!
-//! Body compression of Arrow IPC record and dictionary batches.
-//!
-//! Each buffer is compressed alone and written behind an 8-byte little-endian
-//! uncompressed length. A buffer that does not shrink is stored as it is behind
-//! the length -1. A zero-length buffer has no prefix. The codecs are the system
-//! libraries that page compression already links: LZ4 frames and Zstandard.
+//! The writer takes the schema and arrays of `RecordWriter`. Values go out where they lie, and only
+//! bitmaps and offsets of a slice are moved to start at 0. A dictionary goes out before each batch
+//! that uses it. A file has room for one per field, so another one fails with
+//! `DictionaryReplacement`.
 
 const std = @import("std");
 
@@ -71,14 +19,10 @@ const codec_mod = @import("codec.zig");
 const compat = @import("compat.zig");
 const memory = @import("memory.zig");
 
-/// The body codecs an IPC stream may use.
-
 // --- Reader ---
 
 pub const ReaderOptions = struct {
-    /// The metadata bytes of one message, checked before they are read.
     max_message_metadata_bytes: usize = 64 * 1024 * 1024,
-    /// The body bytes of one message, checked before they are read.
     max_message_body_bytes: usize = 256 * 1024 * 1024,
 };
 
@@ -100,19 +44,15 @@ pub const ReadError = error{
 
 const continuation: u32 = 0xFFFF_FFFF;
 
-/// The first allocation of a message's bytes; larger messages grow from it.
 const read_chunk = 1024 * 1024;
 
-/// Zero offsets for an empty variable-width array whose offsets buffer is absent.
 const zero_offsets: [2]u64 = .{ 0, 0 };
 
-/// A message body: one allocation, shared by the descriptors that point into it.
 const Body = struct {
     allocator: std.mem.Allocator,
     refs: usize,
     bytes: []align(8) u8,
 
-    /// Takes ownership of `bytes`, which must come from `allocator`.
     fn wrap(allocator: std.mem.Allocator, bytes: []align(8) u8) ReadError!*Body {
         errdefer allocator.free(bytes);
         const body = try allocator.create(Body);
@@ -134,8 +74,6 @@ const Body = struct {
     }
 };
 
-/// The descriptors of one exported array or schema, and the bodies they point
-/// into. `refs` counts the descriptors that have not been released.
 const BatchMemory = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -149,7 +87,6 @@ const BatchMemory = struct {
         return block;
     }
 
-    /// Frees a block whose descriptors were never handed out.
     fn discard(block: *BatchMemory) void {
         block.releaseBodies();
         block.arena.deinit();
@@ -161,7 +98,6 @@ const BatchMemory = struct {
         block.bodies.deinit(block.allocator);
     }
 
-    /// Releases one descriptor's reference, and frees the block with the last one.
     fn release(block: *BatchMemory) void {
         block.refs -= 1;
         if (block.refs != 0) return;
@@ -172,7 +108,6 @@ const BatchMemory = struct {
     }
 };
 
-/// One message read from the stream: its metadata, its decoded header, and its body.
 const Frame = struct {
     allocator: std.mem.Allocator,
     metadata: []align(8) u8,
@@ -185,16 +120,13 @@ const Frame = struct {
     }
 };
 
-/// The nodes, buffers, and variadic counts of one batch, copied out of its metadata.
 const LoadedBatch = struct {
     length: usize,
     nodes: []const FieldNode,
-    /// The spans name the body the batch reads from; a compressed body is decoded first.
     buffers: []BufferSpan,
     variadic: []const i64,
 };
 
-/// A dictionary's entries: its batch and body, kept until a batch of the same id replaces it.
 const LoadedDictionary = struct {
     id: i64,
     batch: LoadedBatch,
@@ -205,29 +137,22 @@ pub const StreamReader = struct {
     allocator: std.mem.Allocator,
     source: *std.Io.Reader,
     options: ReaderOptions,
-    /// The schema's fields, with their names and zones copied in.
     arena: std.heap.ArenaAllocator,
     fields: []const Field,
     dictionaries: std.ArrayList(LoadedDictionary) = .empty,
-    /// The messages still to read, when the input is an IPC file whose footer
-    /// counts them. Null reads to the end-of-stream marker.
     messages_left: ?usize = null,
     state: enum { open, finished, failed } = .open,
 
-    /// Reads the schema message. `source` is borrowed until `deinit`.
     pub fn init(allocator: std.mem.Allocator, source: *std.Io.Reader, options: ReaderOptions) ReadError!StreamReader {
         return open(allocator, source, options, null);
     }
 
-    /// Reads the schema message of a source that holds exactly `messages` messages.
     fn open(allocator: std.mem.Allocator, source: *std.Io.Reader, options: ReaderOptions, messages: ?usize) ReadError!StreamReader {
         var self: StreamReader = .{ .allocator = allocator, .source = source, .options = options, .arena = .init(allocator), .fields = &.{}, .messages_left = messages };
         errdefer self.deinit();
         var frame = (try self.readFrame()) orelse return error.InvalidStream;
         defer frame.deinit();
         if (frame.message.kind != .schema) return error.InvalidStream;
-        // The parsed fields are charged to the message limit: a field costs more
-        // in memory than the few bytes it takes in the message.
         var budget: memory.Budget = .{ .used = 0, .limit = options.max_message_metadata_bytes };
         var charge: memory.BudgetAllocator = .{ .backing = self.arena.allocator(), .budget = &budget };
         self.fields = decodeFields(charge.allocator(), frame.message.header) catch |err| {
@@ -248,7 +173,6 @@ pub const StreamReader = struct {
         self.* = undefined;
     }
 
-    /// The schema as C Data descriptors, owned by the caller.
     pub fn arrowSchema(self: *StreamReader) ReadError!arrow.Schema {
         if (self.state != .open) return error.InvalidState;
         const block = try BatchMemory.create(self.allocator);
@@ -268,9 +192,6 @@ pub const StreamReader = struct {
         };
     }
 
-    /// The next record batch as a struct array, owned by the caller; null at the
-    /// end of the stream. Dictionary messages are stored and not returned. A
-    /// failed read leaves the reader failed, and later calls return `InvalidState`.
     pub fn nextArray(self: *StreamReader) ReadError!?arrow.Array {
         if (self.state == .finished) return null;
         if (self.state != .open) return error.InvalidState;
@@ -289,17 +210,11 @@ pub const StreamReader = struct {
         }
     }
 
-    /// Reads one message, or null at the end-of-stream marker or at a clean end of
-    /// input. A file's messages end at its footer: after the last counted message,
-    /// the input holds at most an end-of-stream marker, which the file writer
-    /// places before the footer, and nothing more.
     fn readFrame(self: *StreamReader) ReadError!?Frame {
         if (self.messages_left) |left| {
             if (left == 0) return self.finishFileMessages();
             self.messages_left = left - 1;
         }
-        // A stream may end without its marker, at a message boundary; a file has
-        // counted its messages, so an early end is a truncation.
         if (!try self.hasInput()) return if (self.messages_left == null) null else error.TruncatedStream;
         const marker = try self.takeU32();
         if (marker != continuation) return error.InvalidStream;
@@ -317,9 +232,6 @@ pub const StreamReader = struct {
         return .{ .allocator = self.allocator, .metadata = metadata, .message = message, .body = body };
     }
 
-    /// Reads `length` bytes into a new allocation. The allocation grows as the
-    /// input arrives, so a damaged length reserves no more than the input has
-    /// delivered (twice over, at most).
     fn readBytes(self: *StreamReader, length: usize) ReadError![]align(8) u8 {
         var bytes = try self.allocator.alignedAlloc(u8, .@"8", @min(length, read_chunk));
         errdefer self.allocator.free(bytes);
@@ -336,8 +248,6 @@ pub const StreamReader = struct {
         return self.source.takeInt(u32, .little) catch |err| mapReadError(err);
     }
 
-    /// The input after a file's counted messages: an optional end-of-stream
-    /// marker, then the end of the input.
     fn finishFileMessages(self: *StreamReader) ReadError!?Frame {
         if (!try self.hasInput()) return null;
         if (try self.takeU32() != continuation) return error.InvalidStream;
@@ -346,7 +256,6 @@ pub const StreamReader = struct {
         return null;
     }
 
-    /// Whether the input has another byte. A read failure is an error; the end is not.
     fn hasInput(self: *StreamReader) ReadError!bool {
         _ = self.source.peekByte() catch |err| switch (err) {
             error.EndOfStream => return false,
@@ -355,9 +264,6 @@ pub const StreamReader = struct {
         return true;
     }
 
-    /// The body a batch reads from: the frame's own body, or a new body with every
-    /// buffer decoded when the batch is compressed. The spans are rewritten to
-    /// the decoded body. The caller owns one reference.
     fn batchBody(self: *StreamReader, frame: *Frame, view: BatchView, batch: LoadedBatch) ReadError!*Body {
         const codec = view.codec orelse return frame.body.retain();
         const bytes = try decodeBody(self.allocator, codec, frame.body.bytes, batch.buffers, self.options.max_message_body_bytes);
@@ -420,11 +326,8 @@ pub const StreamReader = struct {
     }
 };
 
-/// A null validity pointer for the root struct of a batch, which has no nulls.
 const root_buffer: [1]?*const anyopaque = .{null};
 
-/// The state of one batch's descriptor tree: the cursors through its nodes and
-/// buffers, and the body the buffers point into.
 const Context = struct {
     arena: std.mem.Allocator,
     block: *BatchMemory,
@@ -433,7 +336,6 @@ const Context = struct {
     next_node: usize = 0,
     next_buffer: usize = 0,
     next_variadic: usize = 0,
-    /// The dictionaries a dictionary field may refer to.
     dictionaries: []const LoadedDictionary,
 
     fn describe(ctx: *Context, field: *const Field, expected: ?usize, depth: usize) ReadError!*arrow.Array {
@@ -514,8 +416,6 @@ const Context = struct {
         return ctx.newArray(buffers[0..count], children, length, nulls);
     }
 
-    /// A dictionary field: its indices in this batch, checked against the
-    /// dictionary, and its entries as the dictionary's own descriptor.
     fn describeDictionary(ctx: *Context, field: *const Field, dictionary: Dictionary, length: usize, nulls: usize) ReadError!*arrow.Array {
         const entry = findDictionary(ctx.dictionaries, dictionary.id) orelse return error.InvalidStream;
         const width = try fixedWidth(dictionary.index);
@@ -564,7 +464,6 @@ const Context = struct {
         return node;
     }
 
-    /// The next buffer's bytes, which lie inside the body.
     fn takeBytes(ctx: *Context) ReadError![]const u8 {
         if (ctx.next_buffer >= ctx.batch.buffers.len) return error.InvalidStream;
         const span = ctx.batch.buffers[ctx.next_buffer];
@@ -577,9 +476,6 @@ const Context = struct {
         return ctx.body[offset..end];
     }
 
-    /// The data buffer count of the next view field. Each data buffer takes one
-    /// buffer entry, so a count past the remaining entries is refused before any
-    /// allocation.
     fn takeVariadic(ctx: *Context) ReadError!usize {
         if (ctx.next_variadic >= ctx.batch.variadic.len) return error.InvalidStream;
         ctx.next_variadic += 1;
@@ -590,8 +486,6 @@ const Context = struct {
         return @intCast(count);
     }
 
-    /// The validity bitmap, or null when the values have no nulls. A bitmap must
-    /// hold exactly `nulls` nulls among the `length` values.
     fn validity(ctx: *Context, length: usize, nulls: usize) ReadError!?*const anyopaque {
         const bytes = try ctx.takeBytes();
         if (bytes.len == 0) {
@@ -618,8 +512,6 @@ const Context = struct {
         return bytes.ptr;
     }
 
-    /// The offsets of `length` values, which must start at a non-negative value,
-    /// never decrease, and end at `end`. An absent buffer is valid only for no values.
     fn offsets(ctx: *Context, length: usize, wide: bool) ReadError!Offsets {
         const width: usize = if (wide) 8 else 4;
         const bytes = try ctx.takeBytes();
@@ -637,8 +529,6 @@ const Context = struct {
         return .{ .pointer = bytes.ptr, .end = @intCast(previous) };
     }
 
-    /// The views of `length` values. The views themselves are checked later, once
-    /// the data buffers are known.
     fn views(ctx: *Context, length: usize) ReadError!*const anyopaque {
         const bytes = try ctx.takeBytes();
         const need = std.math.mul(usize, length, arrow.view_bytes) catch return error.Overflow;
@@ -651,8 +541,6 @@ const Context = struct {
         if (ctx.next_node != ctx.batch.nodes.len or ctx.next_buffer != ctx.batch.buffers.len or ctx.next_variadic != ctx.batch.variadic.len) return error.InvalidStream;
     }
 
-    /// Creates the descriptor of one array. Its children and dictionary are
-    /// descriptors of the same block, and each counts one reference.
     fn newArray(ctx: *Context, buffers_in: []const ?*const anyopaque, children: []*arrow.Array, length: usize, nulls: usize) ReadError!*arrow.Array {
         const array = try ctx.arena.create(arrow.Array);
         ctx.block.built += 1;
@@ -671,7 +559,6 @@ const Context = struct {
     }
 };
 
-/// The offsets buffer of a variable-width array: its pointer, and the end of its values.
 const Offsets = struct { pointer: ?*const anyopaque, end: usize };
 
 fn findDictionary(dictionaries: []const LoadedDictionary, id: i64) ?LoadedDictionary {
@@ -693,8 +580,6 @@ fn readIndex(bytes: []const u8, signed: bool) i64 {
     };
 }
 
-/// Checks each view: an inline view holds its bytes; any other names a data
-/// buffer and a range inside it.
 fn checkReadViews(views: []const u8, sizes: []const i64) ReadError!void {
     var i: usize = 0;
     while (i < views.len) : (i += arrow.view_bytes) {
@@ -747,21 +632,15 @@ fn mapReadError(err: anytype) ReadError {
 const StreamOwner = struct {
     allocator: std.mem.Allocator,
     reader: StreamReader,
-    /// The source a file reader owns, released with the stream.
     source: ?*std.Io.Reader = null,
     last_error: ?[*:0]const u8 = null,
 };
 
-/// Reads an Arrow IPC file held in memory. The footer is checked first; its
-/// blocks count the messages between the magic and the footer, which are then
-/// read in order, as a stream.
 pub const FileReader = struct {
     allocator: std.mem.Allocator,
-    /// Heap-allocated, so the stream's pointer to it stays valid when this value moves.
     source: *std.Io.Reader,
     stream: StreamReader,
 
-    /// Opens the file in `bytes`, which must outlive the reader.
     pub fn openBuffer(allocator: std.mem.Allocator, bytes: []const u8, options: ReaderOptions) ReadError!FileReader {
         const region = try fileRegion(bytes);
         const source = try allocator.create(std.Io.Reader);
@@ -777,12 +656,10 @@ pub const FileReader = struct {
         self.* = undefined;
     }
 
-    /// The schema as C Data descriptors, owned by the caller.
     pub fn arrowSchema(self: *FileReader) ReadError!arrow.Schema {
         return self.stream.arrowSchema();
     }
 
-    /// The next record batch as a struct array, owned by the caller; null after the last.
     pub fn nextArray(self: *FileReader) ReadError!?arrow.Array {
         return self.stream.nextArray();
     }
@@ -790,8 +667,6 @@ pub const FileReader = struct {
 
 const Region = struct { body: []const u8, messages: usize };
 
-/// The messages of a file, between its leading magic and its footer, and how many
-/// there are. The magic is checked at both ends, and the footer must fit between them.
 fn fileRegion(bytes: []const u8) ReadError!Region {
     const magic = "ARROW1";
     const trailer = 10;
@@ -807,16 +682,10 @@ fn fileRegion(bytes: []const u8) ReadError!Region {
     return .{ .body = bytes[8..footer_start], .messages = 1 + dictionaries + records };
 }
 
-/// Exports the batches of `reader` as an Arrow C stream of owned struct arrays,
-/// the same shape `arrow.exportRecordStream` gives. The stream takes `reader`; on
-/// error the caller keeps it. Each array releases independently of the stream and
-/// stays valid after both are destroyed. The end of the stream is an array with a
-/// null `release`.
 pub fn exportStream(reader: StreamReader) error{OutOfMemory}!arrow.Stream {
     return exportOwned(reader, null);
 }
 
-/// The same stream for a file: the stream takes `file`, including its source.
 pub fn exportFileStream(file: FileReader) error{OutOfMemory}!arrow.Stream {
     return exportOwned(file.stream, file.source);
 }
@@ -893,8 +762,6 @@ fn releaseSchema(schema: *arrow.Schema) callconv(.c) void {
 
 // --- Schema descriptors ---
 
-/// The C Data schema of a field, in `block`. A dictionary field's format is its
-/// index type, and its value type is the dictionary schema.
 fn schemaOf(block: *BatchMemory, field: *const Field, depth: usize) ReadError!*arrow.Schema {
     if (depth > max_depth) return error.UnsupportedType;
     const arena = block.arena.allocator();
@@ -949,13 +816,10 @@ fn schemasOf(block: *BatchMemory, fields: []const Field, depth: usize) ReadError
 
 pub const WriteError = error{ OutOfMemory, WriteFailed, InvalidState, InvalidArray, InvalidSchema, UnsupportedType, StreamFailed, Overflow, CompressionFailed, DictionaryReplacement };
 
-/// The same nesting limit as the reader.
 pub const WriterOptions = struct {
-    /// The codec of every buffer of every batch, or null for none.
     compression: ?BodyCodec = null,
 };
 
-/// The magic that opens and closes an IPC file, padded to eight bytes at its start.
 const file_magic = "ARROW1";
 
 const Kind = enum { stream, file };
@@ -963,27 +827,20 @@ const Kind = enum { stream, file };
 pub const StreamWriter = struct {
     allocator: std.mem.Allocator,
     sink: *std.Io.Writer,
-    /// Owns the field tree, which copies every name and zone of the schema.
     arena: std.heap.ArenaAllocator,
     fields: []const Field,
     compression: ?BodyCodec,
     kind: Kind,
-    /// Bytes written so far, which name the blocks of a file.
     position: u64 = 0,
     dictionary_blocks: std.ArrayList(Block) = .empty,
     record_blocks: std.ArrayList(Block) = .empty,
-    /// A file holds one dictionary per id, so it keeps the uncompressed body of
-    /// each id's dictionary to compare later batches' dictionaries with.
     written: std.ArrayList(WrittenDictionary) = .empty,
     state: enum { open, failed, finished } = .open,
 
-    /// Borrows `sink` until `deinit`. The schema is read here, and it may be
-    /// released after this call. The schema message is written at once.
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) WriteError!StreamWriter {
         return open(allocator, sink, schema, options, .stream);
     }
 
-    /// The file format's writer: the same messages, bracketed by the magic and a footer.
     fn openFile(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) WriteError!StreamWriter {
         return open(allocator, sink, schema, options, .file);
     }
@@ -1008,8 +865,6 @@ pub const StreamWriter = struct {
         return self;
     }
 
-    /// Frees the field tree and the block lists. A stream or file not finished is
-    /// incomplete: it has no end marker or no footer.
     pub fn deinit(self: *StreamWriter) void {
         self.dictionary_blocks.deinit(self.allocator);
         self.record_blocks.deinit(self.allocator);
@@ -1019,8 +874,6 @@ pub const StreamWriter = struct {
         self.* = undefined;
     }
 
-    /// Writes one encapsulated message: the continuation marker, the metadata
-    /// length, the metadata, and each body piece padded to eight bytes.
     fn emit(self: *StreamWriter, metadata: []const u8, pieces: []const []const u8) WriteError!void {
         const sink = self.sink;
         try sink.writeInt(u32, continuation, .little);
@@ -1036,8 +889,6 @@ pub const StreamWriter = struct {
         self.position += size;
     }
 
-    /// Writes the rows of a struct array whose children are the top-level fields,
-    /// in schema order, as one record batch. The array is borrowed for the call.
     pub fn writeArray(self: *StreamWriter, array: *const arrow.Array) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
@@ -1056,9 +907,6 @@ pub const StreamWriter = struct {
         try self.writeRecord(&layout, length);
     }
 
-    /// Writes every batch of an Arrow C stream whose schema has the shape of this
-    /// writer's schema. Each array is released after it is written. The stream is
-    /// not released; the caller finishes or deinitializes this writer.
     pub fn writeStream(self: *StreamWriter, stream: *arrow.Stream) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
@@ -1083,8 +931,6 @@ pub const StreamWriter = struct {
         }
     }
 
-    /// Finishes the stream with its end-of-stream marker, or the file with its
-    /// footer, and flushes the sink. No batch can follow.
     pub fn finish(self: *StreamWriter) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
@@ -1099,7 +945,6 @@ pub const StreamWriter = struct {
         try self.sink.writeInt(u32, 0, .little);
     }
 
-    /// The footer, its length, and the closing magic.
     fn writeFooter(self: *StreamWriter) WriteError!void {
         const footer = try footerBytes(self.allocator, self.fields, self.dictionary_blocks.items, self.record_blocks.items);
         defer self.allocator.free(footer);
@@ -1148,10 +993,6 @@ pub const StreamWriter = struct {
         if (self.kind == .file) try self.dictionary_blocks.append(self.allocator, try block(offset, metadata.len, spans.body_length));
     }
 
-    /// For a file: whether the dictionary `id` was written with these values,
-    /// so it is not written again. A different dictionary for a written id is
-    /// `DictionaryReplacement`, since a file holds one dictionary per id (a
-    /// stream may replace it). The first dictionary of an id is kept.
     fn sameAsWritten(self: *StreamWriter, id: i64, length: i64, pieces: []const []const u8) WriteError!bool {
         var size: usize = 8;
         for (pieces) |piece| size += 8 + piece.len;
@@ -1174,8 +1015,6 @@ pub const StreamWriter = struct {
         return false;
     }
 
-    /// The footer entry of one message. Offsets and lengths past the format's
-    /// signed fields fail with `Overflow`.
     fn block(offset: u64, metadata_length: usize, body_length: i64) WriteError!Block {
         return .{
             .offset = std.math.cast(i64, offset) orelse return error.Overflow,
@@ -1184,20 +1023,15 @@ pub const StreamWriter = struct {
         };
     }
 
-    /// Replaces the body pieces with their compressed form, when the writer compresses.
     fn encode(self: *StreamWriter, layout: *Layout) WriteError!void {
         const codec = self.compression orelse return;
         try encodePieces(layout.allocator, codec, layout.pieces.items, &layout.owned);
     }
 };
 
-/// Writes an Arrow IPC file: the magic, the messages of a stream, and a footer
-/// that locates the dictionary and record batch messages. The methods are those
-/// of `StreamWriter`, and `finish` writes the footer.
 pub const FileWriter = struct {
     inner: StreamWriter,
 
-    /// Borrows `sink` until `deinit`, as `StreamWriter.init` does.
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) WriteError!FileWriter {
         return .{ .inner = try StreamWriter.openFile(allocator, sink, schema, options) };
     }
@@ -1220,19 +1054,14 @@ pub const FileWriter = struct {
     }
 };
 
-/// The values of a dictionary a file has written: its length, then each body
-/// piece behind its length, before compression.
 const WrittenDictionary = struct { id: i64, body: []u8 };
 
-/// A dictionary to write before the record batch that uses it.
 const Pending = struct {
     id: i64,
     field: Field,
     array: *const arrow.Array,
 };
 
-/// The nodes, body pieces, and variadic counts of one message, with the owned
-/// scratch its pieces may point into.
 const Layout = struct {
     allocator: std.mem.Allocator,
     nodes: std.ArrayList(FieldNode) = .empty,
@@ -1261,9 +1090,6 @@ const Layout = struct {
         try self.pieces.append(self.allocator, piece);
     }
 
-    /// Lays out one field of `array` from physical index `start` over `length`
-    /// values, and its children. A dictionary field writes its indices here and
-    /// queues its entries. An array that holds fewer values is refused.
     fn add(self: *Layout, field: *const Field, array: *const arrow.Array, start: usize, length: usize) WriteError!void {
         const held = try addOffset(try nonNegative(array.length), array.offset);
         if (try checkedAdd(start, length) > held) return error.InvalidArray;
@@ -1306,7 +1132,6 @@ const Layout = struct {
         }
     }
 
-    /// The validity bitmap, or no buffer when the values have no nulls.
     fn validity(self: *Layout, array: *const arrow.Array, start: usize, length: usize, nulls: usize) WriteError!void {
         if (nulls == 0) return self.push(&.{});
         const raw = try bufferAt(array, 0) orelse return error.InvalidArray;
@@ -1321,8 +1146,6 @@ const Layout = struct {
         try self.pushBitmap(raw, start, length);
     }
 
-    /// Pushes the bits `start` to `start + length` of `raw`: in place when `start`
-    /// is a byte boundary, otherwise copied to bit zero.
     fn pushBitmap(self: *Layout, raw: [*]const u8, start: usize, length: usize) WriteError!void {
         const end_bytes = (try checkedAdd(try checkedAdd(start, length), 7)) / 8;
         if (start % 8 == 0) return self.push(raw[start / 8 ..][0 .. end_bytes - start / 8]);
@@ -1342,7 +1165,6 @@ const Layout = struct {
         try self.push(raw[from..][0..count]);
     }
 
-    /// Offsets of a variable-width array, and its data bytes from the base offset.
     fn variable(self: *Layout, array: *const arrow.Array, start: usize, length: usize, nulls: usize, wide: bool) WriteError!void {
         try self.validity(array, start, length, nulls);
         const span = try self.offsets(array, start, length, wide);
@@ -1352,9 +1174,6 @@ const Layout = struct {
         try self.push(raw[@intCast(span.base)..][0..size]);
     }
 
-    /// The views of `length` values, then the data buffers. The views name them
-    /// by index, so they are written whole, and their count is the field's
-    /// variadic count.
     fn views(self: *Layout, array: *const arrow.Array, start: usize, length: usize) WriteError!void {
         const count = try dataBufferCount(array);
         const raw = try bufferAt(array, 1) orelse {
@@ -1396,8 +1215,6 @@ const Layout = struct {
         try self.add(&field.children[0], child, child_start, @intCast(child_length));
     }
 
-    /// Pushes the offsets of `length` values from `start`, rebased to zero when
-    /// the base is above zero, and returns the values' base and end offsets.
     fn offsets(self: *Layout, array: *const arrow.Array, start: usize, length: usize, wide: bool) WriteError!Span {
         const width: usize = if (wide) 8 else 4;
         const entries = try checkedAdd(length, 1);
@@ -1412,7 +1229,6 @@ const Layout = struct {
         const end = try offsetAt(raw, try checkedAdd(start, length), wide);
         if (base < 0 or end < base) return error.InvalidArray;
         if (base == 0) {
-            // The offsets are copied as they are, so they get the same checks as the rebased path.
             var previous: i64 = 0;
             for (0..entries) |i| {
                 const value = try offsetAt(raw, start + i, wide);
@@ -1424,8 +1240,6 @@ const Layout = struct {
             return .{ .base = 0, .end = end };
         }
         const out = try self.scratch(try checkedMul(entries, width));
-        // Every offset must lie in [base, end] and not decrease, so each rebased
-        // value fits the i32 that a 32-bit offsets buffer stores.
         var previous = base;
         for (0..entries) |i| {
             const value = try offsetAt(raw, start + i, wide);
@@ -1448,7 +1262,6 @@ const Span = struct { base: i64, end: i64 };
 
 const BodySpans = struct { buffers: []BufferSpan, body_length: i64 };
 
-/// The offset and length of each body piece, each piece padded to eight bytes.
 fn bodySpans(allocator: std.mem.Allocator, pieces: []const []const u8) WriteError!BodySpans {
     const buffers = try allocator.alloc(BufferSpan, pieces.len);
     var position: i64 = 0;
@@ -1459,15 +1272,11 @@ fn bodySpans(allocator: std.mem.Allocator, pieces: []const []const u8) WriteErro
     return .{ .buffers = buffers, .body_length = position };
 }
 
-/// The child at `index` of an array. A producer that counts children must give
-/// their pointer, so a missing pointer is refused.
 fn childArray(array: *const arrow.Array, index: usize) WriteError!*const arrow.Array {
     const children = array.children orelse return error.InvalidArray;
     return children[index];
 }
 
-/// The child at `index` of a schema. A schema that counts children must give
-/// their pointer, so a missing pointer is refused.
 fn childSchema(schema: *const arrow.Schema, index: usize) WriteError!*const arrow.Schema {
     const children = schema.children orelse return error.InvalidSchema;
     return children[index];
@@ -1486,7 +1295,6 @@ fn addOffset(base: usize, offset: i64) WriteError!usize {
     return std.math.add(usize, base, delta) catch error.Overflow;
 }
 
-/// The buffer at `index`, or null when the producer gives no pointer for it.
 fn bufferAt(array: *const arrow.Array, index: usize) WriteError!?[*]const u8 {
     if (array.n_buffers < 0 or index >= @as(usize, @intCast(array.n_buffers))) return error.InvalidArray;
     const buffers = array.buffers orelse return null;
@@ -1494,15 +1302,11 @@ fn bufferAt(array: *const arrow.Array, index: usize) WriteError!?[*]const u8 {
     return @ptrCast(ptr);
 }
 
-/// The data buffers of a view array: every buffer between the views and the sizes.
 fn dataBufferCount(array: *const arrow.Array) WriteError!usize {
     if (array.n_buffers < 3) return error.InvalidArray;
     return @intCast(array.n_buffers - 3);
 }
 
-/// Checks each view of a view array with `count` data buffers, whose sizes are
-/// the 64-bit entries of `sizes`. A view longer than the inline limit must name
-/// a data buffer and a range inside its size.
 fn checkWrittenViews(views: []const u8, count: usize, sizes: ?[*]const u8) WriteError!void {
     var i: usize = 0;
     while (i < views.len) : (i += arrow.view_bytes) {
@@ -1528,8 +1332,6 @@ fn offsetAt(raw: [*]const u8, index: usize, wide: bool) WriteError!i64 {
 const checkedAdd = arrow.checkedAdd;
 const checkedMul = arrow.checkedMul;
 
-/// The number of nulls among `length` values from `start`. A whole array with a
-/// known count reports that count; anything else counts the bitmap.
 fn nullCount(array: *const arrow.Array, start: usize, length: usize) WriteError!usize {
     if (start == try nonNegative(array.offset) and length == try nonNegative(array.length) and array.null_count >= 0) {
         return @intCast(array.null_count);
@@ -1541,7 +1343,6 @@ fn nullCount(array: *const arrow.Array, start: usize, length: usize) WriteError!
 
 // --- The schema ---
 
-/// The top-level fields of a struct schema, copied into `arena`.
 fn topLevelFields(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64) WriteError![]Field {
     const text = std.mem.span(schema.format orelse return error.InvalidSchema);
     if (!std.mem.eql(u8, text, "+s") or schema.dictionary != null) return error.InvalidSchema;
@@ -1596,8 +1397,6 @@ fn ownType(arena: std.mem.Allocator, t: Type) WriteError!Type {
     };
 }
 
-/// Whether two field trees have the same types, dictionaries, and nesting. Names
-/// and nullability may differ.
 fn sameFormats(a: []const Field, b: []const Field) bool {
     if (a.len != b.len) return false;
     for (a, b) |left, right| {
@@ -1614,7 +1413,6 @@ fn sameFormats(a: []const Field, b: []const Field) bool {
     return true;
 }
 
-/// Type equality that compares zone names by their bytes, not their addresses.
 fn sameType(a: Type, b: Type) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
@@ -1625,16 +1423,13 @@ fn sameType(a: Type, b: Type) bool {
 
 // --- Messages ---
 
-/// The metadata version this writer emits: MetadataVersion V5.
 const metadata_version = 4;
-/// The oldest version the reader accepts: MetadataVersion V4.
 const oldest_metadata_version = 3;
 
 const TimeUnit = enum(u16) { second = 0, millisecond = 1, microsecond = 2, nanosecond = 3 };
 const DateUnit = enum(u16) { day = 0, millisecond = 1 };
 const Precision = enum(u16) { half = 0, single = 1, double = 2 };
 
-/// The IPC `Type` union, by its numbers in Schema.fbs.
 const TypeId = enum(u8) {
     null = 1,
     int = 2,
@@ -1677,7 +1472,6 @@ const Type = union(enum) {
     struct_,
     map: struct { keys_sorted: bool },
 
-    /// Whether a field of this type may have `count` child fields.
     pub fn takesChildren(t: Type, count: usize) bool {
         return switch (t) {
             .list, .large_list, .map => count == 1,
@@ -1687,8 +1481,6 @@ const Type = union(enum) {
     }
 };
 
-/// The integer type of a dictionary's indices, the value type of its entries,
-/// and whether the entries are ordered.
 const Dictionary = struct {
     id: i64,
     index: Type,
@@ -1706,9 +1498,6 @@ const Field = struct {
 const FormatError = error{ UnsupportedType, InvalidSchema };
 const DecodeError = ParseError || FormatError || error{OutOfMemory};
 
-/// The C Data format string of a type, which is the type's name in the schema.
-/// Dictionary fields use the index type's format, and their value type is the
-/// dictionary schema.
 fn formatOf(allocator: std.mem.Allocator, t: Type) error{OutOfMemory}![:0]u8 {
     return switch (t) {
         .bool => allocator.dupeSentinel(u8, "b", 0),
@@ -1758,8 +1547,6 @@ fn timeUnitChar(unit: TimeUnit) u8 {
     };
 }
 
-/// The IPC type of a C Data format string. The zone of a timestamp borrows
-/// from `format`. Map key ordering comes from the schema flags, not the format.
 fn fromFormat(format: []const u8) FormatError!Type {
     if (format.len == 1) return switch (format[0]) {
         'b' => .bool,
@@ -1831,8 +1618,6 @@ fn decimalFromFormat(rest: []const u8) FormatError!Type {
 
 // --- Writing ---
 
-/// A record batch's nodes, buffers, and variadic buffer counts, as the message
-/// names them. `codec` is the body compression, or null for none.
 const Batch = struct {
     length: i64,
     nodes: []const FieldNode,
@@ -1846,7 +1631,6 @@ const BufferSpan = struct { offset: i64, length: i64 };
 
 pub const BodyCodec = enum(u8) { lz4_frame = 0, zstd = 1 };
 
-/// The IPC message header kinds, by their numbers in Message.fbs.
 const HeaderKind = enum(u8) { none = 0, schema = 1, dictionary_batch = 2, record_batch = 3 };
 
 const WrittenType = struct { id: TypeId, mark: usize };
@@ -1874,7 +1658,6 @@ fn writeType(builder: *Builder, t: Type) BuildError!WrittenType {
     };
 }
 
-/// Writes a field table and its children, and returns its mark.
 fn writeField(builder: *Builder, field: Field) (BuildError)!usize {
     const child_marks = try builder.allocator.alloc(usize, field.children.len);
     defer builder.allocator.free(child_marks);
@@ -1898,8 +1681,6 @@ fn writeDictionaryEncoding(builder: *Builder, dictionary: Dictionary) BuildError
     return builder.table(&.{ .{ .i64 = dictionary.id }, .{ .ref = index.mark }, .{ .u8 = @intFromBool(dictionary.ordered) } });
 }
 
-/// Writes the batch table: length, nodes, buffers, the optional body
-/// compression, and the variadic buffer counts.
 fn writeBatch(builder: *Builder, batch: Batch) BuildError!usize {
     try builder.startVector(batch.nodes.len, 16, 8);
     var n = batch.nodes.len;
@@ -1928,16 +1709,12 @@ fn writeBatch(builder: *Builder, batch: Batch) BuildError!usize {
     return builder.table(&.{ .{ .i64 = batch.length }, .{ .ref = nodes }, .{ .ref = buffers }, compression, .{ .ref = variadic } });
 }
 
-/// Where a message sits in an IPC file: the offset of its continuation marker,
-/// the length of its prefix and padded metadata, and the length of its body.
 const Block = struct {
     offset: i64,
     metadata_length: i32,
     body_length: i64,
 };
 
-/// The footer of an IPC file: the version, the schema, and the blocks of the
-/// dictionary and record batch messages, owned by the caller.
 fn footerBytes(allocator: std.mem.Allocator, fields: []const Field, dictionaries: []const Block, records: []const Block) ![]u8 {
     var builder = Builder.init(allocator);
     defer builder.deinit();
@@ -1953,8 +1730,6 @@ fn footerBytes(allocator: std.mem.Allocator, fields: []const Field, dictionaries
     return builder.finish(root);
 }
 
-/// Writes a vector of blocks: each is 24 bytes, its offset, its 32-bit metadata
-/// length with four bytes of padding, and its body length.
 fn writeBlocks(builder: *Builder, blocks: []const Block) BuildError!usize {
     try builder.startVector(blocks.len, 24, 8);
     var i = blocks.len;
@@ -1967,7 +1742,6 @@ fn writeBlocks(builder: *Builder, blocks: []const Block) BuildError!usize {
     return builder.endVector(blocks.len);
 }
 
-/// The footer's tables, read from a finished footer buffer.
 const FooterView = struct {
     schema: Table,
     dictionaries: Vector,
@@ -1985,12 +1759,10 @@ const FooterView = struct {
         };
     }
 
-    /// The dictionary block at `index`.
     pub fn dictionary(self: FooterView, index: usize) ParseError!Block {
         return blockAt(self.dictionaries, index);
     }
 
-    /// The record batch block at `index`.
     pub fn record(self: FooterView, index: usize) ParseError!Block {
         return blockAt(self.records, index);
     }
@@ -2006,7 +1778,6 @@ fn blockAt(vector: Vector, index: usize) ParseError!Block {
     };
 }
 
-/// The bytes of a message's metadata, padded to eight bytes, owned by the caller.
 fn writeMessage(allocator: std.mem.Allocator, header: HeaderKind, body_length: i64, build: anytype) ![]u8 {
     var builder = Builder.init(allocator);
     defer builder.deinit();
@@ -2020,7 +1791,6 @@ fn writeMessage(allocator: std.mem.Allocator, header: HeaderKind, body_length: i
     return builder.finish(message);
 }
 
-/// Writes the schema table of the top-level `fields`, and returns its mark.
 fn writeSchemaTable(builder: *Builder, fields: []const Field) BuildError!usize {
     const marks = try builder.allocator.alloc(usize, fields.len);
     defer builder.allocator.free(marks);
@@ -2029,7 +1799,6 @@ fn writeSchemaTable(builder: *Builder, fields: []const Field) BuildError!usize {
     return builder.table(&.{ .none, .{ .ref = vector } });
 }
 
-/// The schema message: the top-level fields of a struct schema.
 const SchemaHeader = struct {
     fields: []const Field,
 
@@ -2042,7 +1811,6 @@ fn schemaMessage(allocator: std.mem.Allocator, fields: []const Field) ![]u8 {
     return writeMessage(allocator, .schema, 0, SchemaHeader{ .fields = fields });
 }
 
-/// A record batch message for a body of `body_length` bytes.
 const RecordHeader = struct {
     batch: Batch,
 
@@ -2055,7 +1823,6 @@ fn recordBatchMessage(allocator: std.mem.Allocator, batch: Batch, body_length: i
     return writeMessage(allocator, .record_batch, body_length, RecordHeader{ .batch = batch });
 }
 
-/// A dictionary batch message: the entries of dictionary `id`, one column.
 const DictionaryHeader = struct {
     id: i64,
     batch: Batch,
@@ -2072,13 +1839,10 @@ fn dictionaryBatchMessage(allocator: std.mem.Allocator, id: i64, batch: Batch, b
 
 // --- Reading ---
 
-/// The enum member with the stored number `value`, or an unsupported type when
-/// the number names none.
 fn enumOf(comptime E: type, value: anytype) FormatError!E {
     return std.enums.fromInt(E, value) orelse error.UnsupportedType;
 }
 
-/// A decoded message: the header table of its kind, and the body length.
 const Message = struct {
     kind: HeaderKind,
     header: Table,
@@ -2097,7 +1861,6 @@ fn readMessage(bytes: []const u8) DecodeError!Message {
     return .{ .kind = kind, .header = header, .body_length = body_length };
 }
 
-/// The fields of a schema message's header, decoded into `arena`.
 fn decodeFields(arena: std.mem.Allocator, header: Table) DecodeError![]Field {
     const vector = (try header.vector(1)) orelse return error.InvalidSchema;
     return decodeFieldVector(arena, vector, 0);
@@ -2111,7 +1874,6 @@ fn decodeFieldVector(arena: std.mem.Allocator, vector: Vector, depth: usize) Dec
     return fields;
 }
 
-/// The maximum nesting of fields; deeper schemas are refused.
 const max_depth = 64;
 
 fn decodeField(arena: std.mem.Allocator, table: Table, depth: usize) DecodeError!Field {
@@ -2190,7 +1952,6 @@ fn decodeType(arena: std.mem.Allocator, id: TypeId, table: Table) DecodeError!Ty
     };
 }
 
-/// The nodes and buffers of a record or dictionary batch header.
 const BatchView = struct {
     length: i64,
     nodes: Vector,
@@ -2228,7 +1989,6 @@ const BatchView = struct {
         };
     }
 
-    /// The variadic buffer count of the view field at `index`, or zero when absent.
     pub fn variadicCount(self: BatchView, index: usize) ParseError!i64 {
         const vector = self.variadic orelse return 0;
         const pos = try vector.at(index, 8);
@@ -2236,7 +1996,6 @@ const BatchView = struct {
     }
 };
 
-/// The id, the batch, and whether the entries replace (false) or extend the dictionary.
 const DictionaryView = struct {
     id: i64,
     batch: BatchView,
@@ -2252,7 +2011,6 @@ const DictionaryView = struct {
     }
 };
 
-/// The byte width of one value of a fixed-width type.
 fn fixedWidth(t: Type) error{UnsupportedType}!usize {
     return switch (t) {
         .bool => error.UnsupportedType,
@@ -2276,24 +2034,19 @@ fn fixedWidth(t: Type) error{UnsupportedType}!usize {
 const BuildError = error{ OutOfMemory, Overflow };
 const ParseError = error{InvalidFlatbuffer};
 
-/// The most fields one table may declare.
 const max_fields = 8;
 
-/// One field of a table, in declaration order. `none` leaves the field absent,
-/// which a reader sees as the field's default.
 const Value = union(enum) {
     none,
     u8: u8,
     i16: i16,
     i32: i32,
     i64: i64,
-    /// A table, string, or vector written earlier, named by its mark.
     ref: usize,
 };
 
 const Builder = struct {
     allocator: std.mem.Allocator,
-    /// The result in reverse: the last byte of the result is first.
     reversed: std.ArrayList(u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Builder {
@@ -2305,14 +2058,10 @@ const Builder = struct {
         self.* = undefined;
     }
 
-    /// The number of bytes written so far: the distance of the last byte from the
-    /// end of the result.
     pub fn mark(self: *const Builder) usize {
         return self.reversed.items.len;
     }
 
-    /// Writes zeros so that an object of `size` bytes written next ends on a
-    /// multiple of `alignment`.
     fn pad(self: *Builder, alignment: usize, size: usize) BuildError!void {
         const zeros = (alignment - (self.mark() + size) % alignment) % alignment;
         for (0..zeros) |_| try self.reversed.append(self.allocator, 0);
@@ -2329,20 +2078,17 @@ const Builder = struct {
         return self.mark();
     }
 
-    /// Writes a scalar aligned to its own size and returns its mark.
     pub fn scalar(self: *Builder, comptime T: type, value: T) BuildError!usize {
         try self.pad(@sizeOf(T), @sizeOf(T));
         return self.appendLe(T, value);
     }
 
-    /// Writes a 32-bit reference to the object named by `target`, which is written.
     fn reference(self: *Builder, target: usize) BuildError!usize {
         try self.pad(4, 4);
         const distance = std.math.cast(u32, self.mark() + 4 - target) orelse return error.Overflow;
         return self.appendLe(u32, distance);
     }
 
-    /// Writes a string as a length, its bytes, and a terminating zero.
     pub fn string(self: *Builder, text: []const u8) BuildError!usize {
         const length = std.math.cast(u32, text.len) orelse return error.Overflow;
         try self.pad(4, text.len + 1 + 4);
@@ -2355,8 +2101,6 @@ const Builder = struct {
         return self.appendLe(u32, length);
     }
 
-    /// Writes a table whose fields are `values` in declaration order, and returns
-    /// its mark. Its vtable is written after it, at lower addresses.
     pub fn table(self: *Builder, values: []const Value) BuildError!usize {
         std.debug.assert(values.len <= max_fields);
         var slots: [max_fields]usize = @splat(0);
@@ -2388,7 +2132,6 @@ const Builder = struct {
                 },
             }
         }
-        // The soffset is a placeholder until the vtable's position is known.
         try self.pad(4, 4);
         const table_mark = try self.appendLe(i32, 0);
         var table_size: usize = 4;
@@ -2411,9 +2154,6 @@ const Builder = struct {
         return table_mark;
     }
 
-    /// Starts a vector of `count` elements of `size` bytes, aligned to
-    /// `alignment` (4 or 8). The elements are then written last to first, and
-    /// `endVector` writes the count.
     pub fn startVector(self: *Builder, count: usize, size: usize, alignment: usize) BuildError!void {
         std.debug.assert(alignment == 4 or alignment == 8);
         const bytes = std.math.mul(usize, count, size) catch return error.Overflow;
@@ -2424,7 +2164,6 @@ const Builder = struct {
         return self.appendLe(u32, std.math.cast(u32, count) orelse return error.Overflow);
     }
 
-    /// Writes a vector of references, which are written already, and returns its mark.
     pub fn referenceVector(self: *Builder, targets: []const usize) BuildError!usize {
         try self.startVector(targets.len, 4, 4);
         var i = targets.len;
@@ -2435,8 +2174,6 @@ const Builder = struct {
         return self.endVector(targets.len);
     }
 
-    /// Writes the root reference and returns the finished bytes, owned by the
-    /// caller. The result is a multiple of eight bytes long.
     pub fn finish(self: *Builder, root: usize) BuildError![]u8 {
         try self.pad(8, 4);
         _ = try self.reference(root);
@@ -2446,7 +2183,6 @@ const Builder = struct {
         return out;
     }
 
-    /// Overwrites the four bytes of the scalar whose mark is `mark`.
     fn patch(self: *Builder, mark_value: usize, value: u32) void {
         var bytes: [4]u8 = undefined;
         std.mem.writeInt(u32, &bytes, value, .little);
@@ -2454,18 +2190,13 @@ const Builder = struct {
     }
 };
 
-/// A table read from a finished buffer. Every access is checked against the
-/// buffer, and an absent field is `null`.
 const Table = struct {
     bytes: []const u8,
-    /// The position of the table's first byte, its soffset.
     pos: usize,
-    /// The position of its vtable.
     vtable: usize,
     vtable_size: usize,
     table_size: usize,
 
-    /// The table at the root of a finished buffer.
     pub fn root(bytes: []const u8) ParseError!Table {
         const pos = try readAt(u32, bytes, 0);
         return tableAt(bytes, pos);
@@ -2482,8 +2213,6 @@ const Table = struct {
         return .{ .bytes = bytes, .pos = pos, .vtable = vtable, .vtable_size = vtable_size, .table_size = table_size };
     }
 
-    /// The position of field `id` when it is present, after checking that its
-    /// `size` bytes lie inside the table.
     fn fieldPos(self: Table, id: usize, size: usize) ParseError!?usize {
         const entry = 4 + 2 * id;
         if (entry + 2 > self.vtable_size) return null;
@@ -2493,19 +2222,16 @@ const Table = struct {
         return self.pos + offset;
     }
 
-    /// A scalar field, or `default` when it is absent.
     pub fn scalar(self: Table, comptime T: type, id: usize, default: T) ParseError!T {
         const pos = (try self.fieldPos(id, @sizeOf(T))) orelse return default;
         return readAt(T, self.bytes, pos);
     }
 
-    /// A table field, or `null` when it is absent.
     pub fn table(self: Table, id: usize) ParseError!?Table {
         const pos = (try self.fieldPos(id, 4)) orelse return null;
         return try tableAt(self.bytes, try followReference(self.bytes, pos));
     }
 
-    /// A string field, or `null` when it is absent.
     pub fn string(self: Table, id: usize) ParseError!?[]const u8 {
         const pos = (try self.fieldPos(id, 4)) orelse return null;
         const at = try followReference(self.bytes, pos);
@@ -2513,7 +2239,6 @@ const Table = struct {
         return try sliceAt(self.bytes, at + 4, length);
     }
 
-    /// A vector field, or `null` when it is absent.
     pub fn vector(self: Table, id: usize) ParseError!?Vector {
         const pos = (try self.fieldPos(id, 4)) orelse return null;
         const at = try followReference(self.bytes, pos);
@@ -2522,14 +2247,11 @@ const Table = struct {
     }
 };
 
-/// A vector read from a finished buffer: `count` elements from `start`.
 const Vector = struct {
     bytes: []const u8,
     start: usize,
     count: usize,
 
-    /// The position of element `index` of `size` bytes, after checking that the
-    /// element lies inside the buffer.
     pub fn at(self: Vector, index: usize, size: usize) ParseError!usize {
         if (index >= self.count) return error.InvalidFlatbuffer;
         const pos = std.math.add(usize, self.start, std.math.mul(usize, index, size) catch return error.InvalidFlatbuffer) catch return error.InvalidFlatbuffer;
@@ -2537,21 +2259,16 @@ const Vector = struct {
         return pos;
     }
 
-    /// Checks that all `count` elements of `size` bytes lie inside the buffer. A
-    /// caller that allocates one slot per element checks this first, so a damaged
-    /// count cannot reserve more memory than the buffer holds.
     pub fn requireExtent(self: Vector, size: usize) ParseError!void {
         const total = std.math.mul(usize, self.count, size) catch return error.InvalidFlatbuffer;
         _ = try sliceAt(self.bytes, self.start, total);
     }
 
-    /// The table element `index`.
     pub fn table(self: Vector, index: usize) ParseError!Table {
         const pos = try self.at(index, 4);
         return Table.tableAt(self.bytes, try followReference(self.bytes, pos));
     }
 
-    /// The string element `index`.
     pub fn string(self: Vector, index: usize) ParseError![]const u8 {
         const pos = try self.at(index, 4);
         const at_pos = try followReference(self.bytes, pos);
@@ -2560,8 +2277,6 @@ const Vector = struct {
     }
 };
 
-/// The position a 32-bit reference at `pos` points to. A reference moves forward
-/// and stays in the buffer, so following references always ends.
 fn followReference(bytes: []const u8, pos: usize) ParseError!usize {
     const distance = try readAt(u32, bytes, pos);
     if (distance == 0) return error.InvalidFlatbuffer;
@@ -2586,8 +2301,6 @@ fn sliceAt(bytes: []const u8, pos: usize, length: usize) ParseError![]const u8 {
 const EncodeError = error{ OutOfMemory, CompressionFailed };
 const BodyError = error{ OutOfMemory, InvalidBody, BodyTooLarge };
 
-/// Zstandard level of written buffers: the fastest level, since each buffer is
-/// compressed once, as the batch is written.
 const zstd_level = 1;
 
 const stored: i64 = -1;
@@ -2599,8 +2312,6 @@ fn compressBound(codec: BodyCodec, length: usize) usize {
     };
 }
 
-/// Compresses `src` into `dst`, which holds at least `compressBound`, and returns
-/// the compressed size.
 fn compressInto(codec: BodyCodec, dst: []u8, src: []const u8) EncodeError!usize {
     const size = switch (codec) {
         .zstd => codec_mod.ZSTD_compress(dst.ptr, dst.len, src.ptr, src.len, zstd_level),
@@ -2614,7 +2325,6 @@ fn compressInto(codec: BodyCodec, dst: []u8, src: []const u8) EncodeError!usize 
     return size;
 }
 
-/// Decompresses `src` into `dst`, which must be filled exactly.
 fn decompressInto(codec: BodyCodec, dst: []u8, src: []const u8) BodyError!void {
     switch (codec) {
         .zstd => {
@@ -2625,7 +2335,6 @@ fn decompressInto(codec: BodyCodec, dst: []u8, src: []const u8) BodyError!void {
     }
 }
 
-/// Decodes one LZ4 frame, which must end exactly at the end of `src` and fill `dst`.
 fn decompressFrame(dst: []u8, src: []const u8) BodyError!void {
     var context: ?*anyopaque = null;
     if (codec_mod.LZ4F_createDecompressionContext(&context, codec_mod.lz4f_version) != 0) return error.OutOfMemory;
@@ -2640,19 +2349,15 @@ fn decompressFrame(dst: []u8, src: []const u8) BodyError!void {
         written += out_size;
         consumed += in_size;
         if (hint == 0) break;
-        // Output is full, or input is spent, and the frame has more to give.
         if (out_size == 0 and in_size == 0) return error.InvalidBody;
     }
     if (written != dst.len or consumed != src.len) return error.InvalidBody;
 }
 
-/// Compresses the buffers of a body in place of their bytes. `pieces` is
-/// replaced by the encoded pieces, which live in `scratch` and are freed with it.
 fn encodePieces(allocator: std.mem.Allocator, codec: BodyCodec, pieces: [][]const u8, scratch: *std.ArrayList([]u8)) EncodeError!void {
     for (pieces) |*piece| {
         if (piece.len == 0) continue;
         const bound = @max(compressBound(codec, piece.len), piece.len);
-        // The slot is reserved before the buffer exists, so no failure can leave the buffer unowned.
         try scratch.ensureUnusedCapacity(allocator, 1);
         const out = try allocator.alloc(u8, 8 + bound);
         scratch.appendAssumeCapacity(out);
@@ -2671,9 +2376,6 @@ fn encodePieces(allocator: std.mem.Allocator, codec: BodyCodec, pieces: [][]cons
     }
 }
 
-/// Decodes the buffers of a compressed body into one new aligned body. Each span
-/// is rewritten to name its decoded bytes. The decoded size of all buffers is
-/// checked against `limit` before anything is allocated.
 fn decodeBody(allocator: std.mem.Allocator, codec: BodyCodec, compressed: []const u8, spans: []BufferSpan, limit: usize) BodyError![]align(8) u8 {
     var total: usize = 0;
     for (spans) |span| {
@@ -2707,16 +2409,12 @@ fn decodeBody(allocator: std.mem.Allocator, codec: BodyCodec, compressed: []cons
 }
 
 const Stored = struct {
-    /// The bytes of the encoded buffer, after the prefix when it has one.
     start: usize,
     end: usize,
-    /// The decoded length.
     length: usize,
     stored: bool,
 };
 
-/// Reads the prefix of the buffer at `span`, after checking that the buffer lies
-/// inside the body.
 fn storedSize(compressed: []const u8, span: BufferSpan) BodyError!Stored {
     if (span.offset < 0 or span.length < 0) return error.InvalidBody;
     const offset: usize = @intCast(span.offset);
@@ -2733,8 +2431,6 @@ fn storedSize(compressed: []const u8, span: BufferSpan) BodyError!Stored {
 
 // --- Tests ---
 
-/// A dictionary batch message for dictionary 0 with `isDelta` set: no rows,
-/// and empty node and buffer lists.
 const DeltaDictionaryHeader = struct {
     pub fn write(_: DeltaDictionaryHeader, builder: *Builder) BuildError!usize {
         try builder.startVector(0, 16, 8);
@@ -2746,7 +2442,6 @@ const DeltaDictionaryHeader = struct {
     }
 };
 
-/// Appends `metadata` as an encapsulated message with no body.
 fn appendMessage(bytes: *std.ArrayList(u8), allocator: std.mem.Allocator, metadata: []const u8) !void {
     try bytes.appendSlice(allocator, &std.mem.toBytes(@as(u32, 0xFFFF_FFFF)));
     try bytes.appendSlice(allocator, &std.mem.toBytes(@as(u32, @intCast(metadata.len))));
@@ -2791,7 +2486,6 @@ test "[failure] - [format]: unknown and invalid formats are named errors" {
 
 test "[failure] - [format]: a schema field with children that its type does not take is refused" {
     const gpa = std.testing.allocator;
-    // Type ids of Schema.fbs: Utf8 5, Bool 6, List 12, Struct 13.
     const cases = [_]struct { id: u8, children: usize, valid: bool }{
         .{ .id = 5, .children = 0, .valid = true },   .{ .id = 5, .children = 1, .valid = false },
         .{ .id = 12, .children = 0, .valid = false }, .{ .id = 12, .children = 1, .valid = true },
@@ -2822,8 +2516,6 @@ test "[failure] - [format]: a schema field with children that its type does not 
 
 test "[failure] - [format]: a schema field of a type zparq does not read is refused by name" {
     const gpa = std.testing.allocator;
-    // Type ids of Schema.fbs: Null 1, Interval 11, Union 14, FixedSizeList 16,
-    // Duration 18, RunEndEncoded 22, ListView 25, LargeListView 26.
     for ([_]u8{ 1, 11, 14, 16, 18, 22, 25, 26 }) |id| {
         var builder = Builder.init(gpa);
         defer builder.deinit();

@@ -1,5 +1,8 @@
-//! Builds the `zparq` module, runs its unit tests, and checks the formatting of
-//! the shipped sources and build files.
+//! Builds the `zparq` module, its unit tests, the example programs of the wiki, and the format
+//! check.
+//!
+//! The module links the system's zstd, Brotli, LZ4, and libdeflate. The version of the package goes
+//! into the files that a writer makes, so readers know the release.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -17,13 +20,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    // The package version from build.zig.zon, which the writer stamps into each
-    // file's `created_by` so readers can recognise the release that wrote it.
     const options = b.addOptions();
     options.addOption([]const u8, "version", @import("build.zig.zon").version);
-    // Zstd pages are coded by the system libzstd, Brotli pages by
-    // libbrotlidec and libbrotlienc, LZ4 pages by liblz4, and gzip pages are
-    // inflated and deflated by libdeflate.
     module.linkSystemLibrary("zstd", .{});
     module.linkSystemLibrary("brotlidec", .{});
     module.linkSystemLibrary("brotlienc", .{});
@@ -31,7 +29,6 @@ pub fn build(b: *std.Build) void {
     module.linkSystemLibrary("lz4", .{});
     module.addOptions("build_options", options);
 
-    // Zig 0.17 takes the paths of a format step as LazyPath values; Zig 0.16 takes strings.
     const fmt_paths = if (comptime builtin.zig_version.minor >= 17)
         &[_]std.Build.LazyPath{ b.path("src"), b.path("tests"), b.path("examples"), b.path("build.zig"), b.path("build.zig.zon") }
     else
@@ -39,8 +36,6 @@ pub fn build(b: *std.Build) void {
     const fmt = b.addFmt(.{ .paths = fmt_paths, .check = true });
     b.step("fmt", "Fail when src/, tests/, examples/, or the build files are not zig fmt clean").dependOn(&fmt.step);
 
-    // The example programs of the wiki, built against this module and installed in zig-out. They
-    // are not part of the package: a consumer does not need them.
     const examples = b.step("examples", "Build the example programs of the wiki pages against this module");
     for ([_]struct { name: []const u8, root: []const u8 }{
         .{ .name = "examples", .root = "examples/main.zig" },

@@ -1,53 +1,13 @@
-//! The three writers, the pages they make, and the statistics of both.
+//! The three writers, the pages that they make, and the statistics of both.
 //!
-//! Writes Parquet files to a caller-owned synchronous sink. Values are PLAIN, in the
-//! encoding set for their physical type (`WriterOptions.encodings`), or dictionary encoded
-//! within a bound (`WriterOptions.dictionary`). Each page, in version 1 or 2, is compressed
-//! with the codec of the file.
+//! A writer borrows its sink until `deinit`, and its input for one call. Input that is refused
+//! before any of it is taken leaves the writer usable. Every other error ends it, and the file has
+//! no footer then. `finish` writes the footer and flushes, and `deinit` only frees.
 //!
-//! Columns arrive in schema order. Each append borrows its input only for the call and ends
-//! its pages with it, unless small appends are combined. Footer metadata grows with row
-//! groups. finish writes the page indexes, then the footer, and flushes; deinit only frees
-//! memory. A `Writer` has the schema, the options,
-//! the page indexes, and the footer, and a `ChunkWriter` makes the pages.
-//!
-//! Statistics are computed while values are added to a page. Bounds follow the
-//! column order of the logical type: signed or unsigned integers, floats in the
-//! IEEE 754 total order (NaN counted apart, and bounded by NaN only when every
-//! value is NaN), byte-wise for strings and binary, and signed big-endian for
-//! decimals. Columns without a defined order (INT96) carry null counts only.
-//!
-//! A `BufferedWriter` combines small batches of flat columns into bounded row groups. The rows of a batch go into
-//! the group's open column chunks at once, so input is borrowed only
-//! during the call, and what waits for the end of a group is its encoded pages. finish
-//! remains fallible. The wrapper owns its inner writer. Callers keep stored options
-//! unchanged and operate through the wrapper's methods.
-//!
-//! A `RecordWriter` writes Arrow struct rows as Parquet row groups with bounded buffering.
-//!
-//! The rows are split into the leaves of the file's Parquet schema, and each leaf's go into
-//! its open column chunk at once. Flat rows are taken from the Arrow
-//! arrays where they lie. Nested ones are shredded a block at a time, into levels and values.
-//! So nothing waits but the encoded and compressed pages of the open row group, which must
-//! follow each other column by column; those of the first column wait for its dictionary only.
-//! A group ends on a root record boundary, when it is full by rows or by logical bytes. Input
-//! arrays are borrowed for the call only.
-//!
-//! Makes the column chunks of a file while their rows arrive, in pieces of any size.
-//!
-//! A `ChunkWriter` holds no rows but those of its open page, as levels and PLAIN bytes, or
-//! as indices of its dictionary for strings. The page ends where a limit lets no further row
-//! in, so the file does not depend on the pieces, and is then encoded and compressed. It is written
-//! when its place in the file is known: after the chunk's dictionary page, which is complete
-//! when the dictionary passes its bound or the chunk ends, and after the chunks before its
-//! own. Until then it waits in a `PageStore`, which the chunks of the file share.
-//!
-//! So one row group takes the memory of its compressed pages, and for each column that of an
-//! open page and a dictionary, whatever the length of the rows that arrive together.
-//!
-//! Statistics of written chunks and pages: the sort order of each leaf, the
-//! order keys that numeric bounds are kept as, and the running bounds of a page
-//! or chunk.
+//! No writer holds rows but those of its open pages. A `ChunkWriter` makes the pages of one column
+//! chunk. Where a page ends depends on the limits and not on how the rows arrive, so the same rows
+//! make the same file. A finished page waits, compressed, until its place in the file is known:
+//! after the dictionary of its chunk and after the chunks before it.
 
 const std = @import("std");
 
@@ -69,75 +29,31 @@ pub const Field = struct {
     physical_type: metadata.PhysicalType,
     type_length: u32 = 0,
     nullable: bool = true,
-    /// Annotates BYTE_ARRAY as UTF-8. Input bytes must be valid UTF-8.
     utf8: bool = false,
 };
 
-/// Which columns are dictionary encoded. `all` covers every type with a
-/// dictionary form (not BOOLEAN or INT96). `auto` covers the same types, but gives
-/// a column chunk a dictionary only as long as it makes the chunk smaller. To find
-/// out, the writer compresses the first page of a chunk both ways, and a later one
-/// when the answer was close or many of its values are new. The chunks of the next
-/// seven row groups go by the answer.
 pub const DictionaryPolicy = enum { off, byte_arrays, all, auto };
 
-/// Data page layout. v2 stores the level sections uncompressed, outside the
-/// compressed values, and records the null and row counts in its header.
 pub const PageVersion = enum { v1, v2 };
 
-/// INT32 and INT64 values. DELTA_BINARY_PACKED stores differences between
-/// neighbours in blocks of 128 values. BYTE_STREAM_SPLIT puts each byte position
-/// of the values in its own stream. `auto` tries PLAIN and DELTA_BINARY_PACKED.
 pub const IntegerEncoding = enum { plain, delta_binary_packed, byte_stream_split, auto };
 
-/// BYTE_ARRAY values. The delta encodings store the lengths as
-/// DELTA_BINARY_PACKED; DELTA_BYTE_ARRAY also stores each value's prefix shared
-/// with the previous value. `auto` tries all three.
 pub const ByteArrayEncoding = enum { plain, delta_length_byte_array, delta_byte_array, auto };
 
-/// FLOAT and DOUBLE values. BYTE_STREAM_SPLIT puts each byte position of the
-/// values in its own stream. `auto` tries both.
 pub const FloatEncoding = enum { plain, byte_stream_split, auto };
 
-/// FIXED_LEN_BYTE_ARRAY values. DELTA_BYTE_ARRAY shares each value's prefix with
-/// the previous value; BYTE_STREAM_SPLIT works as for the fixed-width types.
-/// `auto` tries PLAIN and DELTA_BYTE_ARRAY.
 pub const FixedLenEncoding = enum { plain, delta_byte_array, byte_stream_split, auto };
 
-/// BOOLEAN values. RLE stores runs of equal values in the RLE/bit-packed hybrid.
-/// `auto` tries both.
 pub const BooleanEncoding = enum { plain, rle, auto };
 
-/// Settings of one leaf column, in place of the file's.
 pub const ColumnOptions = struct {
-    /// The leaf's path in the schema, its names joined by dots, such as `point.mz`. From
-    /// Arrow, a list's elements are `name.list.X`, where X is the name of the Arrow child
-    /// (usually `element` or `item`), and a map's are `name.key_value.key` and `.value`.
     path: []const u8,
-    /// The encoding of its values, which must be one that its physical type has in
-    /// `Encodings`. It is used from the first page on: naming one turns the column's
-    /// dictionary off unless `dictionary` is true. Null keeps the file's.
     encoding: ?metadata.Encoding = null,
-    /// Whether its pages are dictionary encoded while the dictionary is within its bound,
-    /// whether that makes them smaller or not. BOOLEAN and INT96 have no dictionary. Null
-    /// keeps the file's policy.
     dictionary: ?bool = null,
-    /// The codec of its pages. Null keeps the file's.
     compression: ?metadata.Codec = null,
-    /// The level of its codec. Null selects the default of the codec named here, or keeps
-    /// the file's level if none is.
     compression_level: ?i32 = null,
 };
 
-/// Value encodings of the pages that are not dictionary encoded. Each option
-/// applies to the physical types named in its comment; other types stay PLAIN.
-///
-/// With `auto` for a type, each column chunk has the encoding that makes it smallest.
-/// The writer tries the encodings on the first page of the chunk that has no dictionary
-/// indices, and compares them with the dictionary under the dictionary policy `auto`.
-/// The chunks of the next seven row groups go by the answer.
-/// BYTE_STREAM_SPLIT is tried for FLOAT and DOUBLE alone: the format has it for the other
-/// types since later, and fewer readers know it there.
 pub const Encodings = struct {
     integer: IntegerEncoding = .plain,
     byte_array: ByteArrayEncoding = .plain,
@@ -145,61 +61,27 @@ pub const Encodings = struct {
     fixed_len_byte_array: FixedLenEncoding = .plain,
     boolean: BooleanEncoding = .plain,
 
-    /// `auto` for every type.
     pub const auto: Encodings = .{ .integer = .auto, .byte_array = .auto, .float = .auto, .fixed_len_byte_array = .auto, .boolean = .auto };
 };
 
 pub const WriterOptions = struct {
-    /// Codec of every page: uncompressed, Snappy, Gzip, Zstd, LZ4_RAW, Brotli, or
-    /// LZ4 in its deprecated Hadoop framing, one frame per page (codec 5). No other codec
-    /// makes files as small as Zstd in as little time. Files that stay in memory or on a
-    /// fast disk are written and read sooner with LZ4_RAW, Snappy, or none.
     compression: metadata.Codec = .zstd,
-    /// Zstd level (1 to 22) or Brotli quality (0 to 11). Null selects the codec's
-    /// default. A codec without a level refuses a value.
     compression_level: ?i32 = null,
     page_version: PageVersion = .v1,
-    /// Value encodings of pages that are not dictionary encoded.
     encodings: Encodings = .{},
-    /// Dictionary encoding of value pages. A column's first pages use it until
-    /// its dictionary passes `max_dictionary_page_bytes` or, with the default,
-    /// no longer makes the column smaller; the rest of the column chunk uses
-    /// `encodings`. PyArrow and parquet-rs keep a dictionary for every type
-    /// until its bound, which `all` does.
     dictionary: DictionaryPolicy = .auto,
-    /// Columns that are encoded or compressed in another way than the file's. Read by `init`.
     columns: []const ColumnOptions = &.{},
-    /// The order that the caller's rows have in each row group, which readers may rely on.
-    /// The writer declares it and does not check it. Borrowed until `finish`.
     sorting_columns: []const metadata.SortingColumn = &.{},
-    /// Bound on the dictionary page, in PLAIN bytes. A page that leaves the
-    /// dictionary past the bound is still dictionary encoded; later pages use
-    /// `encodings`. The default, 1 MiB, is PyArrow's and parquet-rs's default.
     max_dictionary_page_bytes: usize = 1024 * 1024,
-    /// Combines small appends into bounded pages, trading one extra value copy
-    /// and retained page storage for fewer page headers and compressor resets.
     coalesce_pages: bool = false,
     max_page_rows: usize = 8192,
-    /// The uncompressed bytes at which a page ends. At least the size of one value of each
-    /// column, or of the length of a byte array, and 14 bytes for its levels.
     max_page_bytes: usize = 1024 * 1024,
     max_row_groups: usize = 65_536,
     max_footer_bytes: usize = 64 * 1024 * 1024,
     checksums: bool = true,
-    /// Writes column chunk statistics: null counts, NaN counts for floats, and
-    /// min and max when the column has a defined order.
     statistics: bool = true,
-    /// Writes a ColumnIndex and an OffsetIndex for each column chunk. The pages of a
-    /// repeated leaf then hold whole records.
     page_index: bool = true,
-    /// BYTE_ARRAY bounds longer than this are truncated and marked inexact:
-    /// min keeps a prefix, max keeps a prefix with its last byte raised, or in a
-    /// text its last character. Null keeps every bound whole. So are those that no
-    /// shorter value bounds, and those of decimals: a prefix of a signed
-    /// big-endian number is not a bound on it.
     truncate_bounds: ?usize = null,
-    /// Bounds longer than this many bytes after truncation are not written, and a chunk with
-    /// a page that has none has no ColumnIndex.
     max_bound_bytes: usize = 4096,
 };
 
@@ -212,26 +94,18 @@ pub const Writer = struct {
     leaves: ?[]const metadata.Column = null,
     schema_arena: ?std.heap.ArenaAllocator = null,
     output: FileOutput,
-    /// How the chunks of each leaf are written, owned by the writer.
     columns: []Leaf,
     state: enum { ready, group, failed, finished } = .ready,
     group_rows: u64 = 0,
     column: usize = 0,
-    /// The chunk of the current column.
     chunk: ChunkWriter = .{},
-    /// PLAIN values of a nested batch, taken from between its nulls.
     plain: std.ArrayList(u8) = .empty,
-    /// Pairs of the footer's key-value metadata, in the order they were first set. The writer
-    /// owns their text.
     key_values: std.ArrayList(metadata.KeyValue) = .empty,
 
-    /// Borrows fields, their names, and sink until deinit. A successful init
-    /// writes the leading magic. Failure may leave a partial destination.
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, options: WriterOptions) WriteError!Writer {
         return open(allocator, sink, fields, null, options);
     }
 
-    /// `init` for `fields`, whose paths in a nested schema are those of `leaves`.
     fn open(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, leaves: ?[]const metadata.Column, options: WriterOptions) WriteError!Writer {
         _ = try checked(.{ .codec = options.compression, .level = options.compression_level });
         if (options.max_page_rows == 0 or options.max_page_rows > std.math.maxInt(i32) or options.max_page_bytes > std.math.maxInt(i32)) return error.InvalidOptions;
@@ -272,8 +146,6 @@ pub const Writer = struct {
         writer.* = undefined;
     }
 
-    /// Borrows a flattened Parquet schema and its names until deinit. Leaf
-    /// batches arrive in schema order through appendLeaf; levels carry nesting.
     pub fn initSchema(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: []const metadata.SchemaNode, options: WriterOptions) WriteError!Writer {
         if (schema.len == 0 or !schema[0].isGroup()) return error.InvalidSchema;
         for (schema) |node| if (node.logical_type) |annotation| switch (annotation) {
@@ -288,8 +160,6 @@ pub const Writer = struct {
         const leaves = metadata.buildColumns(arena.allocator(), schema, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSchema;
         const fields = try arena.allocator().alloc(Field, leaves.len);
         for (fields, leaves) |*field, leaf| field.* = .{ .name = leaf.path[leaf.path.len - 1], .physical_type = leaf.physical_type, .type_length = @intCast(@max(0, leaf.type_length)), .nullable = leaf.max_definition_level > 0, .utf8 = holdsUtf8(schema[leaf.node]) };
-        // Leaf names can repeat under different parents; validate flat init
-        // with unique temporary names, then retain the actual schema paths.
         const names = try arena.allocator().alloc(Field, leaves.len);
         for (names, fields, 0..) |*field, actual, i| {
             field.* = actual;
@@ -304,10 +174,6 @@ pub const Writer = struct {
         return writer;
     }
 
-    /// Sets a pair of the footer's key-value metadata, replacing the value of a key that is
-    /// set already. A null value stores the key alone. Both texts are copied and must be
-    /// UTF-8, which the format requires. Any time before `finish` will do, so a value may be
-    /// one that only the written rows give.
     pub fn setKeyValue(writer: *Writer, key: []const u8, value: ?[]const u8) WriteError!void {
         if (writer.state != .ready and writer.state != .group) return error.InvalidState;
         const text: []const u8 = value orelse "";
@@ -325,7 +191,6 @@ pub const Writer = struct {
         try writer.key_values.append(writer.allocator, .{ .key = name, .value = copied });
     }
 
-    /// Starts one row group. Every column must receive exactly rows values.
     pub fn beginRowGroup(writer: *Writer, rows: u64) WriteError!void {
         if (writer.state != .ready) return error.InvalidState;
         if (rows == 0 or rows > std.math.maxInt(i64)) return error.RowCountMismatch;
@@ -336,9 +201,6 @@ pub const Writer = struct {
         writer.state = .group;
     }
 
-    /// Appends rows to the current column, splitting pages by rows and bytes.
-    /// Validation before emission leaves the writer usable. Any error after
-    /// emission starts leaves it failed; no footer may then be written.
     pub fn appendColumn(writer: *Writer, view: reader.ColumnView) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
         const batch = view.batch;
@@ -357,10 +219,6 @@ pub const Writer = struct {
         if (!writer.output.options.coalesce_pages) try writer.chunk.endPage(&writer.output);
     }
 
-    /// Appends complete root records of the current leaf. A batch must be spaced
-    /// and carry the schema's levels. A page of a repeated leaf holds whole records when
-    /// `page_index` is set or the pages are version 2, and a record that is larger than
-    /// the page limits has a page of its own. Otherwise the limits may split a record.
     pub fn appendLeaf(writer: *Writer, batch: *const reader.ColumnChunk) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
         const leaves = writer.leaves orelse return error.InvalidState;
@@ -382,8 +240,6 @@ pub const Writer = struct {
         if (!writer.output.options.coalesce_pages) try writer.chunk.endPage(&writer.output);
     }
 
-    /// Adds the records of a nested batch, some at a time, with their values taken from between
-    /// the slots of nulls.
     fn addNested(writer: *Writer, batch: *const reader.ColumnChunk) WriteError!void {
         const repeats = batch.max_repetition_level > 0;
         const width: ?usize = if (batch.physical_type == .boolean) null else batch.physical_type.fixedWidth(batch.type_length);
@@ -421,7 +277,6 @@ pub const Writer = struct {
         }
     }
 
-    /// Ends the current column; ending the last column commits its row group.
     pub fn endColumn(writer: *Writer) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
         if (writer.chunk.rows != writer.group_rows) return error.RowCountMismatch;
@@ -436,7 +291,6 @@ pub const Writer = struct {
         } else writer.chunk.begin(&writer.output, writer.columns[writer.column], true, writer.group_rows);
     }
 
-    /// Writes one row group from aligned borrowed column views.
     pub fn writeBatch(writer: *Writer, columns: []const reader.ColumnView) WriteError!void {
         if (writer.state != .ready) return error.InvalidState;
         if (columns.len != writer.fields.len) return error.InvalidBatch;
@@ -450,7 +304,6 @@ pub const Writer = struct {
         }
     }
 
-    /// Finalizes and flushes once. An unfinished row group cannot be finalized.
     pub fn finish(writer: *Writer) WriteError!void {
         if (writer.state != .ready) return error.InvalidState;
         errdefer writer.state = .failed;
@@ -563,11 +416,8 @@ pub const Writer = struct {
                 try compact.stop();
             }
         }
-        // `created_by`: readers parse "<name> version X.Y.Z" to recognise the writer's release.
         try compact.binary(6, "zparq version " ++ @import("build_options").version);
         if (out.options.statistics and writer.ordersDefined()) {
-            // A union with one member: IEEE_754_TOTAL_ORDER (2) for floats, and
-            // TYPE_ORDER (1) for every other leaf. Each member is an empty struct.
             try compact.field(7, 9);
             try compact.list(writer.columns.len, 12);
             for (writer.columns) |leaf| {
@@ -586,9 +436,6 @@ pub const Writer = struct {
         writer.state = .finished;
     }
 
-    /// Writes the fields of a Statistics struct in id order. NaN counts are
-    /// written for floating-point columns even when zero, so a reader can tell a
-    /// count of zero from an absent count.
     fn writeStatistics(writer: *const Writer, compact: *Compact, stats: ChunkStats, order: Order) WriteError!void {
         try compact.long(3, @intCast(stats.nulls));
         if (stats.max) |max| try compact.binary(5, writer.output.bound_bytes.items[max.start..][0..max.len]);
@@ -598,15 +445,11 @@ pub const Writer = struct {
         if (order == .ieee) try compact.long(9, @intCast(stats.nans));
     }
 
-    /// Whether every leaf has a defined order. Otherwise the footer has no
-    /// column orders, and readers ignore the bounds.
     fn ordersDefined(writer: *const Writer) bool {
         for (writer.columns) |leaf| if (leaf.order == .none) return false;
         return true;
     }
 
-    /// Writes the ColumnIndex and OffsetIndex of each indexed chunk, and
-    /// their locations in the chunk. Runs after the last row group.
     fn writeIndexes(writer: *Writer) WriteError!void {
         for (writer.output.chunks.items, 0..) |*chunk, index| {
             if (chunk.page_count == 0) continue;
@@ -618,7 +461,6 @@ pub const Writer = struct {
     }
 
     fn writeOffsetIndex(writer: *Writer, pages: []const PageEntry) WriteError!Location {
-        // An entry has two numbers of at most ten bytes, one of five, and four bytes around them.
         var compact = try writer.beginIndex(pages.len *| 29);
         try compact.field(1, 9);
         try compact.list(pages.len, 12);
@@ -633,7 +475,6 @@ pub const Writer = struct {
     }
 
     fn writeColumnIndex(writer: *Writer, pages: []const PageEntry, order: Order) WriteError!Location {
-        // An entry has a flag, a count of at most ten bytes, and two bounds behind their lengths.
         var room = pages.len *| 21;
         for (pages) |page| room +|= page.lo.len + page.hi.len;
         var compact = try writer.beginIndex(room);
@@ -654,16 +495,12 @@ pub const Writer = struct {
         return writer.emitIndex();
     }
 
-    /// Empties `header` for an index whose entries take at most `room` bytes. Without the room
-    /// a failed allocation would reach the caller as `WriteFailed`.
     fn beginIndex(writer: *Writer, room: usize) WriteError!Compact {
         writer.output.header.clearRetainingCapacity();
         try writer.output.header.ensureTotalCapacityPrecise(room +| 64);
         return .{ .out = &writer.output.header.writer };
     }
 
-    /// Writes the serialized index held in `header` before the footer and
-    /// returns where it went.
     fn emitIndex(writer: *Writer) WriteError!Location {
         const bytes = writer.output.header.written();
         if (bytes.len > std.math.maxInt(i32)) return error.FooterTooLarge;
@@ -673,11 +510,9 @@ pub const Writer = struct {
     }
 };
 
-/// Whether every value of a byte array view is UTF-8.
 fn isText(view: reader.ColumnView) bool {
     const batch = view.batch;
     if (!batch.dictionary and view.len > 0) {
-        // ASCII is UTF-8, so a scan over all the values usually settles it.
         const ends = batch.offsets.items[view.offset..][0 .. view.len + 1];
         if (bits_mod.isAscii(batch.byteArrayData()[ends[0]..ends[view.len]])) return true;
     }
@@ -685,8 +520,6 @@ fn isText(view: reader.ColumnView) bool {
     return true;
 }
 
-/// Whether the buffers of a batch hold what it counts, so that each of its entries and slots
-/// can be read.
 fn holdsCounts(batch: *const reader.ColumnChunk) bool {
     const slots = batch.value_count;
     if (batch.layout != .spaced or batch.null_slots > slots) return false;
@@ -707,10 +540,6 @@ fn holdsCounts(batch: *const reader.ColumnChunk) bool {
     };
 }
 
-/// How each leaf is written. Its encoding is that of the file's options, or of
-/// `options.columns` for the leaves it names. Fails when a path names no leaf, more than one,
-/// or one that was named before, and when an encoding or a dictionary does not exist for the
-/// leaf's type. The caller frees the result.
 fn describeLeaves(allocator: std.mem.Allocator, fields: []const Field, leaves: ?[]const metadata.Column, options: WriterOptions) WriteError![]Leaf {
     const result = try allocator.alloc(Leaf, fields.len);
     errdefer allocator.free(result);
@@ -756,13 +585,11 @@ fn describeLeaves(allocator: std.mem.Allocator, fields: []const Field, leaves: ?
     return result;
 }
 
-/// `compression`, if pages can be written with it.
 fn checked(compression: codec.Compression) error{ UnsupportedCompression, InvalidOptions }!codec.Compression {
     try compression.check();
     return compression;
 }
 
-/// Whether the writer encodes values of a physical type this way.
 fn hasEncoding(physical: metadata.PhysicalType, encoding: metadata.Encoding) bool {
     return switch (encoding) {
         .plain => true,
@@ -778,8 +605,6 @@ fn hasEncoding(physical: metadata.PhysicalType, encoding: metadata.Encoding) boo
     };
 }
 
-/// Whether a dictionary policy covers the field's type. BOOLEAN has no
-/// dictionary form, and INT96 is left PLAIN.
 fn dictionaryEnabled(policy: DictionaryPolicy, field: Field) bool {
     return switch (policy) {
         .off => false,
@@ -791,7 +616,6 @@ fn dictionaryEnabled(policy: DictionaryPolicy, field: Field) bool {
     };
 }
 
-/// The encoding of a page's values when they are not dictionary encoded, or null for `auto`.
 fn valueEncoding(options: WriterOptions, field: Field) ?metadata.Encoding {
     return switch (field.physical_type) {
         .int32, .int64 => switch (options.encodings.integer) {
@@ -826,9 +650,6 @@ fn valueEncoding(options: WriterOptions, field: Field) ?metadata.Encoding {
     };
 }
 
-/// Whether a BYTE_ARRAY node holds UTF-8 text, which the writer checks: a STRING,
-/// ENUM, or JSON annotation, or the UTF8, ENUM, or JSON converted type when no
-/// logical type is given.
 fn holdsUtf8(node: metadata.SchemaNode) bool {
     if (node.logical_type) |annotation| return switch (annotation) {
         .string, .@"enum", .json => true,
@@ -840,7 +661,6 @@ fn holdsUtf8(node: metadata.SchemaNode) bool {
     };
 }
 
-/// Compares two stored bounds of one column.
 fn compareBounds(writer: *const Writer, order: Order, a_key: u64, a: Bound, b_key: u64, b: Bound) std.math.Order {
     return switch (order) {
         .bytes, .decimal_bytes => compareBytes(order, writer.output.bound_bytes.items[a.start..][0..a.len], writer.output.bound_bytes.items[b.start..][0..b.len]),
@@ -848,9 +668,6 @@ fn compareBounds(writer: *const Writer, order: Order, a_key: u64, a: Bound, b_ke
     };
 }
 
-/// BoundaryOrder over the non-null pages: ascending or descending when both
-/// bounds are ordered across the pages, otherwise unordered (0). A single
-/// non-null page is ascending.
 fn boundaryOrder(writer: *const Writer, pages: []const PageEntry, order: Order) i32 {
     var ascending = true;
     var descending = true;
@@ -873,13 +690,11 @@ fn boundaryOrder(writer: *const Writer, pages: []const PageEntry, order: Order) 
     return 0;
 }
 
-/// Whether every page with values has a bound, so a ColumnIndex can list them.
 fn columnIndexValid(pages: []const PageEntry) bool {
     for (pages) |page| if (!page.valid) return false;
     return true;
 }
 
-/// Writes one `SchemaElement` of the footer.
 fn writeSchemaNode(c: *Compact, node: metadata.SchemaNode) WriteError!void {
     if (node.physical_type) |physical| try c.integer(1, compat.enumToInt(physical));
     if (node.type_length) |length| try c.integer(2, length);
@@ -888,7 +703,6 @@ fn writeSchemaNode(c: *Compact, node: metadata.SchemaNode) WriteError!void {
     if (node.isGroup()) try c.integer(5, @intCast(node.num_children));
     const converted = node.converted_type orelse if (node.logical_type) |logical| metadata.convertedOf(logical) else null;
     if (converted) |value| try c.integer(6, compat.enumToInt(value));
-    // A DECIMAL annotation carries its scale and precision as fields too.
     const logical_decimal: ?metadata.Decimal = if (node.logical_type) |logical| switch (logical) {
         .decimal => |value| value,
         else => null,
@@ -953,8 +767,6 @@ fn writeSchemaNode(c: *Compact, node: metadata.SchemaNode) WriteError!void {
 
 pub const BufferedWriterOptions = struct {
     max_group_rows: usize = 65_536,
-    /// Conservative logical bytes: fixed values, variable payloads and offsets,
-    /// plus one validity byte per cell. This is not an allocation or RSS limit.
     max_group_bytes: usize = 64 * 1024 * 1024,
     writer: WriterOptions = .{},
 };
@@ -963,15 +775,12 @@ pub const BufferedWriteError = WriteError || error{GroupTooLarge};
 
 pub const BufferedWriter = struct {
     writer: Writer,
-    /// The open row group.
     group: OpenGroup,
     options: BufferedWriterOptions,
     logical_bytes: usize,
     base_bytes: usize,
     state: enum { open, failed, finished } = .open,
 
-    /// Borrows fields, names, and sink until deinit. Uses the same primitive
-    /// schema as Writer.init; nested or dense input is rejected by append.
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, options: BufferedWriterOptions) BufferedWriteError!BufferedWriter {
         if (options.max_group_rows == 0 or options.max_group_rows > std.math.maxInt(i64) or options.max_group_bytes == 0) return error.InvalidOptions;
         var minimum: usize = 0;
@@ -998,9 +807,6 @@ pub const BufferedWriter = struct {
         buffered.* = undefined;
     }
 
-    /// Writes aligned column views, splitting groups by rows and logical bytes.
-    /// Shape, required-null, and UTF-8 rejection leave existing buffered rows
-    /// intact. Allocation, oversized-row, and emission errors poison the writer.
     pub fn writeBatch(buffered: *BufferedWriter, views: []const reader.ColumnView) BufferedWriteError!void {
         if (buffered.state != .open) return error.InvalidState;
         if (views.len != buffered.group.chunks.len) return error.InvalidBatch;
@@ -1032,8 +838,6 @@ pub const BufferedWriter = struct {
         }
     }
 
-    /// The rows from `from` on, up to `most`, that the open group takes, and their logical
-    /// bytes. Fails for a row that no group takes.
     fn fitRows(buffered: *const BufferedWriter, views: []const reader.ColumnView, from: usize, most: usize) BufferedWriteError!struct { rows: usize, bytes: usize } {
         const limit = @min(most, buffered.options.max_group_rows - buffered.group.rows);
         const room = buffered.options.max_group_bytes - buffered.logical_bytes;
@@ -1054,13 +858,11 @@ pub const BufferedWriter = struct {
         return .{ .rows = limit, .bytes = bytes };
     }
 
-    /// Sets a pair of the footer's key-value metadata, as `Writer.setKeyValue` does.
     pub fn setKeyValue(buffered: *BufferedWriter, key: []const u8, value: ?[]const u8) BufferedWriteError!void {
         if (buffered.state != .open) return error.InvalidState;
         try buffered.writer.setKeyValue(key, value);
     }
 
-    /// Ends the open group, if it has rows, and writes what is left of it.
     pub fn flush(buffered: *BufferedWriter) BufferedWriteError!void {
         if (buffered.state != .open) return error.InvalidState;
         if (buffered.group.rows == 0) return;
@@ -1082,46 +884,30 @@ pub const BufferedWriter = struct {
 
 pub const RecordWriterOptions = struct {
     writer: WriterOptions = .{},
-    /// Root records in one row group.
     max_group_rows: usize = 1 << 20,
-    /// Conservative logical bytes of one row group: level entries, values,
-    /// byte-array offsets, and one validity byte per nullable slot. The writer
-    /// holds the group's encoded pages instead, which are usually much smaller.
     max_group_bytes: usize = 64 * 1024 * 1024,
 };
 
 pub const RecordWriteError = WriteError || arrow.Error || error{ GroupTooLarge, StreamFailed };
 
-/// Rows of a flat leaf that are converted at a time when Arrow has another form for them.
 const converted_rows = 8192;
 
 pub const RecordWriter = struct {
     allocator: std.mem.Allocator,
     records: arrow.Records,
     writer: Writer,
-    /// The open row group.
     group: OpenGroup,
-    /// One block of nested rows on its way into the group, split into the leaves: those that
-    /// have levels of their own (`arrow.Records.nested`) in `entries`, the flat ones in `leaves`.
-    /// Flat rows that lie in the Arrow array as they are needed stay there, in `lent`.
     leaves: []reader.ColumnChunk,
     lent: []?reader.FlatRows,
     entries: []reader.LeafEntries,
     lanes: std.ArrayList(arrow.LaneBuffers) = .empty,
-    /// Rows are shredded in blocks of up to `block_rows`, which grows and shrinks with the
-    /// length of the lists. False shreds them one by one; both write the same file.
     by_block: bool = true,
     block_rows: usize = arrow.block_rows,
-    /// Flat rows that Arrow stores in another form.
     converted: reader.ColumnChunk = .{},
     options: RecordWriterOptions,
-    /// Logical bytes of the open group.
     bytes: usize = 0,
     state: enum { open, failed, finished } = .open,
 
-    /// Borrows `sink` until deinit. The schema is read here: its names are
-    /// copied and it may be released after this call. The writer writes the
-    /// leading magic at once.
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: RecordWriterOptions) RecordWriteError!RecordWriter {
         if (options.max_group_rows == 0 or options.max_group_rows > std.math.maxInt(i64) or options.max_group_bytes == 0) return error.InvalidOptions;
         var records = try arrow.Records.init(allocator, schema);
@@ -1141,8 +927,6 @@ pub const RecordWriter = struct {
         return .{ .allocator = allocator, .records = records, .writer = writer, .group = group, .leaves = leaves, .lent = lent, .entries = entries, .options = options };
     }
 
-    /// Frees the buffers and the writer. Rows not yet flushed are dropped; an
-    /// unfinished file has no footer.
     pub fn deinit(self: *RecordWriter) void {
         for (self.leaves) |*leaf| leaf.deinit(self.allocator);
         for (self.entries) |*entries| entries.deinit(self.allocator);
@@ -1158,9 +942,6 @@ pub const RecordWriter = struct {
         self.* = undefined;
     }
 
-    /// Adds the root records of a struct array whose children are the
-    /// top-level fields, in schema order. Rows are cut into groups at record
-    /// boundaries. Any error fails the writer, and no further call succeeds.
     pub fn writeArray(self: *RecordWriter, array: *const arrow.Array) RecordWriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
@@ -1181,17 +962,11 @@ pub const RecordWriter = struct {
                 },
                 .by_row => {},
             };
-            // Row by row the group ends where it is full, and an error is that of the first row
-            // that has one.
             const stop = row + @max(count, 1);
             while (row < stop) : (row += 1) try self.addRow(array, row);
         }
     }
 
-    /// Writes every batch of an Arrow C stream whose schema has the shape of
-    /// this writer's schema. Each array is released after it is written. The
-    /// stream itself is not released; the caller finishes or deinitializes
-    /// this writer.
     pub fn writeStream(self: *RecordWriter, stream: *arrow.Stream) RecordWriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
@@ -1214,14 +989,11 @@ pub const RecordWriter = struct {
         }
     }
 
-    /// Sets a pair of the footer's key-value metadata, as `Writer.setKeyValue` does.
     pub fn setKeyValue(self: *RecordWriter, key: []const u8, value: ?[]const u8) RecordWriteError!void {
         if (self.state != .open) return error.InvalidState;
         try self.writer.setKeyValue(key, value);
     }
 
-    /// Ends the open row group early and writes what is left of it. The
-    /// buffers keep their capacity for the next group.
     pub fn flush(self: *RecordWriter) RecordWriteError!void {
         if (self.state != .open) return error.InvalidState;
         if (self.group.rows == 0) return;
@@ -1230,8 +1002,6 @@ pub const RecordWriter = struct {
         self.bytes = 0;
     }
 
-    /// Writes the last group and the footer, then flushes the sink. The writer
-    /// cannot be used afterwards.
     pub fn finish(self: *RecordWriter) RecordWriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
@@ -1240,9 +1010,6 @@ pub const RecordWriter = struct {
         self.state = .finished;
     }
 
-    /// Adds the rows of a flat struct array a run at a time: each run is the
-    /// longest that fits the open group, so the groups end where `addRow`
-    /// would end them.
     fn addFlat(self: *RecordWriter, array: *const arrow.Array) RecordWriteError!void {
         const total: usize = @intCast(array.length);
         var row: usize = 0;
@@ -1268,9 +1035,6 @@ pub const RecordWriter = struct {
         }
     }
 
-    /// Adds `count` rows at once. Nothing is added when they have too many entries for a
-    /// block, and when they do not fit the open group or one has an error, which their rows
-    /// find one by one.
     fn addBlock(self: *RecordWriter, array: *const arrow.Array, row: usize, count: usize) RecordWriteError!enum { done, too_large, by_row } {
         defer self.clearBlock();
         const cost = arrow.shredBlock(&self.records, self.allocator, self.leaves, self.lent, self.entries, &self.lanes, array, row, count) catch |err| switch (err) {
@@ -1294,7 +1058,6 @@ pub const RecordWriter = struct {
         try self.addShredded(1, cost);
     }
 
-    /// Adds the shredded rows to the open group.
     fn addShredded(self: *RecordWriter, rows: usize, cost: usize) RecordWriteError!void {
         const out = &self.writer.output;
         for (self.group.chunks, self.leaves, self.lent, self.entries, self.records.nested) |*chunk, *leaf, lent, *entries, nested| {
@@ -1321,64 +1084,46 @@ const NestedRows = reader.NestedRows;
 
 const ChunkError = std.Io.Writer.Error || error{ OutOfMemory, PageTooLarge, FooterTooLarge, CompressionFailed, UnsupportedCompression };
 
-/// What the trial of a page showed about its column. The chunks of the next row groups go by
-/// it, since a trial in each costs much where chunks are short.
 const Learned = struct {
-    /// How many more chunks go by it before one tries again.
     chunks: u8 = 0,
-    /// Whether the chunk did without a dictionary, and the encoding of its pages without one.
     plain: bool = false,
     encoding: ?metadata.Encoding = null,
 
     const most_chunks = 7;
 };
 
-/// How the chunks of one leaf column are written.
 const Leaf = struct {
     physical_type: metadata.PhysicalType = .boolean,
-    /// Bytes of a FIXED_LEN_BYTE_ARRAY value.
     type_length: u32 = 0,
     max_definition_level: u16 = 0,
     max_repetition_level: u16 = 0,
     order: Order = .none,
-    /// Whether the values are UTF-8.
     text: bool = false,
-    /// The encoding of the pages that are not dictionary encoded, or null if each chunk has
-    /// the one that makes it smallest, and whether the first pages have a dictionary.
     encoding: ?metadata.Encoding = .plain,
     dictionary: bool = false,
-    /// Whether the dictionary ends when it does not make the chunk smaller.
     weighs: bool = false,
     compression: codec.Compression = .{},
-    /// What the chunks of the row groups before showed.
     learned: Learned = .{},
 
-    /// The encoding of a chunk's pages without a dictionary, or null if one of them has to
-    /// settle it.
     fn knownEncoding(leaf: Leaf) ?metadata.Encoding {
         return leaf.encoding orelse if (leaf.learned.chunks > 0) leaf.learned.encoding else null;
     }
 
-    /// Whether its rows arrive with levels. Others have a value or a null each.
     pub fn isNested(leaf: Leaf) bool {
         return leaf.max_definition_level > 1 or leaf.max_repetition_level > 0;
     }
 
-    /// Bytes of a value as its rows have it, or null for a byte array.
     fn width(leaf: Leaf) ?usize {
         return if (leaf.physical_type == .boolean) 1 else leaf.physical_type.fixedWidth(leaf.type_length);
     }
 };
 
-/// One page of a column, for the OffsetIndex and ColumnIndex.
 const PageEntry = struct {
-    /// Where it begins in the file. While its chunk's pages wait, counted from the first one.
     offset: u64,
     size: u64,
     first_row: u64,
     nulls: u64,
     null_page: bool,
-    /// False when the page has values but no bound could be written.
     valid: bool,
     lo: Bound = .{},
     hi: Bound = .{},
@@ -1388,10 +1133,8 @@ const PageEntry = struct {
 
 const Location = struct { offset: u64, length: u64 };
 
-/// A column chunk in the file.
 const Chunk = struct {
     offset: u64,
-    /// Where the first data page starts: after the dictionary page, if any.
     data_offset: u64,
     dictionary_offset: ?u64 = null,
     encodings: metadata.EncodingSet,
@@ -1407,28 +1150,19 @@ const Chunk = struct {
 
 const Group = struct { rows: u64, bytes: u64 };
 
-/// The byte lengths of the repetition and definition level sections at the
-/// front of a page's payload. v2 headers record them; a v1 page has no use for them.
 const Sections = struct { repetition: usize = 0, definition: usize = 0 };
 
-/// A data page before its compression. The first `prefix` bytes are the level sections of a v2
-/// page, which stay uncompressed.
 const Body = struct { encoding: metadata.Encoding, sections: Sections = .{}, prefix: usize = 0, size: usize = 0 };
 
-/// The compressed forms of the open page that its trial made, and of the dictionary that it
-/// begins, so that none is compressed again to be written. They hold until the page is written.
 const Kept = struct {
     with: Form = .{},
     without: Form = .{},
     dictionary: Form = .{},
 
     const Form = struct {
-        /// Null when the form is not kept.
         body: ?Body = null,
         stored: std.ArrayList(u8) = .empty,
 
-        /// Pages of long texts are compressed again. To keep them would cost more memory than
-        /// the time is worth, and their trials are few.
         const most = 256 * 1024;
 
         fn keep(form: *Form, allocator: std.mem.Allocator, body: Body, stored: []const u8) error{OutOfMemory}!void {
@@ -1454,14 +1188,9 @@ const Kept = struct {
     }
 };
 
-/// Finished pages that wait for their place in the file. They lie one behind the other,
-/// whichever chunks they are of, in blocks. So they take their own bytes and a part of one
-/// block, and none is moved when others arrive. The blocks stay for the next row group, since
-/// new memory costs a page fault for every 4 KiB of it.
 const PageStore = struct {
     blocks: std.ArrayList(*[block_bytes]u8) = .empty,
     len: usize = 0,
-    /// Bytes that others have taken in place of the blocks not in use, less than a block.
     owed: usize = 0,
 
     const block_bytes = 256 * 1024;
@@ -1473,9 +1202,6 @@ const PageStore = struct {
         store.blocks.deinit(allocator);
     }
 
-    /// Frees blocks that are not in use for `bytes` that a dictionary has grown by. The
-    /// dictionaries of a group are largest while its pages are few, so without this they would
-    /// take their memory beside that of all pages of the group before.
     fn giveUp(store: *PageStore, allocator: std.mem.Allocator, bytes: usize) void {
         const used = std.math.divCeil(usize, store.len, block_bytes) catch unreachable;
         store.owed += bytes;
@@ -1512,8 +1238,6 @@ const PageStore = struct {
     }
 };
 
-/// What the chunks of a file share: the sink and what went into it, the store, and the
-/// buffers that one page is encoded and compressed in.
 const FileOutput = struct {
     allocator: std.mem.Allocator,
     sink: *std.Io.Writer,
@@ -1521,11 +1245,8 @@ const FileOutput = struct {
     position: u64 = 0,
     groups: std.ArrayList(Group) = .empty,
     chunks: std.ArrayList(Chunk) = .empty,
-    /// Pages of the chunks in the file, in file order; a chunk names its range.
     pages: std.ArrayList(PageEntry) = .empty,
-    /// Pages with an index entry, in `pages` or in an open chunk.
     indexed_pages: usize = 0,
-    /// Bound bytes referenced by page entries and by chunk statistics.
     bound_bytes: std.ArrayList(u8) = .empty,
     store: PageStore = .{},
     payload: std.Io.Writer.Allocating,
@@ -1533,11 +1254,9 @@ const FileOutput = struct {
     compressed: std.Io.Writer.Allocating,
     kept: Kept = .{},
     encoder: codec.Encoder,
-    /// Definition levels of a flat page with nulls, and dictionary indices of a page of numbers.
     levels: std.ArrayList(u8) = .empty,
     indices: std.ArrayList(u32) = .empty,
 
-    /// `leaves` are the columns whose chunks the file will hold.
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, options: WriterOptions, leaves: []const Leaf) error{OutOfMemory}!FileOutput {
         const with_snappy = for (leaves) |leaf| {
             if (leaf.compression.codec == .snappy) break true;
@@ -1549,8 +1268,6 @@ const FileOutput = struct {
             .payload = .init(allocator),
             .header = .init(allocator),
             .compressed = .init(allocator),
-            // Allocated before all that grows. Between buffers that come and go it would keep
-            // the holes that they leave apart.
             .encoder = try .init(allocator, with_snappy),
         };
     }
@@ -1572,7 +1289,6 @@ const FileOutput = struct {
         out.* = undefined;
     }
 
-    /// Writes `parts` to the sink.
     pub fn write(out: *FileOutput, parts: []const []const u8) ChunkError!void {
         for (parts) |part| {
             out.position = std.math.add(u64, out.position, part.len) catch return error.FooterTooLarge;
@@ -1581,8 +1297,6 @@ const FileOutput = struct {
         }
     }
 
-    /// Makes room for the records of a row group of `leaves` chunks, so that ending it cannot
-    /// fail half way.
     pub fn reserveGroup(out: *FileOutput, leaves: usize) ChunkError!void {
         const needed = std.math.add(usize, out.chunks.items.len, leaves) catch return error.FooterTooLarge;
         const bytes = std.math.mul(usize, needed, @sizeOf(Chunk)) catch return error.FooterTooLarge;
@@ -1591,7 +1305,6 @@ const FileOutput = struct {
         try out.groups.ensureUnusedCapacity(out.allocator, 1);
     }
 
-    /// Ends a row group whose `leaves` chunks are in the file.
     pub fn endGroup(out: *FileOutput, rows: u64, leaves: usize) ChunkError!void {
         var bytes: u64 = 0;
         for (out.chunks.items[out.chunks.items.len - leaves ..]) |chunk| bytes = std.math.add(u64, bytes, chunk.raw_size) catch return error.FooterTooLarge;
@@ -1600,30 +1313,23 @@ const FileOutput = struct {
         out.emptyStore();
     }
 
-    /// Forgets the pages that waited, once they are all in the file. Their memory stays.
     pub fn emptyStore(out: *FileOutput) void {
         out.store.len = 0;
     }
 
-    /// Whether values feed the bounds at all: statistics or a page index use them.
     fn tracksBounds(out: *const FileOutput) bool {
         return out.options.statistics or out.options.page_index;
     }
 
-    /// Whether a page of a repeated leaf holds whole records. An OffsetIndex gives the row
-    /// that a page starts with, and a version 2 page counts the rows it holds.
     fn wholeRecords(out: *const FileOutput) bool {
         return out.options.page_index or out.options.page_version == .v2;
     }
 
-    /// The compressed form of a page whose payload is `payload` and then `values`. The first
-    /// `prefix` bytes, the level sections of a v2 page, stay uncompressed in front of it.
     fn compress(out: *FileOutput, compression: codec.Compression, payload: []const u8, values: OpenPage.Plain, prefix: usize) ChunkError![]const u8 {
         const body = if (values.len() == 0) payload[prefix..] else (try values.after(out, payload[prefix..]));
         const bound = codec.Encoder.maxCompressedSize(compression.codec, body.len);
         try out.compressed.ensureTotalCapacityPrecise(prefix + bound);
         out.compressed.clearRetainingCapacity();
-        // `after` may have moved the payload.
         if (prefix > 0) try out.compressed.writer.writeAll(out.payload.written()[0..prefix]);
         const room = try out.compressed.writer.writableSliceGreedy(bound);
         const size = out.encoder.compress(compression, body, room[0..bound]) catch |err| return switch (err) {
@@ -1634,12 +1340,8 @@ const FileOutput = struct {
         return out.compressed.written();
     }
 
-    /// The fields of a page header other than its sizes and checksum.
     const PageShape = struct { entries: usize, rows: u64 = 0, nulls: u64 = 0, encoding: metadata.Encoding = .plain, sections: Sections = .{}, compressed: bool = false };
 
-    /// Serializes the header of a page stored as `stored`, whose payload has `uncompressed`
-    /// bytes. A data page is a v2 page when the options ask for it; a dictionary page is
-    /// always v1.
     fn pageHeader(out: *FileOutput, kind: enum { data, dictionary }, shape: PageShape, uncompressed: usize, stored: [2][]const u8) ChunkError![]const u8 {
         try out.header.ensureTotalCapacityPrecise(128);
         out.header.clearRetainingCapacity();
@@ -1682,15 +1384,11 @@ const FileOutput = struct {
         return out.header.written();
     }
 
-    /// Stores the bound of a finished page or column in the writer's order. A
-    /// column with no order has no bounds.
     fn storeBoundOf(out: *FileOutput, leaf: Leaf, bounds: *const Bounds, is_max: bool) ChunkError!?Bound {
         switch (leaf.order) {
             .none => return null,
             .bytes, .decimal_bytes => {
                 const value = if (is_max) bounds.hi_bytes.items else bounds.lo_bytes.items;
-                // A bound is a value of the column's type, which may have a fixed length. The
-                // prefix of a decimal is another number.
                 if (leaf.order == .bytes and leaf.physical_type == .byte_array) if (out.options.truncate_bounds) |limit| if (value.len > limit) {
                     var raised: [4]u8 = undefined;
                     if (shorten(value, limit, leaf.text, is_max, &raised)) |parts| return out.storeBound(parts, false);
@@ -1704,8 +1402,6 @@ const FileOutput = struct {
         }
     }
 
-    /// Appends a bound in two parts to `bound_bytes`. Returns null when it has more than
-    /// `max_bound_bytes`.
     fn storeBound(out: *FileOutput, parts: [2][]const u8, exact: bool) ChunkError!?Bound {
         const start = out.bound_bytes.items.len;
         const len = parts[0].len + parts[1].len;
@@ -1715,29 +1411,18 @@ const FileOutput = struct {
     }
 };
 
-/// The page that the next rows of a chunk go to.
 const OpenPage = struct {
-    /// Level entries, which are the rows of a flat leaf; the rows that begin in the page; and
-    /// the entries that hold a value.
     entries: usize = 0,
     rows: usize = 0,
     values: usize = 0,
-    /// The bytes it counts for against `max_page_bytes`.
     cost: usize = 0,
     bounds: Bounds = .{},
-    /// A bit for each row of a nullable flat leaf, set when the row holds a value.
     validity: std.ArrayList(u8) = .empty,
-    /// The levels of a nested leaf. The depth that a schema may have keeps them in a byte.
     definition: std.ArrayList(u8) = .empty,
     repetition: std.ArrayList(u8) = .empty,
-    /// The values: byte arrays as indices of the dictionary, if the page takes any, and
-    /// others as PLAIN bytes. Values of one width are looked up when the page ends, all
-    /// together, since a large dictionary is out of the cache each time the chunk is back.
     indices: std.ArrayList(u32) = .empty,
     plain: Plain = .{},
 
-    /// PLAIN bytes behind a few that are free, so that short level sections fit before them
-    /// and the two can be compressed as one.
     const Plain = struct {
         list: std.ArrayList(u8) = .empty,
 
@@ -1751,8 +1436,6 @@ const OpenPage = struct {
             return if (plain.list.items.len == 0) &.{} else plain.list.items[front..];
         }
 
-        /// Room for `count` more bytes. A list that has to grow grows to `most` bytes at most,
-        /// unless it needs more.
         fn add(plain: *Plain, allocator: std.mem.Allocator, count: usize, most: usize) error{OutOfMemory}![]u8 {
             if (plain.list.items.len == 0) {
                 try grow(u8, &plain.list, allocator, front + count, front + most);
@@ -1761,13 +1444,11 @@ const OpenPage = struct {
             return plain.list.addManyAsSliceAssumeCapacity(count);
         }
 
-        /// `head` and the bytes after it, as one.
         fn after(plain: Plain, out: *FileOutput, head: []const u8) ChunkError![]const u8 {
             if (head.len <= front) {
                 @memcpy(plain.list.items[front - head.len ..][0..head.len], head);
                 return plain.list.items[front - head.len ..];
             }
-            // `head` is the end of the payload.
             const start = out.payload.written().len - head.len;
             try out.payload.ensureUnusedCapacity(plain.len());
             try out.payload.writer.writeAll(plain.bytes());
@@ -1784,12 +1465,10 @@ const OpenPage = struct {
         page.plain.list.deinit(allocator);
     }
 
-    /// Empties the page and keeps its buffers.
     fn clear(page: *OpenPage, leaf: Leaf) void {
         page.entries = 0;
         page.rows = 0;
         page.values = 0;
-        // The length prefixes of two level sections, or of one with a byte more.
         page.cost = if (leaf.isNested()) 8 else if (leaf.max_definition_level > 0) 9 else 0;
         page.bounds.reset();
         page.validity.clearRetainingCapacity();
@@ -1800,63 +1479,45 @@ const OpenPage = struct {
     }
 };
 
-/// Gives `list` room for `needed` items: exactly that when it holds none yet, and twice as
-/// much when it goes on, but not past `most` items, which is all that a page usually holds.
 fn grow(comptime T: type, list: *std.ArrayList(T), allocator: std.mem.Allocator, needed: usize, most: usize) error{OutOfMemory}!void {
     if (needed <= list.capacity) return;
     return list.ensureTotalCapacityPrecise(allocator, if (list.items.len == 0) needed else @max(needed, @min(2 * needed, most)));
 }
 
-/// Rows, or entries of a nested leaf, that an open page takes, and what they add to it.
 const Fit = struct {
     entries: usize = 0,
     rows: usize = 0,
     values: usize = 0,
-    /// The PLAIN bytes of its values.
     plain: usize = 0,
     cost: usize = 0,
-    /// They end the page, since it takes nothing more.
     last: bool = false,
 };
 
 const ChunkWriter = struct {
     leaf: Leaf = .{},
-    /// Rows and level entries added, and the rows of its finished pages.
     rows: u64 = 0,
     values: u64 = 0,
     paged_rows: u64 = 0,
-    /// Its finished pages with their headers, before compression.
     raw: u64 = 0,
     encodings: metadata.EncodingSet = .{},
-    /// The encoding of the pages without indices, or null while no page has settled it.
     encoding: ?metadata.Encoding = .plain,
     bounds: Bounds = .{},
     pages: std.ArrayList(PageEntry) = .empty,
     page: OpenPage = .{},
     dictionary: Builder = .{},
-    /// What the dictionary held when the store last made room for it.
     dictionary_bytes: usize = 0,
-    /// Whether the open page takes indices: the type is eligible and the dictionary within
-    /// its bound.
     indexed: bool = false,
-    /// Whether the dictionary was clearly worth it when it was weighed last, and if not, the
-    /// entries that the chunk has when it is weighed again.
     clear: bool = false,
     weigh_at: u64 = 0,
-    /// Whether a page of the chunk was tried, and whether the dictionary was dropped then.
     tried: bool = false,
     dropped: bool = false,
-    /// The rows that the chunk is likely to get, or 0 when nothing is known of them.
     likely_rows: u64 = 0,
-    /// Where finished pages go. They wait while the dictionary may still grow, and while the
-    /// chunks before this one are not in the file. `offset` is the chunk's place once known.
     waits: bool = false,
     offset: ?u64 = null,
     data_offset: u64 = 0,
     has_dictionary: bool = false,
     waiting: std.ArrayList(PageStore.Span) = .empty,
     waiting_bytes: u64 = 0,
-    /// The dictionary page of a chunk whose dictionary ended before its place was known.
     waiting_dictionary: ?PageStore.Span = null,
 
     pub fn deinit(chunk: *ChunkWriter, allocator: std.mem.Allocator) void {
@@ -1868,8 +1529,6 @@ const ChunkWriter = struct {
         chunk.* = undefined;
     }
 
-    /// Frees the buffers that hold values, unless they are small: the next row group would
-    /// only allocate them again.
     fn release(chunk: *ChunkWriter, allocator: std.mem.Allocator) void {
         const page = &chunk.page;
         if (page.plain.list.capacity + 4 * page.indices.capacity + chunk.dictionary.heldBytes() <= 16 * 1024) return;
@@ -1884,15 +1543,12 @@ const ChunkWriter = struct {
         chunk.dictionary_bytes = 0;
     }
 
-    /// Lets the store make room for what the dictionary has grown by.
     fn settle(chunk: *ChunkWriter, out: *FileOutput) void {
         const held = chunk.dictionary.heldBytes();
         if (held > chunk.dictionary_bytes) out.store.giveUp(out.allocator, held - chunk.dictionary_bytes);
         chunk.dictionary_bytes = held;
     }
 
-    /// Starts an empty chunk of `leaf`, keeping the buffers. Its place in the file is known
-    /// when it is `next` to be written. It is likely to get as many as `rows`, if not 0.
     pub fn begin(chunk: *ChunkWriter, out: *const FileOutput, leaf: Leaf, next: bool, rows: u64) void {
         std.debug.assert(leaf.max_definition_level <= std.math.maxInt(u8) and leaf.max_repetition_level <= std.math.maxInt(u8));
         chunk.leaf = leaf;
@@ -1924,7 +1580,6 @@ const ChunkWriter = struct {
         chunk.waiting_dictionary = null;
     }
 
-    /// Adds rows of a flat leaf.
     pub fn addRows(chunk: *ChunkWriter, out: *FileOutput, rows: FlatRows) ChunkError!void {
         std.debug.assert(!chunk.leaf.isNested());
         var at: usize = 0;
@@ -1939,7 +1594,6 @@ const ChunkWriter = struct {
         }
     }
 
-    /// Adds the rows of a view of a flat leaf. Those of a dictionary view become values first.
     pub fn addView(chunk: *ChunkWriter, out: *FileOutput, view: reader.ColumnView) ChunkError!void {
         if (!view.batch.dictionary) return chunk.addRows(out, .of(view.batch, view.offset, view.len));
         var at: usize = 0;
@@ -1955,9 +1609,6 @@ const ChunkWriter = struct {
         }
     }
 
-    /// Adds whole records of a nested leaf. A page of a repeated leaf holds whole records when
-    /// `FileOutput.wholeRecords` says so, and a record that is larger than the page limits has
-    /// a page of its own. Otherwise the limits may split a record.
     pub fn addRecords(chunk: *ChunkWriter, out: *FileOutput, records: NestedRows) ChunkError!void {
         std.debug.assert(chunk.leaf.isNested());
         var from: Fit = .{};
@@ -1985,35 +1636,24 @@ const ChunkWriter = struct {
         chunk.values += fit.entries;
     }
 
-    /// Whether the dictionary is past its bound. The open page is then the last with indices.
-    /// Byte arrays pass it by one row at most, since no more are added at a time than surely
-    /// fit, and numbers, which are added when their page ends, by one page.
     fn passesBound(chunk: *const ChunkWriter, out: *const FileOutput) bool {
         return chunk.indexed and chunk.dictionary.bytes() > out.options.max_dictionary_page_bytes;
     }
 
-    /// The PLAIN bytes that may be added to the open page at a time.
     fn dictionaryRoom(chunk: *const ChunkWriter, out: *const FileOutput) usize {
         if (!chunk.indexed or chunk.leaf.width() != null) return std.math.maxInt(usize);
         return out.options.max_dictionary_page_bytes -| chunk.dictionary.bytes();
     }
 
-    /// The least that a value counts for in the open page: a dictionary index takes up to four
-    /// bytes, more than a narrow value.
     fn leastWidth(chunk: *const ChunkWriter) usize {
         return if (chunk.indexed) 4 else 0;
     }
 
-    // --- Rows of a flat leaf ---
-
-    /// The rows from `from` on that the open page takes. A nullable row counts one byte for
-    /// its level, and a null as much as the smallest value.
     fn fitRows(chunk: *const ChunkWriter, out: *const FileOutput, rows: FlatRows, from: usize) Fit {
         const free = out.options.max_page_rows - chunk.page.entries;
         var fit = chunk.costOf(rows, from, @min(rows.len - from, free));
         const added = chunk.dictionaryRoom(out);
         if (fit.plain > added) fit = chunk.halve(rows, from, fit.rows, .plain, added);
-        // One row may pass the dictionary's bound.
         if (fit.rows == 0) fit = chunk.costOf(rows, from, 1);
         const room = out.options.max_page_bytes -| chunk.page.cost;
         fit.last = fit.rows == free;
@@ -2024,8 +1664,6 @@ const ChunkWriter = struct {
         return fit;
     }
 
-    /// As many of the `over` rows from `from` on, which are too many, as `limit` allows by
-    /// what they cost or by their PLAIN bytes. Both rise with the rows, so halving finds them.
     fn halve(chunk: *const ChunkWriter, rows: FlatRows, from: usize, over: usize, comptime by: enum { cost, plain }, limit: usize) Fit {
         var fit: Fit = .{};
         var most = over;
@@ -2093,7 +1731,6 @@ const ChunkWriter = struct {
         }
     }
 
-    /// Adds the values of the rows that are not null to the open page's bits.
     fn putBooleans(chunk: *ChunkWriter, out: *FileOutput, rows: FlatRows, bitmap: []const u8, start: usize) ChunkError!void {
         const page = &chunk.page;
         const before = page.values;
@@ -2121,7 +1758,6 @@ const ChunkWriter = struct {
         page.bounds.addBooleans(bits_mod.count(packed_bits, before, present), present);
     }
 
-    /// The open page's bits with room for `more`, which are zero.
     fn moreBits(chunk: *ChunkWriter, out: *FileOutput, more: usize) ChunkError![]u8 {
         const plain = &chunk.page.plain;
         const bytes = (chunk.page.values + more + 7) / 8;
@@ -2129,10 +1765,6 @@ const ChunkWriter = struct {
         return plain.list.items[OpenPage.Plain.front..];
     }
 
-    // --- Records of a nested leaf ---
-
-    /// The entries from `from` on that the open page takes. An entry counts six bytes for its
-    /// levels, beside its value.
     fn fitRecords(chunk: *const ChunkWriter, out: *const FileOutput, records: NestedRows, from: Fit) ChunkError!Fit {
         const free = out.options.max_page_rows - chunk.page.entries;
         const rest = records.definition.len - from.entries;
@@ -2144,8 +1776,6 @@ const ChunkWriter = struct {
         if (fit.entries < rest and chunk.leaf.max_repetition_level > 0 and out.wholeRecords()) {
             const levels = records.repetition[from.entries..];
             if (fit.entries > 0 and levels[fit.entries] != 0) {
-                // The limit falls inside a record, which goes to the next page, or gets one of
-                // its own if it is the first in this one.
                 const start = std.mem.lastIndexOfScalar(u16, levels[0..fit.entries], 0) orelse 0;
                 if (start > 0 or chunk.page.entries > 0) {
                     fit = chunk.reach(records, from, start);
@@ -2161,8 +1791,6 @@ const ChunkWriter = struct {
         return fit;
     }
 
-    /// The entries of the next records whose byte arrays have `added` PLAIN bytes together, or
-    /// of one record that has more.
     fn recordsWithin(chunk: *const ChunkWriter, records: NestedRows, from: Fit, added: usize) usize {
         const repeats = chunk.leaf.max_repetition_level > 0;
         var plain: usize = 0;
@@ -2178,7 +1806,6 @@ const ChunkWriter = struct {
         return records.definition.len - from.entries;
     }
 
-    /// What the next `len` entries hold, and what they count for.
     fn reach(chunk: *const ChunkWriter, records: NestedRows, from: Fit, len: usize) Fit {
         const leaf = chunk.leaf;
         const all = len == records.definition.len - from.entries;
@@ -2198,7 +1825,6 @@ const ChunkWriter = struct {
         return .{ .entries = len, .rows = rows, .values = values, .plain = plain, .cost = cost };
     }
 
-    /// How many of the next `most` entries count for `room` bytes or less.
     fn entriesWithin(chunk: *const ChunkWriter, records: NestedRows, from: Fit, most: usize, room: usize) usize {
         const width = chunk.leaf.width();
         const least = chunk.leastWidth();
@@ -2216,7 +1842,6 @@ const ChunkWriter = struct {
         return most;
     }
 
-    /// What the largest value of `fit` counts for.
     fn widestValue(chunk: *const ChunkWriter, records: NestedRows, from: Fit, fit: Fit) usize {
         if (chunk.leaf.width()) |width| return @max(width, chunk.leastWidth());
         var widest: usize = 0;
@@ -2264,17 +1889,11 @@ const ChunkWriter = struct {
         chunk.settle(out);
     }
 
-    // --- Values ---
-
-    /// The most PLAIN bytes that an open page can hold, unless it holds one long record.
     fn mostPlain(chunk: *const ChunkWriter, out: *const FileOutput) usize {
         const width = chunk.leaf.width() orelse return out.options.max_page_bytes;
         return @min(out.options.max_page_bytes, out.options.max_page_rows *| width);
     }
 
-    /// The dictionary indices of the open page's values. Values of one width are first added
-    /// to the bounds, and to the dictionary if the page takes indices, and stay in the page as
-    /// PLAIN bytes. The result is valid until the next page of the file.
     fn takeIndices(chunk: *ChunkWriter, out: *FileOutput) ChunkError![]const u32 {
         const page = &chunk.page;
         const width = chunk.leaf.width() orelse return page.indices.items;
@@ -2296,8 +1915,6 @@ const ChunkWriter = struct {
         return out.indices.items;
     }
 
-    /// Values that are not short, on their way into the dictionary a block at a time. Their
-    /// indices go to `indices`.
     const Held = struct {
         indices: *std.ArrayList(u32),
         values: [Builder.block][]const u8 = undefined,
@@ -2322,13 +1939,11 @@ const ChunkWriter = struct {
             const counts = out.tracksBounds() and (order == .bytes or order == .decimal_bytes);
             for (values, found[0..values.len], indices) |value, one, *index| {
                 index.* = one.index;
-                // A value that the page holds already moves no bound; it only counts.
                 if (one.on_page and counts) page.bounds.count += 1 else try chunk.observe(out, value);
             }
         }
     };
 
-    /// Adds one value to the open page's bounds. A byte array comes without its length.
     inline fn observe(chunk: *ChunkWriter, out: *const FileOutput, value: []const u8) ChunkError!void {
         if (!out.tracksBounds()) return;
         const bounds = &chunk.page.bounds;
@@ -2341,12 +1956,10 @@ const ChunkWriter = struct {
                 const key = totalKey(raw, width);
                 if (isNanBits(raw, width)) bounds.addNan(key) else bounds.addKey(key);
             },
-            // Numbers arrive in runs.
             .signed, .unsigned => unreachable,
         }
     }
 
-    /// `observe` for values of one width that follow each other.
     fn observeRun(chunk: *ChunkWriter, out: *const FileOutput, run: []const u8) ChunkError!void {
         const leaf = chunk.leaf;
         if (!out.tracksBounds() or leaf.order == .none) return;
@@ -2360,9 +1973,6 @@ const ChunkWriter = struct {
         }
     }
 
-    // --- Pages ---
-
-    /// Ends the open page, if it holds anything.
     pub fn endPage(chunk: *ChunkWriter, out: *FileOutput) ChunkError!void {
         if (chunk.page.entries == 0) return;
         const indices = try chunk.takeIndices(out);
@@ -2384,36 +1994,23 @@ const ChunkWriter = struct {
         }
     }
 
-    // --- Whether the dictionary pays ---
-
-    /// The least values of a page that say something of the values to come, and how many of
-    /// those count at most. More would not change the answer often.
     const least_weighed = 256;
     const most_ahead = 128 * 1024;
 
-    /// The values that are likely to follow in the chunk, up to `most_ahead`.
     fn valuesAhead(chunk: *const ChunkWriter) usize {
         if (chunk.rows == 0 or chunk.rows > chunk.likely_rows) return most_ahead;
         return @intCast(@min(most_ahead, @as(u128, chunk.values) * (chunk.likely_rows - chunk.rows) / chunk.rows));
     }
 
-    /// Whether the chunk goes on with its dictionary, ends it with the open page, whose indices
-    /// these are, or does without one, if no page has used it. That takes a trial of the page.
-    /// So it is found out on the first page that says enough, and again on one of which most
-    /// values are new, or if the answer was close, when the chunk has four times as many. A
-    /// chunk that goes by an earlier one tries only a page of which most values are new.
     fn weigh(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32, ahead: usize) ChunkError!enum { keep, end, drop } {
         if (!chunk.leaf.weighs or indices.len == 0) return .keep;
         const first = chunk.dictionary.earlier.count == 0;
         const new = chunk.dictionary.len() - chunk.dictionary.earlier.count;
         const asked = if (chunk.clear) new > indices.len / 2 else chunk.values >= chunk.weigh_at;
         if (!asked) return .keep;
-        // If nothing follows, only a page that can do without the dictionary has a choice.
         if (if (ahead == 0) !first else indices.len < least_weighed) return .keep;
         if (chunk.leaf.width() == null) try chunk.spellOut(out, indices);
         if (first and new == indices.len) {
-            // The dictionary holds the values of the page once more, and needs their indices on
-            // top. Those to come look as new, so no trial can speak for it.
             chunk.tried = true;
             chunk.dropped = true;
             return .drop;
@@ -2426,12 +2023,9 @@ const ChunkWriter = struct {
         return if (share <= 1) .keep else if (first) .drop else .end;
     }
 
-    /// The open page, which holds its values as PLAIN bytes, with the dictionary and without.
-    /// `indices` are those of its values.
     fn trial(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32) ChunkError!encodings_mod.DictionaryTrial {
         const dictionary = &chunk.dictionary;
         const earlier = dictionary.earlier;
-        // Values are numbered as they come, so the largest index of a half tells how many had.
         const half = @max(earlier.count, encodings_mod.maxIndex(indices[0 .. (indices.len + 1) / 2]) + 1);
         const with = try chunk.sizeAs(out, indices, .rle_dictionary, std.math.maxInt(usize));
         return .{
@@ -2443,26 +2037,21 @@ const ChunkWriter = struct {
         };
     }
 
-    /// What the values that the open page adds to the dictionary take in the file.
     fn sizeOfAdded(chunk: *ChunkWriter, out: *FileOutput) ChunkError!usize {
         const from = chunk.dictionary.earlier.bytes;
         const added = chunk.dictionary.plain.items[from..];
         if (chunk.leaf.compression.codec == .uncompressed or added.len == 0) return added.len;
         const stored = try out.compress(chunk.leaf.compression, added, .{}, 0);
-        // The dictionary of a chunk that ends with this page.
         if (from == 0) try out.kept.dictionary.keep(out.allocator, .{ .encoding = .plain, .size = added.len }, stored);
         return stored.len;
     }
 
-    /// What the open page, whose values are its PLAIN bytes, takes in the file without a
-    /// dictionary. If the leaf leaves the encoding open, it is settled by this page.
     fn sizeWithout(chunk: *ChunkWriter, out: *FileOutput) ChunkError!usize {
         const any = std.math.maxInt(usize);
         if (chunk.leaf.encoding) |given| return chunk.sizeAs(out, &.{}, given, any);
         chunk.tried = true;
         chunk.encoding = .plain;
         var least = try chunk.sizeAs(out, &.{}, .plain, any);
-        // PLAIN values are read fastest, so another encoding has to save a twentieth of them.
         var below = least - least / 20;
         const others: []const metadata.Encoding = switch (chunk.leaf.physical_type) {
             .int32, .int64 => &.{.delta_binary_packed},
@@ -2482,8 +2071,6 @@ const ChunkWriter = struct {
         return least;
     }
 
-    /// What the open page takes in the file with `indices`, or without any in `encoding`. The
-    /// page is kept in this form if it takes less than `below`.
     fn sizeAs(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32, encoding: metadata.Encoding, below: usize) ChunkError!usize {
         const body = try chunk.build(out, indices, encoding);
         if (chunk.leaf.compression.codec == .uncompressed) return body.size;
@@ -2493,13 +2080,9 @@ const ChunkWriter = struct {
         return stored.len;
     }
 
-    /// Writes the levels of the open page to the payload, and its values behind them: as
-    /// `indices`, if there are any, or in `encoding`. PLAIN values stay in the page.
     fn build(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32, encoding: metadata.Encoding) ChunkError!Body {
         const page = &chunk.page;
         const leaf = chunk.leaf;
-        // Levels take up to three bytes each, and indices four, whatever the encoding makes of
-        // them. An allocation that fails inside a write would come out as `WriteFailed`.
         out.payload.clearRetainingCapacity();
         try out.payload.ensureTotalCapacityPrecise(6 * page.entries + 4 * indices.len + 64);
         const prefixed = out.options.page_version == .v1;
@@ -2516,12 +2099,10 @@ const ChunkWriter = struct {
         return body;
     }
 
-    /// The page that `build` made, as it is stored.
     fn compressed(chunk: *ChunkWriter, out: *FileOutput, body: Body) ChunkError![]const u8 {
         return out.compress(chunk.leaf.compression, out.payload.written(), if (body.encoding == .plain) chunk.page.plain else .{}, body.prefix);
     }
 
-    /// Puts the byte arrays that `indices` stand for into the open page as PLAIN bytes.
     fn spellOut(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32) ChunkError!void {
         var total: usize = 0;
         for (indices) |index| total += chunk.dictionary.plainOf(index).len;
@@ -2534,27 +2115,20 @@ const ChunkWriter = struct {
         }
     }
 
-    /// Does without a dictionary that no page has used yet.
     fn dropDictionary(chunk: *ChunkWriter, out: *FileOutput) ChunkError!void {
         chunk.indexed = false;
         chunk.freeDictionary(out.allocator);
         if (chunk.offset != null) try chunk.place(out);
     }
 
-    // --- Pages in the file ---
-
-    /// Encodes and compresses the open page, whose values are `indices` or its PLAIN bytes, and
-    /// writes it or lets it wait. `ends` tells whether no values are likely to follow.
     fn writePage(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32, ends: bool) ChunkError!void {
         const page = &chunk.page;
         const leaf = chunk.leaf;
-        // A page of few values says little of those to come, and is PLAIN.
         if (chunk.encoding == null and !chunk.indexed and page.values >= @as(usize, if (ends) 1 else least_weighed)) _ = try chunk.sizeWithout(out);
         const encoding: metadata.Encoding = if (indices.len > 0) .rle_dictionary else if (chunk.indexed) .plain else chunk.encoding orelse .plain;
         const form = if (indices.len > 0) &out.kept.with else &out.kept.without;
         const kept = if (form.body) |body| body.encoding == encoding else false;
         const body = if (kept) form.body.? else try chunk.build(out, indices, encoding);
-        // The next page needs the room again, unless its values are byte arrays.
         if (indices.len > 0 and leaf.width() == null) page.plain.list.clearAndFree(out.allocator) else if (encoding != .plain) page.plain.list.clearRetainingCapacity();
         const compresses = leaf.compression.codec != .uncompressed;
         const stored: [2][]const u8 = if (kept) .{ form.stored.items, &.{} } else if (compresses) .{ try chunk.compressed(out, body), &.{} } else .{ out.payload.written(), page.plain.bytes() };
@@ -2566,7 +2140,6 @@ const ChunkWriter = struct {
         const parts = [_][]const u8{ header, stored[0], stored[1] };
         if (chunk.waits) {
             const span = try storeParts(out, &parts);
-            // Pages of one chunk that follow each other are one span.
             const last = chunk.waiting.items.len -% 1;
             if (chunk.waiting.items.len > 0 and chunk.waiting.items[last].at + chunk.waiting.items[last].len == span.at) {
                 chunk.waiting.items[last].len += span.len;
@@ -2578,18 +2151,13 @@ const ChunkWriter = struct {
         chunk.dictionary.newPage();
     }
 
-    /// Ends dictionary encoding for the rest of the chunk. Its values were not as those to
-    /// come, so the next page settles their encoding, if that is open.
     fn endDictionary(chunk: *ChunkWriter, out: *FileOutput) ChunkError!void {
         chunk.indexed = false;
         chunk.encoding = chunk.leaf.knownEncoding();
         if (chunk.offset != null) try chunk.place(out) else chunk.waiting_dictionary = try storeParts(out, &try chunk.dictionaryPage(out));
-        // The values and their hash table often take more memory than the pages.
         chunk.freeDictionary(out.allocator);
     }
 
-    /// The chunk's place is where the file ends now: writes its dictionary page, if any value
-    /// is in it, and then the pages that wait. The pages to come follow them.
     fn place(chunk: *ChunkWriter, out: *FileOutput) ChunkError!void {
         std.debug.assert(chunk.waits);
         chunk.offset = out.position;
@@ -2620,7 +2188,6 @@ const ChunkWriter = struct {
         return .{ .at = at, .len = out.store.len - at };
     }
 
-    /// The header and the stored bytes of the dictionary page.
     fn dictionaryPage(chunk: *ChunkWriter, out: *FileOutput) ChunkError![2][]const u8 {
         const values = chunk.dictionary.plain.items;
         const compression = chunk.leaf.compression;
@@ -2632,11 +2199,7 @@ const ChunkWriter = struct {
         return .{ header, stored };
     }
 
-    /// Ends the chunk and writes what is left of it where the file ends now, or after its
-    /// pages that are there. Its record goes to `out.chunks`, which has the room.
     pub fn finish(chunk: *ChunkWriter, out: *FileOutput) ChunkError!void {
-        // With the values of the open page the dictionary is complete, so it can go first, and
-        // the page after it without a wait.
         var indices = try chunk.takeIndices(out);
         if (try chunk.weigh(out, indices, 0) == .drop) {
             try chunk.dropDictionary(out);
@@ -2674,8 +2237,6 @@ const ChunkWriter = struct {
         if (chunk.raw > std.math.maxInt(i64)) return error.FooterTooLarge;
     }
 
-    /// Folds the finished page into the chunk and, for a leaf with an order, keeps its index
-    /// entry when the file gets a page index.
     fn recordPage(chunk: *ChunkWriter, out: *FileOutput, offset: u64, size: u64) ChunkError!void {
         const page = &chunk.page;
         const leaf = chunk.leaf;
@@ -2699,7 +2260,6 @@ const ChunkWriter = struct {
         try chunk.bounds.merge(out.allocator, leaf.order, &page.bounds);
     }
 
-    /// Writes the definition levels of a flat page.
     fn writeValidity(chunk: *ChunkWriter, out: *FileOutput, prefixed: bool) ChunkError!usize {
         const page = &chunk.page;
         if (page.values == page.entries) return writeLevelRun(&out.payload, 1, page.entries, 1, prefixed);
@@ -2709,13 +2269,10 @@ const ChunkWriter = struct {
         return writeLevels(&out.payload, out.levels.items, 1, prefixed);
     }
 
-    /// Encodes the page's PLAIN bytes into the payload with an encoding other than PLAIN.
     fn encodeValues(chunk: *ChunkWriter, out: *FileOutput, encoding: metadata.Encoding) ChunkError!void {
         const allocator = out.allocator;
         const plain = chunk.page.plain.bytes();
         const count_of = chunk.page.values;
-        // No delta or run encoding of a page exceeds twice its PLAIN bytes plus
-        // a few headers; reserving that keeps allocation failures out of the sink.
         try out.payload.ensureUnusedCapacity(2 * plain.len + 256);
         const writer = &out.payload.writer;
         switch (encoding) {
@@ -2741,7 +2298,6 @@ const ChunkWriter = struct {
     }
 };
 
-/// The chunks of a row group whose rows arrive for all its columns together.
 const OpenGroup = struct {
     chunks: []ChunkWriter,
     rows: u64 = 0,
@@ -2761,13 +2317,10 @@ const OpenGroup = struct {
         group.* = undefined;
     }
 
-    /// Writes the group and starts an empty one.
     pub fn finish(group: *OpenGroup, out: *FileOutput) ChunkError!void {
         try out.reserveGroup(group.chunks.len);
         for (group.chunks) |*chunk| {
             try chunk.finish(out);
-            // Each of the chunks to come may build its dictionary only now, with its last page.
-            // The memory of this one is enough for the next.
             chunk.release(out.allocator);
         }
         try out.endGroup(group.rows, group.chunks.len);
@@ -2776,32 +2329,22 @@ const OpenGroup = struct {
     }
 };
 
-/// A page size as the i32 Thrift field that stores it. A value past i32 cannot
-/// be named in a page header, so it is refused.
 fn pageSize(value: anytype) error{PageTooLarge}!i32 {
     return std.math.cast(i32, value) orelse error.PageTooLarge;
 }
 
-/// Writes one level section at the end of `payload`: the RLE/bit-packed hybrid
-/// of `levels` at the bit width of `maximum`. A v1 section starts with its
-/// 4-byte little-endian length; a v2 section has none, because its header holds
-/// the length. Returns the section's byte length, including a v1 prefix. The
-/// caller has checked that no level exceeds `maximum`.
 fn writeLevels(payload: *std.Io.Writer.Allocating, levels: []const u8, maximum: u16, prefixed: bool) ChunkError!usize {
     const section = try beginLevels(payload, prefixed);
     try encodings_mod.encodeHybrid(u8, &payload.writer, levels, encodings_mod.bitWidth(maximum));
     return finishLevels(payload, section, prefixed);
 }
 
-/// Writes a level section of `count` entries that all equal `level`; the bytes
-/// are those `writeLevels` writes for that slice.
 fn writeLevelRun(payload: *std.Io.Writer.Allocating, level: u16, count: usize, maximum: u16, prefixed: bool) ChunkError!usize {
     const section = try beginLevels(payload, prefixed);
     try encodings_mod.encodeHybridRun(&payload.writer, level, count, encodings_mod.bitWidth(maximum));
     return finishLevels(payload, section, prefixed);
 }
 
-/// Where a level section starts, and where its runs begin after a v1 length.
 const LevelSection = struct { start: usize, body: usize };
 
 fn beginLevels(payload: *std.Io.Writer.Allocating, prefixed: bool) ChunkError!LevelSection {
@@ -2810,7 +2353,6 @@ fn beginLevels(payload: *std.Io.Writer.Allocating, prefixed: bool) ChunkError!Le
     return .{ .start = start, .body = payload.written().len };
 }
 
-/// Fills in a v1 section's length and returns the section's byte length.
 fn finishLevels(payload: *std.Io.Writer.Allocating, section: LevelSection, prefixed: bool) ChunkError!usize {
     if (prefixed) {
         const length = std.math.cast(u32, payload.written().len - section.body) orelse return error.PageTooLarge;
@@ -2819,8 +2361,6 @@ fn finishLevels(payload: *std.Io.Writer.Allocating, section: LevelSection, prefi
     return payload.written().len - section.start;
 }
 
-/// Copies the values of the slots that `validity` marks, from bit `start` on, to `dst`
-/// without gaps. `slots` holds `len` values of `width` bytes, and `dst` as many as are marked.
 fn packPresent(dst: []u8, slots: []const u8, width: usize, validity: []const u8, start: usize, len: usize) void {
     switch (width) {
         inline 4, 8 => |known| packWidth(dst, slots, known, validity, start, len),
@@ -2850,33 +2390,22 @@ inline fn packWidth(dst: []u8, slots: []const u8, width: usize, validity: []cons
 
 // --- Statistics ---
 
-/// Sort order that bounds use for one leaf. `ieee` is the IEEE 754 total order
-/// of a FLOAT, DOUBLE, or FLOAT16 leaf. `none` writes null counts only.
 const Order = enum { signed, unsigned, ieee, bytes, decimal_bytes, none };
 
 const sign_bit: u64 = 1 << 63;
 
-/// A stored bound: a span of `Writer.bound_bytes`. `exact` is false when the
-/// bound was truncated.
 const Bound = struct { start: usize = 0, len: usize = 0, exact: bool = true };
 
-/// Running bounds of one page or column chunk. Numeric orders keep order keys
-/// (see `totalKey` and `signedKey`); byte orders keep copies of the bounds.
 const Bounds = struct {
     nulls: u64 = 0,
     nans: u64 = 0,
-    /// Values with a bound: non-null and, for floats, not NaN.
     count: u64 = 0,
     lo: u64 = 0,
     hi: u64 = 0,
-    /// Smallest and largest NaN keys, kept for a page or chunk whose non-null
-    /// values are all NaN. Only set when `nans` is not zero.
     nan_lo: u64 = 0,
     nan_hi: u64 = 0,
     lo_bytes: std.ArrayList(u8) = .empty,
     hi_bytes: std.ArrayList(u8) = .empty,
-    /// The first bytes of `lo_bytes` and `hi_bytes` as integers (see `leadingKey`),
-    /// which settle most comparisons.
     lo_key: u128 = 0,
     hi_key: u128 = 0,
 
@@ -2904,7 +2433,6 @@ const Bounds = struct {
         bounds.count += 1;
     }
 
-    /// Counts a NaN and keeps the order key of its bit pattern in the NaN range.
     pub inline fn addNan(bounds: *Bounds, key: u64) void {
         if (bounds.nans == 0) {
             bounds.nan_lo = key;
@@ -2916,14 +2444,11 @@ const Bounds = struct {
         bounds.nans += 1;
     }
 
-    /// Adds the PLAIN bytes of INT32, INT64, FLOAT, or DOUBLE values that follow each
-    /// other, in one pass over vectors of them.
     pub fn addRun(bounds: *Bounds, physical: metadata.PhysicalType, order: Order, bytes: []const u8) void {
         switch (physical) {
             .int32 => {
                 const flip: u32 = if (order == .signed) 1 << 31 else 0;
                 const run = integerRange(u32, bytes, flip) orelse return;
-                // A signed key of 32 bits widens to the key of the same value in 64 bits.
                 const signed = order == .signed;
                 bounds.addRange(if (signed) signedKey(@as(i32, @bitCast(run.lo ^ flip))) else run.lo, if (signed) signedKey(@as(i32, @bitCast(run.hi ^ flip))) else run.hi, bytes.len / 4);
             },
@@ -2937,7 +2462,6 @@ const Bounds = struct {
         }
     }
 
-    /// Adds `count` booleans, of which `ones` are true.
     pub fn addBooleans(bounds: *Bounds, ones: usize, count: usize) void {
         if (count > 0) bounds.addRange(@intFromBool(ones == count), @intFromBool(ones > 0), count);
     }
@@ -2962,8 +2486,6 @@ const Bounds = struct {
         defer bounds.count += 1;
         const first = bounds.count == 0;
         const key = leadingKey(order, value);
-        // Keys that differ order the values as the values themselves are ordered. Keys of
-        // decimals do only when the values have one length.
         const keyed = !first and (order == .bytes or (value.len == bounds.lo_bytes.items.len and value.len == bounds.hi_bytes.items.len));
         if (keyed and key > bounds.lo_key and key < bounds.hi_key) return;
         if (first or (if (keyed and key != bounds.lo_key) key < bounds.lo_key else compareBytes(order, value, bounds.lo_bytes.items) == .lt)) {
@@ -2974,7 +2496,6 @@ const Bounds = struct {
         }
     }
 
-    /// `addBytes` for values of `width` bytes each, at most eight, that follow each other.
     pub fn addBytesRun(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, width: usize, values: []const u8) error{OutOfMemory}!void {
         if (values.len == 0) return;
         const flip: u64 = if (order == .decimal_bytes) sign_bit else 0;
@@ -2982,7 +2503,6 @@ const Bounds = struct {
         var hi: u64 = 0;
         var at: usize = 0;
         while (at < values.len) : (at += width) {
-            // The value's first byte becomes the key's highest, as `leadingKey` has it.
             const key = @byteSwap(loadBytes(values, at, width)) ^ flip;
             lo = @min(lo, key);
             hi = @max(hi, key);
@@ -3008,7 +2528,6 @@ const Bounds = struct {
         bounds.hi_key = leadingKey(order, value);
     }
 
-    /// Folds a finished page into a chunk's bounds.
     pub fn merge(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, page: *const Bounds) error{OutOfMemory}!void {
         bounds.nulls += page.nulls;
         if (page.nans > 0) {
@@ -3045,18 +2564,13 @@ const Bounds = struct {
     }
 };
 
-/// The leading bytes of `value` as an integer (see `bits_mod.shortKey`). A decimal's sign
-/// bit is flipped, so that keys of one length order as the two's complement values do.
 fn leadingKey(order: Order, value: []const u8) u128 {
     const key = bits_mod.shortKey(value);
     return if (order == .decimal_bytes) key ^ (1 << 127) else key;
 }
 
-/// Bytes that one step of a run covers.
 const run_step = 64;
 
-/// The smallest and largest key of a run of little-endian integers, the key of a value
-/// being its bits with `flip` changed. Null when the run is empty.
 fn integerRange(comptime Bits: type, bytes: []const u8, flip: Bits) ?struct { lo: Bits, hi: Bits } {
     const width = @sizeOf(Bits);
     if (bytes.len < width) return null;
@@ -3080,15 +2594,12 @@ fn integerRange(comptime Bits: type, bytes: []const u8, flip: Bits) ?struct { lo
     return .{ .lo = lo, .hi = hi };
 }
 
-/// The smallest and largest total order key of a run of floats, for its NaNs and for its
-/// other values apart, and the count of its NaNs. A range that holds nothing is not set.
 fn floatRange(comptime Bits: type, bytes: []const u8) struct { lo: Bits, hi: Bits, nan_lo: Bits, nan_hi: Bits, nans: u64 } {
     const width = @sizeOf(Bits);
     const lanes = run_step / width;
     const Keys = @Vector(lanes, Bits);
     const max: Bits = std.math.maxInt(Bits);
     const sign: Bits = 1 << (@bitSizeOf(Bits) - 1);
-    // The bits of infinity: a NaN has the same exponent and a larger fraction.
     const infinity: Bits = if (Bits == u32) 0x7f800000 else 0x7ff0000000000000;
     var lows: Keys = @splat(max);
     var highs: Keys = @splat(0);
@@ -3099,7 +2610,6 @@ fn floatRange(comptime Bits: type, bytes: []const u8) struct { lo: Bits, hi: Bit
     var at: usize = 0;
     while (at < bytes.len) : (at += run_step) {
         const rest = bytes[at..];
-        // The last step repeats the run's last value, which changes no range.
         const step: *const [run_step]u8 = if (rest.len >= run_step) rest[0..run_step] else blk: {
             @memcpy(padded[0..rest.len], rest);
             var filled = rest.len;
@@ -3124,17 +2634,11 @@ fn floatRange(comptime Bits: type, bytes: []const u8) struct { lo: Bits, hi: Bit
     return .{ .lo = @reduce(.Min, lows), .hi = @reduce(.Max, highs), .nan_lo = @reduce(.Min, nan_lows), .nan_hi = @reduce(.Max, nan_highs), .nans = @reduce(.Add, nan_counts) };
 }
 
-/// The key of the minimum or maximum of a page or chunk: its smallest or
-/// largest non-NaN key, or, when every value is NaN, its smallest or largest NaN key.
 fn boundKey(bounds: *const Bounds, is_max: bool) u64 {
     if (bounds.count == 0) return if (is_max) bounds.nan_hi else bounds.nan_lo;
     return if (is_max) bounds.hi else bounds.lo;
 }
 
-/// A shorter bound in place of `value`, which has more than `limit` bytes: a prefix of at most
-/// `limit` bytes, and for a maximum its last byte raised, which comes second. The bound of a
-/// text is a text too: it ends between two characters, and the last one is raised to the next.
-/// Null when no such bound exists. `raised` holds the second part.
 fn shorten(value: []const u8, limit: usize, text: bool, is_max: bool, raised: *[4]u8) ?[2][]const u8 {
     var end = characterStart(value, limit, text);
     while (end > 0) {
@@ -3146,25 +2650,21 @@ fn shorten(value: []const u8, limit: usize, text: bool, is_max: bool, raised: *[
     return null;
 }
 
-/// Where the byte at `index` begins, or in a text the character that it is a part of.
 fn characterStart(value: []const u8, index: usize, text: bool) usize {
     var start = index;
     while (text and start > 0 and index - start < 3 and value[start] & 0xc0 == 0x80) start -= 1;
     return start;
 }
 
-/// The byte or the character that follows `last` and has its length, or null when there is none.
 fn raise(last: []const u8, text: bool, buffer: *[4]u8) ?[]const u8 {
     const next = buffer[0..last.len];
     @memcpy(next, last);
     var i = last.len - 1;
-    // The bytes of a character after its first count from 0x80 to 0xbf.
     while (i > 0 and next[i] == 0xbf) : (i -= 1) next[i] = 0x80;
     next[i] +%= 1;
     return if (if (text) bits_mod.isUtf8(next) else next[0] != 0) next else null;
 }
 
-/// Column statistics of one chunk, or of one page in the page index.
 const ChunkStats = struct {
     nulls: u64,
     nans: u64,
@@ -3172,8 +2672,6 @@ const ChunkStats = struct {
     max: ?Bound,
 };
 
-/// Sort order of a leaf whose schema node carries no annotation or only the
-/// physical type matters.
 fn fieldOrder(physical: metadata.PhysicalType) Order {
     return switch (physical) {
         .boolean => .unsigned,
@@ -3184,8 +2682,6 @@ fn fieldOrder(physical: metadata.PhysicalType) Order {
     };
 }
 
-/// Sort order of a leaf from its logical or converted type. An unknown annotation
-/// falls back to the physical type.
 fn leafOrder(node: metadata.SchemaNode, physical: metadata.PhysicalType) Order {
     const base = fieldOrder(physical);
     if (node.logical_type) |logical| return switch (logical) {
@@ -3212,8 +2708,6 @@ fn integerOrder(signed: bool, physical: metadata.PhysicalType) Order {
     };
 }
 
-/// Decimals compare by value: as integers when stored as INT32 or INT64, and
-/// as signed big-endian two's complement when stored as bytes.
 fn decimalOrder(physical: metadata.PhysicalType) Order {
     return switch (physical) {
         .int32, .int64 => .signed,
@@ -3222,12 +2716,10 @@ fn decimalOrder(physical: metadata.PhysicalType) Order {
     };
 }
 
-/// Maps a signed integer to an unsigned key with the same order.
 fn signedKey(value: i64) u64 {
     return @as(u64, @bitCast(value)) ^ sign_bit;
 }
 
-/// The width in bits of a float leaf's value, or null for other types.
 fn floatWidth(physical: metadata.PhysicalType) ?u7 {
     return switch (physical) {
         .float => 32,
@@ -3237,7 +2729,6 @@ fn floatWidth(physical: metadata.PhysicalType) ?u7 {
     };
 }
 
-/// The bits of a PLAIN-encoded float value of `physical`, zero-extended.
 fn floatBits(physical: metadata.PhysicalType, bytes: []const u8) u64 {
     return switch (physical) {
         .float => std.mem.readInt(u32, bytes[0..4], .little),
@@ -3247,7 +2738,6 @@ fn floatBits(physical: metadata.PhysicalType, bytes: []const u8) u64 {
     };
 }
 
-/// Whether the bits of a float of `width` bits are a NaN of any payload.
 fn isNanBits(raw: u64, width: u7) bool {
     return switch (width) {
         16 => std.math.isNan(@as(f16, @bitCast(@as(u16, @truncate(raw))))),
@@ -3256,15 +2746,11 @@ fn isNanBits(raw: u64, width: u7) bool {
     };
 }
 
-/// Maps the bits of a float of `width` bits to an unsigned key in the IEEE 754
-/// total order: -NaN < -Inf < ... < -0.0 < +0.0 < ... < +Inf < +NaN. Every bit
-/// pattern has its own key, so -0.0 and +0.0 are distinct and a NaN keeps its payload order.
 fn totalKey(raw: u64, width: u7) u64 {
     const sign = signBitOf(width);
     return if (raw & sign != 0) ~raw & (sign | (sign - 1)) else raw | sign;
 }
 
-/// Inverts `totalKey`.
 fn totalBits(key: u64, width: u7) u64 {
     const sign = signBitOf(width);
     return if (key & sign != 0) key & ~sign else ~key & (sign | (sign - 1));
@@ -3274,14 +2760,12 @@ fn signBitOf(width: u7) u64 {
     return @as(u64, 1) << @intCast(width - 1);
 }
 
-/// Writes a bound of a numeric order in PLAIN encoding into `out`.
 fn encodeKey(physical: metadata.PhysicalType, order: Order, key: u64, out: *[8]u8) []const u8 {
     switch (physical) {
         .boolean => {
             out[0] = @truncate(key);
             return out[0..1];
         },
-        // The low 32 bits of a signed key are the bits of the value.
         .int32 => {
             std.mem.writeInt(u32, out[0..4], @truncate(key), .little);
             return out[0..4];
@@ -3313,8 +2797,6 @@ fn compareBytes(order: Order, a: []const u8, b: []const u8) std.math.Order {
     };
 }
 
-/// Compares two's complement big-endian values of any length. The shorter
-/// value is sign-extended, so the first byte compares as signed.
 fn compareSignedBigEndian(a: []const u8, b: []const u8) std.math.Order {
     const n = @max(a.len, b.len);
     const pad_a = n - a.len;
@@ -3348,7 +2830,6 @@ test "[unit] - [page index]: boundary order is ascending, descending, or unorder
     try std.testing.expectEqual(@as(i32, 1), boundaryOrder(&writer, &.{ testIntPage(1, 2), testIntPage(2, 5), testIntPage(5, 9) }, .signed));
     try std.testing.expectEqual(@as(i32, 2), boundaryOrder(&writer, &.{ testIntPage(5, 9), testIntPage(2, 5), testIntPage(1, 2) }, .signed));
     try std.testing.expectEqual(@as(i32, 0), boundaryOrder(&writer, &.{ testIntPage(1, 9), testIntPage(2, 3) }, .signed));
-    // Null pages are skipped when the order is checked.
     try std.testing.expectEqual(@as(i32, 1), boundaryOrder(&writer, &.{ testIntPage(1, 2), null_page, testIntPage(2, 5) }, .signed));
     try std.testing.expectEqual(@as(i32, 0), boundaryOrder(&writer, &.{null_page}, .signed));
 }
@@ -3367,11 +2848,9 @@ test "[unit] - [page store]: blocks that no page is in make room for a dictionar
     defer gpa.free(bytes);
     @memset(bytes, 7);
     try store.append(gpa, bytes);
-    // Every block is in use.
     store.giveUp(gpa, 2 * block);
     try std.testing.expectEqual(@as(usize, 4), store.blocks.items.len);
     store.len = 0;
-    // The growth adds up until it is worth a block.
     store.giveUp(gpa, block / 2);
     try std.testing.expectEqual(@as(usize, 4), store.blocks.items.len);
     store.giveUp(gpa, block / 2);
@@ -3397,45 +2876,32 @@ fn expectHybrid(levels: []const u16, bit_width: u8, expected: []const u8) !void 
 }
 
 test "[unit] - [level encoder]: thirty equal levels form one RLE run" {
-    // Header 30 << 1 = 0x3c, then the one-byte value 1.
     try expectHybrid(&@as([30]u16, @splat(1)), 1, &.{ 0x3c, 0x01 });
 }
 
 test "[edge] - [level encoder]: eight equal levels at bit width 1 stay bit-packed" {
-    // Below the bit width 1 threshold of 24 values, the run is packed: header 0x03, byte 0xff.
     try expectHybrid(&@as([8]u16, @splat(1)), 1, &.{ 0x03, 0xff });
 }
 
 test "[unit] - [level encoder]: alternating levels form one bit-packed group" {
-    // Header (1 << 1) | 1 = 0x03. Level 1 at positions 1, 3, 5, 7 sets bits 1, 3, 5, 7.
     try expectHybrid(&.{ 0, 1, 0, 1, 0, 1, 0, 1 }, 1, &.{ 0x03, 0xaa });
 }
 
 test "[edge] - [level encoder]: all-null levels form one RLE run of zeros" {
-    // Header 24 << 1 = 0x30, then the value 0.
     try expectHybrid(&@as([24]u16, @splat(0)), 1, &.{ 0x30, 0x00 });
 }
 
 test "[edge] - [level encoder]: a section ending mid-group zero-fills its last group" {
-    // Two groups: the first holds 0,1,0,1,0,1,0,1 (0xaa); the second holds
-    // 0,1,0,1,0 and three zero pad values (0x0a). Header (2 << 1) | 1 = 0x05.
     try expectHybrid(&.{ 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0 }, 1, &.{ 0x05, 0xaa, 0x0a });
 }
 
 test "[edge] - [level encoder]: a literal run takes values from the RLE run after it" {
-    // Levels 0,1 are the literal run. It is padded to a group with six zeros
-    // from the 41-zero run that follows; the 35 zeros left form one RLE run.
-    // Header (1 << 1) | 1 = 0x03, the group 0,1,0,0,0,0,0,0 = 0x02, then the RLE
-    // header 35 << 1 = 0x46 and the value 0.
     var levels: [43]u16 = @splat(0);
     levels[1] = 1;
     try expectHybrid(&levels, 1, &.{ 0x03, 0x02, 0x46, 0x00 });
 }
 
 test "[unit] - [level encoder]: runs around a group of 8 mix RLE and bit-packed runs" {
-    // Two bit width 2 values per level. Literal group 1,2,1,2,1,2,1,2 packs to
-    // 0x99 0x99 under header 0x03. Twelve 3s form one RLE run: header 12 << 1 = 0x18,
-    // value 0x03. The tail 0,1,2 is one group, 0x24 0x00, under header 0x03.
     var levels: [23]u16 = undefined;
     for (levels[0..8], 0..) |*level, i| level.* = if (i % 2 == 0) 1 else 2;
     @memset(levels[8..20], 3);
@@ -3444,12 +2910,10 @@ test "[unit] - [level encoder]: runs around a group of 8 mix RLE and bit-packed 
 }
 
 test "[unit] - [level encoder]: bit width 9 stores RLE values in two bytes" {
-    // Header 8 << 1 = 0x10, then the value 300 = 0x012c little-endian.
     try expectHybrid(&@as([8]u16, @splat(300)), 9, &.{ 0x10, 0x2c, 0x01 });
 }
 
 test "[unit] - [level encoder]: bit width 9 packs a group into nine bytes" {
-    // Value 256 sets bit 8, which is bit 0 of the second byte.
     try expectHybrid(&.{ 256, 0, 0, 0, 0, 0, 0, 0 }, 9, &.{ 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 });
 }
 
@@ -3488,18 +2952,14 @@ test "[property] - [level encoder]: levels decode to the input through the reade
 
 test "[edge] - [cut bounds]: a bound of text is cut between characters, and its last one is raised" {
     const cases = [_]struct { value: []const u8, limit: usize, min: ?[]const u8, max: ?[]const u8, text: bool = true }{
-        // The limit falls inside a character, or behind it.
         .{ .value = "a\u{e9}x", .limit = 2, .min = "a", .max = "b" },
         .{ .value = "a\u{e9}x", .limit = 3, .min = "a\u{e9}", .max = "a\u{ea}" },
         .{ .value = "\u{6f3f}x", .limit = 3, .min = "\u{6f3f}", .max = "\u{6f40}" },
-        // The next character is longer, or a surrogate, or there is none.
         .{ .value = "a\u{7ff}x", .limit = 3, .min = "a\u{7ff}", .max = "b" },
         .{ .value = "a\u{d7ff}x", .limit = 4, .min = "a\u{d7ff}", .max = "b" },
         .{ .value = "\u{10ffff}x", .limit = 4, .min = "\u{10ffff}", .max = null },
         .{ .value = "\x7fx", .limit = 1, .min = "\x7f", .max = null },
-        // The first character is longer than the limit.
         .{ .value = "\u{6f22}\u{5b57}", .limit = 2, .min = null, .max = null },
-        // Bytes are cut anywhere.
         .{ .value = "a\u{e9}x", .limit = 2, .min = "a\xc3", .max = "a\xc4", .text = false },
         .{ .value = "a\xff\xffx", .limit = 3, .min = "a\xff\xff", .max = "b", .text = false },
         .{ .value = "\xff\xffx", .limit = 2, .min = "\xff\xff", .max = null, .text = false },
@@ -3534,7 +2994,6 @@ test "[property] - [decimal order]: values compare as their numbers, however man
         std.mem.writeInt(i32, &wide_a, a, .big);
         std.mem.writeInt(i32, &wide_b, b, .big);
         for ([_]u5{ 0, 1, 2, 3 }) |skip_a| for ([_]u5{ 0, 1, 2, 3 }) |skip_b| {
-            // Only the lengths whose first bit is the number's sign.
             if (a << 8 * skip_a >> 8 * skip_a != a or b << 8 * skip_b >> 8 * skip_b != b) continue;
             try std.testing.expectEqual(std.math.order(a, b), compareSignedBigEndian(wide_a[skip_a..], wide_b[skip_b..]));
         };
@@ -3567,7 +3026,6 @@ test "[unit] - [float order]: keys round-trip through encodeKey at each float wi
     try std.testing.expect(!isNanBits(@as(u64, @bitCast(-std.math.inf(f64))), 64));
 }
 
-/// Adds the values of `bytes` one at a time, as `addRun` must.
 fn addEach(bounds: *Bounds, physical: metadata.PhysicalType, order: Order, bytes: []const u8) void {
     const width = physical.fixedWidth(0).?;
     var at: usize = 0;
@@ -3598,13 +3056,11 @@ test "[property] - [bounds]: a run of numbers has the bounds of its values added
         for (0..400) |round| {
             var run: Bounds = .{};
             var each: Bounds = .{};
-            // Two runs in turn, the first often empty, of random bits, small numbers, and NaNs.
             for (0..2) |_| {
                 const count = random.uintLessThan(usize, 40);
                 const values = bytes[0 .. count * width];
                 random.bytes(values);
                 if (case.order == .ieee) for (0..count) |i| {
-                    // The top bytes of a NaN, an infinity, or a zero, of either sign.
                     const top = values[(i + 1) * width - 2 ..][0..2];
                     switch (random.uintLessThan(u8, if (round % 4 == 0) 1 else 5)) {
                         0 => top.* = if (width == 4) .{ 0xc0, 0x7f } else .{ 0xf8, 0x7f },
@@ -3633,7 +3089,6 @@ test "[property] - [bounds]: a run of short byte values has the bounds of its va
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
-    // Few distinct bytes make values that are equal or differ in their last byte common.
     const alphabet = [_]u8{ 0x00, 0x7f, 0x80, 0xff };
     for ([_]Order{ .bytes, .decimal_bytes }) |order| for (1..9) |width| for (0..60) |_| {
         var run: Bounds = .{};
@@ -3664,7 +3119,6 @@ test "[property] - [bounds]: byte bounds are the least and greatest values, what
         defer bounds.deinit(gpa);
         var values: [24][20]u8 = undefined;
         var lens: [24]usize = undefined;
-        // Few distinct bytes and long shared starts make ties and prefixes common.
         const alphabet = [_]u8{ 0x00, 0x01, 0x7f, 0x80, 0xff };
         const shared = random.uintLessThan(usize, 19);
         const one_length = random.boolean();

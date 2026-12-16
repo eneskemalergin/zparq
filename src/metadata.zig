@@ -1,16 +1,13 @@
-//! Parses what a file says about itself: the `FileMetaData` footer into flat
-//! schema, column, and row-group tables, page headers, and the page index of a
-//! column chunk.
+//! Parses what a file says about itself, all of it Thrift structs: the footer, the headers of
+//! pages, and the page indexes of a column chunk.
 //!
-//! Every allocation of the footer comes from the allocator passed to `parse`,
-//! which callers use as an arena released with the reader. Names, key-value
-//! pairs, and statistics bytes borrow from the footer bytes, so the footer must
-//! outlive the returned `FileMetaData`. The bounds of a `ColumnIndex` borrow from
-//! the bytes of the index.
+//! The tables of a footer come from the allocator given to `parse`, which has to be an arena, since
+//! a failed parse frees nothing. Names, key-value pairs, and statistics borrow the footer's bytes,
+//! and the bounds of a `ColumnIndex` those of the index.
 //!
-//! Every size in a page header is checked before it is used as a slice bound:
-//! negative sizes, level lengths larger than the page, and payloads past the
-//! end of the chunk return named errors in every build mode.
+//! Sizes and counts are checked before anything is allocated or read by them. A known field of the
+//! wrong type fails with `InvalidThrift`, except one that readers can do without, such as a
+//! statistic, which counts as missing. Unknown fields are skipped, so files of later writers open.
 
 const std = @import("std");
 
@@ -30,9 +27,6 @@ pub const PhysicalType = enum(i32) {
     fixed_len_byte_array = 7,
     _,
 
-    /// Bytes of one value of a fixed-width type: 4, 8, or 12, or
-    /// `type_length` for FIXED_LEN_BYTE_ARRAY. Null for BOOLEAN, which is
-    /// bit-packed, for BYTE_ARRAY, and for a type the format does not define.
     pub fn fixedWidth(physical: PhysicalType, type_length: usize) ?usize {
         return switch (physical) {
             .int32, .float => 4,
@@ -97,7 +91,6 @@ pub const Codec = enum(i32) {
     gzip = 2,
     lzo = 3,
     brotli = 4,
-    /// Deprecated Hadoop framing of LZ4, distinct from `lz4_raw`.
     lz4 = 5,
     zstd = 6,
     lz4_raw = 7,
@@ -114,10 +107,6 @@ pub const Integer = struct { bit_width: u8, signed: bool };
 
 pub const Geography = struct { crs: ?[]const u8, algorithm: ?i32 };
 
-/// The `LogicalType` annotation of a schema node. `unknown` is the spec's
-/// `UNKNOWN` member (a column whose values are always null). `unrecognized`
-/// holds the union member id of an annotation this reader does not know;
-/// the physical values of such a column still decode.
 pub const LogicalType = union(enum) {
     string,
     map,
@@ -142,8 +131,6 @@ pub const LogicalType = union(enum) {
 
 pub const ColumnOrder = enum { type_defined, ieee_754_total, int96_timestamp, unrecognized };
 
-/// The ConvertedType that matches a logical type. Writers must write it beside
-/// the logical type where one exists, for readers that predate logical types.
 pub fn convertedOf(logical: LogicalType) ?ConvertedType {
     return switch (logical) {
         .string => .utf8,
@@ -174,8 +161,6 @@ pub fn convertedOf(logical: LogicalType) ?ConvertedType {
     };
 }
 
-/// One element of the flattened schema, in the file's depth-first order.
-/// Element 0 is the root group.
 pub const SchemaNode = struct {
     name: []const u8,
     physical_type: ?PhysicalType = null,
@@ -188,34 +173,22 @@ pub const SchemaNode = struct {
     field_id: ?i32 = null,
     logical_type: ?LogicalType = null,
 
-    /// A node without a physical type is a group, including a group that
-    /// declares zero children.
     pub fn isGroup(node: SchemaNode) bool {
         return node.num_children > 0 or node.physical_type == null;
     }
 };
 
-/// A leaf column: the unit Parquet stores in one column chunk per row group.
 pub const Column = struct {
-    /// Index of the leaf in `FileMetaData.schema`.
     node: u32,
-    /// Names from the root's child down to the leaf.
     path: []const []const u8,
     physical_type: PhysicalType,
     type_length: i32,
     max_definition_level: u16,
     max_repetition_level: u16,
-    /// Definition level of the innermost repeated node on the path, or 0
-    /// when the column is not repeated. An entry whose definition level is
-    /// at least this holds a list element, possibly null.
     element_definition_level: u16,
-    /// Definition level of each repeated node on the path, outermost first; the
-    /// last is `element_definition_level`. Empty when the column is not repeated.
     list_definition_levels: []const u16 = &.{},
 };
 
-/// Encodings named by a column chunk. Bit `n` is encoding id `n`; ids at or
-/// above 31 set bit 31.
 pub const EncodingSet = struct {
     bits: u32 = 0,
 
@@ -232,9 +205,6 @@ pub const EncodingSet = struct {
     }
 };
 
-/// Column chunk statistics. `min_value` and `max_value` use the column order;
-/// the deprecated `min` and `max` fields used signed byte order and are kept
-/// separately. All byte slices borrow from the footer.
 pub const Statistics = struct {
     min_value: ?[]const u8 = null,
     max_value: ?[]const u8 = null,
@@ -249,19 +219,10 @@ pub const Statistics = struct {
 
 pub const IndexLocation = struct { offset: i64, length: i32 };
 
-/// What the footer says about one column chunk: the format's `ColumnChunk` with its
-/// `ColumnMetaData`.
 pub const ColumnMetaData = struct {
-    /// Set when the chunk's data lives in another file.
     file_path: ?[]const u8 = null,
-    /// False when the footer has no plaintext metadata of the chunk, which is
-    /// the case for an encrypted column.
     has_metadata: bool = false,
-    /// True when the chunk's `path_in_schema` differs from the schema leaf path.
-    /// The column is refused when it is read; the file still opens.
     path_mismatch: bool = false,
-    /// True when the chunk carries `crypto_metadata` or
-    /// `encrypted_column_metadata`.
     encrypted: bool = false,
     physical_type: PhysicalType = .boolean,
     encodings: EncodingSet = .{},
@@ -279,9 +240,7 @@ pub const ColumnMetaData = struct {
     column_index: ?IndexLocation = null,
 };
 
-/// A column that the rows of a row group are sorted by, after the columns listed before it.
 pub const SortingColumn = struct {
-    /// Index of the leaf column.
     column: usize,
     descending: bool = false,
     nulls_first: bool = false,
@@ -294,7 +253,6 @@ pub const RowGroup = struct {
     total_compressed_size: ?i64 = null,
     ordinal: ?i16 = null,
     columns: []ColumnMetaData,
-    /// The order the writer declared for the rows, or empty. It is not checked against them.
     sorting_columns: []SortingColumn = &.{},
 };
 
@@ -312,17 +270,12 @@ pub const FileMetaData = struct {
     key_value_metadata: []KeyValue,
     created_by: ?[]const u8,
     column_orders: []ColumnOrder,
-    /// True when the footer carries `encryption_algorithm`, which marks a
-    /// file written with a plaintext footer and encrypted columns.
     encrypted: bool,
 };
 
 pub const Limits = struct {
     max_schema_elements: u32 = 1_000_000,
     max_nesting: u16 = 64,
-    /// Bytes the parsed footer may occupy: its tables, paths, and key-value
-    /// pairs, each counted at its in-memory size. The parsed form is much
-    /// larger than the footer bytes, so this bound is separate from the footer's.
     max_metadata_bytes: usize = 256 * 1024 * 1024,
 };
 
@@ -335,10 +288,6 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// Parses a footer. `allocator` should be an arena: partial state is not
-/// freed on error. Every allocation is charged to `limits.max_metadata_bytes`
-/// before it is made. A parse past that budget, or a schema of more than
-/// `limits.max_schema_elements` nodes, returns `MetadataTooLarge`.
 pub fn parse(backing: std.mem.Allocator, footer: []const u8, limits: Limits) Error!FileMetaData {
     var budget: memory.Budget = .{ .used = 0, .limit = limits.max_metadata_bytes };
     var charged: memory.BudgetAllocator = .{ .backing = backing, .budget = &budget };
@@ -390,8 +339,6 @@ fn parseCharged(allocator: std.mem.Allocator, footer: []const u8, limits: Limits
                 meta.row_groups = try parseRowGroups(allocator, &r, meta.columns);
                 deferred_groups = null;
             } else {
-                // Thrift fields may arrive in any order. Delay allocations
-                // until the schema can validate each group's column count.
                 const start = r.pos;
                 try r.skipField(field.type);
                 deferred_groups = footer[start..r.pos];
@@ -419,7 +366,6 @@ fn parseCharged(allocator: std.mem.Allocator, footer: []const u8, limits: Limits
         var groups_reader = thrift.Reader.init(bytes);
         meta.row_groups = try parseRowGroups(allocator, &groups_reader, meta.columns);
     }
-    // The file's row count is the sum of its row groups, whatever the footer declares.
     var rows: i64 = 0;
     for (meta.row_groups) |group| {
         if (group.columns.len != meta.columns.len) return error.InvalidMetadata;
@@ -429,7 +375,6 @@ fn parseCharged(allocator: std.mem.Allocator, footer: []const u8, limits: Limits
     return meta;
 }
 
-/// Finds a leaf by its dotted path, for example `"a.b.c"`.
 pub fn findColumn(columns: []const Column, dotted_path: []const u8) ?usize {
     for (columns, 0..) |column, index| {
         if (pathEquals(column.path, dotted_path)) return index;
@@ -437,7 +382,6 @@ pub fn findColumn(columns: []const Column, dotted_path: []const u8) ?usize {
     return null;
 }
 
-/// Whether the names of a leaf's path, joined by dots, are `dotted`.
 pub fn pathEquals(path: []const []const u8, dotted: []const u8) bool {
     var rest = dotted;
     for (path, 0..) |name, i| {
@@ -466,8 +410,6 @@ fn parseSchemaElement(r: *thrift.Reader) Error!SchemaNode {
             node.type_length = try r.readI32();
         } else return error.InvalidThrift,
         3 => if (field.type == .i32) {
-            // Checked here, not where the schema is flattened, so the root
-            // element is checked too.
             const repetition: Repetition = compat.enumFromInt(Repetition, try r.readI32());
             switch (repetition) {
                 .required, .optional, .repeated => node.repetition = repetition,
@@ -504,8 +446,6 @@ fn parseSchemaElement(r: *thrift.Reader) Error!SchemaNode {
     return node;
 }
 
-/// A union holds exactly one member. Any field counts as a member, known or
-/// not, so a union with no member or with two is malformed.
 fn parseLogicalType(r: *thrift.Reader) Error!LogicalType {
     try r.enter();
     defer r.depth -= 1;
@@ -553,8 +493,6 @@ fn skipEmpty(r: *thrift.Reader, comptime tag: std.meta.Tag(LogicalType)) Error!L
     return @unionInit(LogicalType, @tagName(tag), {});
 }
 
-/// Ids of the `LogicalType` members this reader maps. Any other id is an
-/// unknown field.
 fn isLogicalTypeMember(id: i16) bool {
     return switch (id) {
         1...8, 10...19 => true,
@@ -611,8 +549,6 @@ fn parseTimeUnit(r: *thrift.Reader) Error!TimeUnit {
     var fields: usize = 0;
     var last: i16 = 0;
     while (try r.readFieldBegin(&last)) |field| {
-        // A union carries one member, known or not. An unknown unit cannot
-        // say how timestamps are read, so it is an error.
         fields += 1;
         if (fields > 1) return error.InvalidThrift;
         if (field.type != .@"struct") {
@@ -696,7 +632,6 @@ fn parseGeography(r: *thrift.Reader) Error!Geography {
     return geography;
 }
 
-/// Derives leaf columns, paths, and level maxima from the flattened schema.
 pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, limits: Limits) Error![]Column {
     const Frame = struct { remaining: u32, def: u16, rep: u16, element_def: u16 };
 
@@ -743,7 +678,6 @@ pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, lim
         const physical_type = node.physical_type orelse return error.InvalidSchema;
         const type_length = node.type_length orelse 0;
         if (physical_type == .fixed_len_byte_array and type_length <= 0) return error.InvalidSchema;
-        // The repeated nodes of the path, from the leaf up to the root's child.
         const lists = try allocator.alloc(u16, rep);
         if (rep > parent.rep) lists[parent.rep] = def;
         var above = depth;
@@ -762,15 +696,12 @@ pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, lim
         };
         column_index += 1;
     }
-    // Every group's declared children must be present.
     for (stack[0 .. depth + 1]) |frame| {
         if (frame.remaining != 0) return error.InvalidSchema;
     }
     return columns;
 }
 
-/// Reads the header of a list of structs and returns its length. An empty list may
-/// name any element type: fastparquet writes a file without rows with none.
 fn structCount(r: *thrift.Reader) Error!u32 {
     const list = try r.readListBegin();
     if (list.len != 0 and list.elem != .@"struct") return error.InvalidThrift;
@@ -909,8 +840,6 @@ fn parseColumnChunk(r: *thrift.Reader, path: []const []const u8) Error!ColumnMet
     return chunk;
 }
 
-/// `path` is the leaf's name path in the schema. The chunk's copy of it is
-/// checked against it; a mismatch is recorded, and the column is refused when read.
 fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnMetaData, path: []const []const u8) Error!void {
     try r.enter();
     defer r.depth -= 1;
@@ -923,8 +852,6 @@ fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnMetaData, path: []const 
         } else return error.InvalidThrift,
         2 => if (field.type == .list) {
             const list = try r.readListBegin();
-            // Some writers emit i16 elements. Nothing decodes from this set,
-            // so elements of another type are skipped.
             for (0..list.len) |_| {
                 if (list.elem != .i32) {
                     try r.skipElement(list.elem);
@@ -980,12 +907,9 @@ fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnMetaData, path: []const 
         else => try r.skipField(field.type),
     };
     if (seen != 31) return error.InvalidMetadata;
-    // A chunk with values has at least one page, and every page has a header.
     if (chunk.num_values > 0 and chunk.total_compressed_size == 0) return error.InvalidMetadata;
 }
 
-/// Parses a `Statistics` struct whose field header was just read. Page
-/// headers use the same struct.
 fn parseStatistics(r: *thrift.Reader) thrift.Error!Statistics {
     try r.enter();
     defer r.depth -= 1;
@@ -1052,8 +976,6 @@ fn parseColumnOrders(allocator: std.mem.Allocator, r: *thrift.Reader) Error![]Co
     for (orders) |*order| {
         try r.enter();
         defer r.depth -= 1;
-        // A union holds exactly one member. An unknown member id is kept as
-        // `unrecognized`; a known id must be an empty struct.
         order.* = .unrecognized;
         var members: usize = 0;
         var last: i16 = 0;
@@ -1116,8 +1038,6 @@ pub const PageHeader = struct {
     data_v2: ?DataPageV2 = null,
     dictionary: ?DictionaryPage = null,
 
-    /// The values a data page declares; 0 for other page types. `parsePageHeader`
-    /// rejects a data page without its header struct.
     pub fn valueCount(header: PageHeader) u32 {
         return switch (header.page_type) {
             .data_page => if (header.data) |info| info.num_values else 0,
@@ -1129,16 +1049,12 @@ pub const PageHeader = struct {
 
 pub const Page = struct {
     header: PageHeader,
-    /// The stored page bytes after the header, `compressed_size` long.
     payload: []const u8,
-    /// Offset of the page header from the start of the chunk.
     offset: usize,
 };
 
 const PageError = error{ InvalidThrift, CorruptPage, Truncated };
 
-/// Parses one page header from the start of `bytes` and returns it with the
-/// number of header bytes consumed.
 pub fn parsePageHeader(bytes: []const u8) PageError!struct { header: PageHeader, len: usize } {
     var r = thrift.Reader.init(bytes);
     var header: PageHeader = .{ .page_type = .data_page, .uncompressed_size = 0, .compressed_size = 0 };
@@ -1186,8 +1102,6 @@ pub fn parsePageHeader(bytes: []const u8) PageError!struct { header: PageHeader,
     return .{ .header = header, .len = r.pos };
 }
 
-/// Returns whether `payload` matches the header's CRC-32 (the gzip
-/// polynomial over the stored page bytes). A header without a CRC matches.
 pub fn checksumMatches(header: PageHeader, payload: []const u8) bool {
     const expected = header.crc orelse return true;
     return codec.crc32(payload) == expected;
@@ -1304,17 +1218,12 @@ fn parseDictionaryPage(r: *thrift.Reader) thrift.Error!DictionaryPage {
 
 // --- Page indexes ---
 
-/// One data page of a column chunk, from its OffsetIndex.
 pub const PageLocation = struct {
-    /// Absolute file offset of the page header.
     offset: i64,
     compressed_size: i32,
-    /// Index within the row group of the page's first row.
     first_row: i64,
 };
 
-/// The ColumnIndex of a chunk, with one entry per data page. The bounds
-/// borrow from the index bytes.
 pub const ColumnIndex = struct {
     null_pages: []const bool,
     min_values: []const []const u8,
@@ -1322,7 +1231,6 @@ pub const ColumnIndex = struct {
     null_counts: ?[]const i64 = null,
 };
 
-/// Parses an OffsetIndex. Pages must start at non-decreasing rows, the first at row 0.
 pub fn parseOffsetIndex(allocator: std.mem.Allocator, bytes: []const u8) Error![]PageLocation {
     var r = thrift.Reader.init(bytes);
     var locations: ?[]PageLocation = null;
@@ -1376,8 +1284,6 @@ fn parsePageLocation(r: *thrift.Reader) Error!PageLocation {
     };
 }
 
-/// Parses a ColumnIndex. The three page lists must have one entry per page;
-/// `null_counts` is optional and must match when present.
 pub fn parseColumnIndex(allocator: std.mem.Allocator, bytes: []const u8) Error!ColumnIndex {
     var r = thrift.Reader.init(bytes);
     var index: ColumnIndex = .{ .null_pages = &.{}, .min_values = &.{}, .max_values = &.{} };
@@ -1392,8 +1298,6 @@ pub fn parseColumnIndex(allocator: std.mem.Allocator, bytes: []const u8) Error!C
             const flags = try allocator.alloc(bool, list.len);
             for (flags) |*flag| {
                 if (list.elem != .bool_true and list.elem != .bool_false) return error.InvalidThrift;
-                // A bool list element is 1 for true and 2 for false, but the
-                // Go Thrift library writes 0 for false, so both mean false.
                 flag.* = switch (try r.readByte()) {
                     1 => true,
                     0, 2 => false,
@@ -1440,8 +1344,6 @@ fn parseBinaryList(allocator: std.mem.Allocator, r: *thrift.Reader) Error![]cons
 // --- Tests ---
 
 test "[failure] - [column metadata]: flags a path_in_schema that differs from the schema" {
-    // INT32, path_in_schema ["y"], uncompressed, 2 values, 10 compressed
-    // bytes at offset 4. The schema leaf path is ["x"].
     const bytes = [_]u8{ 0x15, 0x02, 0x29, 0x18, 0x01, 'y', 0x15, 0x00, 0x16, 0x04, 0x26, 0x14, 0x26, 0x08, 0x00 };
     var r = thrift.Reader.init(&bytes);
     var chunk: ColumnMetaData = .{};
@@ -1460,13 +1362,11 @@ test "[unit] - [column metadata]: accepts a path_in_schema that matches the sche
 }
 
 test "[failure] - [schema element]: rejects an unknown repetition type" {
-    // INT32 type, repetition -64 (field 3, zigzag 127), name "x".
     var r = thrift.Reader.init(&.{ 0x15, 0x02, 0x25, 0x7f, 0x18, 0x01, 'x', 0x00 });
     try std.testing.expectError(error.InvalidSchema, parseSchemaElement(&r));
 }
 
 test "[unit] - [column order]: reads a union with one member" {
-    // One element: a union whose only member is TYPE_ORDER (field 1).
     var r = thrift.Reader.init(&.{ 0x1c, 0x1c, 0x00, 0x00 });
     const orders = try parseColumnOrders(std.testing.allocator, &r);
     defer std.testing.allocator.free(orders);
@@ -1474,7 +1374,6 @@ test "[unit] - [column order]: reads a union with one member" {
 }
 
 test "[failure] - [column order]: rejects a union with two members" {
-    // TYPE_ORDER (field 1) and field 2, both empty structs.
     var r = thrift.Reader.init(&.{ 0x1c, 0x1c, 0x00, 0x1c, 0x00, 0x00 });
     try std.testing.expectError(error.InvalidThrift, parseColumnOrders(std.testing.allocator, &r));
 }
@@ -1485,34 +1384,28 @@ test "[failure] - [column order]: rejects an empty union" {
 }
 
 test "[failure] - [column order]: rejects a known member with a scalar type" {
-    // TYPE_ORDER written as an i32 (field 1, wire type 5).
     var r = thrift.Reader.init(&.{ 0x1c, 0x15, 0x00, 0x00 });
     try std.testing.expectError(error.InvalidThrift, parseColumnOrders(std.testing.allocator, &r));
 }
 
 test "[failure] - [schema element]: rejects a known field with the wrong wire type" {
-    // INT32 type, repetition written as an empty binary (field 3, wire type 8), name "x".
     var r = thrift.Reader.init(&.{ 0x15, 0x02, 0x28, 0x00, 0x18, 0x01, 'x', 0x00 });
     try std.testing.expectError(error.InvalidThrift, parseSchemaElement(&r));
 }
 
 test "[failure] - [file metadata]: rejects a version written as a bool" {
-    // Field 1 (version) with wire type bool_false: the footer's first field is damaged.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectError(error.InvalidThrift, parse(arena.allocator(), &.{ 0x12, 0x00 }, .{}));
 }
 
 test "[failure] - [file metadata]: rejects created_by written as an i64" {
-    // Field 6 (created_by) with wire type i64 and the value 0.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectError(error.InvalidThrift, parse(arena.allocator(), &.{ 0x66, 0x00, 0x00 }, .{}));
 }
 
 test "[unit] - [schema element]: skips an unknown field id" {
-    // INT32 type, required, name "x", then field 11 (not defined by the
-    // format) as an i32 with value 1.
     var r = thrift.Reader.init(&.{ 0x15, 0x02, 0x25, 0x00, 0x18, 0x01, 'x', 0x75, 0x02, 0x00 });
     const node = try parseSchemaElement(&r);
     try std.testing.expectEqualStrings("x", node.name);
@@ -1522,10 +1415,8 @@ test "[unit] - [schema element]: skips an unknown field id" {
 }
 
 test "[failure] - [logical type]: rejects a union with two members" {
-    // STRING (field 1) and MAP (field 2), both empty structs.
     var two_members = thrift.Reader.init(&.{ 0x1c, 0x00, 0x1c, 0x00, 0x00 });
     try std.testing.expectError(error.InvalidThrift, parseLogicalType(&two_members));
-    // Member 1 as a binary instead of a struct.
     var scalar_member = thrift.Reader.init(&.{ 0x18, 0x00, 0x00 });
     try std.testing.expectError(error.InvalidThrift, parseLogicalType(&scalar_member));
 }
@@ -1536,8 +1427,6 @@ test "[failure] - [logical type]: rejects an empty union" {
 }
 
 test "[failure] - [logical type]: rejects an unknown scalar field alongside a member" {
-    // The empty STRING member (field 1), then an i32 field 9 that is not a
-    // member id: two fields set.
     var r = thrift.Reader.init(&.{ 0x1c, 0x00, 0x85, 0x00, 0x00 });
     try std.testing.expectError(error.InvalidThrift, parseLogicalType(&r));
 }
@@ -1548,29 +1437,33 @@ test "[failure] - [time unit]: rejects an empty union" {
 }
 
 test "[failure] - [time unit]: rejects a union with two members" {
-    // MILLIS (field 1) and MICROS (field 2), both empty structs.
     var r = thrift.Reader.init(&.{ 0x1c, 0x00, 0x1c, 0x00, 0x00 });
     try std.testing.expectError(error.InvalidThrift, parseTimeUnit(&r));
 }
 
-/// A footer that opens with version 1, a root named `s` over one INT32 leaf
-/// `x`, and 0 rows with no row groups. A test appends the fields after
-/// `row_groups` (field 4), then the footer's stop byte.
 const footer_prefix = [_]u8{
-    0x15, 0x02, // version 1
-    0x19, 0x2c, // schema: two elements
-    0x48, 0x01, 's', 0x15, 0x02, 0x00, // root group with one child
-    0x15, 0x02, 0x25, 0x00, 0x18, 0x01, 'x', 0x00, // INT32, required, "x"
-    0x16, 0x00, // num_rows 0
-    0x19, 0x0c, // row_groups: none
+    0x15, 0x02,
+    0x19, 0x2c,
+    0x48, 0x01,
+    's',  0x15,
+    0x02, 0x00,
+    0x15, 0x02,
+    0x25, 0x00,
+    0x18, 0x01,
+    'x',  0x00,
+    0x16, 0x00,
+    0x19, 0x0c,
 };
 
 test "[unit] - [file metadata]: reads key-value pairs with and without a value" {
-    // Two pairs: ("k", "v") and ("j") with no value.
     const footer = footer_prefix ++ [_]u8{
-        0x19, 0x2c, // key_value_metadata: two elements
-        0x18, 0x01, 'k', 0x18, 0x01, 'v', 0x00, // ("k", "v")
-        0x18, 0x01, 'j', 0x00, // ("j")
+        0x19, 0x2c,
+        0x18, 0x01,
+        'k',  0x18,
+        0x01, 'v',
+        0x00, 0x18,
+        0x01, 'j',
+        0x00,
     } ++ [_]u8{0x00};
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1583,8 +1476,6 @@ test "[unit] - [file metadata]: reads key-value pairs with and without a value" 
 }
 
 test "[edge] - [file metadata]: an empty list may name any element type" {
-    // Version 1, one INT32 leaf, and 0 rows. The row groups (field 4) and the key-value
-    // pairs (field 5) are lists of length 0 whose element type is 0, then i32 (5).
     const untyped = [_]u8{ 0x19, 0x00, 0x19, 0x05, 0x00 };
     const head = footer_prefix[0 .. footer_prefix.len - 2];
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1592,12 +1483,10 @@ test "[edge] - [file metadata]: an empty list may name any element type" {
     const meta = try parse(arena.allocator(), head ++ untyped, .{});
     try std.testing.expectEqual(@as(usize, 0), meta.row_groups.len);
     try std.testing.expectEqual(@as(usize, 0), meta.key_value_metadata.len);
-    // One element of a type that is no struct is refused.
     try std.testing.expectError(error.InvalidThrift, parse(arena.allocator(), head ++ [_]u8{ 0x19, 0x15, 0x02, 0x00 }, .{}));
 }
 
 test "[failure] - [file metadata]: rejects a key-value pair without a key" {
-    // One element with a value (field 2) and no key (field 1).
     const footer = footer_prefix ++ [_]u8{ 0x19, 0x1c, 0x28, 0x01, 'v', 0x00, 0x00 };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1605,7 +1494,6 @@ test "[failure] - [file metadata]: rejects a key-value pair without a key" {
 }
 
 test "[unit] - [file metadata]: an encryption algorithm marks the footer encrypted" {
-    // Field 8 is an EncryptionAlgorithm union whose member AES_GCM_V1 is empty.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const encrypted = footer_prefix ++ [_]u8{ 0x4c, 0x1c, 0x00, 0x00, 0x00 };
@@ -1615,7 +1503,6 @@ test "[unit] - [file metadata]: an encryption algorithm marks the footer encrypt
 }
 
 test "[unit] - [column metadata]: crypto metadata marks a chunk encrypted without plaintext metadata" {
-    // Field 8 holds a ColumnCryptoMetaData union whose member is empty.
     const path = [_][]const u8{"x"};
     var r = thrift.Reader.init(&.{ 0x8c, 0x1c, 0x00, 0x00, 0x00 });
     const chunk = try parseColumnChunk(&r, &path);
@@ -1625,7 +1512,6 @@ test "[unit] - [column metadata]: crypto metadata marks a chunk encrypted withou
 }
 
 test "[unit] - [column metadata]: encrypted column metadata marks a chunk encrypted" {
-    // Field 9 (encrypted_column_metadata) is a binary of three bytes.
     const path = [_][]const u8{"x"};
     var r = thrift.Reader.init(&.{ 0x98, 0x03, 'a', 'b', 'c', 0x00 });
     const chunk = try parseColumnChunk(&r, &path);
@@ -1635,13 +1521,12 @@ test "[unit] - [column metadata]: encrypted column metadata marks a chunk encryp
 }
 
 test "[failure] - [column metadata]: rejects a chunk field with the wrong wire type" {
-    // Each case writes one chunk field with an i32 where its format needs another type.
     const path = [_][]const u8{"x"};
     const cases = [_][]const u8{
-        &.{ 0x15, 0x00, 0x00 }, // file_path (1)
-        &.{ 0x35, 0x00, 0x00 }, // meta_data (3)
-        &.{ 0x05, 0x10, 0x00, 0x00 }, // crypto_metadata (8)
-        &.{ 0x05, 0x12, 0x00, 0x00 }, // encrypted_column_metadata (9)
+        &.{ 0x15, 0x00, 0x00 },
+        &.{ 0x35, 0x00, 0x00 },
+        &.{ 0x05, 0x10, 0x00, 0x00 },
+        &.{ 0x05, 0x12, 0x00, 0x00 },
     };
     for (cases) |bytes| {
         var r = thrift.Reader.init(bytes);
@@ -1650,12 +1535,11 @@ test "[failure] - [column metadata]: rejects a chunk field with the wrong wire t
 }
 
 test "[failure] - [row group]: rejects a row group field with the wrong wire type" {
-    // A one-element list whose element has columns (1) or num_rows (3) of the wrong type.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const cases = [_][]const u8{
-        &.{ 0x1c, 0x15, 0x00, 0x00 }, // columns as i32
-        &.{ 0x1c, 0x38, 'x', 0x00 }, // num_rows as binary
+        &.{ 0x1c, 0x15, 0x00, 0x00 },
+        &.{ 0x1c, 0x38, 'x', 0x00 },
     };
     for (cases) |bytes| {
         var r = thrift.Reader.init(bytes);
@@ -1666,7 +1550,6 @@ test "[failure] - [row group]: rejects a row group field with the wrong wire typ
 test "[failure] - [row group]: rejects a row group without its columns or its row count" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    // An empty list of columns (1), the byte size 0 (2), and three rows (3).
     var r = thrift.Reader.init(&.{ 0x1c, 0x19, 0x0c, 0x16, 0x00, 0x16, 0x06, 0x00 });
     try std.testing.expectEqual(@as(i64, 3), (try parseRowGroups(arena.allocator(), &r, &.{}))[0].num_rows);
     for ([_][]const u8{ &.{ 0x1c, 0x26, 0x00, 0x16, 0x06, 0x00 }, &.{ 0x1c, 0x19, 0x0c, 0x16, 0x00, 0x00 } }) |bytes| {
@@ -1676,26 +1559,22 @@ test "[failure] - [row group]: rejects a row group without its columns or its ro
 }
 
 test "[unit] - [logical type]: reads the UUID, JSON, BSON, VARIANT, GEOMETRY, and GEOGRAPHY members" {
-    // Each union member is one field of the LogicalType struct.
     var r = thrift.Reader.init(&.{ 0xec, 0x00, 0x00 });
     try std.testing.expect(std.meta.activeTag(try parseLogicalType(&r)) == .uuid);
     r = thrift.Reader.init(&.{ 0xcc, 0x00, 0x00 });
     try std.testing.expect(std.meta.activeTag(try parseLogicalType(&r)) == .json);
     r = thrift.Reader.init(&.{ 0xdc, 0x00, 0x00 });
     try std.testing.expect(std.meta.activeTag(try parseLogicalType(&r)) == .bson);
-    // VARIANT (16) carries version 1; field ids past 15 use the long header.
     r = thrift.Reader.init(&.{ 0x0c, 0x20, 0x13, 0x01, 0x00, 0x00 });
     switch (try parseLogicalType(&r)) {
         .variant => |version| try std.testing.expectEqual(@as(?i8, 1), version),
         else => return error.TestUnexpectedResult,
     }
-    // GEOMETRY (17) carries its crs.
     r = thrift.Reader.init(&.{ 0x0c, 0x22, 0x18, 0x03, 'a', 'b', 'c', 0x00, 0x00 });
     switch (try parseLogicalType(&r)) {
         .geometry => |crs| try std.testing.expectEqualStrings("abc", crs.?),
         else => return error.TestUnexpectedResult,
     }
-    // GEOGRAPHY (18) carries its crs and an edge interpolation algorithm (THOMAS = 2).
     r = thrift.Reader.init(&.{ 0x0c, 0x24, 0x18, 0x01, 'x', 0x15, 0x04, 0x00, 0x00 });
     switch (try parseLogicalType(&r)) {
         .geography => |geography| {
@@ -1708,18 +1587,21 @@ test "[unit] - [logical type]: reads the UUID, JSON, BSON, VARIANT, GEOMETRY, an
 }
 
 test "[unit] - [column metadata]: skips the key-value pairs of a column chunk" {
-    // INT32 with 4 values; key_value_metadata (8) holds one pair ("k", "v"), then data_page_offset (9).
     const path = [_][]const u8{"x"};
     var r = thrift.Reader.init(&.{
-        0x15, 0x02, // type: INT32
-        0x29, 0x18, 0x01, 'x', // path_in_schema: ["x"]
-        0x15, 0x00, // codec: UNCOMPRESSED
-        0x16, 0x08, // num_values: 4
-        0x16, 0x08, // total_uncompressed_size: 4
-        0x16, 0x08, // total_compressed_size: 4
-        0x19, 0x1c, 0x18, 0x01, 'k', 0x18, 0x01, 'v', 0x00, // key_value_metadata
-        0x16, 0x00, // data_page_offset: 0
-        0x00,
+        0x15, 0x02,
+        0x29, 0x18,
+        0x01, 'x',
+        0x15, 0x00,
+        0x16, 0x08,
+        0x16, 0x08,
+        0x16, 0x08,
+        0x19, 0x1c,
+        0x18, 0x01,
+        'k',  0x18,
+        0x01, 'v',
+        0x00, 0x16,
+        0x00, 0x00,
     });
     var chunk: ColumnMetaData = .{};
     try parseColumnMetaData(&r, &chunk, &path);
@@ -1728,8 +1610,6 @@ test "[unit] - [column metadata]: skips the key-value pairs of a column chunk" {
 }
 
 test "[failure] - [schema]: refuses a nesting depth past the limit" {
-    // A chain of one-child groups above one leaf. The leaf sits at depth 63 in the
-    // first schema and at depth 64 in the second, and the limit is 64 levels.
     const root: SchemaNode = .{ .name = "schema", .num_children = 1 };
     const group: SchemaNode = .{ .name = "g", .num_children = 1, .repetition = .required };
     const leaf: SchemaNode = .{ .name = "x", .physical_type = .int32, .repetition = .required };
@@ -1742,8 +1622,6 @@ test "[failure] - [schema]: refuses a nesting depth past the limit" {
 }
 
 test "[unit] - [page header]: parses a v1 data page header and leaves its payload after it" {
-    // type 0, uncompressed 3, compressed 3, crc -1, data_page_header
-    // { num_values 2, encoding PLAIN, def RLE, rep RLE }, then the payload.
     const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15, 0x01, 0x1c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 'a', 'b', 'c' };
     const parsed = try parsePageHeader(&bytes);
     try std.testing.expectEqual(PageType.data_page, parsed.header.page_type);
@@ -1756,30 +1634,22 @@ test "[unit] - [page header]: parses a v1 data page header and leaves its payloa
 }
 
 test "[failure] - [page header]: rejects negative sizes and oversized v2 level lengths" {
-    // compressed size -1.
     const negative = [_]u8{ 0x15, 0x00, 0x15, 0x00, 0x15, 0x01, 0x00 };
     try std.testing.expectError(error.InvalidThrift, parsePageHeader(&negative));
-    // v2 page, sizes 4, levels 3 + 2 > 4.
     const v2 = [_]u8{ 0x15, 0x06, 0x15, 0x08, 0x15, 0x08, 0x5c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x04, 0x00, 0x00 };
     try std.testing.expectError(error.CorruptPage, parsePageHeader(&v2));
-    // A data page without its data_page_header.
     const missing = [_]u8{ 0x15, 0x00, 0x15, 0x00, 0x15, 0x00, 0x00 };
     try std.testing.expectError(error.InvalidThrift, parsePageHeader(&missing));
 }
 
 test "[failure] - [page header]: rejects a known field with the wrong wire type" {
-    // The v1 data page header from the parsing test, with field 2 (uncompressed
-    // size) written as an empty binary.
     const binary_size = [_]u8{ 0x15, 0x00, 0x18, 0x00, 0x15, 0x06, 0x15, 0x01, 0x1c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 'a', 'b', 'c' };
     try std.testing.expectError(error.InvalidThrift, parsePageHeader(&binary_size));
-    // data_page_header (field 5) written as an i32 with value 1.
     const struct_as_scalar = [_]u8{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15, 0x01, 0x15, 0x02, 0x00, 'a', 'b', 'c' };
     try std.testing.expectError(error.InvalidThrift, parsePageHeader(&struct_as_scalar));
 }
 
 test "[unit] - [page header]: skips an unknown field id" {
-    // The v1 data page header from the parsing test, followed by field 9 (not
-    // defined by the format) as an i32 with value 7.
     const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15, 0x01, 0x1c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x45, 0x0e, 0x00, 'a', 'b', 'c' };
     const parsed = try parsePageHeader(&bytes);
     try std.testing.expectEqual(@as(u32, 2), parsed.header.data.?.num_values);
@@ -1787,10 +1657,6 @@ test "[unit] - [page header]: skips an unknown field id" {
 }
 
 test "[edge] - [column index]: reads 0 and 2 as false in the null_pages list" {
-    // Compact protocol, hand-built. Field 1 null_pages: list of 3 bools,
-    // written 0 (as the Go Thrift library writes false), 1, and 2. Fields 2
-    // and 3 min_values and max_values: lists of 3 binaries "a", "", "c" and
-    // "b", "", "d". Then stop.
     const bytes = [_]u8{
         0x19, 0x31, 0x00, 0x01, 0x02,
         0x19, 0x38, 0x01, 'a',  0x00,

@@ -1,18 +1,13 @@
-//! Bits and bytes, many at a time: bitmaps, levels as masks, short values as
-//! one number, and the check of UTF-8.
+//! Bits and bytes, many at a time: bitmaps, levels as masks, short values as one number, and the
+//! check of UTF-8. Internal.
 //!
-//! Bit `i` of a bitmap is bit `i % 8` of byte `i / 8`, the order that Parquet
-//! bit-packing and Arrow validity bitmaps both use. Callers size the bitmaps so
-//! that every bit range fits; debug builds assert it, and release builds do not
-//! check it. A mask of levels has one bit for each of 64 entries.
+//! Bit `i` of a bitmap is bit `i % 8` of byte `i / 8`, as in Parquet's bit packing and in Arrow.
+//! Debug builds assert that a bitmap holds the range that a caller names, and release builds assume
+//! it. A mask has a bit for each of at most `level_block` levels.
 //!
-//! A short key is the leading bytes of a value as one integer. It stands for a
-//! short value whole: two values of at most `short_key_width` bytes are equal
-//! when their lengths and keys are.
-//!
-//! Whether a byte may stand in UTF-8 text depends on it and the three bytes
-//! before it alone, so every rule is a comparison of a block with itself shifted
-//! by one, two, and three places.
+//! A short key is the first `short_key_width` bytes of a value as a big-endian number. Keys order
+//! as their values do, and two values no longer than a key are equal when their lengths and keys
+//! are.
 
 const std = @import("std");
 
@@ -27,9 +22,6 @@ pub fn set(bits: []u8, index: usize, value: bool) void {
     if (value) bits[index >> 3] |= mask else bits[index >> 3] &= ~mask;
 }
 
-/// Writes `value` over `bytes` in blocks of up to 64, the last of which may overlap the one
-/// before it. A `@memset` of a length known only at run time calls the `memset` that Zig
-/// links, which writes one byte at a time.
 pub fn fillBytes(bytes: []u8, value: u8) void {
     inline for (.{ 64, 16, 4, 1 }) |lanes| {
         if (bytes.len >= lanes) {
@@ -37,7 +29,6 @@ pub fn fillBytes(bytes: []u8, value: u8) void {
             var i: usize = 0;
             while (i + lanes < bytes.len) : (i += lanes) {
                 bytes[i..][0..lanes].* = wide;
-                // Without this the compiler turns the loop back into a call of `memset`.
                 asm volatile ("");
             }
             bytes[bytes.len - lanes ..][0..lanes].* = wide;
@@ -46,7 +37,6 @@ pub fn fillBytes(bytes: []u8, value: u8) void {
     }
 }
 
-/// Sets `len` bits starting at `start` to `value`.
 pub fn fill(bits: []u8, start: usize, len: usize, value: bool) void {
     std.debug.assert(start + len <= bits.len * 8);
     var i = start;
@@ -58,8 +48,6 @@ pub fn fill(bits: []u8, start: usize, len: usize, value: bool) void {
     while (i < end) : (i += 1) set(bits, i, value);
 }
 
-/// Returns up to 64 bits of `bits` starting at bit `start`, as the low bits
-/// of the result. Bits past `bits.len * 8` read as 0.
 pub fn load64(bits: []const u8, start: usize) u64 {
     const byte = start >> 3;
     const shift: u6 = @intCast(start & 7);
@@ -77,32 +65,24 @@ pub fn load64(bits: []const u8, start: usize) u64 {
     return (low >> shift) | (high << @intCast(@as(u7, 64) - shift));
 }
 
-/// The vector or number that `bytes` holds, by one load. Zig 0.17 builds the result of a
-/// `@bitCast` from bytes to a vector or to 128 bits one byte at a time, and `std.mem.readInt` is
-/// such a cast.
 pub inline fn loadAs(comptime T: type, bytes: *const [@sizeOf(T)]u8) T {
     return @as(*align(1) const T, @ptrCast(bytes)).*;
 }
 
-/// Writes a vector or number to `bytes`, by one store.
 pub inline fn storeAs(comptime T: type, bytes: *[@sizeOf(T)]u8, value: T) void {
     @as(*align(1) T, @ptrCast(bytes)).* = value;
 }
 
-/// The `width` bytes of `bytes` from `at` on, at most eight, as a little-endian integer.
 pub fn loadBytes(bytes: []const u8, at: usize, width: usize) u64 {
     std.debug.assert(width > 0 and width <= 8 and at + width <= bytes.len);
     const unused: u6 = @intCast(64 - 8 * width);
     if (at + 8 <= bytes.len) return std.mem.readInt(u64, bytes[at..][0..8], .little) << unused >> unused;
-    // Near the end of `bytes`, the eight bytes that end where the value does.
     if (at + width >= 8) return std.mem.readInt(u64, bytes[at + width - 8 ..][0..8], .little) >> unused;
     var word: u64 = 0;
     for (bytes[at..][0..width], 0..) |byte, i| word |= @as(u64, byte) << @intCast(8 * i);
     return word;
 }
 
-/// Copies `len` bits from `src` at bit `src_start` to `dst` at bit
-/// `dst_start`. The ranges must not overlap.
 pub fn copy(dst: []u8, dst_start: usize, src: []const u8, src_start: usize, len: usize) void {
     std.debug.assert(dst_start + len <= dst.len * 8);
     std.debug.assert(src_start + len <= src.len * 8);
@@ -122,16 +102,12 @@ pub fn copy(dst: []u8, dst_start: usize, src: []const u8, src_start: usize, len:
     }
 }
 
-/// Moves the `len` bits from bit `from` on to bit `to`, which is not after `from`.
 pub fn move(bits: []u8, to: usize, from: usize, len: usize) void {
     std.debug.assert(to <= from and from + len <= bits.len * 8);
     var k: usize = 0;
-    // Each word is read before the bits it covers are written.
     while (k < len) : (k += 64) store(bits, to + k, load64(bits, from + k), @min(64, len - k));
 }
 
-/// Writes the low `len` bits of `word` (at most 64) at bit `start`. Away from the end
-/// of `bits` that takes one step; near it, one step per byte the bits touch.
 pub fn store(bits: []u8, start: usize, word: u64, len: usize) void {
     std.debug.assert(len <= 64 and start + len <= bits.len * 8);
     const first = start >> 3;
@@ -161,8 +137,6 @@ pub fn store(bits: []u8, start: usize, word: u64, len: usize) void {
     }
 }
 
-/// Whether no byte of `bytes` has its high bit set, so the bytes are ASCII.
-/// Eight bytes are tested per step; the scan is exact.
 pub fn isAscii(bytes: []const u8) bool {
     const block = 64;
     var index: usize = 0;
@@ -175,7 +149,6 @@ pub fn isAscii(bytes: []const u8) bool {
     return high & 0x8080_8080_8080_8080 == 0;
 }
 
-/// Counts set bits in `len` bits starting at `start`.
 pub fn count(bits: []const u8, start: usize, len: usize) usize {
     std.debug.assert(start + len <= bits.len * 8);
     var total: usize = 0;
@@ -192,12 +165,10 @@ pub fn count(bits: []const u8, start: usize, len: usize) usize {
 
 // --- Levels as masks ---
 
-/// Entries of one block, and bits of its mask.
 pub const level_block = 64;
 
 const LevelBlock = @Vector(level_block, u16);
 
-/// Bit `i` is set where `levels[i] >= bound`. `levels` holds at most `level_block` entries.
 pub fn atLeast(levels: []const u16, bound: u16) u64 {
     if (levels.len >= level_block) return @bitCast(@as(LevelBlock, levels[0..level_block].*) >= @as(LevelBlock, @splat(bound)));
     var mask: u64 = 0;
@@ -205,7 +176,6 @@ pub fn atLeast(levels: []const u16, bound: u16) u64 {
     return mask;
 }
 
-/// Bit `i` is set where `levels[i] <= bound`. `levels` holds at most `level_block` entries.
 pub fn atMost(levels: []const u16, bound: u16) u64 {
     if (levels.len >= level_block) return @bitCast(@as(LevelBlock, levels[0..level_block].*) <= @as(LevelBlock, @splat(bound)));
     var mask: u64 = 0;
@@ -213,7 +183,6 @@ pub fn atMost(levels: []const u16, bound: u16) u64 {
     return mask;
 }
 
-/// Number of entries of `levels` at or above `bound`.
 pub fn countAtLeast(levels: []const u16, bound: u16) usize {
     var reached: usize = 0;
     var at: usize = 0;
@@ -221,13 +190,10 @@ pub fn countAtLeast(levels: []const u16, bound: u16) usize {
     return reached;
 }
 
-/// Number of entries of `levels` that are zero: the records that start among them.
 pub fn countZeroLevels(levels: []const u16) usize {
     return levels.len - countAtLeast(levels, 1);
 }
 
-/// The index of the entry of `levels` that is the `nth` zero, counted from 1, or
-/// `levels.len` when fewer are zero.
 pub fn indexOfZeroLevel(levels: []const u16, nth: usize) usize {
     std.debug.assert(nth > 0);
     var left = nth;
@@ -245,7 +211,6 @@ pub fn indexOfZeroLevel(levels: []const u16, nth: usize) usize {
     return levels.len;
 }
 
-/// Copies `levels`, none of which passes 255, to as many bytes.
 pub fn narrowLevels(bytes: []u8, levels: []const u16) void {
     std.debug.assert(bytes.len == levels.len);
     var at: usize = 0;
@@ -253,14 +218,12 @@ pub fn narrowLevels(bytes: []u8, levels: []const u16) void {
     for (bytes[at..], levels[at..]) |*byte, level| byte.* = @truncate(level);
 }
 
-/// The bits of `values` that `kept` marks, moved together at the low end.
 pub fn pack(values: u64, kept: u64) u64 {
     if (kept == std.math.maxInt(u64)) return values;
     var result: u64 = 0;
     var size: u32 = 0;
     var left = kept;
     while (left != 0) {
-        // One run of kept bits at a time. The run is shorter than the word here.
         const from = @ctz(left);
         const run = @ctz(~(left >> @intCast(from)));
         const ones = (@as(u64, 1) << @intCast(run)) - 1;
@@ -273,11 +236,8 @@ pub fn pack(values: u64, kept: u64) u64 {
 
 // --- Short keys ---
 
-/// Bytes that a key holds.
 pub const short_key_width = 16;
 
-/// The first `short_key_width` bytes of `value` as a big-endian integer, with zeros after a
-/// shorter value. Keys that differ order as the values do, byte by byte.
 pub fn shortKey(value: []const u8) u128 {
     return switch (value.len) {
         0 => 0,
@@ -286,7 +246,6 @@ pub fn shortKey(value: []const u8) u128 {
             for (value) |byte| short = short << 8 | byte;
             break :blk @as(u128, short) << @intCast(8 * (short_key_width - value.len));
         },
-        // Two loads that overlap where the value is shorter than both together.
         4...7 => @as(u128, std.mem.readInt(u32, value[0..4], .big)) << 96 |
             @as(u128, std.mem.readInt(u32, value[value.len - 4 ..][0..4], .big)) << @intCast(8 * (short_key_width - value.len)),
         8...15 => @as(u128, std.mem.readInt(u64, value[0..8], .big)) << 64 |
@@ -299,7 +258,6 @@ pub fn shortKey(value: []const u8) u128 {
 
 const utf8_block = 32;
 const Utf8Block = @Vector(utf8_block, u8);
-/// The bytes before a block that its check reads.
 const utf8_reach = 3;
 
 fn splatByte(byte: u8) Utf8Block {
@@ -310,20 +268,14 @@ fn maskOf(condition: @Vector(utf8_block, bool)) Utf8Block {
     return @select(u8, condition, splatByte(0xff), splatByte(0));
 }
 
-/// Nonzero where a byte of the block at `window[utf8_reach..]` breaks a rule. The block's
-/// last characters may be incomplete; the block after it, or `endsWhole`, finds that.
 fn utf8Faults(window: *const [utf8_reach + utf8_block]u8) Utf8Block {
     const bytes: Utf8Block = window[3..][0..utf8_block].*;
     const before1: Utf8Block = window[2..][0..utf8_block].*;
     const before2: Utf8Block = window[1..][0..utf8_block].*;
     const before3: Utf8Block = window[0..][0..utf8_block].*;
-    // A lead byte of a character of n bytes is followed by n - 1 continuation bytes,
-    // and a continuation byte stands nowhere else.
     const due = maskOf(before1 >= splatByte(0xc0)) | maskOf(before2 >= splatByte(0xe0)) | maskOf(before3 >= splatByte(0xf0));
     const continuation = maskOf(bytes & splatByte(0xc0) == splatByte(0x80));
-    // Lead bytes that no character has: overlong two-byte forms, and past U+10FFFF.
     const lead = maskOf(bytes & splatByte(0xfe) == splatByte(0xc0)) | maskOf(bytes >= splatByte(0xf5));
-    // Second bytes that make an overlong form, a surrogate, or a value past U+10FFFF.
     const second = (maskOf(before1 == splatByte(0xe0)) & maskOf(bytes < splatByte(0xa0))) |
         (maskOf(before1 == splatByte(0xed)) & maskOf(bytes >= splatByte(0xa0))) |
         (maskOf(before1 == splatByte(0xf0)) & maskOf(bytes < splatByte(0x90))) |
@@ -331,15 +283,12 @@ fn utf8Faults(window: *const [utf8_reach + utf8_block]u8) Utf8Block {
     return (due ^ continuation) | lead | second;
 }
 
-/// Whether the last character of `bytes`, which holds at least `utf8_reach` bytes, is whole.
 fn endsWhole(bytes: []const u8) bool {
     const last = bytes[bytes.len - utf8_reach ..][0..utf8_reach];
     return last[2] < 0xc0 and last[1] < 0xe0 and last[0] < 0xf0;
 }
 
-/// Whether `bytes` is valid UTF-8: the same answer as `std.unicode.utf8ValidateSlice`.
 pub fn isUtf8(bytes: []const u8) bool {
-    // The first two blocks, with zeros before them and after the end of a short text.
     var first: [utf8_reach + 2 * utf8_block]u8 = @splat(0);
     const head = @min(2 * utf8_block, bytes.len);
     @memcpy(first[utf8_reach..][0..head], bytes[0..head]);
@@ -349,7 +298,6 @@ pub fn isUtf8(bytes: []const u8) bool {
 
     var i: usize = 2 * utf8_block;
     while (i + 4 * utf8_block <= bytes.len) {
-        // Text that is ASCII for a while needs no more than its high bits.
         const block: @Vector(4 * utf8_block, u8) = bytes[i..][0 .. 4 * utf8_block].*;
         if (@reduce(.Or, block) < 0x80) {
             if (!endsWhole(bytes[0..i])) return false;
@@ -366,7 +314,6 @@ pub fn isUtf8(bytes: []const u8) bool {
     while (i + utf8_block <= bytes.len) : (i += utf8_block) {
         if (@reduce(.Or, utf8Faults(bytes[i - utf8_reach ..][0 .. utf8_reach + utf8_block])) != 0) return false;
     }
-    // The last block may cover bytes that were checked; checking them again is the same.
     if (i < bytes.len and @reduce(.Or, utf8Faults(bytes[bytes.len - utf8_block - utf8_reach ..][0 .. utf8_reach + utf8_block])) != 0) return false;
     return endsWhole(bytes);
 }
@@ -374,8 +321,6 @@ pub fn isUtf8(bytes: []const u8) bool {
 // --- Tests ---
 
 test "[property] - [bitmap]: copy, fill, and count match a bit-by-bit reference" {
-    // The oracle reads and writes bits on its own, so a defect in get or set
-    // cannot appear in both the reference and the result.
     const Oracle = struct {
         fn get(bytes: []const u8, i: usize) bool {
             return (bytes[i / 8] >> @intCast(i % 8)) & 1 == 1;
@@ -438,7 +383,6 @@ test "[edge] - [wide load]: vectors and wide numbers move to and from any addres
     inline for (.{ @Vector(8, u32), @Vector(16, u16), @Vector(4, u64), u128 }) |T| for (0..17) |at| {
         const size = @sizeOf(T);
         const value = loadAs(T, from[at..][0..size]);
-        // The lanes lie in memory in their order.
         if (@typeInfo(T) == .vector) {
             const lanes: [@typeInfo(T).vector.len]@typeInfo(T).vector.child = value;
             try std.testing.expectEqualSlices(u8, from[at..][0..size], std.mem.asBytes(&lanes));
@@ -450,7 +394,6 @@ test "[edge] - [wide load]: vectors and wide numbers move to and from any addres
 }
 
 test "[edge] - [bitmap]: isAscii sees a high bit at every byte position" {
-    // Two blocks, a word, and single bytes.
     var text: [2 * 64 + 8 + 3]u8 = @splat('a');
     try std.testing.expect(isAscii(&text));
     for (0..text.len) |at| {
@@ -468,7 +411,6 @@ test "[property] - [levels]: masks, counts, and packed bits match an entry-by-en
     var buffer: [200]u16 = undefined;
     for (0..400) |round| {
         const levels = buffer[0..random.uintAtMost(usize, buffer.len)];
-        // Mostly zeros, mostly nonzero, or even.
         for (levels) |*level| level.* = if (random.uintLessThan(usize, 10) < round % 10) 0 else random.uintLessThan(u16, 5);
         const bound = random.uintLessThan(u16, 6);
         var reached: usize = 0;
@@ -519,8 +461,6 @@ test "[edge] - [short key]: a key holds the leading bytes of a value of any leng
     }
 }
 
-/// Compares `isUtf8` with the standard library on `text` behind `before` and in front of
-/// `after` bytes of ASCII.
 fn expectAsStandard(text: []const u8, before: usize, after: usize) !void {
     var buffer: [160]u8 = @splat('a');
     @memcpy(buffer[before..][0..text.len], text);
@@ -529,11 +469,9 @@ fn expectAsStandard(text: []const u8, before: usize, after: usize) !void {
 }
 
 test "[property] - [utf8]: every lead byte is judged as the standard library does with each kind of byte after it" {
-    // The second bytes on both sides of every place where a rule changes.
     const seconds = [_]u8{ 0x00, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xff };
     for (0..256) |lead| for (seconds) |second| {
         const text = [_]u8{ @intCast(lead), second, 0x80, 0x80 };
-        // Alone, and across the first two blocks.
         for (1..5) |len| try expectAsStandard(text[0..len], if (len % 2 == 0) 0 else 30, 0);
         try expectAsStandard(&text, 30, 40);
     };

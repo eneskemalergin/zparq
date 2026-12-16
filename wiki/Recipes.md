@@ -83,7 +83,7 @@ temperature double zstd bytes=1543 nulls=200 dictionary
 
 ## Add up a column
 
-A cursor decodes one column a page at a time, and its memory does not grow with the file:
+A cursor decodes one column a page at a time, and its memory does not grow with the file. The slot of a null row holds zero, so the sum needs no test:
 
 ```zig
 fn sum(out: Out, reader: *const zparq.Reader, name: []const u8) !void {
@@ -96,7 +96,6 @@ fn sum(out: Out, reader: *const zparq.Reader, name: []const u8) !void {
     for (0..reader.metadata.row_groups.len) |group| {
         if (group > 0) try pages.select(group, column);
         while (try pages.next()) |view| {
-            // A null row's slot holds zero, so the sum needs no test.
             for (try view.values(i32)) |value| total += value;
             count += view.len;
             nulls += view.nullCount();
@@ -196,7 +195,7 @@ Eleven rows between the first and the last have a null key, so the 89 rows lie i
 
 ## Open a file inside a ZIP archive
 
-Some formats keep their Parquet files in a ZIP archive, stored without compression, so that a program can read them in place. The archive says where a member starts, and `openFileRegion` takes it from there:
+Some formats keep their Parquet files in a ZIP archive, stored without compression, so that a program can read them in place. The archive says where a member starts: a header of a fixed size, the name, some extra bytes, and then the content. `openFileRegion` takes it from there:
 
 ```zig
 fn openMember(init: std.process.Init, archive: std.Io.File, name: []const u8) !zparq.Reader {
@@ -204,7 +203,6 @@ fn openMember(init: std.process.Init, archive: std.Io.File, name: []const u8) !z
     var input = archive.reader(init.io, &buffer);
     var members = try std.zip.Iterator.init(&input);
     while (try members.next()) |member| {
-        // The name of a member stands before its bytes, after a header of a fixed size.
         try input.seekTo(member.file_offset);
         const header = try input.interface.takeStruct(std.zip.LocalFileHeader, .little);
         if (header.filename_len != name.len or !std.mem.eql(u8, try input.interface.take(name.len), name)) continue;

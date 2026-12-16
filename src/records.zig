@@ -1,92 +1,15 @@
 //! Whole records of several columns: the stream that reads them in batches, the Arrow arrays that
 //! hold them, and the filters that leave out row groups and pages.
 //!
-//! Streams batches of whole root records over selected top-level fields.
+//! A `RecordBatchReader` borrows its reader. Each leaf decodes into a window of its own, and a
+//! batch takes the records that are complete in all of them, so none is ever split. What `next`
+//! returns lies in the windows and is valid until the next call. An array of `nextArray` owns its
+//! storage: it takes over the windows of leaves that Arrow stores alike, and the stream decodes
+//! into them again once the array is released. After an error the stream gives `CursorFailed` until
+//! it is rewound.
 //!
-//! A `RecordBatchReader` reads row groups in order. Each selected leaf has a
-//! `PageReader` whose batch is a window of its decoded entries, and the leaves
-//! are aligned on root records. A batch takes the records that are complete in
-//! every leaf's window. Windows grow across page boundaries as a batch needs
-//! them, so a batch is not cut where one leaf's page ends. A flat leaf is
-//! returned as a borrowed range of its window. A repeated leaf's records are
-//! copied into a per-leaf output batch that the stream reuses. A record that
-//! does not fit the batch stays in its window for the next one, so records are
-//! never split across batches.
-//!
-//! The batch and its views are valid until the next `next`, `rewind`, or
-//! `deinit`. The stream borrows the reader, which must outlive it. Its batches
-//! and the windows that exported arrays adopt use the allocator given to
-//! `init`; page bytes, decode scratch, and codec state use the reader's `gpa`.
-//! Limits: `max_rows` and `max_output_bytes` bound
-//! each batch (output counted per level entry and value slot), `max_decode_bytes`
-//! is one budget for every leaf's windows, pages, and scratch, and the stored
-//! page and header limits apply to each leaf. A window holds about one batch of
-//! decoded values, so memory follows the batch rather than the page size.
-//!
-//! `nextArray` and `nextArrow` return the same batch as an owned Arrow struct
-//! array, one child per selected field. The schema plan is built on first use,
-//! so callers that only read Parquet do not pay for it.
-//!
-//! With a `filter`, the stream reads only the row ranges that may match it
-//! (see `Term`). A row group whose statistics rule out the filter is
-//! not read, and a page whose index entry rules it out is not read in any
-//! selected leaf. The stream still returns every row of the ranges it reads,
-//! so a batch may hold rows that do not match. Each range starts at its first
-//! row in every leaf: a leaf seeks to the page holding that row, and drops the
-//! rows of that page before it.
-//!
-//! Builds Arrow struct arrays from leaf batches and their levels.
-//!
-//! A `Plan` holds the schema tree of the selected top-level fields and the
-//! leaf ranges that `assemble` reads. `assemble` builds one struct array over
-//! `rows` root records. The descriptors and the buffers that are built here
-//! live in one allocation, the block. The root descriptor's `release` frees the
-//! block after the last descriptor of the tree is released, so the array does
-//! not refer to the `Plan`, the reader, or the batches it was built from.
-//!
-//! A flat leaf with a value layout that Arrow shares (booleans, byte arrays,
-//! and fixed-width values that need no conversion) is adopted: the array takes
-//! the leaf's own decoded batch, which the caller hands over, and points at its
-//! first `rows` entries. Nothing is copied, and the batch is released with the
-//! array. Other flat leaves are copied by column: their validity bits, values,
-//! and offsets move as runs, and their definition levels give the validity of
-//! structs above them. A field with repeated nodes is rebuilt one record at a
-//! time from its definition and repetition levels: standard structs, three-level
-//! lists, and maps, with null parents, empty containers, and nullable elements.
-//! Unsupported annotations fail with a named error.
-//!
-//! Storage of assembled record arrays: the block that holds one array's
-//! descriptors and adopted batches, its shared owner, and the pool a stream
-//! recycles blocks and batches through.
-//!
-//! Conversions from Parquet physical values to the values their logical
-//! annotations describe.
-//!
-//! The reader returns physical values; these functions interpret one value
-//! at a time and reject values outside the destination's range instead of
-//! clamping them.
-//!
-//! Predicates over columns with one value per row, and the rules that decide whether a
-//! row group or a page can hold a row that matches them.
-//!
-//! A predicate is a conjunction of terms. A term compares one column with one
-//! or two literal values, or tests nullness. The rules only ever rule rows
-//! out: a row group or page is skipped when its statistics or page index show
-//! that no row in it can match. Missing, malformed, or unordered statistics
-//! never skip anything, and a row is never tested here, so the stream returns
-//! a superset of the matching rows.
-//!
-//! Literals are physical values. An integer literal is compared exactly with
-//! the column's integers, and a byte literal in unsigned byte order. Decimals
-//! stored as bytes are not ordered that way, so they are not supported. A float
-//! literal keeps the rows of a FLOAT column that match it in DOUBLE, and those
-//! that match it once it is rounded to FLOAT: query engines do one or the other.
-//!
-//! Bounds are used as bounds. A truncated bound is inexact but still a bound:
-//! the writer keeps a prefix of the minimum and increments the last byte of a
-//! truncated maximum. NaN rows never match a non-NaN literal, and a NaN bound
-//! never prunes by itself. Under IEEE 754 total order, a NaN minimum and maximum
-//! mean every non-null value is NaN, so the span can be skipped.
+//! A filter only leaves out what the statistics prove to hold no match, so a batch may hold rows
+//! that do not match. Statistics that are missing or malformed leave out nothing.
 
 const std = @import("std");
 
@@ -104,86 +27,38 @@ const reader_mod = @import("reader.zig");
 const ColumnChunk = reader_mod.ColumnChunk;
 const PageReader = decode.PageReader;
 
-/// Most entries one step adds to a leaf's window. Bounds how far a window
-/// overshoots the batch when the batch is cut by the output limit.
 const max_step = 8192;
 
-/// Entries a step adds to an empty window, before the window has a record cost to go by.
 const first_step = 256;
 
-/// The rows of one row group from `start` to `end`, which is not included.
 pub const RowRange = struct { group: usize, start: u64, end: u64 };
 
 pub const RecordBatchReaderOptions = struct {
-    /// Top-level field indices in output order. Empty selects every field.
     fields: []const usize = &.{},
-    /// Leaf columns to read in place of whole fields, by their index in the file
-    /// (`Reader.findColumn`): only one of `fields` and `columns` may be set. The batch has
-    /// the top-level fields these columns lie in, in the order they are first listed, and a
-    /// struct or a list in them holds only the listed columns.
     columns: []const usize = &.{},
-    /// Top-level flat BYTE_ARRAY fields exported as dictionary arrays with int32
-    /// indices. Each must be selected. Empty keeps every field as plain values.
     dictionary_fields: []const usize = &.{},
-    /// Top-level flat BYTE_ARRAY fields exported as binary or utf-8 view arrays
-    /// (`vz` and `vu`). Each must be selected and must not be a dictionary field.
-    /// Empty keeps every field as plain values.
     view_fields: []const usize = &.{},
-    /// Row groups in order. Null selects every row group.
     row_groups: ?[]const usize = null,
-    /// Rows in order, in place of `row_groups`: only one of the two may be set. A page
-    /// index lets each range start at the page that holds its first row.
-    /// `RecordBatchReader.selectRows` moves an open stream to other rows.
     rows: ?[]const RowRange = null,
-    /// Fills a batch from as many of the ranges in a row group as fit, where each range has
-    /// batches of its own otherwise. Rows that lie scattered then come in full batches. The
-    /// ranges are those of `rows`, as long as they follow each other in the group, and those
-    /// that `filter` leaves.
     gather: bool = false,
-    /// Conditions on columns with one value per row, combined with AND. Rows outside
-    /// the ranges that may match are not read; the rows that are read are
-    /// returned unfiltered. Byte literals are borrowed until the stream is destroyed.
     filter: []const Term = &.{},
-    /// Exports byte-array fields and lists with 64-bit offsets (`U`, `Z`, and `+L`)
-    /// instead of 32-bit ones. Dictionary and view arrays keep their layouts, and
-    /// maps keep 32-bit offsets. The Arrow arrays take 4 more bytes per offset than
-    /// `max_output_bytes` charges; the offsets of one leaf in one batch still
-    /// fit 32 bits while they are assembled.
     large_offsets: bool = false,
-    /// Root records in one batch.
     max_rows: usize = 65_536,
-    /// Logical output bytes of one batch. Each level entry costs 4 bytes, and each
-    /// value slot its width plus one validity byte; a byte-array slot costs its
-    /// length in place of the width. Each byte-array leaf also costs 4 bytes per batch.
     max_output_bytes: usize = 8 * 1024 * 1024,
-    /// Compressed bytes of one stored page, per selected leaf.
     max_stored_page_bytes: usize = 64 * 1024 * 1024,
-    /// One page header, per selected leaf. The buffer grows to what the longest
-    /// header takes.
     max_header_bytes: usize = 16 * 1024 * 1024,
-    /// Decoded windows, pages, scratch, dictionaries, and codec state of all
-    /// selected leaves together. Null allows `default_decode_base_bytes` plus
-    /// `default_decode_leaf_bytes` for each selected leaf.
     max_decode_bytes: ?usize = null,
 };
 
-/// Default decode budget: a base for one page at the default page limit, plus
-/// a share for each selected leaf's other pages, dictionary, and window. See
-/// wiki/Memory-and-Limits.md.
 const default_decode_base_bytes = 64 * 1024 * 1024;
 const default_decode_leaf_bytes = 4 * 1024 * 1024;
 
 pub const Error = decode.ReadError || AssembleError || metadata.Error || PredicateError || error{ InvalidOptions, OutputTooLarge, CursorFailed, IndexTooLarge, RowOutOfRange };
 
-/// The error of an index parse: `IndexTooLarge` when its parsed form went past
-/// the index budget, and the parser's own error otherwise.
 fn indexError(err: metadata.Error, budget: *const memory.Budget) Error {
     return if (err == error.OutOfMemory and budget.denied) error.IndexTooLarge else err;
 }
 
-/// Checks that every page of an OffsetIndex starts inside its chunk, `[start,
-/// declared)`, and that the first rows rise from zero within `rows`. A page
-/// outside its chunk would decode another chunk's bytes.
 fn checkLocations(locations: []const metadata.PageLocation, start: u64, declared: u64, rows: u64) Error!void {
     const low: i64 = std.math.cast(i64, start) orelse return error.InvalidMetadata;
     const high: i64 = std.math.cast(i64, declared) orelse return error.InvalidMetadata;
@@ -196,17 +71,10 @@ fn checkLocations(locations: []const metadata.PageLocation, start: u64, declared
     }
 }
 
-/// Output bytes of one byte-array slot beyond its plain charge: a view is 16
-/// bytes, which replaces the 4-byte offset that a plain slot costs.
 const view_extra_cost = arrow.view_bytes - 4;
 
-/// One batch of whole root records. Every column has `rows` rows.
 pub const RecordBatch = struct {
     rows: usize = 0,
-    /// One view per selected leaf, in output order. For a flat leaf the view
-    /// is a row range. For a repeated leaf, `len` is `rows` and the view's
-    /// batch holds the level entries and values of those records; read it
-    /// through `view.batch`, whose `rowCount()` equals `rows`.
     columns: []const reader_mod.ColumnView = &.{},
 };
 
@@ -221,37 +89,20 @@ const Limits = struct {
 const Leaf = struct {
     column: usize,
     pages: PageReader,
-    /// First entry and value slot of `pages.batch` that no returned batch
-    /// has taken. Entries before them are dropped before the window is filled again.
     entry: usize = 0,
     slot: usize = 0,
-    /// First entry and value slot of the batch being returned, which ends at `entry` and
-    /// `slot`. They stay in the window until it is filled again.
     batch_entry: usize = 0,
     batch_slot: usize = 0,
-    /// Whether the batch's records are copied into `out`, so that they start at its front.
     copied: bool = false,
     out: ColumnChunk = .{},
-    /// The leaf is exported as a view array, whose views cost more than offsets.
     view: bool = false,
-    /// Capacity of the window that the last Arrow batch took, until the next batch
-    /// starts and `renewWindows` gives the leaf as much again.
     taken: ?Capacity = null,
-    /// Span of the first records of a repeated leaf's window, extended record by
-    /// record as the batch grows; see `spanOf`.
     cursor: Cursor = .{},
-    /// The cursor one record further, set while a batch tries that record.
     next: Cursor = .{},
-    /// Entries of the window that `completeRecords` has counted, and the record
-    /// starts among them. Relative to `entry`, and reset when `entry` moves.
     scanned: usize = 0,
     starts: usize = 0,
-    /// OffsetIndex of the chunk in `locations_group`, read when a range seeks into it.
     locations: []metadata.PageLocation = &.{},
     locations_group: ?usize = null,
-    /// How far a segment that is not a whole row group is read: the row of the group that
-    /// starts next, the first range of the segment that does not end before it, whether a row
-    /// was started since the chunk or the page was, and whether the last one started is kept.
     row: u64 = 0,
     range: usize = 0,
     started: bool = false,
@@ -265,7 +116,6 @@ const Leaf = struct {
     }
 };
 
-/// The capacity of each buffer of a leaf's window that an Arrow array takes, in elements.
 const Capacity = struct {
     validity_bits: usize,
     value_bytes: usize,
@@ -286,7 +136,6 @@ const Fit = struct { records: usize, cost: usize };
 
 const RecordSpan = struct { entries: usize, slots: usize, cost: usize };
 
-/// The entries and slots of the first `records` records of a repeated leaf.
 const Cursor = struct { records: usize = 0, entries: usize = 0, slots: usize = 0 };
 
 pub const RecordBatchReader = struct {
@@ -294,84 +143,47 @@ pub const RecordBatchReader = struct {
     reader: *const reader_mod.Reader,
     limits: Limits,
     leaves: []Leaf,
-    /// Codec state (the libzstd, libdeflate, and libbrotlidec decoders) shared by every leaf. Each
-    /// page is an independent frame, and the stream decodes one page at a time.
     codec_scratch: codec.Scratch = .{},
-    /// Index, level, and bitmap buffers that one decode call fills and drops.
-    /// Leaves decode in turn, so the stream holds one set and swaps it into the leaf being filled.
     step: decode.Scratch = .{},
-    /// Stored bytes of the pages that a decode call reads and does not keep, shared by the leaves.
     payloads: std.ArrayList(u8) = .empty,
-    /// Bytes read from the file past a page header, shared by the leaves.
     ahead: decode.ReadAhead = .{},
     views: []reader_mod.ColumnView,
-    /// The selected rows, in order. A whole row group ends at the largest integer.
     selection: std.ArrayList(RowRange),
-    /// Index in `selection` of the next rows to find ranges in.
     group_pos: usize = 0,
-    /// Whether `leaves` hold a row range that has not been finished.
     loaded: bool = false,
-    /// Root records of the loaded range that are neither in a batch nor staged.
     group_remaining: usize = 0,
-    /// Whether the loaded range is a whole row group, which the end-of-group checks apply to.
     segment_whole: bool = true,
-    /// Filter terms, owned, and the leaf of each term's field.
     filter: []Term,
     filter_columns: []usize,
-    /// Row spans of the group `range_group` that may match the filter, and the
-    /// index of the next one to read.
     ranges: std.ArrayList(Interval) = .empty,
     range_pos: usize = 0,
     range_group: usize = 0,
-    /// The ranges of the loaded segment: one of `ranges`, or all of them with `gather`.
     segment: []const Interval = &.{},
-    /// Position of the next batch in the segment: a range, and a row in it.
     segment_range: usize = 0,
     segment_row: u64 = 0,
     gather: bool = false,
-    /// The row that every leaf's window continues with after a finished range, or null when
-    /// the leaves are elsewhere. A range that starts at it or after it in the same pages
-    /// reads on from there.
     at: ?struct { group: usize, row: u64 } = null,
-    /// Bytes of a ColumnIndex and of an OffsetIndex, read from a file source one at a time.
     index_bytes: std.ArrayList(u8) = .empty,
     offset_bytes: std.ArrayList(u8) = .empty,
-    /// Output bytes that every batch charges for byte-array leaves' first offset.
     base_cost: usize = 0,
-    /// Footprint of every leaf, kept current while a batch fills its windows.
     retained: u128 = 0,
-    /// Records of the batch being built that every repeated leaf's cursor has walked.
     walked: usize = 0,
     batch: RecordBatch = .{},
-    /// The rows of `batch`, see `batchRange`.
     batch_range: RowRange = .{ .group = 0, .start = 0, .end = 0 },
     failed: bool = false,
-    /// Top-level fields in output order, owned.
     fields: []usize = &.{},
-    /// Which leaf columns of the file are read, owned, or null for all those of `fields`.
     columns: ?[]bool = null,
-    /// Top-level fields exported in dictionary form, owned.
     dictionary: []usize = &.{},
-    /// Top-level fields exported as view arrays, owned.
     view_fields: []usize = &.{},
-    /// Whether the Arrow output uses 64-bit offsets, see `RecordBatchReaderOptions`.
     large_offsets: bool = false,
-    /// Window dictionary index of each entry that a compaction or a commit keeps,
-    /// by its old index, or unmapped. The leaves take turns, so one buffer serves them all.
     remap: std.ArrayList(u32) = .empty,
-    /// Schema plan for the Arrow methods, built on first use.
     plan: ?Plan = null,
-    /// Storage of released Arrow batches, reused by the next batch. Created on first use.
     pool: ?*Pool = null,
-    /// Windows that the Arrow batch being built adopts, one per adopted leaf
-    /// of `plan`. Empty between calls.
     taken: []ColumnChunk = &.{},
 
-    /// Opens the stream and loads the first row group, so a bad chunk fails here.
     pub fn init(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error!RecordBatchReader {
         var result = try allocate(allocator, reader, options);
         errdefer result.deinit();
-        // The plan checks the dictionary and view fields' types, so a bad option fails here.
         if (result.dictionary.len > 0 or result.view_fields.len > 0) _ = try result.ensurePlan();
         _ = try result.startSegment();
         return result;
@@ -406,7 +218,6 @@ pub const RecordBatchReader = struct {
         stream_reader.* = undefined;
     }
 
-    /// Restarts from the first selected row. Keeps page buffers.
     pub fn rewind(stream_reader: *RecordBatchReader) void {
         if (stream_reader.failed or (stream_reader.loaded and stream_reader.group_remaining > 0)) {
             stream_reader.at = null;
@@ -421,10 +232,6 @@ pub const RecordBatchReader = struct {
         stream_reader.failed = false;
     }
 
-    /// Moves the stream to `rows`, in place of the rows it was opened over, and starts there.
-    /// Its fields, its filter, and its buffers stay, so reading many places of a file opens
-    /// one stream. The ranges are copied. A range outside its row group fails and leaves the
-    /// stream as it was. A stream that failed can be used again.
     pub fn selectRows(stream_reader: *RecordBatchReader, rows: []const RowRange) Error!void {
         try checkRows(stream_reader.reader, rows);
         try stream_reader.selection.ensureTotalCapacity(stream_reader.allocator, rows.len);
@@ -433,17 +240,10 @@ pub const RecordBatchReader = struct {
         stream_reader.rewind();
     }
 
-    /// The rows of the file that the last batch from `next`, `nextArray`, or `nextArrow` holds.
-    /// With `gather` a batch holds only the selected rows of this range.
-    /// A filter skips rows, so counting the rows of the batches does not give them. A program
-    /// that finds its rows by a few fields hands their ranges to another stream for the rest.
     pub fn batchRange(stream_reader: *const RecordBatchReader) RowRange {
         return stream_reader.batch_range;
     }
 
-    /// Returns the next batch, or null after the last record of the last group.
-    /// The batch is valid until the next call, `rewind`, or `deinit`. After an
-    /// error the stream must be rewound or destroyed.
     pub fn next(stream_reader: *RecordBatchReader) Error!?*const RecordBatch {
         if (!try stream_reader.advance()) return null;
         errdefer stream_reader.failed = true;
@@ -460,8 +260,6 @@ pub const RecordBatchReader = struct {
         return &stream_reader.batch;
     }
 
-    /// Decodes the records of the next batch and sets where they lie in each leaf's window.
-    /// Returns false after the last record of the last group.
     fn advance(stream_reader: *RecordBatchReader) Error!bool {
         if (stream_reader.failed) return error.CursorFailed;
         errdefer stream_reader.failed = true;
@@ -492,16 +290,6 @@ pub const RecordBatchReader = struct {
         return true;
     }
 
-    /// Returns the next batch as an owned Arrow struct array with one child per
-    /// selected field. The array releases independently of the stream and the
-    /// reader, and its allocator is the one given to `init`. End of stream is
-    /// null. After an error the stream must be rewound or destroyed.
-    ///
-    /// Leaves are adopted: the array takes the leaf's window, and the stream
-    /// keeps only the records the batch did not take. The next batch decodes into
-    /// the storage of a released array, so a caller that releases each array before
-    /// it asks for the next one keeps one window per leaf alive. A batch of the smaller
-    /// part of a window is copied out of it instead, so a batch costs its own rows.
     pub fn nextArray(stream_reader: *RecordBatchReader) Error!?arrow.Array {
         errdefer stream_reader.failed = true;
         if (!try stream_reader.advance()) return null;
@@ -514,7 +302,6 @@ pub const RecordBatchReader = struct {
         const pool = try stream_reader.ensurePool(plan);
         const taken = stream_reader.taken;
         errdefer for (taken) |*window| pool.giveBatch(window);
-        // The pool returns the storage given back last first, see `renewWindows`.
         var i = taken.len;
         while (i > 0) {
             i -= 1;
@@ -528,7 +315,6 @@ pub const RecordBatchReader = struct {
         stream_reader.totalFootprint();
         stream_reader.limitPool();
         const array = try assemble(stream_reader.allocator, plan, rows, pool, taken);
-        // The levels stay with the stream, whose next window takes as many.
         for (taken, plan.adopt_leaves) |*rest, index| {
             const window = &stream_reader.leaves[index].pages.batch;
             for ([_]*std.ArrayList(u16){ &rest.def_levels, &rest.rep_levels }, [_]*std.ArrayList(u16){ &window.def_levels, &window.rep_levels }) |levels, held| {
@@ -543,8 +329,6 @@ pub const RecordBatchReader = struct {
         return array;
     }
 
-    /// Gives `out` the `rows` records of leaf `index` that the last batch holds: the window
-    /// itself, or a copy of the records when that copies less than what the window keeps.
     fn takeRecords(stream_reader: *RecordBatchReader, index: usize, rows: usize, out: *ColumnChunk) Error!void {
         const leaf = &stream_reader.leaves[index];
         const window = &leaf.pages.batch;
@@ -558,9 +342,6 @@ pub const RecordBatchReader = struct {
         out.row_count = rows;
     }
 
-    /// Moves the window of leaf `index` out for an export, which adopts the
-    /// entries that the last batch took. The window continues in a new batch that holds
-    /// only the entries after them, so the adopted buffers never change again.
     fn detachWindow(stream_reader: *RecordBatchReader, index: usize) Error!ColumnChunk {
         const leaf = &stream_reader.leaves[index];
         var old = leaf.pages.batch;
@@ -585,12 +366,6 @@ pub const RecordBatchReader = struct {
         return old;
     }
 
-    /// Gives every leaf whose window an Arrow batch took a window of the same
-    /// capacity, so decoding does not grow it step by step. It takes the storage of
-    /// released arrays first. That waits until a batch is about to be decoded, since
-    /// the caller releases the last array after it was returned. An array gives its
-    /// windows back in leaf order and the pool returns the last one first, so the
-    /// leaves are walked backwards and each gets its own storage.
     fn renewWindows(stream_reader: *RecordBatchReader) Error!void {
         const pool = stream_reader.pool orelse return;
         const adopted = (try stream_reader.ensurePlan()).adopt_leaves;
@@ -608,19 +383,16 @@ pub const RecordBatchReader = struct {
         }
     }
 
-    /// Lets the pool keep what the decode budget has left beside the leaves' storage.
     fn limitPool(stream_reader: *RecordBatchReader) void {
         const pool = stream_reader.pool orelse return;
         pool.byte_limit = @as(u128, stream_reader.limits.max_decode_bytes) -| stream_reader.retained;
     }
 
-    /// The pool of released storage, created on first use with one batch per adopted leaf.
     fn ensurePool(stream_reader: *RecordBatchReader, plan: *const Plan) error{OutOfMemory}!*Pool {
         if (stream_reader.pool == null) stream_reader.pool = try Pool.create(stream_reader.allocator, plan.adopt_leaves.len);
         return stream_reader.pool.?;
     }
 
-    /// Like `nextArray`, and also returns an owned schema for the array.
     pub fn nextArrow(stream_reader: *RecordBatchReader) Error!?arrow.Export {
         var array = (try stream_reader.nextArray()) orelse return null;
         errdefer if (array.release) |release| release(&array);
@@ -628,8 +400,6 @@ pub const RecordBatchReader = struct {
         return .{ .array = array, .schema = schema };
     }
 
-    /// The struct schema of the selected fields. Each call returns an
-    /// independent schema, released by its caller.
     pub fn arrowSchema(stream_reader: *RecordBatchReader) Error!arrow.Schema {
         if (stream_reader.failed) return error.CursorFailed;
         return (try stream_reader.ensurePlan()).exportSchema(stream_reader.allocator);
@@ -648,10 +418,6 @@ pub const RecordBatchReader = struct {
         return &stream_reader.plan.?;
     }
 
-    // --- Row groups ---
-
-    /// Starts the next segment: the next range of the current group or, with `gather`, all of
-    /// the group's ranges. Returns false when no range is left.
     fn startSegment(stream_reader: *RecordBatchReader) Error!bool {
         while (stream_reader.range_pos == stream_reader.ranges.items.len) {
             if (stream_reader.group_pos == stream_reader.selection.items.len) return false;
@@ -667,9 +433,6 @@ pub const RecordBatchReader = struct {
         return true;
     }
 
-    /// Validates every selected chunk of the segment's group and positions each leaf at the
-    /// page that holds the segment's first row, keeping the buffers of the previous segment.
-    /// A leaf reads on from the previous segment when this one follows it in the group.
     fn beginSegment(stream_reader: *RecordBatchReader) Error!void {
         const group = stream_reader.range_group;
         const segment = stream_reader.segment;
@@ -687,7 +450,6 @@ pub const RecordBatchReader = struct {
             leaf.started = false;
             leaf.keeps = false;
             if (reads_on) {
-                // The window goes on with the row after the previous segment.
                 leaf.row = at.?.row;
                 leaf.pages.extend(end);
                 continue;
@@ -710,8 +472,6 @@ pub const RecordBatchReader = struct {
         stream_reader.totalFootprint();
         stream_reader.segment_whole = whole;
         if (!whole) for (stream_reader.leaves, 0..) |*leaf, index| {
-            // A leaf with an OffsetIndex starts at the page holding the segment's first row, and
-            // one without at the start of its chunk. The rows before the first range are dropped.
             if (reads_on) {
                 try sift(leaf, segment, leaf.entry, leaf.slot);
             } else if (try stream_reader.locationsOf(index, group)) |locations| {
@@ -727,7 +487,6 @@ pub const RecordBatchReader = struct {
         stream_reader.loaded = true;
     }
 
-    /// Takes the next `count` rows of the segment and returns the range they lie in.
     fn takeRange(stream_reader: *RecordBatchReader, count: usize) RowRange {
         const segment = stream_reader.segment;
         const start = stream_reader.segment_row;
@@ -747,9 +506,6 @@ pub const RecordBatchReader = struct {
         return .{ .group = stream_reader.range_group, .start = start, .end = end };
     }
 
-    /// Checks that every selected chunk ended with its row group, for a
-    /// whole-group range. A partial range stops where its rows end, and the
-    /// leaves' windows may hold rows after it.
     fn finishGroup(stream_reader: *RecordBatchReader) Error!void {
         if (stream_reader.segment_whole) for (stream_reader.leaves) |*leaf| {
             if (leaf.pages.pending() != 0 or leaf.entry != leaf.pages.batch.len) return error.InvalidMetadata;
@@ -763,16 +519,12 @@ pub const RecordBatchReader = struct {
         return std.math.cast(u64, rows) orelse error.InvalidMetadata;
     }
 
-    /// Takes the selected ranges of `group` that follow each other, and fills `ranges` with
-    /// their spans that may match the filter: all of them when there is no filter, else the
-    /// spans that every term allows.
     fn findRanges(stream_reader: *RecordBatchReader, group: usize) Error!void {
         const allocator = stream_reader.allocator;
         stream_reader.ranges.clearRetainingCapacity();
         stream_reader.range_pos = 0;
         const rows = try stream_reader.rowsOf(group);
         if (rows == 0) {
-            // No range is read, so each selected chunk must hold no values, as a read of it would require.
             stream_reader.group_pos += 1;
             for (stream_reader.leaves) |leaf| {
                 var pages = try decode.PageReader.init(stream_reader.reader, group, leaf.column);
@@ -801,8 +553,6 @@ pub const RecordBatchReader = struct {
         }
     }
 
-    /// The spans of `group` that may match `term` on leaf `column`, from its
-    /// statistics and page index. The caller frees the result.
     fn termSpans(stream_reader: *RecordBatchReader, group: usize, term: Term, column: usize, rows: u64) Error![]Interval {
         const allocator = stream_reader.allocator;
         const reader = stream_reader.reader;
@@ -814,8 +564,6 @@ pub const RecordBatchReader = struct {
         if (!mayMatch(term.op, kind, boundsOf(chunk.statistics, rows, order))) return allocator.alloc(Interval, 0);
         const index_location = chunk.column_index orelse return wholeGroup(allocator, rows);
         const offset_location = chunk.offset_index orelse return wholeGroup(allocator, rows);
-        // The parsed index borrows its bounds from the index bytes, so it lives
-        // in an arena and is read before the next index read reuses the buffers.
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const index_bytes = try reader.indexBytes(&stream_reader.index_bytes, index_location);
@@ -830,9 +578,6 @@ pub const RecordBatchReader = struct {
         return pageRanges(allocator, term.op, kind, rows, locations, index, order);
     }
 
-    /// The OffsetIndex locations of leaf `index` in `group`, read on first use
-    /// for the group. Null when the chunk has no OffsetIndex. Every location
-    /// must lie inside the chunk and inside the group's rows.
     fn locationsOf(stream_reader: *RecordBatchReader, index: usize, group: usize) Error!?[]const metadata.PageLocation {
         const leaf = &stream_reader.leaves[index];
         const chunk = stream_reader.reader.metadata.row_groups[group].columns[leaf.column];
@@ -855,19 +600,11 @@ pub const RecordBatchReader = struct {
         return leaf.locations;
     }
 
-    // --- Windows and records ---
-
-    /// Fills the windows until `limit` records are complete in every leaf, or
-    /// until the output limit or the end of the group stops the batch. Returns
-    /// the complete records of the batch.
     fn fillWindows(stream_reader: *RecordBatchReader, limit: usize) Error!usize {
         while (true) {
             const complete = completeAll(stream_reader.leaves, limit);
             if (complete == limit) return complete;
             if (complete > 0 and !try stream_reader.fitsComplete(complete)) return complete;
-            // Only the leaves that hold the batch back need more entries. The room
-            // for a step is the same for every leaf of the round, and the round's
-            // appends leave it unchanged, so it is computed once.
             var room: ?usize = null;
             var filled = false;
             for (stream_reader.leaves, 0..) |*leaf, index| {
@@ -881,7 +618,6 @@ pub const RecordBatchReader = struct {
         }
     }
 
-    /// Whether the first `complete` records fit the batch's output limit.
     fn fitsComplete(stream_reader: *RecordBatchReader, complete: usize) Error!bool {
         if (stream_reader.anyRepeated()) return (try stream_reader.walkFit(complete, stream_reader.base_cost)).records == complete;
         return (try stream_reader.costOf(complete, stream_reader.base_cost)) <= stream_reader.limits.max_output_bytes;
@@ -892,23 +628,15 @@ pub const RecordBatchReader = struct {
         return false;
     }
 
-    /// Rows that still fit in the output limit once the batch has `complete`
-    /// records, at the batch's cost per record. Sizing by the whole batch keeps
-    /// a cheap leaf from decoding far past the batch's end.
     fn stepRoom(stream_reader: *RecordBatchReader, complete: usize) Error!usize {
         const total = try stream_reader.costOf(complete, stream_reader.base_cost);
         const per_record = @max(1, total / complete);
         return if (total >= stream_reader.limits.max_output_bytes) 0 else (stream_reader.limits.max_output_bytes - total) / per_record;
     }
 
-    /// Adds entries of the segment's rows to the window of leaf `index`: up to `want` of a
-    /// whole row group, and about `want` of a segment of ranges, whose other rows are dropped
-    /// as soon as they are decoded.
     fn fillLeaf(stream_reader: *RecordBatchReader, index: usize, want: usize) Error!void {
         const leaf = &stream_reader.leaves[index];
         if (leaf.entry > 0) {
-            // Until here the entries that batches took stay in the window, since dropping
-            // them moves all the others.
             const held = footprint(leaf) + stream_reader.remapBytes();
             try compact(stream_reader.allocator, leaf, &stream_reader.remap);
             stream_reader.retained = stream_reader.retained - held + footprint(leaf) + stream_reader.remapBytes();
@@ -928,8 +656,6 @@ pub const RecordBatchReader = struct {
         }
     }
 
-    /// Decodes up to `want` more entries into the window of leaf `index`,
-    /// within the decode budget that the other leaves' retained buffers leave.
     fn decodeLeaf(stream_reader: *RecordBatchReader, index: usize, want: usize) Error!usize {
         const leaf = &stream_reader.leaves[index];
         const before = footprint(leaf) + stream_reader.step.stepBytes();
@@ -941,8 +667,6 @@ pub const RecordBatchReader = struct {
         return filled;
     }
 
-    /// Positions leaf `index` at row `row` of `locations` (see `PageReader.seek`)
-    /// within the decode budget, and returns the rows to drop.
     fn seekLeaf(stream_reader: *RecordBatchReader, index: usize, locations: []const metadata.PageLocation, rows: u64, row: u64, end: u64) Error!u64 {
         const leaf = &stream_reader.leaves[index];
         const before = footprint(leaf) + stream_reader.step.stepBytes();
@@ -954,26 +678,15 @@ pub const RecordBatchReader = struct {
         return skip;
     }
 
-    /// Attaches the shared decode state to leaf `index` for one decode call and
-    /// returns that call's limits. `leaveLeaf` must follow the call.
     fn enterLeaf(stream_reader: *RecordBatchReader, index: usize) Error!decode.Limits {
         const budget = stream_reader.limits.max_decode_bytes;
         const leaf = &stream_reader.leaves[index];
-        // The decode call counts this leaf's window and scratch against its own
-        // budget, and the shared step buffers once they are swapped in. Every
-        // other byte the stream holds comes off the top.
         const own = decode.retainedBytes(&leaf.pages.batch, &leaf.pages.scratch);
         const windows = stream_reader.retained - own - stream_reader.step.stepBytes();
-        // Released storage is a cache: it keeps only the budget that every leaf's
-        // storage and one batch of decoding room leave over.
         const room: u128 = @as(u128, budget) -| (stream_reader.retained + stream_reader.limits.max_output_bytes);
         if (stream_reader.pool) |pool| pool.trimTo(room);
         const others = windows + stream_reader.poolBytes();
         if (others > budget) return error.DecodeTooLarge;
-        // The codec state and the step buffers are attached to this leaf for this
-        // call only. Every page is its own frame, and each leaf finishes its
-        // entries before the next one decodes, so one set of each serves all leaves.
-        // The libraries allocate the codec state, so it is not counted in the decode budget.
         std.mem.swap(codec.Scratch, &leaf.pages.scratch.codec, &stream_reader.codec_scratch);
         leaf.pages.scratch.swapStep(&stream_reader.step);
         return .{
@@ -991,14 +704,10 @@ pub const RecordBatchReader = struct {
         std.mem.swap(codec.Scratch, &leaf.pages.scratch.codec, &stream_reader.codec_scratch);
     }
 
-    /// Bytes of released storage the pool keeps for the next batches. Counted
-    /// in the decode budget with the leaves' own buffers.
     fn poolBytes(stream_reader: *const RecordBatchReader) u128 {
         return if (stream_reader.pool) |pool| pool.retainedBytes() else 0;
     }
 
-    /// Bytes the stream holds for one leaf: its window, scratch, the batches
-    /// it returns or compacts, and its OffsetIndex locations.
     fn footprint(leaf: *const Leaf) u128 {
         return decode.retainedBytes(&leaf.pages.batch, &leaf.pages.scratch) + decode.batchBytes(&leaf.out) + decode.dictionaryBytes(&leaf.out) + @as(u128, leaf.locations.len) * @sizeOf(metadata.PageLocation);
     }
@@ -1007,16 +716,12 @@ pub const RecordBatchReader = struct {
         return @as(u128, stream_reader.remap.capacity) * @sizeOf(u32);
     }
 
-    /// Recomputes the footprint of every leaf. Called where leaves change in
-    /// bulk: when a row group starts and when a batch compacts or returns.
     fn totalFootprint(stream_reader: *RecordBatchReader) void {
         var total: u128 = stream_reader.remapBytes() + stream_reader.step.stepBytes() + stream_reader.index_bytes.capacity + stream_reader.offset_bytes.capacity + @as(u128, stream_reader.ranges.capacity) * @sizeOf(Interval);
         for (stream_reader.leaves) |*leaf| total += footprint(leaf);
         stream_reader.retained = total;
     }
 
-    /// Largest record count in `[0, complete]` whose total output, starting from
-    /// `cost`, stays within the batch limit. The cost is monotone in the count.
     fn fitRecords(stream_reader: *RecordBatchReader, complete: usize, cost: usize) Error!Fit {
         if (stream_reader.anyRepeated()) return stream_reader.walkFit(complete, cost);
         var low: usize = 0;
@@ -1035,11 +740,6 @@ pub const RecordBatchReader = struct {
         return .{ .records = low, .cost = low_cost };
     }
 
-    /// Largest count of records in `[walked, complete]` whose output stays within
-    /// the batch limit, with the cost of those records. The records already walked
-    /// are kept; the walk extends every repeated leaf's cursor to the count it
-    /// returns, so `commitRecords` finds the spans in place. When all `complete`
-    /// records fit, which is the usual batch, one walk over the window decides it.
     fn walkFit(stream_reader: *RecordBatchReader, complete: usize, cost: usize) Error!Fit {
         const budget = stream_reader.limits.max_output_bytes;
         if (stream_reader.walked > complete) return error.InvalidMetadata;
@@ -1201,27 +901,12 @@ pub const RecordBatchReader = struct {
     }
 };
 
-/// Budget of `readRowGroup` and `readRowGroupFields`, in bytes: the logical
-/// output of the group, one stored page, and the decode state are each bounded
-/// by it (the decode state by twice it). The group is read as one batch, so
-/// a larger group fails rather than being returned in parts.
 const group_bytes = 1 << 30;
 
-/// Reads one row group as an Arrow struct array with one child per top-level
-/// field, in schema order. The result releases independently of the reader,
-/// and `allocator` must outlive it. A group over the group budget fails with
-/// `OutputTooLarge`; see `readRowGroupFields`.
 pub fn readRowGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize) Error!arrow.Export {
     return readGroup(allocator, reader, group, null, group_bytes);
 }
 
-/// Reads one row group with the top-level fields `fields`, in the order given.
-/// A field listed twice fails with `InvalidOptions`, and only the leaves of the
-/// listed ones are decoded. An empty selection returns the row count with no
-/// fields. Schema annotations are validated before projection, including
-/// annotations on excluded fields. The group is one batch: when its logical
-/// output exceeds the group budget, the call fails with `OutputTooLarge` and
-/// returns no part of the group.
 pub fn readRowGroupFields(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: []const usize) Error!arrow.Export {
     for (fields, 0..) |field, i| {
         if (std.mem.indexOfScalar(usize, fields[0..i], field) != null) return error.InvalidOptions;
@@ -1229,8 +914,6 @@ pub fn readRowGroupFields(allocator: std.mem.Allocator, reader: *reader_mod.Read
     return readGroup(allocator, reader, group, fields, group_bytes);
 }
 
-/// Reads group `group` as one batch under `budget`. `fields` null selects every
-/// field. A group without rows, or an empty selection, has no batch to return.
 fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: ?[]const usize, budget: usize) Error!arrow.Export {
     if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
     const rows = std.math.cast(usize, reader.metadata.row_groups[group].num_rows) orelse return error.OffsetOverflow;
@@ -1247,16 +930,11 @@ fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: us
     defer records.deinit();
     var result = (try records.nextArrow()) orelse return error.InvalidMetadata;
     errdefer result.deinit();
-    // A batch that stopped at the output limit holds fewer records than the group.
     if (std.math.cast(usize, result.array.length) != rows) return error.OutputTooLarge;
     if (try records.next()) |_| return error.InvalidMetadata;
     return result;
 }
 
-/// Builds the struct array of a row group that has no rows or no selected
-/// fields, which a record stream does not return. Each selected leaf is read
-/// whole; a group without rows has only empty chunks. `selection` null selects
-/// every field. The descriptors release independently of the reader.
 fn readEmptyGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, selection: ?[]const usize) Error!arrow.Export {
     if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
     var plan = try Plan.init(allocator, reader.metadata.schema, reader.metadata.columns.len, selection, null, &.{}, &.{});
@@ -1278,7 +956,6 @@ fn readEmptyGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, grou
     return .{ .array = array, .schema = schema };
 }
 
-/// Checks that each range lies in the rows of its row group.
 fn checkRows(reader: *const reader_mod.Reader, ranges: []const RowRange) Error!void {
     for (ranges) |range| {
         if (range.group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
@@ -1287,8 +964,6 @@ fn checkRows(reader: *const reader_mod.Reader, ranges: []const RowRange) Error!v
     }
 }
 
-/// Checks the filter terms and returns the leaf of each. A leaf must not be repeated, so
-/// that its row count and its positions are the row group's.
 fn checkFilter(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, terms: []const Term) Error![]usize {
     const columns = try allocator.alloc(usize, terms.len);
     errdefer allocator.free(columns);
@@ -1299,7 +974,6 @@ fn checkFilter(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, t
         if (term.field) |field| {
             if (field >= schema[0].num_children) return error.ColumnOutOfRange;
             const span = try topLevelLeaves(schema, field);
-            // A nested field has no value to compare, even when it has one leaf.
             if (span.count != 1 or reader.metadata.columns[span.first].path.len != 1) return error.UnsupportedPredicate;
             column.* = span.first;
         } else column.* = term.column.?;
@@ -1311,10 +985,6 @@ fn checkFilter(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, t
     return columns;
 }
 
-/// The order that the column order of leaf `column` gives its min and max. A
-/// file without column orders, an order this reader does not know, and
-/// IEEE 754 total order on a leaf that is not a float give `unordered`, so
-/// their bounds are never used.
 fn statsOrder(orders: []const metadata.ColumnOrder, column: usize, physical: metadata.PhysicalType) Order {
     if (column >= orders.len) return .unordered;
     return switch (orders[column]) {
@@ -1324,7 +994,6 @@ fn statsOrder(orders: []const metadata.ColumnOrder, column: usize, physical: met
     };
 }
 
-/// The bounds a chunk's statistics give for `rows` rows.
 fn boundsOf(statistics: ?metadata.Statistics, rows: u64, order: Order) Bounds {
     const stats = statistics orelse return .{ .rows = rows, .order = order };
     return .{
@@ -1349,8 +1018,6 @@ fn newLeaf(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, colum
     return .{ .column = column, .pages = pages };
 }
 
-/// Gives `list` at least `capacity` elements of room, by moving its items into
-/// `storage` and swapping the two. A list that has the room keeps its buffer.
 fn moveInto(allocator: std.mem.Allocator, list: anytype, storage: @TypeOf(list), capacity: usize) Error!void {
     if (list.capacity >= capacity) return;
     storage.clearRetainingCapacity();
@@ -1359,8 +1026,6 @@ fn moveInto(allocator: std.mem.Allocator, list: anytype, storage: @TypeOf(list),
     std.mem.swap(@TypeOf(list.*), list, storage);
 }
 
-/// Clears the bits past `rows` in the last byte of the bitmaps an export reads,
-/// so the array holds zeros there, as a copy of the rows would.
 fn maskPadding(batch: *ColumnChunk, rows: usize) void {
     const rest = rows % 8;
     if (rest == 0) return;
@@ -1370,10 +1035,6 @@ fn maskPadding(batch: *ColumnChunk, rows: usize) void {
     if (batch.physical_type == .boolean and last < batch.value_bytes.items.len) batch.value_bytes.items[last] &= mask;
 }
 
-/// Copies `options.dictionary_fields` after checking it. Each field must be
-/// listed once, be selected when `fields` selects some, and be a flat
-/// BYTE_ARRAY leaf. A dictionary's int32 indices stay below 2^31, so `max_rows`
-/// is bounded when any field is in dictionary form.
 fn checkDictionaryFields(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error![]usize {
     const dictionary = try allocator.dupe(usize, options.dictionary_fields);
     errdefer allocator.free(dictionary);
@@ -1393,9 +1054,6 @@ fn checkDictionaryFields(allocator: std.mem.Allocator, reader: *const reader_mod
     return dictionary;
 }
 
-/// Copies `options.view_fields` after checking it. Each field must be listed
-/// once, be selected when `fields` selects some, not be a dictionary field, and
-/// be a flat BYTE_ARRAY leaf.
 fn checkViewFields(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error![]usize {
     const view_fields = try allocator.dupe(usize, options.view_fields);
     errdefer allocator.free(view_fields);
@@ -1415,7 +1073,6 @@ fn checkViewFields(allocator: std.mem.Allocator, reader: *const reader_mod.Reade
     return view_fields;
 }
 
-/// Marks the leaves in `columns` among the `count` of the file. Each may be listed once.
 fn markColumns(allocator: std.mem.Allocator, columns: []const usize, count: usize) Error![]bool {
     const marked = try allocator.alloc(bool, count);
     errdefer allocator.free(marked);
@@ -1428,7 +1085,6 @@ fn markColumns(allocator: std.mem.Allocator, columns: []const usize, count: usiz
     return marked;
 }
 
-/// The top-level fields that the leaves in `columns` lie in, in the order they are first listed.
 fn fieldsOfColumns(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, columns: []const usize) Error![]usize {
     var fields: std.ArrayList(usize) = .empty;
     errdefer fields.deinit(allocator);
@@ -1445,7 +1101,6 @@ fn fieldsOfColumns(allocator: std.mem.Allocator, schema: []const metadata.Schema
     return fields.toOwnedSlice(allocator);
 }
 
-/// Leaves of one top-level field: the first leaf index and their count.
 const TopLevel = struct { first: usize, count: usize };
 
 fn topLevelLeaves(schema: []const metadata.SchemaNode, field: usize) Error!TopLevel {
@@ -1458,7 +1113,6 @@ fn topLevelLeaves(schema: []const metadata.SchemaNode, field: usize) Error!TopLe
     return .{ .first = first, .count = leaf - first };
 }
 
-/// Returns the index after the subtree at `index`, adding its leaves to `leaves`.
 fn skipSubtree(schema: []const metadata.SchemaNode, index: usize, leaves: *usize) ?usize {
     if (index >= schema.len) return null;
     const node = schema[index];
@@ -1471,8 +1125,6 @@ fn skipSubtree(schema: []const metadata.SchemaNode, index: usize, leaves: *usize
     return next;
 }
 
-/// Every repeated leaf must start a record at the first entry no batch has
-/// taken, so a window that begins inside a record is corrupt.
 fn checkRecordStarts(leaves: []const Leaf) Error!void {
     for (leaves) |*leaf| {
         const batch = &leaf.pages.batch;
@@ -1480,25 +1132,18 @@ fn checkRecordStarts(leaves: []const Leaf) Error!void {
     }
 }
 
-/// Entries to add to a leaf's window: at most `want` and `max_step`, and, once
-/// the batch has `complete` records, at most `room` (see `RecordBatchReader.stepRoom`).
 fn stepEntries(leaf: *Leaf, want: usize, complete: usize, room: usize) usize {
     const records = completeRecords(leaf, want);
     if (records == 0 or complete == 0) return @min(want, first_step);
     return @min(want, max_step, @max(1, room));
 }
 
-/// Records complete in every leaf's window, at most `limit`.
 fn completeAll(leaves: []Leaf, limit: usize) usize {
     var complete = limit;
     for (leaves) |*leaf| complete = @min(complete, completeRecords(leaf, complete));
     return complete;
 }
 
-/// Number of records of `leaf`, at most `limit`, that end inside its window.
-/// A repeated leaf's last record may continue in entries not decoded yet, so
-/// it is not counted while the chunk has entries beyond the window. The record
-/// starts are counted once: `scanned` entries of the window are kept counted.
 fn completeRecords(leaf: *Leaf, limit: usize) usize {
     const batch = &leaf.pages.batch;
     if (batch.max_repetition_level == 0) return @min(limit, batch.len - leaf.entry);
@@ -1516,17 +1161,11 @@ fn completeRecords(leaf: *Leaf, limit: usize) usize {
     return @min(limit, leaf.starts);
 }
 
-/// Entries and slots of the next `records` records of flat `leaf`. A flat leaf
-/// has one entry and one slot per record.
 fn recordSpan(leaf: *const Leaf, records: usize) Error!RecordSpan {
     const entries = records;
     return .{ .entries = entries, .slots = records, .cost = try spanCost(leaf, entries, records) };
 }
 
-/// Output cost of a span of `entries` level entries holding `slots` slots: 4
-/// bytes per entry, and for each slot a value of its width and one byte of
-/// validity. A byte-array slot costs its length, and a
-/// span's slots are contiguous, so their lengths come from two offsets.
 fn spanCost(leaf: *const Leaf, entries: usize, slots: usize) Error!usize {
     const batch = &leaf.pages.batch;
     const per_entry = 4 * entries;
@@ -1542,9 +1181,6 @@ fn spanCost(leaf: *const Leaf, entries: usize, slots: usize) Error!usize {
     };
 }
 
-/// The span of the first `records` records of `leaf`. A repeated leaf keeps
-/// its span in `cursor` and extends it one record at a time, so a count that
-/// grows costs only the new records; a smaller count walks from the start.
 fn spanOf(leaf: *Leaf, records: usize) Error!RecordSpan {
     if (leaf.pages.batch.max_repetition_level == 0) return recordSpan(leaf, records);
     if (records < leaf.cursor.records) leaf.cursor = .{};
@@ -1552,22 +1188,16 @@ fn spanOf(leaf: *Leaf, records: usize) Error!RecordSpan {
     return .{ .entries = leaf.cursor.entries, .slots = leaf.cursor.slots, .cost = try spanCost(leaf, leaf.cursor.entries, leaf.cursor.slots) };
 }
 
-/// Extends the span `from` of repeated `leaf` to `records` records.
 fn advanceTo(leaf: *const Leaf, from: Cursor, records: usize) Error!Cursor {
     if (records <= from.records) return from;
     const batch = &leaf.pages.batch;
     const first = leaf.entry + from.entries;
     if (first >= batch.len) return .{ .records = records, .entries = from.entries, .slots = from.slots };
-    // The records end where the record after them starts. The first entry starts one of
-    // them, whatever its level.
     const entries = 1 + bits.indexOfZeroLevel(batch.rep_levels.items[first + 1 .. batch.len], records - from.records);
     const slots = bits.countAtLeast(batch.def_levels.items[first..][0..entries], batch.element_definition_level);
     return .{ .records = records, .entries = from.entries + entries, .slots = from.slots + slots };
 }
 
-/// The span one record past `from` in a repeated leaf: the entries of the next
-/// record and the slots among them. A slot is an entry at or above the
-/// element's definition level, nulls included.
 fn stepRecord(leaf: *const Leaf, from: Cursor) Error!Cursor {
     const batch = &leaf.pages.batch;
     var entry = leaf.entry + from.entries;
@@ -1588,7 +1218,6 @@ fn fixedWidth(batch: *const ColumnChunk) Error!usize {
     };
 }
 
-/// Empties the window when batches have taken every entry of it.
 fn clearTaken(leaf: *Leaf) void {
     const window = &leaf.pages.batch;
     if (leaf.entry == 0 or leaf.entry < window.len) return;
@@ -1596,14 +1225,11 @@ fn clearTaken(leaf: *Leaf) void {
     startWindow(leaf);
 }
 
-/// Drops the entries that earlier batches took, so the window starts at the
-/// first entry no batch has taken.
 fn compact(allocator: std.mem.Allocator, leaf: *Leaf, remap: *std.ArrayList(u32)) Error!void {
     clearTaken(leaf);
     if (leaf.entry == 0) return;
     const window = &leaf.pages.batch;
     if (window.dictionary) {
-        // The entries that are left get a dictionary of their own.
         var rest: ColumnChunk = .{};
         errdefer rest.deinit(allocator);
         try appendRange(allocator, &rest, window, leaf.entry, window.len, leaf.slot, window.value_count, remap);
@@ -1614,15 +1240,11 @@ fn compact(allocator: std.mem.Allocator, leaf: *Leaf, remap: *std.ArrayList(u32)
     startWindow(leaf);
 }
 
-/// Entries to decode next for about `want` more of the rows in `segment`. Moves `leaf` past
-/// the pages that hold none of them.
 fn stepOver(leaf: *Leaf, segment: []const Interval, want: usize) usize {
     while (leaf.range < segment.len and segment[leaf.range].end <= leaf.row) leaf.range += 1;
-    // A repeated leaf ends its last row where the next one starts.
     if (leaf.range == segment.len) return @min(want, first_step);
     const next = @max(segment[leaf.range].start, leaf.row);
     if (!leaf.pages.reaches(next)) {
-        // The row that is started may go on in this page.
         if (leaf.keeps and leaf.pages.cursor.left > 0) return first_step;
         leaf.row = leaf.pages.skipTo(next);
         leaf.started = false;
@@ -1640,7 +1262,6 @@ fn stepOver(leaf: *Leaf, segment: []const Interval, want: usize) usize {
     return @intCast(@min(entries, max_step));
 }
 
-/// A place in a window: an entry, and the value slot it has or the next one has.
 const Place = struct {
     entry: usize,
     slot: usize,
@@ -1650,9 +1271,6 @@ const Place = struct {
     }
 };
 
-/// Drops the rows outside `segment` among the entries of the window from `from` on, whose
-/// slots start at `slot`, and moves `leaf` past them. Rows after the last range stay: the next
-/// segment may read on with them.
 fn sift(leaf: *Leaf, segment: []const Interval, from: usize, slot: usize) Error!void {
     const window = &leaf.pages.batch;
     const nested = window.max_repetition_level != 0;
@@ -1663,7 +1281,6 @@ fn sift(leaf: *Leaf, segment: []const Interval, from: usize, slot: usize) Error!
     var starts: RowStarts = undefined;
     if (nested) {
         starts = .init(window, from);
-        // The entries that go on with the row started last.
         const count = starts.pass(1).count;
         if (count.entry > 0) {
             if (!leaf.started) return error.CorruptPage;
@@ -1683,7 +1300,6 @@ fn sift(leaf: *Leaf, segment: []const Interval, from: usize, slot: usize) Error!
         if (nested) {
             const step = starts.pass(rows);
             count = step.count;
-            // The last row of the window has started, and no start after it was found.
             passed = if (step.found) rows else step.starts + 1;
         }
         leaf.row += passed;
@@ -1697,24 +1313,18 @@ fn sift(leaf: *Leaf, segment: []const Interval, from: usize, slot: usize) Error!
     if (window.null_slots != 0) window.null_slots -= nulls - (write.slot - slot - bits.count(window.validity_bits.items, slot, write.slot - slot));
 }
 
-/// Walks the entries of a repeated leaf's window from row start to row start, 64 entries at a
-/// time. The entries before the one it stands at may be written over.
 const RowStarts = struct {
     repetitions: []const u16,
     definitions: []const u16,
     element_definition: u16,
-    /// The entry it stands at, in the block of entries from `block` to `block_end`.
     entry: usize,
     block: usize,
     block_end: usize,
-    /// Bits of the block's entries: those that start a row and were not passed yet, and those
-    /// from `entry` on that have a slot.
     starts: u64 = 0,
     slots: u64 = 0,
 
     const Step = struct {
         count: Place,
-        /// Row starts passed, and whether they are as many as were asked for.
         starts: usize,
         found: bool,
     };
@@ -1723,8 +1333,6 @@ const RowStarts = struct {
         return .{ .repetitions = window.rep_levels.items, .definitions = window.def_levels.items, .element_definition = window.element_definition_level, .entry = entry, .block = entry, .block_end = entry };
     }
 
-    /// Goes to the `nth` row start that was not passed yet, counted from 1, or to the end of
-    /// the window. Returns the entries and slots on the way.
     fn pass(walk: *RowStarts, nth: usize) Step {
         var count: Place = .{ .entry = 0, .slot = 0 };
         var left = nth;
@@ -1751,8 +1359,6 @@ const RowStarts = struct {
     }
 };
 
-/// Moves the entries `from` to `from + count` of `window` down to `to`, and returns the place
-/// after them. A window in dictionary form keeps its dictionary.
 fn moveEntries(window: *ColumnChunk, from: Place, to: Place, count: Place) Error!Place {
     const after = to.after(count);
     if (from.entry == to.entry) return after;
@@ -1778,7 +1384,6 @@ fn moveEntries(window: *ColumnChunk, from: Place, to: Place, count: Place) Error
     return after;
 }
 
-/// Ends `window` at `end`, whose earlier entries stay as they are.
 fn endWindow(window: *ColumnChunk, end: Place) Error!void {
     if (window.def_levels.items.len > 0) window.def_levels.shrinkRetainingCapacity(end.entry);
     if (window.rep_levels.items.len > 0) window.rep_levels.shrinkRetainingCapacity(end.entry);
@@ -1798,8 +1403,6 @@ fn endWindow(window: *ColumnChunk, end: Place) Error!void {
     window.row_count = rowCountOf(window);
 }
 
-/// Moves the entries of `window` from `entry` on, and their slots from `slot` on, to its
-/// front. The buffers keep their capacity, which the next batch fills again.
 fn shiftWindow(window: *ColumnChunk, entry: usize, slot: usize) Error!void {
     const slots = window.value_count - slot;
     shiftItems(&window.def_levels, @min(entry, window.def_levels.items.len));
@@ -1822,27 +1425,23 @@ fn shiftWindow(window: *ColumnChunk, entry: usize, slot: usize) Error!void {
     window.row_count = rowCountOf(window);
 }
 
-/// Drops the first `count` items of `list`.
 fn shiftItems(list: anytype, count: usize) void {
     const left = list.items.len - count;
     @memmove(list.items[0..left], list.items[count..]);
     list.shrinkRetainingCapacity(left);
 }
 
-/// Moves the `len` bits of `list` from bit `from` on to its front.
 fn shiftBits(list: anytype, from: usize, len: usize) void {
     bits.move(list.items, 0, from, len);
     list.shrinkRetainingCapacity((len + 7) / 8);
 }
 
-/// Sets `leaf` to the first entry of a window whose earlier entries are gone.
 fn startWindow(leaf: *Leaf) void {
     if (leaf.pages.batch.dictionary) leaf.pages.scratch.renumberDictionary();
     leaf.entry = 0;
     leaf.slot = 0;
 }
 
-/// Records in a batch: its entries for a flat column, its record starts for a repeated one.
 fn rowCountOf(batch: *const ColumnChunk) usize {
     if (batch.max_repetition_level == 0) return batch.len;
     var rows: usize = 0;
@@ -1850,8 +1449,6 @@ fn rowCountOf(batch: *const ColumnChunk) usize {
     return rows;
 }
 
-/// Copies entries `[entry_from, entry_to)` and slots `[slot_from, slot_to)` of
-/// `src` onto the end of `dst`.
 fn appendRange(allocator: std.mem.Allocator, dst: *ColumnChunk, src: *const ColumnChunk, entry_from: usize, entry_to: usize, slot_from: usize, slot_to: usize, remap: *std.ArrayList(u32)) Error!void {
     const slots = slot_to - slot_from;
     const first_slot = dst.value_count;
@@ -1913,11 +1510,6 @@ fn appendRange(allocator: std.mem.Allocator, dst: *ColumnChunk, src: *const Colu
     dst.null_slots += nulls;
 }
 
-/// Copies slots `[slot_from, slot_to)` of a dictionary `src` onto the end of
-/// `dst`, with the dictionary entries those slots reference, numbered in their
-/// first-use order. Each slot's length is the difference of the source's
-/// cumulative offsets, which already carry the slot's output charge. `remap`
-/// holds the new index of each source entry while the copy runs.
 fn appendDictionarySlots(allocator: std.mem.Allocator, dst: *ColumnChunk, src: *const ColumnChunk, slot_from: usize, slot_to: usize, remap: *std.ArrayList(u32)) Error!void {
     const unmapped = std.math.maxInt(u32);
     if (dst.dict_offsets.items.len == 0) try dst.dict_offsets.append(allocator, 0);
@@ -1947,23 +1539,17 @@ fn appendDictionarySlots(allocator: std.mem.Allocator, dst: *ColumnChunk, src: *
     }
 }
 
-/// Gives the next `records` records of `leaf` to the batch being returned.
 fn commitRecords(leaf: *Leaf, records: usize) Error!void {
     const span = try spanOf(leaf, records);
     leaf.batch_entry = leaf.entry;
     leaf.batch_slot = leaf.slot;
     leaf.entry += span.entries;
     leaf.slot += span.slots;
-    // The walk and the count were relative to the entry that just moved.
     leaf.cursor = .{};
     leaf.scanned = 0;
     leaf.starts = 0;
 }
 
-/// Copies the batch's records of `leaf` into `out` when a view of the window cannot hold
-/// them: those of a repeated leaf, whose view is a batch of its own, and those inside a
-/// dictionary window, since a dictionary holds only the entries of its batch, numbered from
-/// the first slot.
 fn copyBatch(allocator: std.mem.Allocator, leaf: *Leaf, remap: *std.ArrayList(u32)) Error!void {
     const window = &leaf.pages.batch;
     leaf.copied = window.max_repetition_level != 0 or (window.dictionary and leaf.batch_slot != 0);
@@ -1974,9 +1560,6 @@ fn copyBatch(allocator: std.mem.Allocator, leaf: *Leaf, remap: *std.ArrayList(u3
 
 const AssembleError = reader_mod.ReadError || arrow.Error || error{ InvalidSchema, UnsupportedLogicalType, TimestampOutOfRange, DecimalOutOfRange, DictionaryUnsupported, ViewUnsupported };
 
-/// Leaf input of `assemble`: entries `[entry, entry_end)` and slots
-/// `[slot, slot_end)` of `batch`. `entry` and `slot` advance as records consume
-/// them, so a complete assembly leaves them at their ends.
 const LeafWindow = struct {
     batch: *const reader_mod.ColumnChunk,
     entry: usize,
@@ -1984,7 +1567,6 @@ const LeafWindow = struct {
     slot: usize,
     slot_end: usize,
 
-    /// Every entry and slot of `batch`.
     pub fn ofBatch(batch: *const reader_mod.ColumnChunk) LeafWindow {
         return .{ .batch = batch, .entry = 0, .entry_end = batch.len, .slot = 0, .slot_end = batch.value_count };
     }
@@ -2006,27 +1588,17 @@ const LeafWindow = struct {
 
 const Kind = enum { primitive, structure, list, map };
 
-/// How a primitive's stored values become Arrow values. Resolved once, when
-/// the schema is read, so no value is checked against a format string.
 const Value = enum {
     boolean,
-    /// BYTE_ARRAY as binary.
     binary,
-    /// BYTE_ARRAY annotated as UTF-8; every value is checked.
     utf8,
-    /// Stored bytes are the Arrow bytes: fixed-width integers, floats, dates,
-    /// times, timestamps, and FIXED_LEN_BYTE_ARRAY.
     fixed,
-    /// Decimal stored as INT32, INT64, BYTE_ARRAY, or FIXED_LEN_BYTE_ARRAY.
     decimal,
-    /// Deprecated INT96 timestamp, converted to nanoseconds.
     int96,
-    /// INT32 holding an 8- or 16-bit integer, narrowed with a range check.
     int8,
     uint8,
     int16,
     uint16,
-    /// UNKNOWN: an Arrow null array. Every value is null, and no value is stored.
     unknown,
 };
 
@@ -2036,84 +1608,48 @@ const Node = struct {
     nullable: bool,
     definition: u16,
     repetition: u16,
-    /// Absolute file column of a primitive node.
     column: usize = 0,
-    /// Leaf range in the plan's columns.
     first_leaf: usize,
     leaf_end: usize,
     kind: Kind,
     children: []*Node = &.{},
-    /// Physical type of a primitive node.
     physical: metadata.PhysicalType = .boolean,
     value: Value = .boolean,
-    /// Byte width of a fixed-width value; 0 for byte arrays and booleans.
     width: usize = 0,
-    /// No node of this subtree repeats, so every leaf has one entry per row
-    /// and the subtree is copied by column.
     flat: bool = false,
-    /// Position among the plan's adopted leaves, for a leaf that an export can
-    /// adopt; null otherwise.
     adopt: ?usize = null,
-    /// A flat BYTE_ARRAY leaf exported as a dictionary array: its values are
-    /// the int32 indices in the leaf's batch, and the dictionary is `dict_*`.
     dictionary: bool = false,
-    /// A flat BYTE_ARRAY leaf exported as a binary or utf-8 view array: `views`
-    /// holds its 16-byte views and `sizes` the length of its data buffer.
     view: bool = false,
-    /// Exported with 64-bit offsets (`U`, `Z`, `+L`): the 32-bit offsets are
-    /// assembled, then widened into the array's own buffer.
     wide: bool = false,
 
-    // State of the current assembly, set by `carve` and `assemble`.
     len: usize = 0,
     nulls: usize = 0,
-    /// Bytes of `values` written so far.
     used: usize = 0,
-    /// Entries of `offsets` written so far.
     offsets_used: usize = 0,
     validity: []u8 = &.{},
     values: []u8 = &.{},
     offsets: []i32 = &.{},
-    /// Dictionary of a dictionary node: `dict_len + 1` offsets and their bytes,
-    /// set by `adoptLeaf`.
     dict_offsets: []const i32 = &.{},
     dict_values: []const u8 = &.{},
     dict_len: usize = 0,
-    /// Views of a view node and the variadic buffer sizes, set by `carveViews`.
     views: []u8 = &.{},
     sizes: []i64 = &.{},
 };
 
-/// Bytes of a dictionary with no entries: the one empty entry that keeps index 0 in range.
 const empty_dictionary_bytes = [1]u8{0};
 
-/// What an adopted leaf without any value points at, since its batch may have no buffer.
 const no_values: [1]u8 align(64) = .{0};
 
-/// Schema tree of the selected fields, built once per reader and selection.
 const Plan = struct {
     arena: std.heap.ArenaAllocator,
     root: *Node,
-    /// Absolute file column of each selected leaf, in output order.
     leaf_columns: []usize,
-    /// The primitive node of each selected leaf, in output order.
     leaves: []*const Node,
-    /// Leaf inputs for `assemble`, one per selected leaf. The caller sets them.
     columns: []LeafWindow,
-    /// Whether flat fields are copied by column. False builds every field one
-    /// record at a time, the path of repeated fields; both give the same arrays.
     by_column: bool = true,
-    /// Leaf indices of the leaves an export can adopt, in output order.
     adopt_leaves: []usize,
-    /// Set by `assemble` for the call in progress: the adopted leaves take their
-    /// buffers from the batches it is given.
     adopting: bool = false,
 
-    /// `fields` lists top-level field indices in output order; null selects every field.
-    /// `selected` marks the leaves of the file that are read, or is null for all those of the
-    /// fields; a struct or a list keeps the children with such leaves, and a map must keep both.
-    /// `dictionary` lists the selected top-level fields exported in dictionary form,
-    /// and `views` those exported as view arrays.
     pub fn init(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, column_count: usize, fields: ?[]const usize, selected: ?[]const bool, dictionary: []const usize, views: []const usize) AssembleError!Plan {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
@@ -2165,16 +1701,10 @@ const Plan = struct {
         plan.* = undefined;
     }
 
-    /// Exports the byte-array fields that are neither dictionary nor view arrays,
-    /// and the lists, with 64-bit offsets. Maps keep 32-bit offsets, as Arrow's
-    /// map type does. Called before the first batch, so every batch of a stream
-    /// has the same schema.
     pub fn useLargeOffsets(plan: *Plan) void {
         markWide(plan.root);
     }
 
-    /// Exports the struct schema of the selected fields. The result owns its
-    /// memory and releases independently of the plan.
     pub fn exportSchema(plan: *const Plan, allocator: std.mem.Allocator) AssembleError!arrow.Schema {
         const owner = try SchemaOwner.init(allocator);
         errdefer owner.destroy();
@@ -2182,7 +1712,6 @@ const Plan = struct {
     }
 };
 
-/// Gives each list and each plain byte-array node 64-bit offsets, and its Arrow format.
 fn markWide(node: *Node) void {
     for (node.children) |child| markWide(child);
     switch (node.kind) {
@@ -2198,24 +1727,12 @@ fn markWide(node: *Node) void {
     }
 }
 
-/// The root child of the top-level field `field`, which `fields` maps to an
-/// output position when it selects some fields.
 fn selectedChild(root: *const Node, fields: ?[]const usize, field: usize) AssembleError!*Node {
     const position = if (fields) |selected| (std.mem.indexOfScalar(usize, selected, field) orelse return error.ColumnOutOfRange) else field;
     if (position >= root.children.len) return error.ColumnOutOfRange;
     return root.children[position];
 }
 
-/// Builds the struct array over `rows` root records from `plan.columns`, which
-/// must hold the leaf ranges of those rows. The array owns one block, taken from
-/// `pool` when it is given and allocated from `allocator` otherwise. The block
-/// must outlive every descriptor of the array, which `allocator` and `pool` ensure.
-///
-/// `taken` is empty, or holds one batch per entry of `plan.adopt_leaves`: the
-/// window of that leaf. Its column must cover the batch's first `rows` records
-/// from slot 0. The array adopts those batches but for their levels, which no array
-/// needs: on success `taken` is left with those alone. On error `taken` is unchanged
-/// and the caller keeps it, and the block is returned to where it came from.
 fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*Pool, taken: []reader_mod.ColumnChunk) AssembleError!arrow.Array {
     const adopting = taken.len != 0;
     if (adopting and (!plan.by_column or taken.len != plan.adopt_leaves.len)) return error.InvalidMetadata;
@@ -2223,7 +1740,6 @@ fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*Pool
     defer plan.adopting = false;
     for (plan.columns, plan.leaves) |column, leaf| {
         try checkColumn(column);
-        // A dictionary's values are checked in its adopted window (`adoptDictionary`).
         if (leaf.value == .utf8 and !leaf.dictionary) try checkUtf8(column);
         if ((leaf.dictionary or leaf.view) and !adopting) return error.InvalidMetadata;
     }
@@ -2245,7 +1761,6 @@ fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*Pool
     try carve(block_allocator, plan, root, true, rows);
     try fill(plan, root, rows);
     const array = try describe(block_allocator, root, owner);
-    // Nothing below can fail: the array now owns the adopted batches.
     for (owner.kept, taken) |*kept, *source| {
         kept.* = source.*;
         kept.def_levels = .empty;
@@ -2256,7 +1771,6 @@ fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*Pool
     return array.*;
 }
 
-/// Sizes the block. Each allocation is charged 64 bytes of alignment slack.
 const Measure = struct {
     bytes: usize = 0,
     arrays: usize = 0,
@@ -2305,7 +1819,6 @@ fn measureNode(plan: *const Plan, node: *const Node, is_root: bool, rows: usize,
     for (node.children) |child| try measureNode(plan, child, false, rows, measure);
 }
 
-/// Bytes of the views of `rows` values.
 fn viewBytes(rows: usize) AssembleError!usize {
     return std.math.mul(usize, rows, arrow.view_bytes) catch error.OffsetOverflow;
 }
@@ -2315,14 +1828,11 @@ fn offsetBytes(entries: usize) AssembleError!usize {
     return std.math.mul(usize, count, @sizeOf(i32)) catch return error.OffsetOverflow;
 }
 
-/// Bytes of the 64-bit offsets of `entries` entries, which a wide node exports.
 fn wideOffsetBytes(entries: usize) AssembleError!usize {
     const count = std.math.add(usize, entries, 1) catch return error.OffsetOverflow;
     return std.math.mul(usize, count, @sizeOf(i64)) catch return error.OffsetOverflow;
 }
 
-/// Allocates the data buffers of every node and zeroes what is read before
-/// it is written: validity bitmaps and boolean values.
 fn carve(allocator: std.mem.Allocator, plan: *const Plan, node: *Node, is_root: bool, rows: usize) AssembleError!void {
     if (adopts(plan, node)) {
         try adoptLeaf(node, plan.columns[node.first_leaf], rows);
@@ -2358,9 +1868,6 @@ fn carve(allocator: std.mem.Allocator, plan: *const Plan, node: *Node, is_root: 
     for (node.children) |child| try carve(allocator, plan, child, false, rows);
 }
 
-/// Writes the views of an adopted view leaf from its window, which holds `rows`
-/// values. The views point into the window's bytes, which the array adopts, so
-/// the data buffer is the whole window and its length is the variadic size.
 fn carveViews(allocator: std.mem.Allocator, node: *Node, rows: usize) AssembleError!void {
     node.views = try allocator.alignedAlloc(u8, .@"64", try viewBytes(rows));
     node.sizes = try allocator.alloc(i64, 1);
@@ -2374,16 +1881,10 @@ fn carveOffsets(allocator: std.mem.Allocator, entries: usize) AssembleError![]i3
     return offsets;
 }
 
-/// Whether `node` is an adopted leaf of this call: its buffers come from the
-/// batch it was given, not from the block.
 fn adopts(plan: *const Plan, node: *const Node) bool {
     return plan.adopting and node.adopt != null;
 }
 
-/// Points an adopted leaf at the slots of the first `records` records of its batch: one for
-/// each record, or for each element of a repeated leaf. The batch's validity bits and values
-/// are the bits and bytes the copy would write, and its byte-array offsets start at zero, so
-/// nothing is rebased. The nulls are counted over the slots the array takes.
 fn adoptLeaf(node: *Node, column: LeafWindow, records: usize) AssembleError!void {
     if (column.entry != 0 or column.slot != 0 or (node.flat and (column.entry_end != records or column.slot_end != records))) return error.InvalidMetadata;
     const batch = column.batch;
@@ -2422,10 +1923,6 @@ fn adoptLeaf(node: *Node, column: LeafWindow, records: usize) AssembleError!void
     if (node.values.len == 0) node.values = @constCast(no_values[0..0]);
 }
 
-/// Points a dictionary node at the first `rows` indices of its batch and at the
-/// dictionary entries they reference: the first `dictionaryLen(rows)` entries of
-/// the batch's dictionary, whose offsets the batch keeps as they are. A utf8
-/// node's entries are checked here, since they are the only values it exports.
 fn adoptDictionary(node: *Node, batch: *const reader_mod.ColumnChunk, rows: usize) AssembleError!void {
     if (!batch.dictionary or batch.value_bytes.items.len < rows * @sizeOf(u32)) return error.InvalidMetadata;
     node.values = batch.value_bytes.items;
@@ -2445,8 +1942,6 @@ fn adoptDictionary(node: *Node, batch: *const reader_mod.ColumnChunk, rows: usiz
     if (node.value == .utf8) try checkCharacters(node.dict_values, ends[0..count]);
 }
 
-/// Creates the descriptors after the data is filled. The root descriptor is the
-/// first one the owner counts, and each descriptor releases exactly once.
 fn describe(allocator: std.mem.Allocator, node: *Node, owner: *BlockOwner) AssembleError!*arrow.Array {
     const array = try allocator.create(arrow.Array);
     const count = bufferCount(node);
@@ -2476,15 +1971,12 @@ fn describe(allocator: std.mem.Allocator, node: *Node, owner: *BlockOwner) Assem
     return array;
 }
 
-/// The 64-bit copy of an offsets buffer, in the block that the array owns.
 fn widenOffsets(allocator: std.mem.Allocator, offsets: []const i32) AssembleError![]i64 {
     const wide = try allocator.alignedAlloc(i64, .@"64", offsets.len);
     for (wide, offsets) |*item, value| item.* = value;
     return wide;
 }
 
-/// Creates the dictionary array of a dictionary node, which holds `dict_len`
-/// entries in the offsets and bytes that `adoptLeaf` set.
 fn describeDictionary(allocator: std.mem.Allocator, node: *const Node, owner: *BlockOwner) AssembleError!*arrow.Array {
     const array = try allocator.create(arrow.Array);
     const buffers = try allocator.alloc(?*const anyopaque, 3);
@@ -2502,7 +1994,6 @@ fn describeDictionary(allocator: std.mem.Allocator, node: *const Node, owner: *B
     return array;
 }
 
-/// The buffers of a node's array. A null array has none, not even a bitmap.
 fn bufferCount(node: *const Node) usize {
     return switch (node.kind) {
         .structure => 1,
@@ -2527,29 +2018,12 @@ fn fill(plan: *Plan, root: *Node, rows: usize) AssembleError!void {
     for (plan.columns) |column| if (column.entry != column.entry_end or column.slot != column.slot_end) return error.InvalidMetadata;
 }
 
-/// Fills a node of a field with repeated nodes, from the levels of its leaves,
-/// without visiting values one at a time. The node has `rows` instances, one for
-/// each instance of its context: a record of the root, or an element of the
-/// enclosing list. An instance of the context starts at an entry whose
-/// repetition level is at most `context_rep` and whose definition level is at
-/// least `context_def`. Entries below that definition level belong to a null
-/// ancestor and start no instance.
-///
-/// An instance is null where its level is below the node's. That of a node that is not
-/// nullable is so only inside a null struct, whose level the node shares.
-///
-/// A struct's validity and a list's offsets come from the entries of its first
-/// leaf, one pass each. A list's element count is the number of entries that
-/// start an element, so its element instances are the next context. A primitive
-/// has one slot per instance of its context, so its slots are copied as runs.
 fn fillNested(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: usize) AssembleError!void {
     node.len = rows;
-    // A leaf's null count comes from its values: `carve` clears it, and an adopted leaf keeps its own.
     if (node.kind != .primitive) node.nulls = 0;
     switch (node.kind) {
         .structure => {
             if (node.first_leaf == node.leaf_end) {
-                // A group without leaves has no levels to take validity from.
                 if (rows > 0) return error.InvalidMetadata;
                 return;
             }
@@ -2564,9 +2038,6 @@ fn fillNested(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows
     }
 }
 
-/// The definition and repetition levels of the entry at `entry`, whose value
-/// slot is `slot`. A flat leaf has no repetition levels, and without definition
-/// levels its slots give them.
 fn levelsAt(column: LeafWindow, entry: usize, slot: usize) struct { definition: u16, repetition: u16 } {
     const batch = column.batch;
     const definition: u16 = if (batch.definitionLevels()) |levels| levels[entry] else if (batch.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(slot));
@@ -2574,8 +2045,6 @@ fn levelsAt(column: LeafWindow, entry: usize, slot: usize) struct { definition: 
     return .{ .definition = definition, .repetition = repetition };
 }
 
-/// Sets the validity of a struct over `rows` instances from the entries of its
-/// first leaf, and checks that a null struct holds no value in any leaf below it.
 fn structRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: usize) AssembleError!void {
     const column = plan.columns[node.first_leaf];
     if (node.validity.len * 8 < rows) return error.InvalidMetadata;
@@ -2599,8 +2068,6 @@ fn structRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows
     }
 }
 
-/// Walks the entries of a leaf a block at a time, and marks those that start an
-/// instance of the node that the leaf lies under.
 const Instances = struct {
     definitions: []const u16,
     repetitions: ?[]const u16,
@@ -2609,13 +2076,10 @@ const Instances = struct {
 
     const Step = struct {
         definitions: []const u16,
-        /// The entries' repetition levels, or null when the leaf has none.
         repetitions: ?[]const u16,
-        /// The entries that start an instance.
         starts: u64,
     };
 
-    /// Null when the leaf keeps no definition levels, so its slots give them.
     fn init(column: LeafWindow, context_rep: u16, context_def: u16) ?Instances {
         const definitions = column.batch.definitionLevels() orelse return null;
         const repetitions = column.batch.repetitionLevels();
@@ -2644,7 +2108,6 @@ const Instances = struct {
     }
 };
 
-/// `structRows` for a leaf without definition levels.
 fn structRowsBySlot(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: usize) AssembleError!void {
     const column = plan.columns[node.first_leaf];
     var row: usize = 0;
@@ -2669,8 +2132,6 @@ fn structRowsBySlot(plan: *Plan, node: *Node, context_rep: u16, context_def: u16
     }
 }
 
-/// Checks that `column` holds no value at the rows where the struct `node` is
-/// null: each such row has a definition level below the struct's.
 fn checkNullRows(column: LeafWindow, node: *const Node, context_rep: u16, context_def: u16, rows: usize) AssembleError!void {
     var row: usize = 0;
     if (Instances.init(column, context_rep, context_def)) |walk| {
@@ -2678,7 +2139,6 @@ fn checkNullRows(column: LeafWindow, node: *const Node, context_rep: u16, contex
         while (instances.next()) |step| {
             const count = @popCount(step.starts);
             if (count > rows - row) return error.InvalidMetadata;
-            // An instance whose level reaches the struct's must be one where it is not null.
             const reached = bits.pack(bits.atLeast(step.definitions, node.definition), step.starts);
             if (reached & ~bits.load64(node.validity, row) != 0) return error.InvalidMetadata;
             row += count;
@@ -2698,10 +2158,6 @@ fn checkNullRows(column: LeafWindow, node: *const Node, context_rep: u16, contex
     if (row != rows) return error.InvalidMetadata;
 }
 
-/// Sets the validity and offsets of a list or map over `rows` instances from the
-/// entries of its first leaf, and returns its element count. Each element of
-/// the list starts with an entry at the list's repetition level plus one, at or
-/// above the definition level where the list has an element.
 fn listRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: usize) AssembleError!usize {
     const column = plan.columns[node.first_leaf];
     if (node.validity.len * 8 < rows or node.offsets.len < rows + 1) return error.InvalidMetadata;
@@ -2709,7 +2165,6 @@ fn listRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: 
     var row: usize = 0;
     var nulls: usize = 0;
     var elements: usize = 0;
-    // A leaf below a list is repeated, so it keeps both kinds of level.
     var instances = Instances.init(column, context_rep, context_def) orelse return error.InvalidMetadata;
     while (instances.next()) |step| {
         const repetitions = step.repetitions orelse return error.InvalidMetadata;
@@ -2722,7 +2177,6 @@ fn listRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: 
         if (total > std.math.maxInt(i32)) return error.OffsetOverflow;
         bits.store(node.validity, row, bits.pack(valid, step.starts), count);
         nulls += missing;
-        // A list begins at the elements that start before it.
         var starts = step.starts;
         while (starts != 0) : (starts &= starts - 1) {
             const before = starts_element & ((starts & (~starts +% 1)) - 1);
@@ -2731,7 +2185,6 @@ fn listRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: 
         }
         elements = total;
     }
-    // Every element lies in a list, so none starts before the first.
     if (rows > 0 and row > 0 and node.offsets[0] != 0) return error.InvalidMetadata;
     if (row != rows) return error.InvalidMetadata;
     node.offsets[rows] = std.math.cast(i32, elements) orelse return error.OffsetOverflow;
@@ -2740,20 +2193,15 @@ fn listRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: 
     return elements;
 }
 
-/// Copies the slots of a primitive node over `rows` instances of its context.
-/// A leaf below a repeated node has one slot per element, nulls included, so
-/// its slot range is its instances.
 fn primitiveRows(plan: *Plan, node: *Node, rows: usize) AssembleError!void {
     const column = &plan.columns[node.first_leaf];
     if (column.slot_end - column.slot != rows) return error.InvalidMetadata;
     if (adopts(plan, node)) {
-        // An adopted leaf's buffers are its window's own, set up by `carve`; copying would copy them onto themselves.
         column.entry = column.entry_end;
         column.slot = column.slot_end;
         return;
     }
     if (rows == 0) {
-        // Nothing to copy; a byte array still needs its single zero offset.
         node.offsets_used = if (isByteArray(node)) 1 else 0;
         if (isByteArray(node)) node.offsets[0] = 0;
         column.entry = column.entry_end;
@@ -2765,21 +2213,15 @@ fn primitiveRows(plan: *Plan, node: *Node, rows: usize) AssembleError!void {
     column.slot = column.slot_end;
 }
 
-/// Fills a flat node of `rows` records from its leaves, one run per leaf. A
-/// struct's validity comes from its first leaf's definition levels, and a
-/// leaf's own validity from its slots, so a leaf under a null struct is null
-/// as well. Struct validity is computed before the leaves below it are consumed.
 fn copyFlat(plan: *Plan, node: *Node, rows: usize) AssembleError!void {
     node.len = rows;
     if (node.first_leaf == node.leaf_end) {
-        // A group without leaves has no level entries to take validity from.
         if (rows > 0) return error.InvalidMetadata;
         return;
     }
     if (node.kind == .primitive) {
         const column = &plan.columns[node.first_leaf];
         if (adopts(plan, node)) {
-            // Adopted leaves were set up by `carve`; only their levels are consumed.
             column.entry = column.entry_end;
             column.slot = column.slot_end;
             return;
@@ -2791,8 +2233,6 @@ fn copyFlat(plan: *Plan, node: *Node, rows: usize) AssembleError!void {
     for (node.children) |child| try copyFlat(plan, child, rows);
 }
 
-/// Sets the validity bits of a struct from the definition levels of `column`,
-/// its first leaf: a record is valid where the level reaches the struct's own.
 fn structValidity(node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
     if (column.entry_end - column.entry != rows or column.slot_end - column.slot != rows) return error.InvalidMetadata;
     if (node.validity.len * 8 < rows) return error.InvalidMetadata;
@@ -2812,20 +2252,14 @@ fn structValidity(node: *Node, column: LeafWindow, rows: usize) AssembleError!vo
     node.nulls = rows - present;
 }
 
-/// Which of the `count` records from `row` on have a level of at least `definition` in
-/// `column`, a flat leaf: bit `i` for record `row + i`. `definition` is over 0, and `count` at
-/// most 64.
 fn rowsReaching(definition: u16, column: LeafWindow, row: usize, count: usize) u64 {
     const batch = column.batch;
     if (batch.definitionLevels()) |levels| return bits.atLeast(levels[column.entry + row ..][0..count], definition);
-    // Without a level stream the leaf's definition is 0 or 1, and its validity bits give it.
     if (definition > batch.max_definition_level) return 0;
     const all = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - count);
     return if (batch.null_slots == 0) all else all & bits.load64(batch.validity_bits.items, column.slot + row);
 }
 
-/// Where the struct `node` is null, every leaf below it must sit below the
-/// struct's definition level, which `visit` requires when it nulls a struct.
 fn checkNullSpan(plan: *const Plan, node: *const Node, rows: usize) AssembleError!void {
     for (plan.columns[node.first_leaf..node.leaf_end]) |column| {
         var row: usize = 0;
@@ -2836,11 +2270,6 @@ fn checkNullSpan(plan: *const Plan, node: *const Node, rows: usize) AssembleErro
     }
 }
 
-/// Copies one leaf of `rows` records: its validity bits, then its values. Null
-/// slots of the source hold zero, an empty byte array, or zero bytes, which
-/// are the values of null records, so the runs need no correction. Decimals
-/// and INT96 values are converted from their bytes, so they write null slots
-/// as zero and check only the valid ones.
 fn copyLeaf(node: *Node, column: *LeafWindow, rows: usize) AssembleError!void {
     if (column.entry_end - column.entry != rows or column.slot_end - column.slot != rows) return error.InvalidMetadata;
     defer {
@@ -2850,8 +2279,6 @@ fn copyLeaf(node: *Node, column: *LeafWindow, rows: usize) AssembleError!void {
     try copySlots(node, column.*, rows);
 }
 
-/// Copies the `rows` value slots of `column` into `node`: the slot range that
-/// `copyLeaf` copies, for a leaf whose slots are its rows.
 fn copySlots(node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
     const batch = column.batch;
     node.len = rows;
@@ -2885,14 +2312,12 @@ fn copySlots(node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
     }
 }
 
-/// Copies `rows` slots of an UNKNOWN leaf. Each must be null: the column stores no values.
 fn copyUnknown(node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
     const batch = column.batch;
     for (0..rows) |row| if (!batch.isNull(column.slot + row)) return error.InvalidMetadata;
     node.nulls = rows;
 }
 
-/// Copies the offsets of `rows` byte-array values rebased to zero, then their bytes in one run.
 fn copyVariable(node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
     const batch = column.batch;
     if (batch.offsets.items.len < column.slot_end + 1) return error.InvalidMetadata;
@@ -2907,10 +2332,8 @@ fn copyVariable(node: *Node, column: LeafWindow, rows: usize) AssembleError!void
     node.used = end - base;
 }
 
-/// Where the source of a decimal is stored.
 const DecimalSource = enum { int32, int64, bytes };
 
-/// One decimal value from `slot` of `batch`.
 fn decimalAt(comptime source: DecimalSource, batch: *const reader_mod.ColumnChunk, slot: usize) AssembleError!i128 {
     return switch (source) {
         .int32 => @as(i128, std.mem.readInt(i32, batch.value_bytes.items[slot * 4 ..][0..4], .little)),
@@ -2922,7 +2345,6 @@ fn decimalAt(comptime source: DecimalSource, batch: *const reader_mod.ColumnChun
 fn copyDecimal(comptime source: DecimalSource, node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
     const batch = column.batch;
     if (source != .bytes) {
-        // A null slot holds zero, which widens to zero, so every slot is converted alike.
         const T = if (source == .int32) i32 else i64;
         const size = @sizeOf(T);
         const values = batch.value_bytes.items;
@@ -2941,21 +2363,16 @@ fn copyDecimal(comptime source: DecimalSource, node: *Node, column: LeafWindow, 
     }
 }
 
-/// Writes a value of at most 64 bits as a decimal of 128, in two words.
 inline fn writeWide(out: *[16]u8, value: i64) void {
     std.mem.writeInt(i64, out[0..8], value, .little);
     std.mem.writeInt(i64, out[8..16], value >> 63, .little);
 }
 
-/// Copies decimals stored as fixed-width values of 1 to 8 bytes: one load per
-/// value. A value whose 8-byte window would pass the buffer takes the general
-/// conversion. A null slot holds zeros, which convert to zero.
 noinline fn copyDecimalWindow(node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
     const batch = column.batch;
     const width: usize = batch.type_length;
     const values = batch.value_bytes.items;
     if (values.len < (column.slot + rows) * width) return error.InvalidMetadata;
-    // The slots whose window lies inside the buffer.
     const windows = if (values.len < 8) 0 else (values.len - 8) / width + 1;
     const loaded = @min(rows, windows -| column.slot);
     for (0..loaded) |row| {
@@ -2981,8 +2398,6 @@ fn copyInt96(node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
     }
 }
 
-/// Narrows the INT32 values of `column` to `T`, which must hold each of them.
-/// A null slot holds zero, which narrows to zero, so every slot is converted alike.
 fn copyNarrow(comptime T: type, node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
     const value_bytes = column.batch.value_bytes.items;
     if (value_bytes.len < (column.slot + rows) * 4) return error.InvalidMetadata;
@@ -2991,10 +2406,6 @@ fn copyNarrow(comptime T: type, node: *Node, column: LeafWindow, rows: usize) As
     if (!narrowInt32(T, out, source)) return error.InvalidArray;
 }
 
-/// Narrows the little-endian INT32 values of `source` to `out`, and reports
-/// whether every value fits `T`. A value fits when, shifted by the midpoint of
-/// a signed `T`'s range, its bits above `T` are zero. Groups of eight values
-/// are narrowed and checked as vectors; the remaining values take a scalar loop.
 fn narrowInt32(comptime T: type, out: []T, source: []const u8) bool {
     const lanes = 8;
     const Words = @Vector(lanes, u32);
@@ -3020,8 +2431,6 @@ fn narrowInt32(comptime T: type, out: []T, source: []const u8) bool {
     return fits;
 }
 
-/// Appends one record of `node` from the leaf cursors `columns`. Every leaf
-/// below `node` advances exactly as far as the record consumes it.
 fn visit(columns: []LeafWindow, node: *Node) AssembleError!void {
     if (node.first_leaf == node.leaf_end) return appendValidity(node, true);
     const span = columns[node.first_leaf..node.leaf_end];
@@ -3071,9 +2480,7 @@ fn appendNull(node: *Node) AssembleError!void {
     switch (node.kind) {
         .structure => for (node.children) |child| try appendNull(child),
         .list, .map => try appendOffset(node, node.children[0].len),
-        .primitive => if (isBool(node)) {
-            // The bit stays clear.
-        } else if (isByteArray(node)) {
+        .primitive => if (isBool(node)) {} else if (isByteArray(node)) {
             try appendOffset(node, node.used);
         } else {
             @memset(try takeValues(node, node.width), 0);
@@ -3095,7 +2502,6 @@ fn takeValues(node: *Node, count: usize) AssembleError![]u8 {
     return out;
 }
 
-/// Appends the value at the slot of `column`, which is the leaf of primitive `node`.
 fn appendValue(node: *Node, column: *const LeafWindow) AssembleError!void {
     const batch = column.batch;
     const slot = column.slot;
@@ -3148,14 +2554,10 @@ fn isBool(node: *const Node) bool {
     return node.value == .boolean;
 }
 
-/// Whether `node` is a byte-array value with offsets and bytes. A dictionary
-/// node exports int32 indices instead, so it is not one.
 fn isByteArray(node: *const Node) bool {
     return (node.value == .binary or node.value == .utf8) and !node.dictionary;
 }
 
-/// Marks each node whose subtree repeats nothing: no node in it has a
-/// repetition level. Returns whether `node` is such a node.
 fn markFlat(node: *Node) bool {
     var flat = node.repetition == 0;
     for (node.children) |child| {
@@ -3165,8 +2567,6 @@ fn markFlat(node: *Node) bool {
     return flat;
 }
 
-/// Numbers the leaves whose values an export can adopt, storing each one's
-/// position on its node and its leaf index in `list`.
 fn markAdoptable(node: *Node, list: []usize, count: *usize) void {
     if (node.kind != .primitive) {
         for (node.children) |child| markAdoptable(child, list, count);
@@ -3183,7 +2583,6 @@ fn markAdoptable(node: *Node, list: []usize, count: *usize) void {
     }
 }
 
-/// Entries of `node`: the rows of the root, or the entries of its first leaf.
 fn entriesOf(plan: *const Plan, node: *const Node, is_root: bool, rows: usize) usize {
     if (is_root) return rows;
     if (node.first_leaf == node.leaf_end) return 0;
@@ -3191,7 +2590,6 @@ fn entriesOf(plan: *const Plan, node: *const Node, is_root: bool, rows: usize) u
     return column.entry_end - column.entry;
 }
 
-/// Bytes of the byte-array slots that `node`'s leaf covers.
 fn valueBytes(plan: *const Plan, node: *const Node) AssembleError!usize {
     if (node.first_leaf == node.leaf_end) return 0;
     const column = plan.columns[node.first_leaf];
@@ -3211,7 +2609,6 @@ fn checkColumn(column: LeafWindow) AssembleError!void {
 
 // --- Plan construction ---
 
-/// Numbers the leaves of `node`'s subtree from `next` on, in order.
 fn numberLeaves(node: *Node, next: *usize) void {
     node.first_leaf = next.*;
     if (node.kind == .primitive) next.* += 1;
@@ -3219,7 +2616,6 @@ fn numberLeaves(node: *Node, next: *usize) void {
     node.leaf_end = next.*;
 }
 
-/// Drops the children of structs below `node` that have no leaf in `selected`.
 fn prune(node: *Node, selected: []const bool) AssembleError!void {
     var kept: usize = 0;
     for (node.children) |child| {
@@ -3228,7 +2624,6 @@ fn prune(node: *Node, selected: []const bool) AssembleError!void {
         node.children[kept] = child;
         kept += 1;
     }
-    // Arrow has no map without its keys or its values.
     if (node.kind == .map and node.children[0].children.len != 2) return error.UnsupportedNesting;
     node.children = node.children[0..kept];
 }
@@ -3244,8 +2639,6 @@ fn collectLeaves(node: *const Node, columns: []usize, leaves: []*const Node) voi
     for (node.children) |child| collectLeaves(child, columns, leaves);
 }
 
-/// Checks that every value of a UTF-8 leaf in `column` is valid UTF-8, in one
-/// pass over its bytes.
 fn checkUtf8(column: LeafWindow) AssembleError!void {
     if (column.slot == column.slot_end) return;
     const batch = column.batch;
@@ -3257,11 +2650,7 @@ fn checkUtf8(column: LeafWindow) AssembleError!void {
     try checkCharacters(batch.bytes.items[start..end], offsets[0 .. offsets.len - 1]);
 }
 
-/// Checks that values which lie side by side in `bytes` are valid UTF-8. The bytes are, and no
-/// value starts at a continuation byte, so each is a sequence of whole characters. `starts`
-/// has the offset of each value, from that of the first byte on.
 fn checkCharacters(bytes: []const u8, starts: []const u32) AssembleError!void {
-    // Every byte of ASCII is a character.
     if (bits.isAscii(bytes)) return;
     if (!bits.isUtf8(bytes)) return error.InvalidArray;
     for (starts) |start| {
@@ -3287,7 +2676,6 @@ fn parseNode(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, 
         const map = if (annotation) |a| a == .map else source.converted_type == .map;
         node.kind = if (list) .list else if (map) .map else .structure;
         node.format = if (list) "+l" else if (map) "+m" else "+s";
-        // An annotation that names a physical meaning reads the group as a struct.
         if (annotation) |value| switch (value) {
             .unrecognized, .variant, .geometry, .geography, .file => {},
             else => if (!list and !map) return error.UnsupportedLogicalType,
@@ -3409,9 +2797,6 @@ fn primitiveFormat(allocator: std.mem.Allocator, source: metadata.SchemaNode, no
             if (physical != .fixed_len_byte_array or node.width != 2) return error.InvalidSchema;
             node.format = "e";
         },
-        // A UUID on FIXED_LEN_BYTE_ARRAY(16) is the physical format already chosen.
-        // An unrecognized annotation, or a UUID on another type, is ignored. VARIANT,
-        // GEOMETRY, GEOGRAPHY, and FILE read their physical type.
         .uuid, .unrecognized, .variant, .geometry, .geography, .file => {},
         .unknown => {
             node.format = "n";
@@ -3423,7 +2808,6 @@ fn primitiveFormat(allocator: std.mem.Allocator, source: metadata.SchemaNode, no
     node.value = if (is_null) .unknown else try valueKind(physical, node.format, node.width);
 }
 
-/// The value kind of a primitive, from its physical type, Arrow format, and width.
 fn valueKind(physical: metadata.PhysicalType, format: []const u8, width: usize) AssembleError!Value {
     if (physical == .boolean) return .boolean;
     if (std.mem.startsWith(u8, format, "d:")) return .decimal;
@@ -3442,7 +2826,6 @@ fn valueKind(physical: metadata.PhysicalType, format: []const u8, width: usize) 
 
 // --- Schema export ---
 
-/// Owns the schema tree of one export. Each exported schema holds one reference.
 const SchemaOwner = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -3477,7 +2860,6 @@ fn exportSchemaNode(owner: *SchemaOwner, node: *const Node) AssembleError!arrow.
     var result: arrow.Schema = .{ .format = (try allocator.dupeSentinel(u8, node.format, 0)).ptr, .name = (try allocator.dupeSentinel(u8, node.name, 0)).ptr, .flags = if (node.nullable) 2 else 0, .n_children = @intCast(children.len), .children = children.ptr, .release = releaseSchema, .private_data = owner };
     if (node.view) result.format = if (node.value == .utf8) "vu" else "vz";
     if (node.dictionary) {
-        // The indices are int32, and the values are the field's own type, unordered.
         const values = try allocator.create(arrow.Schema);
         values.* = .{ .format = (try allocator.dupeSentinel(u8, node.format, 0)).ptr, .name = (try allocator.dupeSentinel(u8, "", 0)).ptr, .release = releaseSchema, .private_data = owner };
         owner.references += 1;
@@ -3497,26 +2879,14 @@ fn releaseSchema(schema: *arrow.Schema) callconv(.c) void {
 
 // --- Reused buffers ---
 
-/// Recycled storage of a stream: one block for descriptors and up to
-/// `batch_limit` batches of adopted windows. Storage returned by released
-/// arrays goes back here, so a steady stream allocates nothing per batch. The
-/// pool lives while its stream and every array taken from it are alive, so an
-/// array may outlive the stream. Once the stream closes the pool, returned
-/// storage is freed instead of kept. Its state is single-threaded.
 const Pool = struct {
     allocator: std.mem.Allocator,
     spare: ?[]align(64) u8 = null,
     batches: std.ArrayList(reader_mod.ColumnChunk) = .empty,
-    /// Capacity of `batches`, kept as batches enter and leave so that the
-    /// limits are checked without walking the pool.
     batch_bytes: u128 = 0,
-    /// Most batches kept; one per adopted leaf is enough for a steady stream.
     batch_limit: usize,
-    /// Most bytes of capacity the pool keeps: the stream sets it to the decode
-    /// budget left after its windows, so the pool stays inside that budget.
     byte_limit: u128 = 0,
     open: bool = true,
-    /// The stream, plus one for each assembled array whose block is outstanding.
     references: usize = 1,
 
     pub fn create(allocator: std.mem.Allocator, batch_limit: usize) error{OutOfMemory}!*Pool {
@@ -3527,14 +2897,11 @@ const Pool = struct {
         return pool;
     }
 
-    /// Stops recycling and frees what the pool holds now.
     pub fn close(pool: *Pool) void {
         pool.open = false;
         pool.freeStorage();
     }
 
-    /// Drops one reference: the stream's, or an array's after its storage was given back.
-    /// The pool is freed with its last reference.
     pub fn release(pool: *Pool) void {
         pool.references -= 1;
         if (pool.references == 0) {
@@ -3552,7 +2919,6 @@ const Pool = struct {
         pool.batch_bytes = 0;
     }
 
-    /// Frees storage until the pool holds at most `limit` bytes of capacity.
     pub fn trimTo(pool: *Pool, limit: u128) void {
         while (pool.retainedBytes() > limit and pool.batches.items.len > 0) {
             var batch = pool.takeBatch().?;
@@ -3564,24 +2930,18 @@ const Pool = struct {
         }
     }
 
-    /// Bytes of capacity the pool holds, which the stream's decode budget counts.
     pub fn retainedBytes(pool: *const Pool) u128 {
         return (if (pool.spare) |spare| spare.len else 0) + pool.batch_bytes;
     }
 
-    /// A batch from the pool, cleared and keeping its capacity, or null.
     pub fn takeBatch(pool: *Pool) ?reader_mod.ColumnChunk {
         var batch = pool.batches.pop() orelse return null;
         pool.batch_bytes -= decode.batchBytes(&batch);
         return batch;
     }
 
-    /// Takes back a batch: keeps it for reuse when the pool has room and it
-    /// holds capacity, and frees it otherwise. Leaves `batch` empty.
     pub fn giveBatch(pool: *Pool, batch: *reader_mod.ColumnChunk) void {
         defer batch.* = .{};
-        // The pool counts the buffers of `decode.batchBytes`, so a dictionary's
-        // offsets are not kept.
         batch.dict_offsets.clearAndFree(pool.allocator);
         const bytes = decode.batchBytes(batch);
         if (pool.open and pool.batches.items.len < pool.batch_limit and bytes > 0 and pool.retainedBytes() + bytes <= pool.byte_limit) {
@@ -3602,13 +2962,9 @@ const Pool = struct {
             pool.allocator.free(spare);
             pool.spare = null;
         }
-        // Batches differ by a few rows. The eighth over keeps the block from being replaced
-        // for each that is a little larger, and memory that is never written costs nothing.
         return pool.allocator.alignedAlloc(u8, .@"64", size + size / 8);
     }
 
-    /// Keeps `block` as the spare when the pool is open and the block, with the
-    /// batches held, fits `byte_limit`; frees it otherwise.
     pub fn give(pool: *Pool, block: []align(64) u8) void {
         if (!pool.open or pool.batch_bytes + block.len > pool.byte_limit) return pool.allocator.free(block);
         if (pool.spare) |spare| {
@@ -3619,14 +2975,11 @@ const Pool = struct {
     }
 };
 
-/// Shared owner of the descriptors of one assembled array. It lives inside
-/// the block it owns, so the last release gives the block back and nothing else.
 const BlockOwner = struct {
     allocator: std.mem.Allocator,
     block: []align(64) u8,
     references: usize,
     pool: ?*Pool,
-    /// The adopted batches, released with the array. Lives in `block`.
     kept: []reader_mod.ColumnChunk = &.{},
 
     pub fn release(owner: *BlockOwner) void {
@@ -3655,13 +3008,9 @@ fn releaseArray(array: *arrow.Array) callconv(.c) void {
 
 // --- Decimals and old timestamps ---
 
-/// Julian day number of 1970-01-01.
 const unix_epoch_julian_day = 2_440_588;
 const nanos_per_day: i64 = 86_400 * std.time.ns_per_s;
 
-/// Converts an INT96 timestamp (nanoseconds of the day as a little-endian
-/// i64, then the Julian day as a little-endian i32, as Spark and Impala
-/// write it) to nanoseconds since the Unix epoch.
 fn int96ToUnixNanos(value: [12]u8) error{TimestampOutOfRange}!i64 {
     const nanos_of_day = std.mem.readInt(i64, value[0..8], .little);
     const julian_day = std.mem.readInt(i32, value[8..12], .little);
@@ -3671,9 +3020,6 @@ fn int96ToUnixNanos(value: [12]u8) error{TimestampOutOfRange}!i64 {
     return std.math.cast(i64, nanos) orelse error.TimestampOutOfRange;
 }
 
-/// Converts the big-endian two's complement value in the first `width` bytes of
-/// `window`, with 1 <= width <= 8. One load replaces the byte loop:
-/// the arithmetic shift drops the bytes past `width` and sign-fills the rest.
 fn decimalWindow(window: *const [8]u8, width: usize) i64 {
     std.debug.assert(width >= 1 and width <= 8);
     const raw: i64 = @bitCast(std.mem.readInt(u64, window, .big));
@@ -3681,22 +3027,16 @@ fn decimalWindow(window: *const [8]u8, width: usize) i64 {
     return raw >> shift;
 }
 
-/// Converts the unscaled value of a DECIMAL stored as BYTE_ARRAY or
-/// FIXED_LEN_BYTE_ARRAY (big-endian two's complement) to i128. Values wider
-/// than 16 bytes must still fit in i128.
 fn decimalToI128(bytes: []const u8) error{DecimalOutOfRange}!i128 {
     if (bytes.len == 0) return 0;
     const negative = bytes[0] & 0x80 != 0;
     const extend: u8 = if (negative) 0xff else 0;
     var start: usize = 0;
     if (bytes.len > 16) {
-        // The extra leading bytes must be sign extension.
         start = bytes.len - 16;
         for (bytes[0..start]) |byte| if (byte != extend) return error.DecimalOutOfRange;
         if ((bytes[start] & 0x80 != 0) != negative) return error.DecimalOutOfRange;
     }
-    // Shifting the bytes in over all ones (negative) or all zeros gives the
-    // sign extension without a variable-length copy.
     var value: u128 = if (negative) std.math.maxInt(u128) else 0;
     for (bytes[start..]) |byte| value = (value << 8) | byte;
     return @bitCast(value);
@@ -3704,7 +3044,6 @@ fn decimalToI128(bytes: []const u8) error{DecimalOutOfRange}!i128 {
 
 // --- Filters ---
 
-/// A literal of a term.
 pub const Literal = union(enum) {
     signed: i64,
     unsigned: u64,
@@ -3712,7 +3051,6 @@ pub const Literal = union(enum) {
     bytes: []const u8,
 };
 
-/// Inclusive bounds of a `between` term.
 pub const Range = struct { lo: Literal, hi: Literal };
 
 pub const Op = union(enum) {
@@ -3726,28 +3064,20 @@ pub const Op = union(enum) {
     is_not_null,
 };
 
-/// One condition on one column, named by `field` or by `column`: one of the two is set.
 pub const Term = struct {
-    /// A flat top-level field, by its index among the root's children (`Reader.fieldIndex`).
     field: ?usize = null,
-    /// A leaf column, by its index in the file (`Reader.findColumn`), which may be inside
-    /// structs. A column inside a list has no value of its own for a row, so it is refused.
     column: ?usize = null,
     op: Op,
 };
 
 pub const PredicateError = error{ InvalidPredicate, UnsupportedPredicate };
 
-/// The facts about a leaf that decide how its literals compare.
 const FilterColumn = struct {
     physical: metadata.PhysicalType,
-    /// Integer annotated as unsigned.
     unsigned: bool = false,
-    /// A DECIMAL annotation. Decimals stored as bytes are not ordered as bytes.
     decimal: bool = false,
 };
 
-/// The column facts of a flat leaf and its schema node.
 fn columnOf(column: metadata.Column, node: metadata.SchemaNode) FilterColumn {
     return .{ .physical = column.physical_type, .unsigned = isUnsigned(node), .decimal = isDecimal(node) };
 }
@@ -3769,8 +3099,6 @@ fn isDecimal(node: metadata.SchemaNode) bool {
     return node.converted_type == .decimal;
 }
 
-/// Checks that `term` can be evaluated on `column`: the literal kinds match,
-/// the leaf type is ordered, and no comparison uses NaN.
 fn check(term: Term, column: FilterColumn) PredicateError!void {
     switch (term.op) {
         .is_null, .is_not_null => {},
@@ -3786,7 +3114,6 @@ fn check(term: Term, column: FilterColumn) PredicateError!void {
     }
 }
 
-/// The largest value of an integer leaf of `physical` width and the given sign.
 fn integerMax(physical: metadata.PhysicalType, unsigned: bool) i128 {
     return switch (physical) {
         .int32 => if (unsigned) std.math.maxInt(u32) else std.math.maxInt(i32),
@@ -3795,7 +3122,6 @@ fn integerMax(physical: metadata.PhysicalType, unsigned: bool) i128 {
     };
 }
 
-/// The value of an integer literal of either sign.
 fn integerLiteral(value: Literal) ?i128 {
     return switch (value) {
         .signed => |s| s,
@@ -3806,8 +3132,6 @@ fn integerLiteral(value: Literal) ?i128 {
 
 fn checkValue(column: FilterColumn, value: Literal) PredicateError!void {
     switch (column.physical) {
-        // A literal of the other sign must be within the leaf's range, so a
-        // negative literal never matches an unsigned leaf.
         .int32, .int64 => switch (value) {
             .signed => |s| if (column.unsigned and (s < 0 or s > integerMax(column.physical, true))) return error.InvalidPredicate,
             .unsigned => |u| if (!column.unsigned and u > integerMax(column.physical, false)) return error.InvalidPredicate,
@@ -3825,18 +3149,12 @@ fn checkValue(column: FilterColumn, value: Literal) PredicateError!void {
     }
 }
 
-/// What the column order of a leaf says about its min and max.
 const Order = enum {
-    /// The order is unknown, absent, or not one of the orders below: bounds are never used.
     unordered,
-    /// TYPE_ORDER: the leaf's type defines the order of its bounds.
     type_defined,
-    /// IEEE_754_TOTAL_ORDER on a FLOAT or DOUBLE leaf.
     ieee_754_total,
 };
 
-/// What one row group or page knows about a column: its row count, its null
-/// count when known, and its bounds when known.
 const Bounds = struct {
     rows: u64,
     nulls: ?u64 = null,
@@ -3845,8 +3163,6 @@ const Bounds = struct {
     order: Order = .type_defined,
 };
 
-/// Compares a stored bound with a literal. Null when the bound cannot be
-/// compared: a wrong length or a NaN.
 fn compareBound(column: FilterColumn, bytes: []const u8, value: Literal) ?std.math.Order {
     switch (column.physical) {
         .int32 => {
@@ -3892,8 +3208,6 @@ fn compareBound(column: FilterColumn, bytes: []const u8, value: Literal) ?std.ma
     }
 }
 
-/// Whether both bounds are NaN. Under IEEE 754 total order the bounds of a
-/// column are NaN only when every non-null value is NaN.
 fn allNaN(column: FilterColumn, min: ?[]const u8, max: ?[]const u8) bool {
     return isNanBound(column, min orelse return false) and isNanBound(column, max orelse return false);
 }
@@ -3906,14 +3220,9 @@ fn isNanBound(column: FilterColumn, bytes: []const u8) bool {
     };
 }
 
-/// The literal rounded to the width of a FLOAT column. A comparison that allows equality
-/// keeps every row with it that it keeps in DOUBLE. One that does not would lose the rows that
-/// lie between the two, so it takes the literal as it is.
 fn rounded(column: FilterColumn, value: Literal) Literal {
     return if (column.physical == .float and value == .float) .{ .float = @as(f32, @floatCast(value.float)) } else value;
 }
-
-// Each helper answers "may this bound allow the comparison"; an unknown bound allows it.
 
 fn minAtMost(column: FilterColumn, min: ?[]const u8, value: Literal) bool {
     const bound = min orelse return true;
@@ -3939,18 +3248,14 @@ fn maxAbove(column: FilterColumn, max: ?[]const u8, value: Literal) bool {
     return order == .gt;
 }
 
-/// Whether a row group or page with `bounds` may hold a row that matches `op`.
 fn mayMatch(op: Op, column: FilterColumn, bounds: Bounds) bool {
     switch (op) {
         .is_null => return if (bounds.nulls) |nulls| nulls > 0 else true,
         .is_not_null => return if (bounds.nulls) |nulls| nulls < bounds.rows else true,
         else => {},
     }
-    // A comparison never matches a null, so an all-null span has no match.
     if (bounds.nulls) |nulls| if (nulls >= bounds.rows) return false;
     if (bounds.order == .unordered) return true;
-    // A NaN matches no comparison with a non-NaN literal, so a span whose
-    // non-null values are all NaN has no match.
     if (bounds.order == .ieee_754_total and allNaN(column, bounds.min, bounds.max)) return false;
     return switch (op) {
         .eq => |value| minAtMost(column, bounds.min, value) and maxAtLeast(column, bounds.max, value),
@@ -3963,13 +3268,11 @@ fn mayMatch(op: Op, column: FilterColumn, bounds: Bounds) bool {
     };
 }
 
-/// A half-open span of rows in a row group.
 const Interval = struct {
     start: u64,
     end: u64,
 };
 
-/// Appends `start..end` to `list`, merging it into the last span when they touch.
 fn appendInterval(allocator: std.mem.Allocator, list: *std.ArrayList(Interval), start: u64, end: u64) std.mem.Allocator.Error!void {
     if (start >= end) return;
     if (list.items.len > 0 and list.items[list.items.len - 1].end == start) {
@@ -3979,9 +3282,6 @@ fn appendInterval(allocator: std.mem.Allocator, list: *std.ArrayList(Interval), 
     try list.append(allocator, .{ .start = start, .end = end });
 }
 
-/// The row spans of a row group's pages that may match `op`, from the
-/// ColumnIndex and the OffsetIndex of the same chunk. The two must describe
-/// the same pages. `rows` is the row group's row count.
 fn pageRanges(
     allocator: std.mem.Allocator,
     op: Op,
@@ -4012,14 +3312,12 @@ fn pageRanges(
     return list.toOwnedSlice(allocator);
 }
 
-/// A null count as a row count, or null when it is negative or above `rows`.
 fn countOf(count: i64, rows: u64) ?u64 {
     if (count < 0) return null;
     const value: u64 = @intCast(count);
     return if (value > rows) null else value;
 }
 
-/// The spans that lie in both `a` and `b`. Both lists are sorted and disjoint.
 fn intersect(allocator: std.mem.Allocator, a: []const Interval, b: []const Interval) std.mem.Allocator.Error![]Interval {
     var list: std.ArrayList(Interval) = .empty;
     errdefer list.deinit(allocator);
@@ -4041,7 +3339,6 @@ test "[unit] - [record batch]: only TYPE_ORDER and IEEE total order on a float g
     try std.testing.expectEqual(Order.type_defined, statsOrder(&orders, 0, .int64));
     try std.testing.expectEqual(Order.ieee_754_total, statsOrder(&orders, 1, .double));
     try std.testing.expectEqual(Order.ieee_754_total, statsOrder(&orders, 2, .float));
-    // IEEE total order on an integer, an INT96 order, an unknown order, and a leaf without an order are never used.
     try std.testing.expectEqual(Order.unordered, statsOrder(&orders, 1, .int64));
     try std.testing.expectEqual(Order.unordered, statsOrder(&orders, 3, .int96));
     try std.testing.expectEqual(Order.unordered, statsOrder(&orders, 4, .int64));
@@ -4069,7 +3366,6 @@ test "[unit] - [record batch]: compacts a window to the entries no batch has tak
     try std.testing.expectEqual(@as(usize, 2), kept.len);
     try std.testing.expectEqual(@as(i32, 12), kept[0]);
     try std.testing.expectEqual(@as(i32, 13), kept[1]);
-    // The buffer stays for the next batch, which fills it again.
     try std.testing.expectEqual(storage.ptr, leaf.pages.batch.value_bytes.allocatedSlice().ptr);
     try std.testing.expectEqual(storage.len, leaf.pages.batch.value_bytes.capacity);
 }
@@ -4082,7 +3378,6 @@ test "[property] - [record batch]: a shifted window holds what a copy of its ent
     var remap: std.ArrayList(u32) = .empty;
     defer remap.deinit(allocator);
     for (0..300) |round| {
-        // Lists of optional elements, or optional rows.
         const nested = round % 2 == 0;
         var window: ColumnChunk = .{ .layout = .spaced, .physical_type = ([_]metadata.PhysicalType{ .int64, .boolean, .byte_array })[round % 3] };
         defer window.deinit(allocator);
@@ -4147,7 +3442,6 @@ test "[unit] - [record batch]: a window moves into released storage with its ent
     try moveInto(allocator, &list, &storage, 1000);
     try std.testing.expectEqual(released, list.items.ptr);
     try std.testing.expectEqualSlices(u32, &.{ 7, 8, 9 }, list.items);
-    // Storage that is too small grows, and a list with the room keeps its buffer.
     try moveInto(allocator, &list, &storage, 2000);
     try std.testing.expect(list.capacity >= 2000);
     try std.testing.expectEqualSlices(u32, &.{ 7, 8, 9 }, list.items);
@@ -4173,10 +3467,8 @@ test "[failure] - [record batch]: a row group over the group budget fails and re
 
     var reader = try reader_mod.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
-    // A required int64 record costs 13 bytes: 4 for its entry, and 8 for the value and 1 for its validity byte.
     const group_cost = 13 * values.len;
     try std.testing.expectError(error.OutputTooLarge, readGroup(gpa, &reader, 0, null, group_cost - 1));
-    // The stored page fits this budget, but 769 of the 1,000 records do, so the batch stops early and the call still fails.
     try std.testing.expectError(error.OutputTooLarge, readGroup(gpa, &reader, 0, null, 10_000));
     var whole = try readGroup(gpa, &reader, 0, null, group_cost);
     defer whole.deinit();
@@ -4200,7 +3492,6 @@ test "[edge] - [record pool]: a released block stays only while the pool is open
 }
 
 test "[unit] - [int96]: converts Spark timestamps and rejects out-of-range days" {
-    // 2000-01-01T00:00:01: Julian day 2451545, one second into the day.
     var value: [12]u8 = undefined;
     std.mem.writeInt(i64, value[0..8], std.time.ns_per_s, .little);
     std.mem.writeInt(i32, value[8..12], 2_451_545, .little);
@@ -4254,7 +3545,6 @@ test "[unit] - [decimal]: a fixed-width window converts like the byte loop" {
         &.{ 0x80, 0, 0, 0, 0, 0, 0, 0 },
     };
     for (values) |value| {
-        // The bytes past the value hold garbage: the conversion must shift them out.
         var window: [8]u8 = @splat(0xee);
         @memcpy(window[0..value.len], value);
         try std.testing.expectEqual(try decimalToI128(value), decimalWindow(&window, value.len));
@@ -4267,7 +3557,6 @@ test "[unit] - [predicate]: checks literal kinds against the leaf type" {
     const uint32: FilterColumn = .{ .physical = .int32, .unsigned = true };
     try check(.{ .field = 0, .op = .{ .eq = .{ .signed = 1 } } }, int64);
     try check(.{ .field = 0, .op = .{ .ge = .{ .unsigned = 1 } } }, uint32);
-    // A literal of the other sign is accepted within the leaf's range.
     try check(.{ .field = 0, .op = .{ .eq = .{ .unsigned = 1 } } }, int64);
     try check(.{ .field = 0, .op = .{ .eq = .{ .signed = std.math.maxInt(u32) } } }, uint32);
     try check(.{ .field = 0, .op = .{ .eq = .{ .unsigned = std.math.maxInt(i32) } } }, int32);
@@ -4321,8 +3610,6 @@ test "[unit] - [predicate]: NaN and malformed bounds never prune" {
     var one: [8]u8 = undefined;
     std.mem.writeInt(u64, &nan_bytes, @bitCast(std.math.nan(f64)), .little);
     std.mem.writeInt(u64, &one, @bitCast(@as(f64, 1.0)), .little);
-    // A NaN minimum disables the minimum side: `< 0` keeps the span, and the
-    // maximum (1.0) still prunes `> 100`.
     const nan_min: Bounds = .{ .rows = 4, .nulls = 0, .min = &nan_bytes, .max = &one };
     try std.testing.expect(mayMatch(.{ .lt = .{ .float = 0.0 } }, column, nan_min));
     try std.testing.expect(!mayMatch(.{ .gt = .{ .float = 100.0 } }, column, nan_min));
@@ -4332,8 +3619,6 @@ test "[unit] - [predicate]: NaN and malformed bounds never prune" {
 
 test "[unit] - [predicate]: a FLOAT row stays when either width of the literal matches it" {
     const column: FilterColumn = .{ .physical = .float };
-    // The FLOAT nearest 0.1 lies above it, and the one nearest 0.3 above it too; the one nearest
-    // 0.7 lies below it.
     for ([_]f64{ 0.1, 0.3, 0.7, 0.5 }) |literal| {
         const value: f32 = @floatCast(literal);
         var stored: [4]u8 = undefined;
@@ -4356,7 +3641,6 @@ test "[unit] - [predicate]: byte bounds compare in unsigned byte order" {
     try std.testing.expect(mayMatch(.{ .eq = .{ .bytes = "Bob" } }, column, bounds));
     try std.testing.expect(!mayMatch(.{ .eq = .{ .bytes = "Zed" } }, column, bounds));
     try std.testing.expect(!mayMatch(.{ .lt = .{ .bytes = "Al" } }, column, bounds));
-    // Bytes above 0x7f sort above ASCII, as they do in the unsigned order.
     try std.testing.expect(!mayMatch(.{ .ge = .{ .bytes = "\xff" } }, column, bounds));
 }
 
@@ -4383,7 +3667,6 @@ test "[unit] - [predicate]: page ranges merge adjacent matching pages" {
         .{ .offset = 40, .compressed_size = 10, .first_row = 20 },
         .{ .offset = 60, .compressed_size = 10, .first_row = 30 },
     };
-    // Page k holds values 10k..10k+9, except page 2, which is all null.
     var page_min: [4][8]u8 = undefined;
     var page_max: [4][8]u8 = undefined;
     for (0..4) |page| {
@@ -4415,12 +3698,10 @@ test "[unit] - [predicate]: under IEEE total order a span of NaN bounds matches 
     try std.testing.expect(!mayMatch(.{ .le = .{ .float = 1.0 } }, column, span));
     try std.testing.expect(!mayMatch(.{ .gt = .{ .float = -1.0e300 } }, column, span));
     try std.testing.expect(!mayMatch(.{ .between = .{ .lo = .{ .float = -1.0 }, .hi = .{ .float = 1.0 } } }, column, span));
-    // Nulls do not match a comparison either, and the null tests still see them.
     const with_nulls: Bounds = .{ .rows = 4, .nulls = 1, .min = &nan_bytes, .max = &nan_bytes, .order = .ieee_754_total };
     try std.testing.expect(!mayMatch(.{ .ge = .{ .float = 0.0 } }, column, with_nulls));
     try std.testing.expect(mayMatch(.is_null, column, with_nulls));
     try std.testing.expect(mayMatch(.is_not_null, column, with_nulls));
-    // Under TYPE_ORDER a NaN bound says nothing, so the span may match.
     var type_defined = span;
     type_defined.order = .type_defined;
     try std.testing.expect(mayMatch(.{ .eq = .{ .float = 0.0 } }, column, type_defined));
@@ -4461,16 +3742,11 @@ const test_schema = [_]metadata.SchemaNode{
     .{ .name = "i64", .physical_type = .int64, .repetition = .required },
 };
 
-/// Sets bit `i` of `bitmap`. Arrow stores validity and booleans as bit `i % 8`
-/// of byte `i / 8`, least significant first. The checks read bits with the same
-/// rule, written out here rather than shared with the production bit helpers.
 fn setBit(bitmap: []u8, i: usize, value: bool) void {
     const mask = @as(u8, 1) << @intCast(i % 8);
     if (value) bitmap[i / 8] |= mask else bitmap[i / 8] &= ~mask;
 }
 
-/// A spaced leaf whose rows are valid where `valid` says, or where `levels`
-/// reaches `max_def` when `max_def` is above 1, as the decoder builds it.
 fn testLeaf(allocator: std.mem.Allocator, physical: metadata.PhysicalType, type_length: u32, max_def: u16, valid: []const bool, levels: []const u16) !reader_mod.ColumnChunk {
     const rows = if (max_def > 1) levels.len else valid.len;
     var batch: reader_mod.ColumnChunk = .{ .physical_type = physical, .type_length = type_length, .max_definition_level = max_def, .len = rows, .value_count = rows, .row_count = rows };
@@ -4506,9 +3782,6 @@ fn appendTestStrings(allocator: std.mem.Allocator, batch: *reader_mod.ColumnChun
     }
 }
 
-/// Builds the leaves of `test_schema` in leaf order. Null slots hold zero, an
-/// empty byte array, or zero bytes, as the decoder leaves them. The struct's
-/// children have definition levels, and the struct is null where its level is 0.
 fn buildTestLeaves(allocator: std.mem.Allocator, batches: *[test_leaves]reader_mod.ColumnChunk) !void {
     const all: [test_rows]bool = @splat(true);
     const nothing = [_]u16{};
@@ -4573,7 +3846,6 @@ fn deinitTestLeaves(allocator: std.mem.Allocator, batches: *[test_leaves]reader_
     for (batches) |*batch| batch.deinit(allocator);
 }
 
-/// Assembles rows `[start, start + rows)` of `batches`, one batch per leaf.
 fn assembleRange(allocator: std.mem.Allocator, plan: *Plan, batches: *[test_leaves]reader_mod.ColumnChunk, start: usize, rows: usize) AssembleError!arrow.Array {
     for (plan.columns, 0..) |*column, i| column.* = .{ .batch = &batches[i], .entry = start, .entry_end = start + rows, .slot = start, .slot_end = start + rows };
     return assemble(allocator, plan, rows, null, &.{});
@@ -4589,7 +3861,6 @@ fn bytesOf(pointer: ?*const anyopaque, len: usize) []const u8 {
     return bytes[0..len];
 }
 
-/// Width in bytes of one value of an Arrow fixed-width format string.
 fn formatWidth(format: []const u8) usize {
     if (std.mem.startsWith(u8, format, "w:")) return std.fmt.parseInt(usize, format[2..], 10) catch unreachable;
     if (std.mem.startsWith(u8, format, "d:")) return 16;
@@ -4605,8 +3876,6 @@ fn formatWidth(format: []const u8) usize {
     };
 }
 
-/// Checks that `actual` equals `expected` in length, nulls, validity, and the
-/// bytes each format defines, recursively.
 fn expectSameArray(schema: *const arrow.Schema, expected: *const arrow.Array, actual: *const arrow.Array) !void {
     const format = std.mem.span(schema.format.?);
     const len: usize = @intCast(expected.length);
@@ -4653,7 +3922,6 @@ test "[unit] - [record]: column copies match the per-record path on every flat l
     var exported = try plan.exportSchema(allocator);
     defer exported.release.?(&exported);
 
-    // The full range, and a slice that starts inside the struct's null run.
     for ([_][2]usize{ .{ 0, test_rows }, .{ 2, 6 } }) |range| {
         plan.by_column = true;
         var copied = try assembleRange(allocator, &plan, &batches, range[0], range[1]);
@@ -4678,7 +3946,6 @@ test "[failure] - [record]: the array comparison refuses a changed value" {
     defer if (reference.release) |release| release(&reference);
     var changed = try assembleRange(allocator, &plan, &batches, 0, test_rows);
     defer if (changed.release) |release| release(&changed);
-    // The first leaf is the required int32 column; this flips the low bit of its first value.
     const values: [*]u8 = @ptrCast(@constCast(changed.children.?[0].buffers.?[1].?));
     values[0] ^= 1;
     try std.testing.expectError(error.TestExpectedEqual, expectSameArray(&exported, &reference, &changed));
@@ -4688,14 +3955,12 @@ test "[edge] - [record]: narrowInt32 accepts the bounds of each narrow type and 
     inline for (.{ i8, u8, i16, u16 }) |T| {
         const low: i32 = if (@typeInfo(T).int.signedness == .signed) std.math.minInt(T) else 0;
         const high: i32 = std.math.maxInt(T);
-        // Eleven values: one vector of eight, then a three-value tail, with the bounds in both.
         const values = [_]i32{ low, high, 0, low, high, high, low, 1, low, high, 0 };
         var source: [values.len * 4]u8 = undefined;
         var out: [values.len]T = undefined;
         for (values, 0..) |value, i| std.mem.writeInt(i32, source[i * 4 ..][0..4], value, .little);
         try std.testing.expect(narrowInt32(T, &out, &source));
         for (values, out) |value, item| try std.testing.expectEqual(value, @as(i32, item));
-        // One value past either bound, in a vector lane and in the tail.
         for ([_]usize{ 5, 9 }) |at| {
             for ([_]i32{ high + 1, low - 1 }) |past| {
                 var changed = values;
@@ -4716,8 +3981,6 @@ test "[unit] - [record]: a flat struct's children are null where the struct is" 
     defer plan.deinit();
     var array = try assembleRange(allocator, &plan, &batches, 0, test_rows);
     defer if (array.release) |release| release(&array);
-    // Group rows 2 and 6 are null, and so are their children there. Each child
-    // also has its own nulls: rows 1 and 4 for the INT32, row 5 for the text.
     const group = array.children.?[11];
     try std.testing.expectEqual(@as(i64, 2), group.null_count);
     const inner = group.children.?[0];
@@ -4726,7 +3989,6 @@ test "[unit] - [record]: a flat struct's children are null where the struct is" 
     try std.testing.expectEqual(@as(i64, 3), text.null_count);
     try std.testing.expect(!validAt(inner, 2) and !validAt(inner, 6) and !validAt(text, 2) and !validAt(text, 6));
     try std.testing.expect(validAt(inner, 0) and validAt(text, 0));
-    // The INT16 column keeps its two-byte values.
     const i16_values: [*]align(1) const i16 = @ptrCast(array.children.?[1].buffers.?[1].?);
     try std.testing.expectEqual(@as(i16, -2000), i16_values[5]);
 }
@@ -4760,7 +4022,6 @@ test "[failure] - [record]: refuses a null struct whose child holds a value on b
         .{ .name = "a", .physical_type = .int32, .repetition = .optional },
         .{ .name = "b", .physical_type = .int32, .repetition = .optional },
     };
-    // Row 0 has the struct null (its first child's level is 0), but the second child holds a value.
     var a = try testLeaf(allocator, .int32, 0, 2, &.{}, &.{ 0, 2, 1 });
     defer a.deinit(allocator);
     try appendTestValues(i32, allocator, &a, &.{ 0, 2, 0 });
@@ -4792,9 +4053,6 @@ test "[failure] - [record]: flat assembly survives every allocation failure" {
     try std.testing.checkAllAllocationFailures(allocator, assembleFixture, .{&batches});
 }
 
-/// A repeated int32 leaf from its level entries. `values` holds one value per
-/// slot, which is one per entry at or above `element_def`; a slot is valid where
-/// its definition level is `max_def`.
 fn repeatedLeaf(allocator: std.mem.Allocator, max_def: u16, max_rep: u16, element_def: u16, defs: []const u16, reps: []const u16, values: []const i32) !reader_mod.ColumnChunk {
     var batch: reader_mod.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = max_def, .max_repetition_level = max_rep, .element_definition_level = element_def, .len = defs.len };
     try batch.def_levels.appendSlice(allocator, defs);
@@ -4823,8 +4081,6 @@ fn repeatedLeaf(allocator: std.mem.Allocator, max_def: u16, max_rep: u16, elemen
     return batch;
 }
 
-/// The leaf range of records `[from, to)` of a repeated batch: its entries and
-/// slots, counted from the record starts. Records start at repetition level 0.
 fn recordColumn(batch: *const reader_mod.ColumnChunk, from: usize, to: usize) LeafWindow {
     var column: LeafWindow = .{ .batch = batch, .entry = batch.len, .entry_end = batch.len, .slot = batch.value_count, .slot_end = batch.value_count };
     var record: usize = 0;
@@ -4847,8 +4103,6 @@ fn recordColumn(batch: *const reader_mod.ColumnChunk, from: usize, to: usize) Le
     return column;
 }
 
-/// Assembles the record ranges of `batches` with the bulk path and with the
-/// per-record reference, and checks that both give the same arrays.
 fn expectBulkMatchesReference(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, batches: []reader_mod.ColumnChunk, records: usize) !void {
     var plan = try Plan.init(allocator, schema, batches.len, null, null, &.{}, &.{});
     defer plan.deinit();
@@ -4869,7 +4123,6 @@ fn expectBulkMatchesReference(allocator: std.mem.Allocator, schema: []const meta
     }
 }
 
-/// The offsets of a list or map array, as `count + 1` values.
 fn offsetsOf(array: *const arrow.Array, count: usize) []const i32 {
     const offsets: [*]const i32 = @ptrCast(@alignCast(array.buffers.?[1].?));
     return offsets[0 .. count + 1];
@@ -4877,7 +4130,6 @@ fn offsetsOf(array: *const arrow.Array, count: usize) []const i32 {
 
 test "[unit] - [record]: a list's offsets and elements match the per-record path" {
     const allocator = std.testing.allocator;
-    // Rows: null, empty, [1, null, 3], empty, [null], [7].
     const schema = [_]metadata.SchemaNode{
         .{ .name = "schema", .num_children = 1 },
         .{ .name = "xs", .repetition = .optional, .num_children = 1, .logical_type = .list },
@@ -4901,7 +4153,6 @@ test "[unit] - [record]: a list's offsets and elements match the per-record path
 
 test "[unit] - [record]: a list of nullable structs matches the per-record path" {
     const allocator = std.testing.allocator;
-    // Rows: null list, [{a: 1, b: 2}, null], empty, [{a: null, b: 5}].
     const schema = [_]metadata.SchemaNode{
         .{ .name = "schema", .num_children = 1 },
         .{ .name = "xs", .repetition = .optional, .num_children = 1, .logical_type = .list },
@@ -4941,7 +4192,6 @@ test "[failure] - [record]: a list of nullable structs refuses a null struct who
         .{ .name = "a", .physical_type = .int32, .repetition = .optional },
         .{ .name = "b", .physical_type = .int32, .repetition = .optional },
     };
-    // The null struct of row 1 has its second child at definition 3, above the struct's 2.
     var batches = [_]reader_mod.ColumnChunk{
         try repeatedLeaf(allocator, 4, 1, 2, &.{ 0, 4, 2, 1, 3 }, &.{ 0, 0, 1, 0, 0 }, &.{ 1, 0, 0 }),
         try repeatedLeaf(allocator, 4, 1, 2, &.{ 0, 4, 3, 1, 4 }, &.{ 0, 0, 1, 0, 0 }, &.{ 2, 0, 5 }),
@@ -4958,7 +4208,6 @@ test "[failure] - [record]: a list of nullable structs refuses a null struct who
 
 test "[unit] - [record]: a list of lists matches the per-record path" {
     const allocator = std.testing.allocator;
-    // Rows: null, empty, [[1, 2], null, []], [[5]], [[null]].
     const schema = [_]metadata.SchemaNode{
         .{ .name = "schema", .num_children = 1 },
         .{ .name = "xss", .repetition = .optional, .num_children = 1, .logical_type = .list },

@@ -87,7 +87,7 @@ view rows=256 ids 512 to 767
 view rows=232 ids 768 to 999
 ```
 
-Each view here is one page. The cursor allowed 300 rows, but every view stopped at its page's end. The cursor keeps the largest page, dictionary, and scratch it has seen and reuses them, so its memory follows the page size, not the row group size ([Memory and limits](Memory-and-Limits#cursors-and-record-streams)). A Snappy page of 256 KiB or more is read in steps, so it comes in views of at most 8,192 rows.
+Each view here is one page. The cursor allowed 300 rows, but every view stopped at its page's end. The cursor keeps the largest page, dictionary, and scratch it has seen and reuses them, so its memory follows the page size, not the row group size ([Memory and limits](Memory-and-Limits#cursors-and-record-streams)). A Snappy page of 128 KiB or more is read in steps, so it comes in views of at most 4,096 rows.
 
 - A view is valid until the cursor's next call. `view.copy(allocator)` returns an independent `ColumnChunk` to keep.
 - When every row a view covers holds a value, the values of a PLAIN fixed-width page are read where the page lies, in the source buffer or the cursor's page buffer, so the view costs no copy of them.

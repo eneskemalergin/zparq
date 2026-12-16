@@ -1,11 +1,11 @@
 //! Runs one program and appends a line to a file: the program's peak memory in KiB, and its
-//! processor time and wall time in microseconds. zebrac runs the batches and counts
-//! instructions; this adds what it does not measure.
+//! processor time and wall time in microseconds. zebrac runs the batches and counts instructions;
+//! this adds what it does not measure.
 //!
 //!     usage FILE /PATH/TO/PROGRAM [ARG...]
 //!
-//! The program starts from this small process, so its peak is its own and not that of the
-//! harness. The exit status is the program's, or 127 when it did not run.
+//! The program starts from this small process, so its peak is its own and not that of the harness.
+//! The exit status is the program's, or 127 when it did not run.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -18,11 +18,9 @@ pub fn main(init: std.process.Init.Minimal) noreturn {
     const child = linux.fork();
     if (linux.errno(child) != .SUCCESS) end("usage: cannot fork\n");
     if (child == 0) {
-        // The kernel ends the argument list with a null, so its tail is a list as well.
         _ = linux.execve(argv[2], @ptrCast(argv.ptr + 2), @ptrCast(init.environ.block.slice.ptr));
         end("usage: the program did not start\n");
     }
-    // Zig 0.17 has the status as a signed number, and Zig 0.16 as an unsigned one.
     var raw: if (builtin.zig_version.minor >= 17) i32 else u32 = 0;
     var used: linux.rusage = undefined;
     while (linux.errno(linux.wait4(@intCast(child), &raw, 0, &used)) == .INTR) {}

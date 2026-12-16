@@ -1,17 +1,17 @@
-//! A shared library that hands the rows of a Parquet file to another language as an Arrow C
-//! stream. `read_library.py` reads it with PyArrow, and DuckDB, Polars, and R take the same stream.
+//! A shared library that hands the rows of a Parquet file to another language as an Arrow C stream.
+//! `read_library.py` reads it with PyArrow, and DuckDB, Polars, and R take the same stream.
+//!
+//! `parquet_open` fills the stream and gives what the stream reads from, or null when that fails.
+//! It is for `parquet_close`, once the stream is released.
 
 const std = @import("std");
 const zparq = @import("zparq");
 
 const gpa = std.heap.c_allocator;
-/// The file calls of one thread; zparq starts none of its own.
 var threaded: std.Io.Threaded = .init_single_threaded;
 
-/// An open file and its reader, which the stream reads from. Close it after the stream.
 const Source = struct { file: std.Io.File, reader: zparq.Reader };
 
-/// Opens a file and fills `stream` with its rows. Returns null when that fails.
 export fn parquet_open(path: [*:0]const u8, stream: *zparq.arrow.Stream) ?*Source {
     return open(std.mem.span(path), stream) catch null;
 }

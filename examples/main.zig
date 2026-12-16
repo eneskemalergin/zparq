@@ -1,16 +1,4 @@
-//! The example programs of the wiki: each command is one function, and a page shows it.
-//!
-//!   inspect FILE             what a file says about itself; - reads it from standard input
-//!   sum FILE COLUMN          one int32 column, a page at a time
-//!   rows FILE FIRST END      the rows from one position up to another
-//!   lookup FILE KEY          the rows with a key, found in one column
-//!   member ZIP NAME          a Parquet file inside a ZIP archive
-//!   write OUT                a table from the slices of a program
-//!   convert OUT FILE...      files again as one, with other settings
-//!   lists OUT                nested rows from Arrow arrays
-//!   copy FILE OUT            three columns by column views
-//!   ipc FILE OUT             a file as Arrow IPC
-//!   levels, cursor, records, batches, filter, arrow      what a page explains, on one file
+//! The example programs of the wiki. Each command is one function, and a page shows it.
 //!
 //! The inputs are files of `tests/data`, and the outputs go to the path given.
 
@@ -19,9 +7,32 @@ const zparq = @import("zparq");
 
 const Out = *std.Io.Writer;
 
+const usage =
+    \\inspect FILE             what a file says about itself; - reads it from standard input
+    \\sum FILE COLUMN          one int32 column, a page at a time
+    \\rows FILE FIRST END      the rows from one position up to another
+    \\lookup FILE KEY          the rows with a key, found in one column
+    \\member ZIP NAME          a Parquet file inside a ZIP archive
+    \\write OUT                a table from the slices of a program
+    \\convert OUT FILE...      files again as one, with other settings
+    \\lists OUT                nested rows from Arrow arrays
+    \\copy FILE OUT            three columns by column views
+    \\ipc FILE OUT             a file as Arrow IPC
+    \\levels FILE              the levels and slots of a list, the first column
+    \\cursor FILE ROWS         the first column in views of at most ROWS
+    \\records FILE             the levels of each record of the first field
+    \\batches FILE ROWS        the first field in batches of at most ROWS
+    \\filter FILE FROM TO      the first field where it is between two numbers
+    \\arrow FILE               the Arrow name and format of every field
+    \\
+;
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len < 3) return error.InvalidArgument;
+    if (args.len < 3) {
+        std.debug.print("{s}", .{usage});
+        return error.InvalidArgument;
+    }
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     const out = &stdout.interface;
@@ -42,26 +53,27 @@ pub fn main(init: std.process.Init) !void {
     defer reader.deinit();
     if (std.mem.eql(u8, command, "inspect")) return inspect(out, &reader);
     if (std.mem.eql(u8, command, "sum")) return sum(out, &reader, try operand(args, 3));
-    if (std.mem.eql(u8, command, "rows")) return printRows(init.gpa, out, &reader, try std.fmt.parseInt(u64, try operand(args, 3), 10), try std.fmt.parseInt(u64, try operand(args, 4), 10));
-    if (std.mem.eql(u8, command, "lookup")) return lookup(init.gpa, out, &reader, try std.fmt.parseInt(i32, try operand(args, 3), 10));
+    if (std.mem.eql(u8, command, "rows")) return printRows(init.gpa, out, &reader, try numberAt(u64, args, 3), try numberAt(u64, args, 4));
+    if (std.mem.eql(u8, command, "lookup")) return lookup(init.gpa, out, &reader, try numberAt(i32, args, 3));
     if (std.mem.eql(u8, command, "levels")) return levels(init.gpa, out, &reader);
-    if (std.mem.eql(u8, command, "cursor")) return cursor(out, &reader, try std.fmt.parseInt(usize, try operand(args, 3), 10));
+    if (std.mem.eql(u8, command, "cursor")) return cursor(out, &reader, try numberAt(usize, args, 3));
     if (std.mem.eql(u8, command, "records")) return rowRecords(init.gpa, out, &reader);
-    if (std.mem.eql(u8, command, "batches")) return batches(init.gpa, out, &reader, try std.fmt.parseInt(usize, try operand(args, 3), 10));
-    if (std.mem.eql(u8, command, "filter")) return filter(init.gpa, out, &reader, try std.fmt.parseInt(i64, try operand(args, 3), 10), try std.fmt.parseInt(i64, try operand(args, 4), 10));
+    if (std.mem.eql(u8, command, "batches")) return batches(init.gpa, out, &reader, try numberAt(usize, args, 3));
+    if (std.mem.eql(u8, command, "filter")) return filter(init.gpa, out, &reader, try numberAt(i64, args, 3), try numberAt(i64, args, 4));
     if (std.mem.eql(u8, command, "arrow")) return arrowTypes(init.gpa, out, &reader);
     if (std.mem.eql(u8, command, "copy")) return copy(init, &reader, try operand(args, 3));
     if (std.mem.eql(u8, command, "ipc")) return ipcFile(init, &reader, try operand(args, 3));
     return error.InvalidArgument;
 }
 
-/// The argument at `index`, which the command needs.
 fn operand(args: []const [:0]const u8, index: usize) error{InvalidArgument}![]const u8 {
     return if (index < args.len) args[index] else error.InvalidArgument;
 }
 
-/// What a file says about itself: its rows, its writer, and the type, codec, stored bytes, nulls,
-/// and dictionary of each leaf column. Only the footer is read.
+fn numberAt(comptime T: type, args: []const [:0]const u8, index: usize) !T {
+    return std.fmt.parseInt(T, try operand(args, index), 10);
+}
+
 fn inspect(out: Out, reader: *const zparq.Reader) !void {
     const file = reader.metadata;
     try out.print("{d} rows in {d} row groups, by {s}\n", .{ file.num_rows, file.row_groups.len, file.created_by orelse "an unnamed writer" });
@@ -81,8 +93,6 @@ fn inspect(out: Out, reader: *const zparq.Reader) !void {
     }
 }
 
-/// Inspects a file that a pipe brings, which is read into memory first: a Parquet file ends with
-/// its footer, so it cannot be read from front to back.
 fn inspectInput(init: std.process.Init, out: Out) !void {
     var buffer: [64 * 1024]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(init.io, &buffer);
@@ -93,8 +103,6 @@ fn inspectInput(init: std.process.Init, out: Out) !void {
     try inspect(out, &reader);
 }
 
-/// The sum of an int32 column over the whole file. A cursor holds one page at a time, so the
-/// memory does not grow with the file.
 fn sum(out: Out, reader: *const zparq.Reader, name: []const u8) !void {
     const column = reader.findColumn(name) orelse return error.NoSuchColumn;
     var pages = try zparq.ColumnCursor.init(reader, 0, column, .{});
@@ -105,7 +113,6 @@ fn sum(out: Out, reader: *const zparq.Reader, name: []const u8) !void {
     for (0..reader.metadata.row_groups.len) |group| {
         if (group > 0) try pages.select(group, column);
         while (try pages.next()) |view| {
-            // A null row's slot holds zero, so the sum needs no test.
             for (try view.values(i32)) |value| total += value;
             count += view.len;
             nulls += view.nullCount();
@@ -114,7 +121,6 @@ fn sum(out: Out, reader: *const zparq.Reader, name: []const u8) !void {
     try out.print("rows={d} nulls={d} sum={d}\n", .{ count, nulls, total });
 }
 
-/// Prints the rows from `first` up to `end`, counted over the whole file.
 fn printRows(gpa: std.mem.Allocator, out: Out, reader: *const zparq.Reader, first: u64, end: u64) !void {
     var ranges: std.ArrayList(zparq.RowRange) = .empty;
     defer ranges.deinit(gpa);
@@ -132,8 +138,6 @@ fn printRows(gpa: std.mem.Allocator, out: Out, reader: *const zparq.Reader, firs
     }
 }
 
-/// Prints the first and the last row whose `key` is `wanted`. The key column alone is read to find
-/// them, and the other columns only where the rows are.
 fn lookup(gpa: std.mem.Allocator, out: Out, reader: *const zparq.Reader, wanted: i32) !void {
     const key = reader.fieldIndex("key").?;
     const equal = [_]zparq.predicate.Term{.{ .field = key, .op = .{ .eq = .{ .signed = wanted } } }};
@@ -163,13 +167,11 @@ fn lookup(gpa: std.mem.Allocator, out: Out, reader: *const zparq.Reader, wanted:
     try out.print("rows={d} ranges={d}\n", .{ count, found.items.len });
 }
 
-/// Opens a Parquet file that lies uncompressed in a ZIP archive, in place: nothing is extracted.
 fn openMember(init: std.process.Init, archive: std.Io.File, name: []const u8) !zparq.Reader {
     var buffer: [4096]u8 = undefined;
     var input = archive.reader(init.io, &buffer);
     var members = try std.zip.Iterator.init(&input);
     while (try members.next()) |member| {
-        // The name of a member stands before its bytes, after a header of a fixed size.
         try input.seekTo(member.file_offset);
         const header = try input.interface.takeStruct(std.zip.LocalFileHeader, .little);
         if (header.filename_len != name.len or !std.mem.eql(u8, try input.interface.take(name.len), name)) continue;
@@ -180,7 +182,6 @@ fn openMember(init: std.process.Init, archive: std.Io.File, name: []const u8) !z
     return error.NoSuchMember;
 }
 
-/// The levels and slots of the first leaf, row by row.
 fn levels(gpa: std.mem.Allocator, out: Out, reader: *zparq.Reader) !void {
     var batch = try reader.readColumn(gpa, 0, 0, .{});
     defer batch.deinit(gpa);
@@ -208,7 +209,6 @@ fn levels(gpa: std.mem.Allocator, out: Out, reader: *zparq.Reader) !void {
     }
 }
 
-/// Batches of field 0 (an int64 id) with at most `max_rows` rows each.
 fn batches(gpa: std.mem.Allocator, out: Out, reader: *zparq.Reader, max_rows: usize) !void {
     var stream = try zparq.RecordBatchReader.init(gpa, reader, .{ .fields = &.{0}, .max_rows = max_rows });
     defer stream.deinit();
@@ -218,7 +218,6 @@ fn batches(gpa: std.mem.Allocator, out: Out, reader: *zparq.Reader, max_rows: us
     }
 }
 
-/// Rows of field 0 that a `between lo and hi` filter returns, batch by batch.
 fn filter(gpa: std.mem.Allocator, out: Out, reader: *zparq.Reader, lo: i64, hi: i64) !void {
     const terms = [_]zparq.predicate.Term{.{ .field = 0, .op = .{ .between = .{ .lo = .{ .signed = lo }, .hi = .{ .signed = hi } } } }};
     var stream = try zparq.RecordBatchReader.init(gpa, reader, .{ .fields = &.{0}, .filter = &terms });
@@ -234,7 +233,6 @@ fn filter(gpa: std.mem.Allocator, out: Out, reader: *zparq.Reader, lo: i64, hi: 
     try out.print("returned={d} matching={d}\n", .{ returned, matching });
 }
 
-/// The Arrow name and format of every field of row group 0.
 fn arrowTypes(gpa: std.mem.Allocator, out: Out, reader: *zparq.Reader) !void {
     var exported = try zparq.readRowGroup(gpa, reader, 0);
     defer exported.deinit();
@@ -245,7 +243,6 @@ fn arrowTypes(gpa: std.mem.Allocator, out: Out, reader: *zparq.Reader) !void {
     }
 }
 
-/// Copies three columns of a flat file into a new file, Zstd pages in v2 format.
 fn copy(init: std.process.Init, reader: *zparq.Reader, path: []const u8) !void {
     const gpa = init.gpa;
     const fields = [_]zparq.writer.Field{
@@ -271,7 +268,6 @@ fn copy(init: std.process.Init, reader: *zparq.Reader, path: []const u8) !void {
     try writer.finish();
 }
 
-/// Writes three rows, an id and a list of numbers, from Arrow arrays over the program's own memory.
 fn writeLists(init: std.process.Init, path: []const u8) !void {
     const arrow = zparq.arrow;
     var id: arrow.Schema = .{ .name = "id", .format = "l" };
@@ -281,11 +277,9 @@ fn writeLists(init: std.process.Init, path: []const u8) !void {
     var fields = [_]*arrow.Schema{ &id, &numbers };
     const schema: arrow.Schema = .{ .format = "+s", .n_children = 2, .children = &fields };
 
-    // Row i has the values from offsets[i] to offsets[i + 1], so the second row has none.
     const ids = [_]i64{ 1, 2, 3 };
     const offsets = [_]i32{ 0, 2, 2, 5 };
     const values = [_]f64{ 1.5, 2.5, 3.5, 4.5, 5.5 };
-    // The first buffer of an array says which rows are null. Null for it means that none is.
     var id_array: arrow.Array = .{ .length = 3, .n_buffers = 2, .buffers = &.{ null, &ids } };
     var value_array: arrow.Array = .{ .length = 5, .n_buffers = 2, .buffers = &.{ null, &values } };
     var element_arrays = [_]*arrow.Array{&value_array};
@@ -303,7 +297,6 @@ fn writeLists(init: std.process.Init, path: []const u8) !void {
     try writer.finish();
 }
 
-/// Writes 10,000 readings of four sensors, from slices that the program holds.
 fn writeReadings(init: std.process.Init, path: []const u8) !void {
     const arrow = zparq.arrow;
     const count = 10_000;
@@ -320,13 +313,12 @@ fn writeReadings(init: std.process.Init, path: []const u8) !void {
     for (0..count) |i| {
         time[i] = 1_765_584_000_000_000 + @as(i64, @intCast(i)) * 10_000_000;
         temperature[i] = @as(f64, @floatFromInt(200 + (i * 7) % 90)) / 10;
-        // One reading in 50 is missing. Bit i of `present` says whether row i has a value.
-        if (i % 50 == 49) nulls += 1 else present[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+        const is_missing = i % 50 == 49;
+        if (is_missing) nulls += 1 else present[i / 8] |= @as(u8, 1) << @intCast(i % 8);
         try name_bytes.appendSlice(arena, names[i % 4]);
         name_ends[i + 1] = @intCast(name_bytes.items.len);
     }
 
-    // The columns: their names and Arrow types, and then their buffers, which stay where they are.
     var time_field: arrow.Schema = .{ .name = "time", .format = "tsu:UTC" };
     var sensor_field: arrow.Schema = .{ .name = "sensor", .format = "u" };
     var temperature_field: arrow.Schema = .{ .name = "temperature", .format = "g", .flags = 2 };
@@ -349,8 +341,6 @@ fn writeReadings(init: std.process.Init, path: []const u8) !void {
     try writer.finish();
 }
 
-/// Writes the rows of one file after the other into a new file, in the smallest encodings and with
-/// the first file's key-value metadata. The files must have the same columns.
 fn convert(init: std.process.Init, out: Out, path: []const u8, inputs: []const [:0]const u8) !void {
     const file = try std.Io.Dir.cwd().createFile(init.io, path, .{});
     defer file.close(init.io);
@@ -385,7 +375,6 @@ fn convert(init: std.process.Init, out: Out, path: []const u8, inputs: []const [
     try out.print("{s}: {d} bytes\n", .{ path, try file.length(init.io) });
 }
 
-/// Writes every row group of a file as an Arrow IPC file.
 fn ipcFile(init: std.process.Init, reader: *zparq.Reader, path: []const u8) !void {
     const gpa = init.gpa;
     var records = try zparq.RecordBatchReader.init(gpa, reader, .{ .max_rows = 1000 });
@@ -407,7 +396,6 @@ fn ipcFile(init: std.process.Init, reader: *zparq.Reader, path: []const u8) !voi
     try writer.finish();
 }
 
-/// Views of the first column of row group 0 (an int64 id), at most `max_rows` each.
 fn cursor(out: Out, reader: *zparq.Reader, max_rows: usize) !void {
     var column = try zparq.ColumnCursor.init(reader, 0, 0, .{ .max_rows = max_rows });
     defer column.deinit();
@@ -417,7 +405,6 @@ fn cursor(out: Out, reader: *zparq.Reader, max_rows: usize) !void {
     }
 }
 
-/// The root records of field 0, one record per batch.
 fn rowRecords(gpa: std.mem.Allocator, out: Out, reader: *zparq.Reader) !void {
     var stream = try zparq.RecordBatchReader.init(gpa, reader, .{ .fields = &.{0}, .max_rows = 1 });
     defer stream.deinit();

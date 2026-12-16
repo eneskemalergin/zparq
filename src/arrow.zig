@@ -1,9 +1,13 @@
-//! Arrow C Data exchange with independent array and schema releases, and the
-//! Arrow C stream of record batches.
+//! Arrow's C Data and C Stream interfaces: batches and streams handed out, arrays taken in, and the
+//! rows of a struct array shredded into the leaves of a Parquet schema.
 //!
-//! Export moves ColumnChunk storage without copying payloads. Import copies borrowed
-//! foreign buffers; callers must supply valid readable pointers and extents.
-//! Allocators used by exports must outlive the foreign consumer's release.
+//! An exported array and its schema own their storage until each is released, in any order, and the
+//! allocator has to outlive both. An array of another producer is borrowed for one call. Its caller
+//! vouches that the pointers are valid for the lengths that it states. The lengths, offsets, and
+//! values are checked, and fail with `InvalidArray`.
+//!
+//! `Records` is the Parquet shape of an Arrow struct, for the `RecordWriter`. It and all of the
+//! second part are internal, as is every `pub` name that `root.zig` leaves out.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -53,13 +57,6 @@ const RecordStreamOwner = struct {
     last_error: ?[*:0]const u8 = null,
 };
 
-/// Exports the batches of `records` as an Arrow C stream of owned struct
-/// arrays, one child per selected top-level field, with the struct schema.
-/// The stream takes `records`; on error the caller keeps it. Each array
-/// releases independently of the stream and the reader, and stays valid after
-/// both are destroyed. The end of the stream is an array with a null `release`.
-/// The allocator given to `records.init` must outlive every returned array and
-/// schema. Calls on one stream must be serialized.
 pub fn exportRecordStream(records: records_mod.RecordBatchReader) error{OutOfMemory}!Stream {
     const owner = try records.allocator.create(RecordStreamOwner);
     owner.* = .{ .allocator = records.allocator, .records = records };
@@ -70,13 +67,10 @@ fn recordOwner(stream: *Stream) *RecordStreamOwner {
     return @ptrCast(@alignCast(stream.private_data.?));
 }
 
-/// C Stream status for an error: 5 (EIO) or 12 (ENOMEM).
 pub fn streamStatus(err: anyerror) c_int {
     return if (err == error.OutOfMemory) 12 else 5;
 }
 
-/// The error of a failed C Stream call: 12 (ENOMEM) is an allocation failure,
-/// and any other status is the producer's failure.
 pub fn streamFailure(status: c_int) error{ OutOfMemory, StreamFailed } {
     return if (status == 12) error.OutOfMemory else error.StreamFailed;
 }
@@ -144,10 +138,6 @@ const SchemaOwner = struct {
     format: [:0]u8,
 };
 
-/// Moves a flat spaced batch into Arrow descriptors. On success batch becomes
-/// empty; on failure it is unchanged. Release each descriptor exactly once.
-/// Byte arrays export as binary, preserving bytes without claiming UTF-8.
-/// allocator must be the allocator that owns batch's buffers.
 pub fn exportBatch(allocator: std.mem.Allocator, batch: *reader.ColumnChunk, name: []const u8) Error!Export {
     if (std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidArray;
     if (batch.physical_type == .fixed_len_byte_array and batch.type_length == 0) return error.InvalidArray;
@@ -166,7 +156,6 @@ pub fn exportBatch(allocator: std.mem.Allocator, batch: *reader.ColumnChunk, nam
     };
     if (batch.value_count > std.math.maxInt(i64)) return error.OffsetOverflow;
     if (batch.physical_type == .byte_array and batch.bytes.items.len > std.math.maxInt(i32)) return error.OffsetOverflow;
-    // Values a batch borrows from a page are copied in, so the array owns every buffer it names.
     if (batch.borrowed_values) |borrowed| {
         try batch.value_bytes.appendSlice(allocator, borrowed);
         batch.borrowed_values = null;
@@ -218,9 +207,6 @@ fn releaseSchema(schema: *Schema) callconv(.c) void {
     schema.private_data = null;
 }
 
-/// Copies a primitive foreign array without taking its release responsibility.
-/// Buffer pointers must remain readable and unchanged until this call returns.
-/// Unaligned numeric and offset buffers are accepted and copied bytewise.
 pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *const Schema) Error!reader.ColumnChunk {
     if (array.release == null or schema.release == null or array.length < 0 or array.offset < 0 or array.null_count < -1 or array.null_count > array.length) return error.InvalidArray;
     if (array.n_children != 0 or schema.n_children != 0 or array.dictionary != null or schema.dictionary != null) return error.UnsupportedNesting;
@@ -272,7 +258,6 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
     batch.null_entries = batch.null_slots;
     if (array.null_count >= 0 and batch.null_entries != array.null_count) return error.InvalidArray;
     if (view) {
-        // Null slots hold no value, whatever their view says, so they are empty.
         try batch.offsets.resize(allocator, count + 1);
         batch.offsets.items[0] = 0;
         for (0..count) |i| {
@@ -292,7 +277,6 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
         for (batch.offsets.items, 0..) |*item, i| {
             const value = offsetEntry(raw, offset + i, wide);
             if (value < previous) return error.InvalidArray;
-            // The batch holds 32-bit offsets, so a 64-bit array past 4 GiB of bytes is refused.
             item.* = std.math.cast(u32, value - start) orelse return error.OffsetOverflow;
             previous = value;
         }
@@ -324,30 +308,19 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
     return batch;
 }
 
-/// Reads entry `index` of a binary offsets buffer of 32-bit or 64-bit entries.
 fn offsetEntry(raw: [*]const u8, index: usize, wide: bool) i64 {
     if (wide) return std.mem.readInt(i64, raw[index * 8 ..][0..8], .little);
     return std.mem.readInt(i32, raw[index * 4 ..][0..4], .little);
 }
 
-/// Appends one view value to a byte-array batch, whose offsets are 32-bit. The
-/// total is checked before any byte is copied.
 fn appendViewValue(allocator: std.mem.Allocator, bytes: *std.ArrayList(u8), value: []const u8) Error!void {
     if (value.len > std.math.maxInt(u32) - bytes.items.len) return error.OffsetOverflow;
     try bytes.appendSlice(allocator, value);
 }
 
-/// Bytes of one view of a binary or utf-8 view array, and the longest value a
-/// view stores inline.
 pub const view_bytes = 16;
 pub const view_inline_max = 12;
 
-/// Writes the views of the values that `offsets` delimit in `data`, the one
-/// data buffer of the array, which is buffer 0. A value of at most 12 bytes is
-/// stored inline after its length. A longer one keeps its first four bytes, then
-/// buffer index 0 and its offset in `data`. `offsets` starts at 0, does not
-/// decrease, and ends within `data`; `views` holds `offsets.len - 1` views.
-/// Null slots are zero-length values, which are written inline.
 pub fn fillViews(views: []u8, offsets: []const i32, data: []const u8) void {
     std.debug.assert(offsets.len >= 1 and views.len == (offsets.len - 1) * view_bytes);
     for (0..offsets.len - 1) |i| {
@@ -367,43 +340,19 @@ pub fn fillViews(views: []u8, offsets: []const i32, data: []const u8) void {
     }
 }
 
-// --- Arrow struct shredding ---
+// --- Shredding ---
 
-/// The Parquet shape of an Arrow struct schema, and the shredder that turns
-/// struct rows into the leaf batches that `writer.Writer.appendLeaf` takes.
-///
-/// Top-level fields are the children of the schema's root struct. Leaves are
-/// numbered in depth-first order, as the Parquet schema numbers them. Structs
-/// become Parquet groups, lists (`+l`, `+L`) three-level lists, and maps
-/// (`+m`) MAP groups with a non-null key. Accepted leaves: booleans; integers
-/// of 8 to 64 bits; float16, float, and double; dates, times, and timestamps,
-/// with or without a zone (a zone makes the timestamp UTC-adjusted); decimal128;
-/// fixed-size binary; UTF-8 and binary with 32-bit or 64-bit offsets, and UTF-8
-/// and binary views. Other formats, including dictionary and null arrays, fail
-/// with `UnsupportedType`.
 pub const Records = struct {
     arena: std.heap.ArenaAllocator,
     root: *Node,
-    /// The Parquet schema in depth-first order, for `writer.Writer.initSchema`.
     nodes: []metadata.SchemaNode,
-    /// The leaf columns of `nodes`, as `metadata.buildColumns` computes them.
     columns: []metadata.Column,
-    /// The primitive node of each leaf.
     leaf_nodes: []*Node,
-    /// Every top-level field is a primitive, so leaf `i` is field `i`, and rows
-    /// can be taken a range at a time (`flatRows`).
     flat: bool = false,
-    /// Logical bytes that every row adds, whatever its values: the level and
-    /// validity bytes, the width of fixed-size values, and the four-byte length
-    /// of each byte-array slot. A byte array adds its bytes on top, see `flatFit`.
     flat_row_cost: usize = 0,
     flat_has_bytes: bool = false,
-    /// Leaf `i` has levels of its own: its entries go to a `batch.LeafEntries` (see
-    /// `appendNested`), and those of a flat leaf to a `ColumnChunk`.
     nested: []const bool,
 
-    /// Derives the Parquet shape of `schema`, a struct whose children are the
-    /// top-level fields. The schema is only read; its names are copied.
     pub fn init(allocator: std.mem.Allocator, schema: *const Schema) Error!Records {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
@@ -444,12 +393,6 @@ pub const Records = struct {
         records.* = undefined;
     }
 
-    /// Shreds row `row` of the struct array `array` into the leaf buffers, one
-    /// root record: the entries of leaf `i` go to `entries[i]` when
-    /// `nested[i]`, and to `leaves[i]` otherwise. Returns the logical bytes the
-    /// record adds, by the cost rule of `writer.BufferedWriter`: level bytes,
-    /// value bytes, and one validity byte per nullable slot, whichever buffer
-    /// holds them. A failed record may leave partial entries.
     pub fn shredRow(records: *const Records, allocator: std.mem.Allocator, leaves: []reader.ColumnChunk, entries: []reader.LeafEntries, array: *const Array, row: usize) Error!usize {
         var context: Shred = .{ .allocator = allocator, .records = records, .leaves = leaves, .entries = entries };
         try shredNode(&context, records.root, array, row, 0, 0);
@@ -457,13 +400,10 @@ pub const Records = struct {
     }
 };
 
-/// Rows that fit a group, and the logical bytes they add.
 const FlatFit = struct { count: usize = 0, cost: usize = 0 };
 
-/// Rows that `flatFit` prices together before it looks at them one by one.
 const fit_chunk_rows: usize = 1024;
 
-/// Whether `other` has the same Parquet schema, names included.
 pub fn sameShape(records: *const Records, other: *const Records) bool {
     if (records.nodes.len != other.nodes.len) return false;
     for (records.nodes, other.nodes) |a, b| {
@@ -473,7 +413,6 @@ pub fn sameShape(records: *const Records, other: *const Records) bool {
     return true;
 }
 
-/// Checks the top-level shape of a struct array of this schema.
 pub fn checkArray(records: *const Records, array: *const Array) Error!void {
     _ = try offsetOf(array);
     if (array.length < 0 or !childrenMatch(array, records.root.children.len)) return error.InvalidArray;
@@ -485,16 +424,10 @@ pub fn checkArray(records: *const Records, array: *const Array) Error!void {
     }
 }
 
-/// Whether the rows of this checked struct array are those of its fields, for `flatRows`:
-/// flat records, and no validity buffer on the struct itself.
 pub fn isFlat(records: *const Records, array: *const Array) bool {
     return records.flat and validityBitmap(array) == null;
 }
 
-/// How many rows from `row` of a flat struct array fit a group with `room`
-/// logical bytes, at most `max_rows` of them, and their cost. The checks on
-/// values, such as nulls in required fields, are left to `flatRows`. The
-/// search costs no more than the rows it accepts plus one chunk.
 pub fn flatFit(records: *const Records, array: *const Array, row: usize, available: usize, max_rows: usize, room: usize) Error!FlatFit {
     const limit = @min(available, max_rows);
     if (!records.flat_has_bytes) {
@@ -503,14 +436,12 @@ pub fn flatFit(records: *const Records, array: *const Array, row: usize, availab
     }
     var fit: FlatFit = .{};
     while (fit.count < limit) {
-        // Usually a whole chunk fits, and its cost is a sum over the offsets.
         const chunk = @min(limit - fit.count, fit_chunk_rows);
         const chunk_cost = try rangeCost(records, array, row + fit.count, chunk);
         if (chunk_cost <= room - fit.cost) {
             fit = .{ .count = fit.count + chunk, .cost = fit.cost + chunk_cost };
             continue;
         }
-        // The first row that does not fit is in this chunk: take rows one at a time.
         while (fit.count < limit) {
             const cost = try rangeCost(records, array, row + fit.count, 1);
             if (cost > room - fit.cost) break;
@@ -521,8 +452,6 @@ pub fn flatFit(records: *const Records, array: *const Array, row: usize, availab
     return fit;
 }
 
-/// The logical bytes of `count` rows from physical row `row` of a flat struct
-/// array, by the cost rule of `shredRow`.
 fn rangeCost(records: *const Records, array: *const Array, row: usize, count: usize) Error!usize {
     var cost = try checkedMul(count, records.flat_row_cost);
     const root_index = try checkedAdd(try offsetOf(array), row);
@@ -554,8 +483,6 @@ fn rangeCost(records: *const Records, array: *const Array, row: usize, count: us
     return cost;
 }
 
-/// Whether `flatRows` takes the rows of a leaf where they lie, however many. It converts
-/// others into a batch, so its caller asks for some at a time.
 pub fn lendsRows(records: *const Records, leaf: usize) bool {
     return switch (records.leaf_nodes[leaf].store) {
         .boolean, .fixed, .var32 => true,
@@ -563,10 +490,6 @@ pub fn lendsRows(records: *const Records, leaf: usize) bool {
     };
 }
 
-/// Rows `row..row + count` of leaf `leaf` of a flat struct array (see `isFlat`), one or
-/// more. They lie in the array, or in `batch` when Arrow has another form for them than
-/// Parquet; `batch` is emptied first. Values that are refused may be found late, so the
-/// writer fails with them.
 pub fn flatRows(records: *const Records, allocator: std.mem.Allocator, batch: *reader.ColumnChunk, leaf: usize, array: *const Array, row: usize, count: usize) Error!reader.FlatRows {
     const child = (array.children orelse return error.InvalidArray)[leaf];
     const first = try checkedAdd(try offsetOf(child), try checkedAdd(try offsetOf(array), row));
@@ -580,8 +503,6 @@ pub fn flatRows(records: *const Records, allocator: std.mem.Allocator, batch: *r
     return .of(batch, 0, count);
 }
 
-/// Values `first..first + count` of `child`, the array of a primitive node whose store
-/// `lendsRows` names, as rows that lie in it.
 fn lendRows(node: *const Node, child: *const Array, first: usize, count: usize) Error!reader.FlatRows {
     if (child.dictionary != null) return error.UnsupportedType;
     const stop = try checkedAdd(first, count);
@@ -599,10 +520,8 @@ fn lendRows(node: *const Node, child: *const Array, first: usize, count: usize) 
             .fixed => .{ .fixed = raw[try checkedMul(first, node.width)..try checkedMul(stop, node.width)] },
             .var32 => blk: {
                 const offsets = @as([*]align(1) const u32, @ptrCast(raw + try checkedMul(first, 4)))[0 .. count + 1];
-                // Offsets that ascend to one of 31 bits are not negative either.
                 if (!reader.ascends(offsets) or offsets[count] > std.math.maxInt(i32)) return error.InvalidArray;
                 const data = (try bufferOf(child, 2))[0..offsets[count]];
-                // ASCII values are valid UTF-8, so one scan of the run usually settles them all.
                 if (node.utf8 and !bits.isAscii(data[offsets[0]..])) for (0..count) |k| {
                     if (validAt(child, first + k) and !bits.isUtf8(data[offsets[k]..offsets[k + 1]])) return error.InvalidArray;
                 };
@@ -613,22 +532,16 @@ fn lendRows(node: *const Node, child: *const Array, first: usize, count: usize) 
     };
 }
 
-/// How a primitive node's Arrow buffers become its Parquet values.
 const Store = enum {
     boolean,
-    /// INT32 holding an 8- or 16-bit integer, widened to 4 bytes.
     widen_i8,
     widen_u8,
     widen_i16,
     widen_u16,
-    /// Fixed-width values stored as they are: `width` bytes each.
     fixed,
-    /// Decimal128 stored as a big-endian fixed-length value of `width` bytes.
     decimal,
-    /// Byte arrays with 32-bit or 64-bit offsets.
     var32,
     var64,
-    /// Binary or UTF-8 view arrays: 16-byte views into the array's data buffers.
     view,
 };
 
@@ -637,21 +550,15 @@ const Node = struct {
     kind: enum { primitive, structure, list, map },
     nullable: bool,
     children: []*Node = &.{},
-    /// The leaves of this subtree are `first_leaf..leaf_end`.
     first_leaf: usize = 0,
     leaf_end: usize = 0,
-    /// Repetition level of a list's or map's elements, which is the parent's
-    /// level plus one.
     element_rep: u16 = 0,
-    /// Offsets of a list are 64-bit (`+L`).
     wide_offsets: bool = false,
     physical: metadata.PhysicalType = .boolean,
     type_length: i32 = 0,
     logical: ?metadata.LogicalType = null,
     store: Store = .boolean,
-    /// Bytes per value slot of a fixed-width or widened or decimal value.
     width: usize = 0,
-    /// Byte-array values must be valid UTF-8 (a string).
     utf8: bool = false,
 };
 
@@ -663,11 +570,6 @@ fn repetitionOf(node: *const Node) metadata.Repetition {
     return if (node.nullable) .optional else .required;
 }
 
-/// Gives a UTF-8 or binary primitive the Parquet annotation that its extension
-/// names. `arrow.json` marks JSON on a UTF-8 field. Arrow has no extension for
-/// ENUM or BSON, so `parquet.enum` and `parquet.bson` name them; BSON needs a
-/// binary field and the others a UTF-8 one. Other extension names keep the
-/// storage type.
 fn extension(source: *const Schema, node: *Node) Error!void {
     const name = (try extensionName(source.metadata)) orelse return;
     const annotation: metadata.LogicalType = if (std.mem.eql(u8, name, "arrow.json"))
@@ -683,10 +585,6 @@ fn extension(source: *const Schema, node: *Node) Error!void {
     node.logical = annotation;
 }
 
-/// The value of the `ARROW:extension:name` key in a field's metadata, or null.
-/// The metadata is a native-endian int32 pair count, then each key and value as
-/// an int32 length and its bytes. Its length is not stored, so the producer's
-/// buffer must hold every pair it names.
 fn extensionName(metadata_bytes: ?[*]const u8) Error!?[]const u8 {
     const raw = metadata_bytes orelse return null;
     var at: usize = 0;
@@ -712,7 +610,6 @@ fn metadataBytes(raw: [*]const u8, at: *usize) Error![]const u8 {
     return bytes;
 }
 
-/// Builds the node tree from an Arrow schema, numbering the leaves.
 const Builder = struct {
     arena: std.mem.Allocator,
     leaves: std.ArrayList(*Node) = .empty,
@@ -773,8 +670,6 @@ fn set(node: *Node, physical: metadata.PhysicalType, length: i32, logical: ?meta
     node.width = width;
 }
 
-/// Maps an Arrow primitive format to its Parquet physical and logical type,
-/// and to the way its buffers are read.
 fn primitive(format: []const u8, node: *Node) Error!void {
     if (std.mem.eql(u8, format, "b")) return set(node, .boolean, 0, null, .boolean, 1);
     if (std.mem.eql(u8, format, "c")) return set(node, .int32, 0, integer(8, true), .widen_i8, 4);
@@ -829,8 +724,6 @@ fn integer(bit_width: u8, signed: bool) metadata.LogicalType {
     return .{ .integer = .{ .bit_width = bit_width, .signed = signed } };
 }
 
-/// Bytes of a two's complement big-endian value that holds every decimal of
-/// `precision` digits: the least n with 2^(8n-1) >= 10^precision.
 fn decimalBytes(precision: u8) usize {
     var power: u128 = 1;
     for (0..precision) |_| power *= 10;
@@ -874,7 +767,6 @@ fn exportNode(gpa: std.mem.Allocator, nodes: *std.ArrayList(metadata.SchemaNode)
         },
         .map => {
             try nodes.append(gpa, .{ .name = node.name, .repetition = repetition, .num_children = 1, .converted_type = .map, .logical_type = .map });
-            // Parquet names the parts of a map, whatever the Arrow schema calls them.
             const entries = node.children[0];
             try nodes.append(gpa, .{ .name = "key_value", .repetition = .repeated, .num_children = 2, .converted_type = .map_key_value });
             const parts = nodes.items.len;
@@ -887,7 +779,6 @@ fn exportNode(gpa: std.mem.Allocator, nodes: *std.ArrayList(metadata.SchemaNode)
     }
 }
 
-/// State of one record's shredding: the leaves it writes and the bytes it adds.
 const Shred = struct {
     allocator: std.mem.Allocator,
     records: *const Records,
@@ -896,35 +787,24 @@ const Shred = struct {
     cost: usize = 0,
 };
 
-/// A primitive value in an Arrow array: its node and its physical index.
 const Source = struct {
     node: *const Node,
     array: *const Array,
     index: usize,
 };
 
-/// Rows that a block holds at most, and the entries a node may have in it. The entries bound
-/// the memory of the lanes: rows with long lists take smaller blocks.
 pub const block_rows = 1024;
 pub const block_entries = 64 * 1024;
 
-/// An entry without a place in its array: its row, or a list or struct above it, is null, or
-/// the list above it is empty.
 const absent = std.math.maxInt(u32);
 
-/// The entries of one node over the rows of a block, side by side.
 const Lanes = struct {
-    /// Where each entry lies in the node's parent, counted from the parent's first element, or `absent`.
     index: []const u32,
-    /// The definition level it has if nothing below its parent is present.
     def: []const u16,
-    /// Null while every entry starts a record.
     rep: ?[]const u16,
-    /// A bound on `index`, above every place in it.
     limit: usize,
 };
 
-/// Storage of the lanes of nodes at one depth, kept from block to block.
 pub const LaneBuffers = struct {
     index: std.ArrayList(u32) = .empty,
     def: std.ArrayList(u16) = .empty,
@@ -937,12 +817,10 @@ pub const LaneBuffers = struct {
     }
 };
 
-/// State of one block's shredding.
 const Block = struct {
     shred: Shred,
     rows: usize,
     lent: []?reader.FlatRows,
-    /// One set of buffers for each depth.
     buffers: *std.ArrayList(LaneBuffers),
 
     fn at(block: *Block, depth: usize) error{OutOfMemory}!*LaneBuffers {
@@ -951,11 +829,6 @@ const Block = struct {
     }
 };
 
-/// Shreds the `count` rows of `array` from `row` on into the leaf buffers, as `shredRow` does
-/// one row after the other, and returns the logical bytes they add. The rows of a flat leaf
-/// that lie in the array as they are needed go to `lent` instead, and are valid as long as it
-/// is. A block that fails may leave partial entries. It fails where a row would, and for more
-/// entries than a block holds, so the caller goes through its rows one by one then.
 pub fn shredBlock(records: *const Records, allocator: std.mem.Allocator, leaves: []reader.ColumnChunk, lent: []?reader.FlatRows, entries: []reader.LeafEntries, buffers: *std.ArrayList(LaneBuffers), array: *const Array, row: usize, count: usize) (Error || error{BlockTooLarge})!usize {
     std.debug.assert(count > 0 and count <= block_rows);
     var block: Block = .{ .shred = .{ .allocator = allocator, .records = records, .leaves = leaves, .entries = entries }, .rows = count, .lent = lent, .buffers = buffers };
@@ -967,7 +840,6 @@ pub fn shredBlock(records: *const Records, allocator: std.mem.Allocator, leaves:
     return block.shred.cost;
 }
 
-/// `shredNode` for the entries `given` of `node`'s parent, all at once.
 fn shredLanes(block: *Block, node: *const Node, array: *const Array, given: Lanes, depth: usize) (Error || error{BlockTooLarge})!void {
     if (array.dictionary != null) return error.UnsupportedType;
     const base = try offsetOf(array);
@@ -1028,8 +900,6 @@ fn shredLanes(block: *Block, node: *const Node, array: *const Array, given: Lane
     }
 }
 
-/// Fills `buffers` with the entries of a list's elements: one for each element, and one
-/// `absent` for a null or empty list. Returns a bound on the elements' places.
 fn elementLanes(comptime wide: bool, block: *Block, buffers: *LaneBuffers, node: *const Node, array: *const Array, lanes: Lanes) (Error || error{BlockTooLarge})!usize {
     const allocator = block.shred.allocator;
     const offsets = try bufferOf(array, 1);
@@ -1062,19 +932,15 @@ fn elementLanes(comptime wide: bool, block: *Block, buffers: *LaneBuffers, node:
     return limit;
 }
 
-// Zig makes no vector code of a loop by itself, so the loops over entries name their vectors.
 const lane_count = bits.level_block;
 const Places = @Vector(lane_count, u32);
 const Levels = @Vector(lane_count, u16);
 const all_absent: Places = @splat(absent);
 
-/// The places from `first` on.
 inline fn placesFrom(first: usize) Places {
     return @as(Places, @splat(@intCast(first))) +% std.simd.iota(u32, lane_count);
 }
 
-/// Sets the places and levels of entries that are the run of an array from `first` on: a
-/// valid one lies `step` levels above the level it has `outside`. Returns whether one is null.
 fn runLanes(validity: []const u8, first: u32, step: u16, outside: []const u16, index: []u32, def: []u16) bool {
     var missing: u64 = 0;
     var k: usize = 0;
@@ -1095,7 +961,6 @@ fn runLanes(validity: []const u8, first: u32, step: u16, outside: []const u16, i
     return missing != 0;
 }
 
-/// Moves the places of the entries `given` that are there by `shift`, and their levels by `step`.
 fn shiftLanes(given: Lanes, shift: u32, step: u16, index: []u32, def: []u16) void {
     var k: usize = 0;
     while (k + lane_count <= index.len) : (k += lane_count) {
@@ -1112,7 +977,6 @@ fn shiftLanes(given: Lanes, shift: u32, step: u16, index: []u32, def: []u16) voi
     }
 }
 
-/// How many of the entries have a place.
 fn countPresent(index: []const u32) usize {
     var count: usize = 0;
     var k: usize = 0;
@@ -1124,7 +988,6 @@ fn countPresent(index: []const u32) usize {
     return count;
 }
 
-/// Whether the places follow each other without a gap, so that they are one run of the array.
 fn follows(index: []const u32) bool {
     const first = index[0];
     if (first == absent) return false;
@@ -1136,7 +999,6 @@ fn follows(index: []const u32) bool {
     return true;
 }
 
-/// Appends the entries `lanes` of the leaf `node`, whose places are those in `array`'s buffers.
 fn appendLanes(block: *Block, node: *const Node, array: *const Array, lanes: Lanes) Error!void {
     const leaf = node.first_leaf;
     const shred = &block.shred;
@@ -1201,7 +1063,6 @@ fn appendLanes(block: *Block, node: *const Node, array: *const Array, lanes: Lan
     }
 }
 
-/// Copies the present values of `width` bytes to `dst`, which has exactly their room.
 fn gatherFixed(comptime width: usize, dst: []u8, raw: [*]const u8, index: []const u32) void {
     var k: usize = 0;
     for (index) |place| {
@@ -1211,7 +1072,6 @@ fn gatherFixed(comptime width: usize, dst: []u8, raw: [*]const u8, index: []cons
     }
 }
 
-/// Appends the present byte arrays with their lengths before them, and returns their bytes.
 fn appendByteArrays(allocator: std.mem.Allocator, entries: *reader.LeafEntries, node: *const Node, array: *const Array, index: []const u32, present: usize) Error!usize {
     return switch (node.store) {
         .var32 => appendOffsetArrays(false, allocator, entries, node, array, index, present),
@@ -1231,8 +1091,6 @@ fn appendByteArrays(allocator: std.mem.Allocator, entries: *reader.LeafEntries, 
     };
 }
 
-/// `appendByteArrays` for arrays with offsets. The first pass checks the offsets and sums the
-/// lengths, so the second one copies into room that is there.
 fn appendOffsetArrays(comptime wide: bool, allocator: std.mem.Allocator, entries: *reader.LeafEntries, node: *const Node, array: *const Array, index: []const u32, present: usize) Error!usize {
     const offsets = try bufferOf(array, 1);
     var total: usize = 0;
@@ -1249,8 +1107,6 @@ fn appendOffsetArrays(comptime wide: bool, allocator: std.mem.Allocator, entries
     }
     if (total > std.math.maxInt(u32)) return error.OffsetOverflow;
     const data = try bufferOf(array, 2);
-    // ASCII values are valid UTF-8. The values mostly lie side by side, so one scan of their
-    // part of the data usually settles them all.
     const ascii = !node.utf8 or (last - first <= 2 * total and bits.isAscii(data[first..last]));
     try entries.plain.ensureUnusedCapacity(allocator, try checkedAdd(total, 4 * present));
     for (index) |place| {
@@ -1262,18 +1118,12 @@ fn appendOffsetArrays(comptime wide: bool, allocator: std.mem.Allocator, entries
     return total;
 }
 
-/// Appends the length of `bytes` and then `bytes` to `list`, which has the room.
 inline fn appendPrefixed(list: *std.ArrayList(u8), bytes: []const u8) void {
     const dst = list.addManyAsSliceAssumeCapacity(4 + bytes.len);
     std.mem.writeInt(u32, dst[0..4], @intCast(bytes.len), .little);
     encodings.copyBytes(dst[4..], bytes);
 }
 
-/// Writes the entries of `node` for row `row` of `array`. `def` is the
-/// definition level of the parent when it is present, and `rep` the repetition
-/// level of the first entry this subtree writes. A row of a list or map adds
-/// one entry per element; its first element carries `rep`, the others the
-/// element level.
 fn shredNode(ctx: *Shred, node: *const Node, array: *const Array, row: usize, def: u16, rep: u16) Error!void {
     if (array.dictionary != null) return error.UnsupportedType;
     const index = (try offsetOf(array)) + row;
@@ -1302,18 +1152,14 @@ fn shredNode(ctx: *Shred, node: *const Node, array: *const Array, row: usize, de
     }
 }
 
-/// Writes one entry for every leaf under `node`, each with no value slot below
-/// its element level: a null parent or an empty list.
 fn emitEmpty(ctx: *Shred, node: *const Node, def: u16, rep: u16) Error!void {
     for (node.first_leaf..node.leaf_end) |leaf| try appendEntry(ctx, leaf, def, rep, null);
 }
 
-/// Appends one entry of a leaf. `source` is null for an entry with no value.
 fn appendEntry(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) Error!void {
     return if (ctx.records.nested[leaf]) appendNested(ctx, leaf, def, rep, source) else appendFlat(ctx, leaf, def, source);
 }
 
-/// Appends one row of a flat leaf to its batch.
 fn appendFlat(ctx: *Shred, leaf: usize, def: u16, source: ?Source) Error!void {
     const nullable = ctx.records.columns[leaf].max_definition_level > 0;
     const batch = &ctx.leaves[leaf];
@@ -1322,7 +1168,6 @@ fn appendFlat(ctx: *Shred, leaf: usize, def: u16, source: ?Source) Error!void {
     const valid = source != null and def == @intFromBool(nullable);
     if (nullable) {
         if (index % 8 == 0) try batch.validity_bits.append(allocator, 0);
-        // Written without a branch: validity varies from entry to entry.
         const mask = @as(u8, 1) << @intCast(index & 7);
         const byte = &batch.validity_bits.items[index >> 3];
         byte.* = (byte.* & ~mask) | (@as(u8, @intFromBool(valid)) * mask);
@@ -1360,9 +1205,6 @@ fn appendFlat(ctx: *Shred, leaf: usize, def: u16, source: ?Source) Error!void {
     batch.null_entries = batch.null_slots;
 }
 
-/// Appends one entry of a nested leaf: its levels, and its value's PLAIN bytes
-/// when it holds one. The logical bytes it adds count null and empty slots as
-/// `appendFlat` counts them.
 fn appendNested(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) Error!void {
     const column = &ctx.records.columns[leaf];
     const entries = &ctx.entries[leaf];
@@ -1398,13 +1240,10 @@ fn appendNested(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) E
     entries.values += 1;
 }
 
-/// Copies one fixed-width value into `dst`, widening or re-encoding it.
 fn copyFixed(node: *const Node, value: Source, dst: []u8) Error!void {
     const raw = try bufferOf(value.array, 1);
     switch (node.store) {
         .boolean => dst[0] = @intFromBool(bitAt(raw, value.index)),
-        // Comptime-sized copies for the common 4- and 8-byte widths. The index is
-        // the producer's, so each byte position is a checked product.
         .fixed => {
             const at = try checkedMul(value.index, node.width);
             switch (node.width) {
@@ -1428,8 +1267,6 @@ fn copyFixed(node: *const Node, value: Source, dst: []u8) Error!void {
     }
 }
 
-/// The bytes of a valid byte-array element of `node`: its range in the data
-/// buffer for offsets, or the value its view names.
 fn elementBytes(node: *const Node, value: Source) Error![]const u8 {
     if (node.store == .view) return viewBytes(value.array, value.index);
     const offsets = try bufferOf(value.array, 1);
@@ -1441,17 +1278,12 @@ fn elementBytes(node: *const Node, value: Source) Error![]const u8 {
     return data[begin..end];
 }
 
-/// The length of the value of view `index` of a view array.
 fn viewLength(array: *const Array, index: usize) Error!usize {
     const views = try bufferOf(array, 1);
     const view = views[try checkedMul(index, view_bytes)..][0..view_bytes];
     return std.math.cast(usize, std.mem.readInt(i32, view[0..4], .little)) orelse error.InvalidArray;
 }
 
-/// The bytes of the value of view `index` of a view array. A value of at most
-/// 12 bytes is stored in its view. A longer one names a data buffer, `2 + index`
-/// of the array's buffers, and an offset in it, and must lie within the size that
-/// the variadic sizes buffer, the last buffer, gives that data buffer.
 fn viewBytes(array: *const Array, index: usize) Error![]const u8 {
     const views = try bufferOf(array, 1);
     const view = views[try checkedMul(index, view_bytes)..][0..view_bytes];
@@ -1469,8 +1301,6 @@ fn viewBytes(array: *const Array, index: usize) Error![]const u8 {
     return data[offset..][0..length];
 }
 
-/// The range of values of list element `index` in its child array: the child's
-/// logical indices `begin..end`.
 const ListRange = struct { begin: usize, end: usize };
 
 fn listRange(array: *const Array, index: usize, wide: bool) Error!ListRange {
@@ -1481,7 +1311,6 @@ fn listRange(array: *const Array, index: usize, wide: bool) Error!ListRange {
     return .{ .begin = begin, .end = end };
 }
 
-/// Reads offset `index` of an offsets buffer as a non-negative count.
 fn offsetAt(offsets: [*]const u8, index: usize, wide: bool) Error!usize {
     const at = try checkedMul(index, if (wide) 8 else 4);
     const value: i64 = if (wide) std.mem.readInt(i64, offsets[at..][0..8], .little) else std.mem.readInt(i32, offsets[at..][0..4], .little);
@@ -1489,7 +1318,6 @@ fn offsetAt(offsets: [*]const u8, index: usize, wide: bool) Error!usize {
     return std.math.cast(usize, value) orelse error.OffsetOverflow;
 }
 
-/// Data buffer `index` of an array, which must exist.
 fn bufferOf(array: *const Array, index: usize) Error![*]const u8 {
     if (array.n_buffers <= index) return error.InvalidArray;
     const buffers = array.buffers orelse return error.InvalidArray;
@@ -1497,23 +1325,18 @@ fn bufferOf(array: *const Array, index: usize) Error![*]const u8 {
     return @ptrCast(raw);
 }
 
-/// The physical index of logical element 0 of `array` in its buffers.
 fn offsetOf(array: *const Array) Error!usize {
     return std.math.cast(usize, array.offset) orelse error.InvalidArray;
 }
 
-/// `a + b` for a foreign offset or length; an overflowing sum is an invalid array.
 pub fn checkedAdd(a: usize, b: usize) error{InvalidArray}!usize {
     return std.math.add(usize, a, b) catch error.InvalidArray;
 }
 
-/// `a * b` for a foreign count or width; an overflowing product is an invalid array.
 pub fn checkedMul(a: usize, b: usize) error{InvalidArray}!usize {
     return std.math.mul(usize, a, b) catch error.InvalidArray;
 }
 
-/// Releases the children and dictionary of an `Array` or `Schema` whose
-/// producer owns them, as the C Data release callback must before it returns.
 pub fn releaseChildren(descriptor: anytype) void {
     if (descriptor.children) |children| for (children[0..@intCast(descriptor.n_children)]) |child| {
         if (child.release) |release| release(child);
@@ -1527,8 +1350,6 @@ fn childrenMatch(array: *const Array, count: usize) bool {
     return array.n_children >= 0 and @as(u64, @intCast(array.n_children)) == count;
 }
 
-/// Whether the element at physical index `index` is valid: true without a
-/// validity buffer.
 fn validAt(array: *const Array, index: usize) bool {
     if (array.n_buffers == 0) return true;
     const buffers = array.buffers orelse return true;
@@ -1537,13 +1358,10 @@ fn validAt(array: *const Array, index: usize) bool {
     return (bitmap[index >> 3] >> @intCast(index & 7)) & 1 == 1;
 }
 
-/// The bit at physical index `index` of a bitmap.
 fn bitAt(bitmap: [*]const u8, index: usize) bool {
     return (bitmap[index >> 3] >> @intCast(index & 7)) & 1 == 1;
 }
 
-/// The validity bitmap of an array, or null when it has none (every element
-/// is valid).
 fn validityBitmap(array: *const Array) ?[*]const u8 {
     if (array.n_buffers == 0) return null;
     const buffers = array.buffers orelse return null;
@@ -1551,7 +1369,6 @@ fn validityBitmap(array: *const Array) ?[*]const u8 {
     return @ptrCast(raw);
 }
 
-/// Widens little-endian integers of type `T` to INT32 values, sixteen at a time.
 fn widenRun(comptime T: type, dst: []u8, source: []const u8) void {
     const lanes = 16;
     const size = @sizeOf(T);
@@ -1564,13 +1381,10 @@ fn widenRun(comptime T: type, dst: []u8, source: []const u8) void {
     while (k < count) : (k += 1) std.mem.writeInt(i32, dst[k * 4 ..][0..4], std.mem.readInt(T, source[k * size ..][0..size], .little), .little);
 }
 
-/// Writes decimals of 16 little-endian bytes as `width` big-endian bytes. A present
-/// value that does not fit is refused; `present` is null when every value is.
 fn decimalRun(comptime width: usize, dst: []u8, source: []const u8, present: ?[*]const u8, first: usize) Error!void {
     const spare = 8 * (16 - width);
     for (0..source.len / 16) |k| {
         const value = std.mem.littleToNative(i128, bits.loadAs(i128, source[k * 16 ..][0..16]));
-        // The value's low bytes, moved to the top and back, give it again when it fits.
         const top = value << spare;
         if (top >> spare != value and (present == null or bitAt(present.?, first + k))) return error.DecimalOutOfRange;
         var big: [16]u8 = undefined;
@@ -1579,9 +1393,6 @@ fn decimalRun(comptime width: usize, dst: []u8, source: []const u8, present: ?[*
     }
 }
 
-/// Appends rows `first..first + count` of a flat leaf whose rows cannot be lent (see
-/// `lendsRows`) to `batch` and returns the logical bytes they add. `first` is the physical
-/// index of the first row in `child`.
 fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *reader.ColumnChunk, leaf: usize, child: *const Array, first: usize, count: usize) Error!usize {
     const column = records.columns[leaf];
     const node = records.leaf_nodes[leaf];
@@ -1626,7 +1437,6 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
                 .widen_u16 => widenRun(u16, dst, source),
                 else => unreachable,
             }
-            // The slot of a null holds zeros, whatever the producer left in it.
             if (present) |marked| for (0..count) |k| {
                 if (!bitAt(marked, first + k)) @memset(dst[k * width ..][0..width], 0);
             };
@@ -1654,11 +1464,9 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
             try batch.offsets.ensureUnusedCapacity(allocator, count);
             cost += 4 * count;
             if (nulls == 0) {
-                // Every value is present, so the values are one run of the data buffer.
                 const data = try bufferOf(child, 2);
                 const base = try offsetAt(offsets, first, true);
                 const last = try offsetAt(offsets, try checkedAdd(first, count), true);
-                // ASCII values are valid UTF-8, so one scan of the run usually settles them all.
                 const ascii = !node.utf8 or last < base or bits.isAscii(data[base..last]);
                 const stored = batch.bytes.items.len;
                 var previous = base;
@@ -1700,9 +1508,6 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
 // --- Tests ---
 
 test "[failure] - [arrow views]: a value past the 32-bit offset range is refused before it is copied" {
-    // Only address space is reserved: `rawAlloc` and `rawFree` skip the fill that
-    // `alloc` and `free` write over the whole slice in the safe modes, and no
-    // byte is written when the value is refused.
     const len = (@as(usize, 1) << 32) + 16;
     const page = std.heap.page_allocator;
     const reserved = (page.rawAlloc(len, .fromByteUnits(1), @returnAddress()) orelse return error.OutOfMemory)[0..len];

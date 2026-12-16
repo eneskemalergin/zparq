@@ -36,12 +36,23 @@ metadata.parseColumnIndex(allocator, bytes: []const u8) metadata.Error!ColumnInd
 - **Reuses** the batch given to `readColumnInto`. `allocator` must own it. After a failure the batch may hold partial data.
 - **Returns** `indexBytes` in `buffer`, which the next call reuses. A chunk's `offset_index` and `column_index` say where they lie, each an `IndexLocation` or null. `parseOffsetIndex` gives the place and the first row of each page, and `parseColumnIndex` their bounds, which borrow from the bytes. Give the second an arena.
 - `fieldIndex` finds a top-level field by its name, and `findColumn` a leaf by its path, such as `point.x`. Both give null for a name that the file does not have.
-- `metadata.num_rows` sums the row groups' rows; the footer's own count is not used.
-- `Reader.metadata` is the parsed footer, a `metadata.FileMetaData`. Its `schema` is the tree as a list of `SchemaNode`, `columns` the leaves, each a `Column`, and `row_groups` holds a `RowGroup` for each group with a `ColumnMetaData` for each chunk. `metadata` also has the types they are made of: `Statistics`, `EncodingSet`, `SortingColumn`, `KeyValue`, `ColumnOrder`, and `Decimal`, `Time`, `TimeUnit`, `Integer`, and `Geography` for the parts of a `LogicalType`.
-- `PhysicalType`, `LogicalType`, `ConvertedType`, `Repetition`, `Encoding`, and `Codec` are at the top of the module.
+- `Reader.metadata` is the parsed footer ([Metadata](#metadata)).
 - **Fails with** `RowGroupOutOfRange`, `ColumnOutOfRange`, `InvalidMetadata`, `ChunkTooLarge`, `IndexTooLarge`, and the page errors of [Errors](../wiki/Errors.md).
 
 See [Reading columns](../wiki/Reading-Columns.md).
+
+## Metadata
+
+`Reader.metadata` is a `metadata.FileMetaData`. The types it is made of are in `metadata` too, except `PhysicalType`, `LogicalType`, `ConvertedType`, `Repetition`, `Encoding`, and `Codec`, which are at the top of the module. All text and bytes in it are valid until `Reader.deinit`.
+
+- `num_rows` sums the rows of the row groups. The footer's own count is not used.
+- `schema` lists the `SchemaNode`s depth first, from the root group on: a node, and then its `num_children` children, each with what is below it. One without a `physical_type` is a group (`isGroup()`).
+- `columns` has a `Column` for each leaf. `node` is its place in `schema`, and `path` the names from below the root. `list_definition_levels` has the definition level of each repeated node on the path, outermost first. The last of them, or 0, is `element_definition_level`: an entry of at least this level has a value slot.
+- `row_groups` has a `RowGroup` for each group, and its `columns` a `ColumnMetaData` for each leaf. Offsets count from the start of the file. `encodings.has(encoding)` tells whether the chunk names an encoding.
+- A chunk that cannot be read fails when it is read, not at the open: one in another file (`file_path`), an `encrypted` one, one that the footer says nothing about (`has_metadata` is false), and one that names another leaf (`path_mismatch`).
+- `Statistics` has null for what the file does not state. Old writers compared the bytes of `min_deprecated` and `max_deprecated` as signed numbers.
+- A `LogicalType` is made of `Decimal`, `Time` with its `TimeUnit`, `Integer`, and `Geography`. `.unknown` is the format's type for a column of nulls only, and `.unrecognized` has the id of an annotation that this version does not know.
+- A `PageLocation` has the `offset` of a page's header, the `compressed_size` of header and page together, and the `first_row` in its row group. The lists of a `ColumnIndex` have an entry for each page.
 
 ## Column chunks
 
@@ -72,6 +83,14 @@ batch.deinit(allocator) void
 - **Borrows** returned slices until the batch changes or is freed.
 - A column cursor's batch may hold its fixed-width values in the page it read instead of its own buffer (`borrowed_values`). `values`, `byteArray`, and `valueBytes`, the slot bytes back to back, read either storage, and the writers and `copy` read through them.
 - `listView` allocates a `ListView`, freed with `deinit(allocator)`. It has `len()` rows, `isNull(row)`, and `slots(row)`, the value slots of a row from `start` to `end`.
+
+A chunk that you fill for a writer is `.spaced`. For a flat column of `n` rows:
+
+- `len`, `value_count`, and `row_count` are `n`, and `physical_type` and `type_length` are those of the field.
+- `value_bytes` holds the values back to back, with a slot for a null too, and a bit for each row of a BOOLEAN. A BYTE_ARRAY has `n + 1` ascending `offsets` into `bytes` instead.
+- `null_slots` and `null_entries` count the null rows. If there are any, bit `i` of `validity_bits` is set when row `i` holds a value.
+- A leaf for `appendLeaf` also has the three `..._level` fields of its `metadata.Column`. If it is nested, `def_levels` and `rep_levels` hold the levels of its `len` entries, `value_count` counts the slots, and `row_count` the root records.
+- A chunk that does not hold what it counts fails with `InvalidBatch`.
 
 ## Cursors and views
 
