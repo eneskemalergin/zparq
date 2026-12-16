@@ -8,16 +8,17 @@
 //! exhaust the stack.
 
 const std = @import("std");
+
 const compat = @import("compat.zig");
 
 pub const Error = error{InvalidThrift};
 
-pub const max_depth = 64;
+const max_depth = 64;
 
 /// Compact protocol type ids. A struct field of type bool carries its value
 /// in the field header (`bool_true` or `bool_false`); a list element of type
 /// bool is one byte.
-pub const Type = enum(u4) {
+const Type = enum(u4) {
     stop = 0,
     bool_true = 1,
     bool_false = 2,
@@ -35,7 +36,7 @@ pub const Type = enum(u4) {
     _,
 };
 
-pub const Field = struct {
+const Field = struct {
     id: i16,
     type: Type,
 
@@ -48,7 +49,7 @@ pub const Field = struct {
     }
 };
 
-pub const ListHeader = struct {
+const ListHeader = struct {
     elem: Type,
     len: u32,
 };
@@ -273,6 +274,8 @@ pub const Writer = struct {
         try c.out.writeByte(0);
     }
 };
+
+// --- Tests ---
 
 test "[edge] - [thrift]: decodes zigzag varints at the i32 and i64 limits" {
     // Compact protocol zigzag: 0 -> 0, -1 -> 1, 1 -> 2, maxInt(i32) -> 0xfffffffe.

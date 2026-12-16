@@ -1,21 +1,24 @@
-//! Decompresses page bytes for the codec named by a column chunk, and compresses
-//! the pages the writer makes.
+//! The codecs of pages, their checksum, and the C libraries behind both.
 //!
-//! The caller passes an output buffer whose length is the page's declared
+//! `decompress` takes an output buffer whose length is the page's declared
 //! uncompressed size. A codec that produces a different length returns
 //! `error.DecompressedSizeMismatch`; malformed input returns
 //! `error.CorruptCompressedData`. Codec state that outlives one page, such
-//! as a decoder window, lives in `Scratch` and is reused across pages.
+//! as a decoder window, lives in `Scratch` and is reused across pages. An
+//! `Encoder` compresses the pages that the writer makes.
+//!
+//! Snappy is in `snappy.zig`. libzstd, libdeflate, liblz4, and Brotli's two
+//! libraries, which build.zig links, do the rest, and allocate their state
+//! themselves. libdeflate picks the fastest instructions of the processor when
+//! it runs, for CRC-32 (IEEE 802.3, reflected) too.
 
 const std = @import("std");
-const c = @import("clib.zig");
 
-const brotli = @import("brotli.zig");
 const compat = @import("compat.zig");
 const metadata = @import("metadata.zig");
 const snappy = @import("snappy.zig");
 
-pub const Error = error{
+const Error = error{
     UnsupportedCompression,
     DecompressedSizeMismatch,
     CorruptCompressedData,
@@ -26,14 +29,14 @@ pub const Error = error{
 pub const Scratch = struct {
     /// libzstd decompression context, created on the first zstd page. Its
     /// window and tables are allocated by libzstd, outside `allocator`.
-    zstd_context: ?*c.ZstdContext = null,
+    zstd_context: ?*ZstdContext = null,
     /// libdeflate decompressor, created on the first gzip page. Its tables are
     /// allocated by libdeflate, outside `allocator`.
-    gzip: ?*c.Decompressor = null,
+    gzip: ?*Decompressor = null,
     pub fn deinit(scratch: *Scratch, allocator: std.mem.Allocator) void {
         _ = allocator;
-        if (scratch.zstd_context) |context| _ = c.ZSTD_freeDCtx(context);
-        if (scratch.gzip) |decompressor| c.libdeflate_free_decompressor(decompressor);
+        if (scratch.zstd_context) |context| _ = ZSTD_freeDCtx(context);
+        if (scratch.gzip) |decompressor| libdeflate_free_decompressor(decompressor);
         scratch.* = undefined;
     }
 };
@@ -60,7 +63,7 @@ pub fn decompress(scratch: *Scratch, codec: metadata.Codec, src: []const u8, dst
         .zstd => try decodeZstd(scratch, src, dst),
         .lz4 => try decodeLz4Hadoop(src, dst),
         .lz4_raw => try decodeLz4Block(src, dst),
-        .brotli => try brotli.decode(src, dst),
+        .brotli => try decodeBrotli(src, dst),
         else => return error.UnsupportedCompression,
     }
 }
@@ -110,15 +113,15 @@ pub fn decompressPieces(codec: metadata.Codec, pieces: Pieces, dst: []u8) Error!
 fn decodeZstd(scratch: *Scratch, src: []const u8, dst: []u8) Error!void {
     if (src.len == 0) return error.CorruptCompressedData;
     const context = scratch.zstd_context orelse blk: {
-        const created = c.ZSTD_createDCtx() orelse return error.OutOfMemory;
+        const created = ZSTD_createDCtx() orelse return error.OutOfMemory;
         scratch.zstd_context = created;
         break :blk created;
     };
     // Decodes every frame of `src`, skipping skippable frames, into `dst`.
-    const written = c.ZSTD_decompressDCtx(context, dst.ptr, dst.len, src.ptr, src.len);
-    if (c.ZSTD_isError(written) != 0) return switch (c.ZSTD_getErrorCode(written)) {
-        c.zstd_error_dst_size_too_small => error.DecompressedSizeMismatch,
-        c.zstd_error_dictionary_wrong => error.UnsupportedCompression,
+    const written = ZSTD_decompressDCtx(context, dst.ptr, dst.len, src.ptr, src.len);
+    if (ZSTD_isError(written) != 0) return switch (ZSTD_getErrorCode(written)) {
+        zstd_error_dst_size_too_small => error.DecompressedSizeMismatch,
+        zstd_error_dictionary_wrong => error.UnsupportedCompression,
         else => error.CorruptCompressedData,
     };
     if (written != dst.len) return error.DecompressedSizeMismatch;
@@ -130,7 +133,7 @@ fn decodeZstd(scratch: *Scratch, src: []const u8, dst: []u8) Error!void {
 fn decodeGzip(scratch: *Scratch, src: []const u8, dst: []u8) Error!void {
     if (src.len == 0) return error.CorruptCompressedData;
     const decompressor = scratch.gzip orelse blk: {
-        const created = c.libdeflate_alloc_decompressor() orelse return error.OutOfMemory;
+        const created = libdeflate_alloc_decompressor() orelse return error.OutOfMemory;
         scratch.gzip = created;
         break :blk created;
     };
@@ -139,10 +142,10 @@ fn decodeGzip(scratch: *Scratch, src: []const u8, dst: []u8) Error!void {
     while (used < src.len) {
         var consumed: usize = 0;
         var produced: usize = 0;
-        const result = c.libdeflate_gzip_decompress_ex(decompressor, src.ptr + used, src.len - used, dst.ptr + written, dst.len - written, &consumed, &produced);
+        const result = libdeflate_gzip_decompress_ex(decompressor, src.ptr + used, src.len - used, dst.ptr + written, dst.len - written, &consumed, &produced);
         switch (result) {
-            c.libdeflate_success => {},
-            c.libdeflate_insufficient_space => return error.DecompressedSizeMismatch,
+            libdeflate_success => {},
+            libdeflate_insufficient_space => return error.DecompressedSizeMismatch,
             else => return error.CorruptCompressedData,
         }
         used += consumed;
@@ -152,15 +155,15 @@ fn decodeGzip(scratch: *Scratch, src: []const u8, dst: []u8) Error!void {
 }
 
 /// Zstd level used when the writer sets none.
-pub const default_zstd_level = 3;
+const default_zstd_level = 3;
 /// Brotli quality used when the writer sets none.
-pub const default_brotli_quality = 4;
+const default_brotli_quality = 4;
 
 /// The level options of a codec: the accepted range and the default.
-pub const LevelRange = struct { min: i32, max: i32, default: i32 };
+const LevelRange = struct { min: i32, max: i32, default: i32 };
 
 /// The level range of a codec that takes a level, or null when it takes none.
-pub fn levelRange(codec: metadata.Codec) ?LevelRange {
+fn levelRange(codec: metadata.Codec) ?LevelRange {
     return switch (codec) {
         .zstd => .{ .min = 1, .max = 22, .default = default_zstd_level },
         .brotli => .{ .min = 0, .max = 11, .default = default_brotli_quality },
@@ -184,7 +187,7 @@ pub const Compression = struct {
     }
 };
 
-pub const EncodeError = error{ OutOfMemory, OutputTooSmall, CompressionFailed, UnsupportedCompression };
+const EncodeError = error{ OutOfMemory, OutputTooSmall, CompressionFailed, UnsupportedCompression };
 
 /// Compresses pages, one at a time. Compressor state that the library keeps
 /// between calls is created on the codec's first page and reused: the gzip
@@ -193,8 +196,8 @@ pub const EncodeError = error{ OutOfMemory, OutputTooSmall, CompressionFailed, U
 /// LZ4_RAW and LZ4 calls are stateless, and Brotli's one-shot call creates its
 /// state for each page.
 pub const Encoder = struct {
-    gzip: ?*c.Compressor = null,
-    zstd: ?*c.ZstdCompressor = null,
+    gzip: ?*Compressor = null,
+    zstd: ?*ZstdCompressor = null,
     /// Null in an encoder that gets no Snappy page.
     table: ?*snappy.Encoder = null,
 
@@ -205,8 +208,8 @@ pub const Encoder = struct {
 
     pub fn deinit(encoder: *Encoder, allocator: std.mem.Allocator) void {
         if (encoder.table) |table| allocator.destroy(table);
-        if (encoder.gzip) |compressor| c.libdeflate_free_compressor(compressor);
-        if (encoder.zstd) |context| _ = c.ZSTD_freeCCtx(context);
+        if (encoder.gzip) |compressor| libdeflate_free_compressor(compressor);
+        if (encoder.zstd) |context| _ = ZSTD_freeCCtx(context);
         encoder.* = undefined;
     }
 
@@ -215,14 +218,14 @@ pub const Encoder = struct {
     pub fn maxCompressedSize(codec: metadata.Codec, len: usize) usize {
         return switch (codec) {
             .gzip => len + len / 8 + 1024,
-            .zstd => c.ZSTD_compressBound(len),
+            .zstd => ZSTD_compressBound(len),
             .snappy => snappy.maxEncodedSize(len),
             .lz4_raw => lz4BlockBound(len),
             .lz4 => blk: {
                 const block = lz4BlockBound(len);
                 break :blk if (block == 0) 0 else lz4_frame_header + block;
             },
-            .brotli => brotli.maxCompressedSize(len),
+            .brotli => brotliBound(len),
             else => 0,
         };
     }
@@ -236,24 +239,24 @@ pub const Encoder = struct {
         switch (compression.codec) {
             .gzip => {
                 const compressor = encoder.gzip orelse blk: {
-                    const created = c.libdeflate_alloc_compressor(1) orelse return error.OutOfMemory;
+                    const created = libdeflate_alloc_compressor(1) orelse return error.OutOfMemory;
                     encoder.gzip = created;
                     break :blk created;
                 };
-                const size = c.libdeflate_gzip_compress(compressor, src.ptr, src.len, dst.ptr, dst.len);
+                const size = libdeflate_gzip_compress(compressor, src.ptr, src.len, dst.ptr, dst.len);
                 if (size == 0) return error.OutputTooSmall;
                 return size;
             },
             .zstd => {
                 const context = encoder.zstd orelse blk: {
-                    const created = c.ZSTD_createCCtx() orelse return error.OutOfMemory;
+                    const created = ZSTD_createCCtx() orelse return error.OutOfMemory;
                     encoder.zstd = created;
                     break :blk created;
                 };
                 const level: c_int = @intCast(compression.level orelse default_zstd_level);
-                const size = c.ZSTD_compressCCtx(context, dst.ptr, dst.len, src.ptr, src.len, level);
-                if (c.ZSTD_isError(size) != 0) return switch (c.ZSTD_getErrorCode(size)) {
-                    c.zstd_error_dst_size_too_small => error.OutputTooSmall,
+                const size = ZSTD_compressCCtx(context, dst.ptr, dst.len, src.ptr, src.len, level);
+                if (ZSTD_isError(size) != 0) return switch (ZSTD_getErrorCode(size)) {
+                    zstd_error_dst_size_too_small => error.OutputTooSmall,
                     else => error.CompressionFailed,
                 };
                 return size;
@@ -271,7 +274,7 @@ pub const Encoder = struct {
                 std.mem.writeInt(u32, dst[4..8], @intCast(size), .big);
                 return lz4_frame_header + size;
             },
-            .brotli => return brotli.encode(src, dst, compression.level orelse default_brotli_quality),
+            .brotli => return compressBrotli(src, dst, compression.level orelse default_brotli_quality),
             else => return error.UnsupportedCompression,
         }
     }
@@ -284,7 +287,7 @@ const lz4_frame_header = 8;
 /// An upper bound on the LZ4 block of `len` input bytes, or 0 when it has none.
 fn lz4BlockBound(len: usize) usize {
     const size = std.math.cast(c_int, len) orelse return 0;
-    const bound = c.LZ4_compressBound(size);
+    const bound = LZ4_compressBound(size);
     return if (bound <= 0) 0 else @intCast(bound);
 }
 
@@ -292,7 +295,7 @@ fn lz4BlockBound(len: usize) usize {
 fn compressLz4Block(src: []const u8, dst: []u8) EncodeError!usize {
     const input = std.math.cast(c_int, src.len) orelse return error.CompressionFailed;
     const capacity = std.math.cast(c_int, dst.len) orelse return error.OutputTooSmall;
-    const size = c.LZ4_compress_default(src.ptr, dst.ptr, input, capacity);
+    const size = LZ4_compress_default(src.ptr, dst.ptr, input, capacity);
     if (size <= 0) return error.CompressionFailed;
     return @intCast(size);
 }
@@ -304,7 +307,7 @@ fn decodeLz4Block(src: []const u8, dst: []u8) Error!void {
     if (src.len == 0) return error.CorruptCompressedData;
     const size = std.math.cast(c_int, src.len) orelse return error.CorruptCompressedData;
     const capacity = std.math.cast(c_int, dst.len) orelse return error.DecompressedSizeMismatch;
-    const written = c.LZ4_decompress_safe(src.ptr, dst.ptr, size, capacity);
+    const written = LZ4_decompress_safe(src.ptr, dst.ptr, size, capacity);
     if (written < 0) return error.CorruptCompressedData;
     if (@as(usize, @intCast(written)) != dst.len) return error.DecompressedSizeMismatch;
 }
@@ -334,6 +337,156 @@ fn decodeLz4Frames(src: []const u8, dst: []u8) Error!void {
     }
     if (op != dst.len) return error.DecompressedSizeMismatch;
 }
+
+// --- Brotli ---
+
+/// The window and mode the writer encodes with: the library default window and
+/// the generic (not text or font) model.
+const brotli_window = 22;
+const brotli_mode_generic = 0;
+
+/// An upper bound on the stream for `len` input bytes, or zero when `len` is too large.
+fn brotliBound(len: usize) usize {
+    return BrotliEncoderMaxCompressedSize(len);
+}
+
+/// Writes one Brotli stream of `src` at `quality` into `dst` and returns its
+/// length. `dst` must hold `brotliBound(src.len)` bytes.
+fn compressBrotli(src: []const u8, dst: []u8, quality: i32) EncodeError!usize {
+    var size = dst.len;
+    if (BrotliEncoderCompress(quality, brotli_window, brotli_mode_generic, src.len, src.ptr, &size, dst.ptr) == 0) return error.CompressionFailed;
+    return size;
+}
+
+/// Decodes one Brotli stream into `dst`, which must hold exactly the page's
+/// uncompressed size.
+fn decodeBrotli(src: []const u8, dst: []u8) Error!void {
+    if (src.len == 0) return error.CorruptCompressedData;
+    const state = BrotliDecoderCreateInstance(null, null, null) orelse return error.OutOfMemory;
+    defer BrotliDecoderDestroyInstance(state);
+    var next_in: ?[*]const u8 = src.ptr;
+    var available_in: usize = src.len;
+    var written: usize = 0;
+    // Once `dst` is full, a one-byte spare buffer tells extra output (a size
+    // mismatch) apart from the end of the stream.
+    var spare: [1]u8 = undefined;
+    while (true) {
+        const room = dst[written..];
+        const out: []u8 = if (room.len > 0) room else &spare;
+        var available_out: usize = out.len;
+        var next_out: ?[*]u8 = out.ptr;
+        const result = BrotliDecoderDecompressStream(state, &available_in, &next_in, &available_out, &next_out, null);
+        const produced = out.len - available_out;
+        if (room.len > 0) {
+            written += produced;
+        } else if (produced > 0) {
+            return error.DecompressedSizeMismatch;
+        }
+        switch (result) {
+            brotli_success => break,
+            brotli_needs_more_output => if (room.len == 0 and produced == 0) return error.CorruptCompressedData,
+            brotli_needs_more_input, brotli_error => return error.CorruptCompressedData,
+            else => return error.CorruptCompressedData,
+        }
+    }
+    if (available_in != 0) return error.CorruptCompressedData;
+    if (written != dst.len) return error.DecompressedSizeMismatch;
+}
+
+// --- Checksums ---
+
+/// The checksum of no bytes, from which `updateCrc32` starts.
+pub const crc32_of_nothing: u32 = 0;
+
+/// The checksum of `bytes`: the same value as `std.hash.Crc32.hash`.
+pub fn crc32(bytes: []const u8) u32 {
+    return updateCrc32(crc32_of_nothing, bytes);
+}
+
+/// The checksum of the bytes behind `checksum` followed by `bytes`. Folding a value
+/// in pieces gives the checksum of its whole.
+pub fn updateCrc32(checksum: u32, bytes: []const u8) u32 {
+    return libdeflate_crc32(checksum, bytes.ptr, bytes.len);
+}
+
+// --- The C libraries ---
+
+// Zstd frames are decoded by libzstd; gzip members are inflated and deflated
+// by libdeflate, which also computes the CRC-32 of pages.
+const ZstdContext = opaque {};
+extern fn ZSTD_createDCtx() ?*ZstdContext;
+extern fn ZSTD_freeDCtx(context: *ZstdContext) usize;
+extern fn ZSTD_decompressDCtx(context: *ZstdContext, dst: [*]u8, capacity: usize, src: [*]const u8, size: usize) usize;
+pub extern fn ZSTD_isError(code: usize) c_uint;
+extern fn ZSTD_getErrorCode(code: usize) c_int;
+const zstd_error_dictionary_wrong = 32;
+const zstd_error_dst_size_too_small = 70;
+
+const Decompressor = opaque {};
+const Compressor = opaque {};
+const ZstdCompressor = opaque {};
+extern fn ZSTD_createCCtx() ?*ZstdCompressor;
+extern fn ZSTD_freeCCtx(context: *ZstdCompressor) usize;
+extern fn ZSTD_compressCCtx(context: *ZstdCompressor, dst: [*]u8, dst_capacity: usize, src: [*]const u8, src_size: usize, level: c_int) usize;
+pub extern fn ZSTD_compressBound(src_size: usize) usize;
+extern fn libdeflate_alloc_decompressor() ?*Decompressor;
+extern fn libdeflate_free_decompressor(decompressor: *Decompressor) void;
+extern fn libdeflate_gzip_decompress_ex(
+    decompressor: *Decompressor,
+    in: [*]const u8,
+    in_nbytes: usize,
+    out: [*]u8,
+    out_nbytes_avail: usize,
+    actual_in_nbytes_ret: *usize,
+    actual_out_nbytes_ret: *usize,
+) c_int;
+extern fn libdeflate_alloc_compressor(level: c_int) ?*Compressor;
+extern fn libdeflate_free_compressor(compressor: *Compressor) void;
+extern fn libdeflate_gzip_compress(compressor: *Compressor, in: [*]const u8, in_nbytes: usize, out: [*]u8, out_nbytes_avail: usize) usize;
+extern fn libdeflate_crc32(crc: u32, buffer: [*]const u8, len: usize) u32;
+const libdeflate_success = 0;
+const libdeflate_insufficient_space = 3;
+
+// LZ4 blocks are decoded by liblz4.
+extern fn LZ4_decompress_safe(src: [*]const u8, dst: [*]u8, compressed_size: c_int, dst_capacity: c_int) c_int;
+extern fn LZ4_compress_default(src: [*]const u8, dst: [*]u8, src_size: c_int, dst_capacity: c_int) c_int;
+extern fn LZ4_compressBound(input_size: c_int) c_int;
+
+// Brotli streams are decoded by libbrotlidec.
+const BrotliState = opaque {};
+extern fn BrotliDecoderCreateInstance(alloc: ?*anyopaque, free: ?*anyopaque, opaque_data: ?*anyopaque) ?*BrotliState;
+extern fn BrotliDecoderDestroyInstance(state: *BrotliState) void;
+extern fn BrotliDecoderDecompressStream(
+    state: *BrotliState,
+    available_in: *usize,
+    next_in: *?[*]const u8,
+    available_out: *usize,
+    next_out: *?[*]u8,
+    total_out: ?*usize,
+) c_int;
+const brotli_error = 0;
+const brotli_success = 1;
+const brotli_needs_more_input = 2;
+const brotli_needs_more_output = 3;
+
+// Brotli streams are encoded by libbrotlienc.
+extern fn BrotliEncoderCompress(quality: c_int, lgwin: c_int, mode: c_int, input_size: usize, input: [*]const u8, encoded_size: *usize, encoded: [*]u8) c_int;
+extern fn BrotliEncoderMaxCompressedSize(input_size: usize) usize;
+
+// LZ4 frames and one-shot Zstandard calls compress Arrow IPC bodies.
+pub extern fn ZSTD_compress(dst: [*]u8, dst_capacity: usize, src: [*]const u8, src_size: usize, level: c_int) usize;
+pub extern fn ZSTD_decompress(dst: [*]u8, dst_capacity: usize, src: [*]const u8, compressed_size: usize) usize;
+pub extern fn LZ4F_compressFrame(dst: [*]u8, dst_capacity: usize, src: [*]const u8, src_size: usize, preferences: ?*const anyopaque) usize;
+pub extern fn LZ4F_compressFrameBound(src_size: usize, preferences: ?*const anyopaque) usize;
+pub extern fn LZ4F_createDecompressionContext(context: *?*anyopaque, version: c_uint) usize;
+pub extern fn LZ4F_freeDecompressionContext(context: ?*anyopaque) usize;
+pub extern fn LZ4F_decompress(context: ?*anyopaque, dst: [*]u8, dst_size: *usize, src: [*]const u8, src_size: *usize, options: ?*const anyopaque) usize;
+pub extern fn LZ4F_isError(code: usize) c_uint;
+
+/// The LZ4 frame API version the library's headers name: LZ4F_VERSION.
+pub const lz4f_version = 100;
+
+// --- Tests ---
 
 test "[property] - [gzip]: validates independent members, checksums, and every truncation" {
     const member = [_]u8{ 0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 2, 0xff, 0x4b, 0x4c, 0x4a, 0x4e, 4, 0x23, 0, 0x18, 0x48, 0x2d, 0x46, 9, 0, 0, 0 };
@@ -582,7 +735,7 @@ test "[property] - [lz4]: blocks compressed by liblz4 decode to their input" {
         const len = random.uintAtMost(usize, input.len);
         // Few distinct bytes, so the compressor emits matches.
         for (input[0..len]) |*byte| byte.* = 'a' + random.uintLessThan(u8, 4);
-        const size = c.LZ4_compress_default(&input, &block, @intCast(len), block.len);
+        const size = LZ4_compress_default(&input, &block, @intCast(len), block.len);
         try std.testing.expect(size > 0);
         try decodeLz4Block(block[0..@intCast(size)], out[0..len]);
         try std.testing.expectEqualSlices(u8, input[0..len], out[0..len]);
@@ -769,4 +922,84 @@ fn appendLz4Sequence(buf: []u8, pos: *usize, literals: []const u8, offset: usize
         match_nibble = putLz4Length(buf, pos, match_len - 4);
     }
     buf[token_at] = (literal_nibble << 4) | match_nibble;
+}
+
+test "[unit] - [brotli]: decodes the empty stream" {
+    var out: [0]u8 = undefined;
+    try decodeBrotli(&.{6}, &out);
+}
+
+test "[unit] - [brotli]: decodes a stream of repeated bytes" {
+    // PyArrow's Brotli compression of "ababab" (6 bytes).
+    const stream = [_]u8{ 139, 2, 128, 97, 98, 97, 98, 97, 98, 3 };
+    var out: [6]u8 = undefined;
+    try decodeBrotli(&stream, &out);
+    try std.testing.expectEqualStrings("ababab", &out);
+}
+
+test "[property] - [brotli]: every truncation of a valid stream is corrupt" {
+    const stream = [_]u8{ 139, 2, 128, 97, 98, 97, 98, 97, 98, 3 };
+    var out: [6]u8 = undefined;
+    for (0..stream.len) |end| {
+        try std.testing.expectError(error.CorruptCompressedData, decodeBrotli(stream[0..end], &out));
+    }
+}
+
+test "[failure] - [brotli]: rejects an empty input and bytes after the stream" {
+    var out: [6]u8 = undefined;
+    try std.testing.expectError(error.CorruptCompressedData, decodeBrotli(&.{}, &out));
+    const stream = [_]u8{ 139, 2, 128, 97, 98, 97, 98, 97, 98, 3 };
+    try std.testing.expectError(error.CorruptCompressedData, decodeBrotli(&(stream ++ [_]u8{0}), &out));
+    try std.testing.expectError(error.CorruptCompressedData, decodeBrotli(&.{ 6, 0 }, out[0..0]));
+}
+
+test "[failure] - [brotli]: rejects output that differs from the declared size" {
+    const stream = [_]u8{ 139, 2, 128, 97, 98, 97, 98, 97, 98, 3 };
+    var out: [6]u8 = undefined;
+    try std.testing.expectError(error.DecompressedSizeMismatch, decodeBrotli(&stream, out[0..5]));
+    var long: [7]u8 = undefined;
+    try std.testing.expectError(error.DecompressedSizeMismatch, decodeBrotli(&stream, &long));
+}
+
+test "[unit] - [brotli]: encodes streams that decode to their input at every quality" {
+    const text = comptime compat.repeatSlice("abcabcabc", 50);
+    var packed_bytes: [text.len + 64]u8 = undefined;
+    var out: [text.len]u8 = undefined;
+    for ([_]i32{ 0, 5, 11 }) |quality| {
+        const len = try compressBrotli(text, &packed_bytes, quality);
+        try decodeBrotli(packed_bytes[0..len], &out);
+        try std.testing.expectEqualStrings(text, &out);
+    }
+}
+
+test "[unit] - [crc32]: the check value of 123456789 is CBF43926" {
+    try std.testing.expectEqual(@as(u32, 0xcbf43926), crc32("123456789"));
+}
+
+test "[edge] - [crc32]: every length up to 40 bytes matches the standard library" {
+    var bytes: [40]u8 = undefined;
+    for (&bytes, 0..) |*byte, i| byte.* = @truncate(i *% 151 +% 7);
+    for (0..bytes.len + 1) |length| {
+        try std.testing.expectEqual(std.hash.Crc32.hash(bytes[0..length]), crc32(bytes[0..length]));
+    }
+}
+
+test "[property] - [crc32]: pieces folded in turn give the checksum of the whole" {
+    var bytes: [77]u8 = undefined;
+    for (&bytes, 0..) |*byte, i| byte.* = @truncate(i *% 89 +% 3);
+    for (0..bytes.len + 1) |split| {
+        const state = updateCrc32(updateCrc32(crc32_of_nothing, bytes[0..split]), bytes[split..]);
+        try std.testing.expectEqual(crc32(&bytes), state);
+    }
+}
+
+test "[property] - [crc32]: a long input matches the standard library" {
+    var bytes: [4099]u8 = undefined;
+    var state: u32 = 0x9e3779b9;
+    for (&bytes) |*byte| {
+        state = state *% 1664525 +% 1013904223;
+        byte.* = @truncate(state >> 24);
+    }
+    try std.testing.expectEqual(std.hash.Crc32.hash(&bytes), crc32(&bytes));
+    try std.testing.expectEqual(std.hash.Crc32.hash(bytes[3..]), crc32(bytes[3..]));
 }

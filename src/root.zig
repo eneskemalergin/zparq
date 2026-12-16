@@ -3,18 +3,16 @@
 
 const std = @import("std");
 
-const batch = @import("batch.zig");
+const arrow_mod = @import("arrow.zig");
 const bits = @import("bits.zig");
 const codec = @import("codec.zig");
 const decode = @import("decode.zig");
-const dictionary = @import("encoding/dictionary.zig");
+const encodings = @import("encodings.zig");
+const memory = @import("memory.zig");
 const metadata_mod = @import("metadata.zig");
-const page = @import("page.zig");
-const plain = @import("encoding/plain.zig");
 const reader = @import("reader.zig");
-const record_batch = @import("record_batch.zig");
-const rle = @import("rle.zig");
-const stream = @import("stream.zig");
+const records = @import("records.zig");
+const snappy = @import("snappy.zig");
 const thrift = @import("thrift.zig");
 const writer_mod = @import("writer.zig");
 
@@ -48,7 +46,6 @@ pub const metadata = struct {
     pub const Limits = metadata_mod.Limits;
     pub const Error = metadata_mod.Error;
 };
-const arrow_mod = @import("arrow.zig");
 
 /// Arrow C Data types and the exchange functions. The rest of `arrow.zig` is internal.
 pub const arrow = struct {
@@ -62,16 +59,15 @@ pub const arrow = struct {
     pub const exportRecordStream = arrow_mod.exportRecordStream;
 };
 pub const ipc = @import("ipc.zig");
-const predicate_mod = @import("predicate.zig");
 
 /// The filter terms that `RecordBatchReaderOptions.filter` takes. The rest of
-/// `predicate.zig` is internal.
+/// `records.zig` is internal.
 pub const predicate = struct {
-    pub const Literal = predicate_mod.Literal;
-    pub const Range = predicate_mod.Range;
-    pub const Op = predicate_mod.Op;
-    pub const Term = predicate_mod.Term;
-    pub const Error = predicate_mod.Error;
+    pub const Literal = records.Literal;
+    pub const Range = records.Range;
+    pub const Op = records.Op;
+    pub const Term = records.Term;
+    pub const Error = records.PredicateError;
 };
 
 /// The writers and their options. The rest of `writer.zig` is internal.
@@ -106,20 +102,20 @@ pub const openFile = reader.openFile;
 pub const openFileRegion = reader.openFileRegion;
 pub const ReadColumnOptions = reader.ReadColumnOptions;
 pub const ReadError = reader.ReadError;
-pub const ColumnChunk = batch.ColumnChunk;
-pub const Layout = batch.Layout;
-pub const ColumnCursor = stream.ColumnCursor;
-pub const ColumnCursorOptions = stream.ColumnCursorOptions;
-pub const ColumnView = stream.ColumnView;
-pub const ColumnDictionary = stream.ColumnDictionary;
-pub const CursorError = stream.Error;
-pub const RecordBatchReader = record_batch.RecordBatchReader;
-pub const RecordBatch = record_batch.RecordBatch;
-pub const RecordBatchReaderOptions = record_batch.RecordBatchReaderOptions;
-pub const RowRange = record_batch.RowRange;
-pub const RecordBatchError = record_batch.Error;
-pub const readRowGroup = record_batch.readRowGroup;
-pub const readRowGroupFields = record_batch.readRowGroupFields;
+pub const ColumnChunk = reader.ColumnChunk;
+pub const Layout = reader.Layout;
+pub const ColumnCursor = reader.ColumnCursor;
+pub const ColumnCursorOptions = reader.ColumnCursorOptions;
+pub const ColumnView = reader.ColumnView;
+pub const ColumnDictionary = reader.ColumnDictionary;
+pub const CursorError = reader.CursorError;
+pub const RecordBatchReader = records.RecordBatchReader;
+pub const RecordBatch = records.RecordBatch;
+pub const RecordBatchReaderOptions = records.RecordBatchReaderOptions;
+pub const RowRange = records.RowRange;
+pub const RecordBatchError = records.Error;
+pub const readRowGroup = records.readRowGroup;
+pub const readRowGroupFields = records.readRowGroupFields;
 
 pub const PhysicalType = metadata_mod.PhysicalType;
 pub const LogicalType = metadata_mod.LogicalType;
@@ -129,29 +125,18 @@ pub const Encoding = metadata_mod.Encoding;
 pub const Codec = metadata_mod.Codec;
 
 test {
-    _ = @import("encoding/delta.zig");
-    _ = @import("logical.zig");
-    _ = @import("record_test.zig");
-    _ = @import("writer_stats.zig");
-    _ = @import("page_index.zig");
     std.testing.refAllDecls(@This());
-    std.testing.refAllDecls(batch);
+    std.testing.refAllDecls(arrow_mod);
     std.testing.refAllDecls(bits);
     std.testing.refAllDecls(codec);
-    std.testing.refAllDecls(@import("crc32.zig"));
-    std.testing.refAllDecls(@import("levels.zig"));
-    std.testing.refAllDecls(@import("memory.zig"));
-    std.testing.refAllDecls(@import("short_key.zig"));
-    std.testing.refAllDecls(@import("utf8.zig"));
     std.testing.refAllDecls(decode);
-    std.testing.refAllDecls(dictionary);
+    std.testing.refAllDecls(encodings);
+    std.testing.refAllDecls(ipc);
+    std.testing.refAllDecls(memory);
     std.testing.refAllDecls(metadata_mod);
-    std.testing.refAllDecls(plain);
-    std.testing.refAllDecls(predicate_mod);
-    std.testing.refAllDecls(page);
     std.testing.refAllDecls(reader);
-    std.testing.refAllDecls(@import("record_writer.zig"));
-    std.testing.refAllDecls(rle);
+    std.testing.refAllDecls(records);
+    std.testing.refAllDecls(snappy);
     std.testing.refAllDecls(thrift);
     std.testing.refAllDecls(writer_mod);
 }

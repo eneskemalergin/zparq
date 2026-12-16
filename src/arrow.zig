@@ -7,13 +7,12 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const batch_mod = @import("batch.zig");
+
 const bits = @import("bits.zig");
-const level_bits = @import("levels.zig");
+const encodings = @import("encodings.zig");
 const metadata = @import("metadata.zig");
-const plain = @import("encoding/plain.zig");
-const record_batch = @import("record_batch.zig");
-const utf8 = @import("utf8.zig");
+const reader = @import("reader.zig");
+const records_mod = @import("records.zig");
 
 pub const Array = extern struct {
     length: i64 = 0,
@@ -50,7 +49,7 @@ pub const Stream = extern struct {
 
 const RecordStreamOwner = struct {
     allocator: std.mem.Allocator,
-    records: record_batch.RecordBatchReader,
+    records: records_mod.RecordBatchReader,
     last_error: ?[*:0]const u8 = null,
 };
 
@@ -61,7 +60,7 @@ const RecordStreamOwner = struct {
 /// both are destroyed. The end of the stream is an array with a null `release`.
 /// The allocator given to `records.init` must outlive every returned array and
 /// schema. Calls on one stream must be serialized.
-pub fn exportRecordStream(records: record_batch.RecordBatchReader) error{OutOfMemory}!Stream {
+pub fn exportRecordStream(records: records_mod.RecordBatchReader) error{OutOfMemory}!Stream {
     const owner = try records.allocator.create(RecordStreamOwner);
     owner.* = .{ .allocator = records.allocator, .records = records };
     return .{ .get_schema = recordSchema, .get_next = recordNext, .get_last_error = recordError, .release = releaseRecordStream, .private_data = owner };
@@ -135,7 +134,7 @@ pub const Error = error{ UnsupportedType, UnsupportedNesting, DenseLayout, Inval
 
 const ArrayOwner = struct {
     allocator: std.mem.Allocator,
-    batch: batch_mod.ColumnChunk,
+    batch: reader.ColumnChunk,
     buffers: [3]?*const anyopaque,
 };
 
@@ -149,7 +148,7 @@ const SchemaOwner = struct {
 /// empty; on failure it is unchanged. Release each descriptor exactly once.
 /// Byte arrays export as binary, preserving bytes without claiming UTF-8.
 /// allocator must be the allocator that owns batch's buffers.
-pub fn exportBatch(allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, name: []const u8) Error!Export {
+pub fn exportBatch(allocator: std.mem.Allocator, batch: *reader.ColumnChunk, name: []const u8) Error!Export {
     if (std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidArray;
     if (batch.physical_type == .fixed_len_byte_array and batch.type_length == 0) return error.InvalidArray;
     if (batch.layout != .spaced) return error.DenseLayout;
@@ -222,7 +221,7 @@ fn releaseSchema(schema: *Schema) callconv(.c) void {
 /// Copies a primitive foreign array without taking its release responsibility.
 /// Buffer pointers must remain readable and unchanged until this call returns.
 /// Unaligned numeric and offset buffers are accepted and copied bytewise.
-pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *const Schema) Error!batch_mod.ColumnChunk {
+pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *const Schema) Error!reader.ColumnChunk {
     if (array.release == null or schema.release == null or array.length < 0 or array.offset < 0 or array.null_count < -1 or array.null_count > array.length) return error.InvalidArray;
     if (array.n_children != 0 or schema.n_children != 0 or array.dictionary != null or schema.dictionary != null) return error.UnsupportedNesting;
     const format = std.mem.span(schema.format orelse return error.InvalidArray);
@@ -254,7 +253,7 @@ pub fn importArray(allocator: std.mem.Allocator, array: *const Array, schema: *c
         if (array.n_buffers < 3) return error.InvalidArray;
     } else if (array.n_buffers != (if (variable) @as(i64, 3) else 2)) return error.InvalidArray;
     const buffers = array.buffers orelse return error.InvalidArray;
-    var batch: batch_mod.ColumnChunk = .{
+    var batch: reader.ColumnChunk = .{
         .physical_type = physical,
         .type_length = if (physical == .fixed_len_byte_array) @intCast(width) else 0,
         .len = count,
@@ -336,21 +335,6 @@ fn offsetEntry(raw: [*]const u8, index: usize, wide: bool) i64 {
 fn appendViewValue(allocator: std.mem.Allocator, bytes: *std.ArrayList(u8), value: []const u8) Error!void {
     if (value.len > std.math.maxInt(u32) - bytes.items.len) return error.OffsetOverflow;
     try bytes.appendSlice(allocator, value);
-}
-
-test "[failure] - [arrow views]: a value past the 32-bit offset range is refused before it is copied" {
-    // Only address space is reserved: `rawAlloc` and `rawFree` skip the fill that
-    // `alloc` and `free` write over the whole slice in the safe modes, and no
-    // byte is written when the value is refused.
-    const len = (@as(usize, 1) << 32) + 16;
-    const page = std.heap.page_allocator;
-    const reserved = (page.rawAlloc(len, .fromByteUnits(1), @returnAddress()) orelse return error.OutOfMemory)[0..len];
-    defer page.rawFree(reserved, .fromByteUnits(1), @returnAddress());
-    const stored = std.math.maxInt(u32) - 3;
-    var bytes: std.ArrayList(u8) = .initBuffer(reserved);
-    bytes.items.len = stored;
-    try std.testing.expectError(error.OffsetOverflow, appendViewValue(std.testing.allocator, &bytes, "abcdef"));
-    try std.testing.expectEqual(@as(usize, stored), bytes.items.len);
 }
 
 /// Bytes of one view of a binary or utf-8 view array, and the longest value a
@@ -466,7 +450,7 @@ pub const Records = struct {
     /// record adds, by the cost rule of `writer.BufferedWriter`: level bytes,
     /// value bytes, and one validity byte per nullable slot, whichever buffer
     /// holds them. A failed record may leave partial entries.
-    pub fn shredRow(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.ColumnChunk, entries: []batch_mod.LeafEntries, array: *const Array, row: usize) Error!usize {
+    pub fn shredRow(records: *const Records, allocator: std.mem.Allocator, leaves: []reader.ColumnChunk, entries: []reader.LeafEntries, array: *const Array, row: usize) Error!usize {
         var context: Shred = .{ .allocator = allocator, .records = records, .leaves = leaves, .entries = entries };
         try shredNode(&context, records.root, array, row, 0, 0);
         return context.cost;
@@ -474,7 +458,7 @@ pub const Records = struct {
 };
 
 /// Rows that fit a group, and the logical bytes they add.
-pub const FlatFit = struct { count: usize = 0, cost: usize = 0 };
+const FlatFit = struct { count: usize = 0, cost: usize = 0 };
 
 /// Rows that `flatFit` prices together before it looks at them one by one.
 const fit_chunk_rows: usize = 1024;
@@ -583,7 +567,7 @@ pub fn lendsRows(records: *const Records, leaf: usize) bool {
 /// more. They lie in the array, or in `batch` when Arrow has another form for them than
 /// Parquet; `batch` is emptied first. Values that are refused may be found late, so the
 /// writer fails with them.
-pub fn flatRows(records: *const Records, allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, leaf: usize, array: *const Array, row: usize, count: usize) Error!batch_mod.FlatRows {
+pub fn flatRows(records: *const Records, allocator: std.mem.Allocator, batch: *reader.ColumnChunk, leaf: usize, array: *const Array, row: usize, count: usize) Error!reader.FlatRows {
     const child = (array.children orelse return error.InvalidArray)[leaf];
     const first = try checkedAdd(try offsetOf(child), try checkedAdd(try offsetOf(array), row));
     if (lendsRows(records, leaf)) return lendRows(records.leaf_nodes[leaf], child, first, count);
@@ -598,7 +582,7 @@ pub fn flatRows(records: *const Records, allocator: std.mem.Allocator, batch: *b
 
 /// Values `first..first + count` of `child`, the array of a primitive node whose store
 /// `lendsRows` names, as rows that lie in it.
-fn lendRows(node: *const Node, child: *const Array, first: usize, count: usize) Error!batch_mod.FlatRows {
+fn lendRows(node: *const Node, child: *const Array, first: usize, count: usize) Error!reader.FlatRows {
     if (child.dictionary != null) return error.UnsupportedType;
     const stop = try checkedAdd(first, count);
     const bitmap: []const u8 = if (validityBitmap(child)) |raw| raw[0 .. (try checkedAdd(stop, 7)) / 8] else &.{};
@@ -616,11 +600,11 @@ fn lendRows(node: *const Node, child: *const Array, first: usize, count: usize) 
             .var32 => blk: {
                 const offsets = @as([*]align(1) const u32, @ptrCast(raw + try checkedMul(first, 4)))[0 .. count + 1];
                 // Offsets that ascend to one of 31 bits are not negative either.
-                if (!batch_mod.ascends(offsets) or offsets[count] > std.math.maxInt(i32)) return error.InvalidArray;
+                if (!reader.ascends(offsets) or offsets[count] > std.math.maxInt(i32)) return error.InvalidArray;
                 const data = (try bufferOf(child, 2))[0..offsets[count]];
                 // ASCII values are valid UTF-8, so one scan of the run usually settles them all.
                 if (node.utf8 and !bits.isAscii(data[offsets[0]..])) for (0..count) |k| {
-                    if (validAt(child, first + k) and !utf8.isValid(data[offsets[k]..offsets[k + 1]])) return error.InvalidArray;
+                    if (validAt(child, first + k) and !bits.isUtf8(data[offsets[k]..offsets[k + 1]])) return error.InvalidArray;
                 };
                 break :blk .{ .bytes = .{ .offsets = offsets, .data = data } };
             },
@@ -907,8 +891,8 @@ fn exportNode(gpa: std.mem.Allocator, nodes: *std.ArrayList(metadata.SchemaNode)
 const Shred = struct {
     allocator: std.mem.Allocator,
     records: *const Records,
-    leaves: []batch_mod.ColumnChunk,
-    entries: []batch_mod.LeafEntries,
+    leaves: []reader.ColumnChunk,
+    entries: []reader.LeafEntries,
     cost: usize = 0,
 };
 
@@ -957,7 +941,7 @@ pub const LaneBuffers = struct {
 const Block = struct {
     shred: Shred,
     rows: usize,
-    lent: []?batch_mod.FlatRows,
+    lent: []?reader.FlatRows,
     /// One set of buffers for each depth.
     buffers: *std.ArrayList(LaneBuffers),
 
@@ -972,7 +956,7 @@ const Block = struct {
 /// that lie in the array as they are needed go to `lent` instead, and are valid as long as it
 /// is. A block that fails may leave partial entries. It fails where a row would, and for more
 /// entries than a block holds, so the caller goes through its rows one by one then.
-pub fn shredBlock(records: *const Records, allocator: std.mem.Allocator, leaves: []batch_mod.ColumnChunk, lent: []?batch_mod.FlatRows, entries: []batch_mod.LeafEntries, buffers: *std.ArrayList(LaneBuffers), array: *const Array, row: usize, count: usize) (Error || error{BlockTooLarge})!usize {
+pub fn shredBlock(records: *const Records, allocator: std.mem.Allocator, leaves: []reader.ColumnChunk, lent: []?reader.FlatRows, entries: []reader.LeafEntries, buffers: *std.ArrayList(LaneBuffers), array: *const Array, row: usize, count: usize) (Error || error{BlockTooLarge})!usize {
     std.debug.assert(count > 0 and count <= block_rows);
     var block: Block = .{ .shred = .{ .allocator = allocator, .records = records, .leaves = leaves, .entries = entries }, .rows = count, .lent = lent, .buffers = buffers };
     if (row + count >= absent) return error.BlockTooLarge;
@@ -1079,7 +1063,7 @@ fn elementLanes(comptime wide: bool, block: *Block, buffers: *LaneBuffers, node:
 }
 
 // Zig makes no vector code of a loop by itself, so the loops over entries name their vectors.
-const lane_count = level_bits.block;
+const lane_count = bits.level_block;
 const Places = @Vector(lane_count, u32);
 const Levels = @Vector(lane_count, u16);
 const all_absent: Places = @splat(absent);
@@ -1168,7 +1152,7 @@ fn appendLanes(block: *Block, node: *const Node, array: *const Array, lanes: Lan
     if (column.max_repetition_level > 0) {
         if (lanes.rep) |levels| try entries.rep_levels.appendSlice(allocator, levels) else try entries.rep_levels.appendNTimes(allocator, 0, count);
     }
-    const slots = level_bits.countAtLeast(lanes.def, column.element_definition_level);
+    const slots = bits.countAtLeast(lanes.def, column.element_definition_level);
     shred.cost += count * 2 * (@as(usize, @intFromBool(column.max_definition_level > 0)) + @intFromBool(column.max_repetition_level > 0));
     if (column.max_definition_level > 0) shred.cost += slots;
     entries.len += count;
@@ -1228,7 +1212,7 @@ fn gatherFixed(comptime width: usize, dst: []u8, raw: [*]const u8, index: []cons
 }
 
 /// Appends the present byte arrays with their lengths before them, and returns their bytes.
-fn appendByteArrays(allocator: std.mem.Allocator, entries: *batch_mod.LeafEntries, node: *const Node, array: *const Array, index: []const u32, present: usize) Error!usize {
+fn appendByteArrays(allocator: std.mem.Allocator, entries: *reader.LeafEntries, node: *const Node, array: *const Array, index: []const u32, present: usize) Error!usize {
     return switch (node.store) {
         .var32 => appendOffsetArrays(false, allocator, entries, node, array, index, present),
         .var64 => appendOffsetArrays(true, allocator, entries, node, array, index, present),
@@ -1237,7 +1221,7 @@ fn appendByteArrays(allocator: std.mem.Allocator, entries: *batch_mod.LeafEntrie
             for (index) |place| {
                 if (place == absent) continue;
                 const bytes = try viewBytes(array, place);
-                if (node.utf8 and !bits.isAscii(bytes) and !utf8.isValid(bytes)) return error.InvalidArray;
+                if (node.utf8 and !bits.isAscii(bytes) and !bits.isUtf8(bytes)) return error.InvalidArray;
                 try entries.plain.ensureUnusedCapacity(allocator, 4 + bytes.len);
                 appendPrefixed(&entries.plain, bytes);
                 stored += bytes.len;
@@ -1249,7 +1233,7 @@ fn appendByteArrays(allocator: std.mem.Allocator, entries: *batch_mod.LeafEntrie
 
 /// `appendByteArrays` for arrays with offsets. The first pass checks the offsets and sums the
 /// lengths, so the second one copies into room that is there.
-fn appendOffsetArrays(comptime wide: bool, allocator: std.mem.Allocator, entries: *batch_mod.LeafEntries, node: *const Node, array: *const Array, index: []const u32, present: usize) Error!usize {
+fn appendOffsetArrays(comptime wide: bool, allocator: std.mem.Allocator, entries: *reader.LeafEntries, node: *const Node, array: *const Array, index: []const u32, present: usize) Error!usize {
     const offsets = try bufferOf(array, 1);
     var total: usize = 0;
     var first: usize = std.math.maxInt(usize);
@@ -1272,7 +1256,7 @@ fn appendOffsetArrays(comptime wide: bool, allocator: std.mem.Allocator, entries
     for (index) |place| {
         if (place == absent) continue;
         const bytes = data[offsetAt(offsets, place, wide) catch unreachable .. offsetAt(offsets, @as(usize, place) + 1, wide) catch unreachable];
-        if (!ascii and !bits.isAscii(bytes) and !utf8.isValid(bytes)) return error.InvalidArray;
+        if (!ascii and !bits.isAscii(bytes) and !bits.isUtf8(bytes)) return error.InvalidArray;
         appendPrefixed(&entries.plain, bytes);
     }
     return total;
@@ -1282,7 +1266,7 @@ fn appendOffsetArrays(comptime wide: bool, allocator: std.mem.Allocator, entries
 inline fn appendPrefixed(list: *std.ArrayList(u8), bytes: []const u8) void {
     const dst = list.addManyAsSliceAssumeCapacity(4 + bytes.len);
     std.mem.writeInt(u32, dst[0..4], @intCast(bytes.len), .little);
-    plain.copyBytes(dst[4..], bytes);
+    encodings.copyBytes(dst[4..], bytes);
 }
 
 /// Writes the entries of `node` for row `row` of `array`. `def` is the
@@ -1356,7 +1340,7 @@ fn appendFlat(ctx: *Shred, leaf: usize, def: u16, source: ?Source) Error!void {
             if (batch.offsets.items.len == 0) try batch.offsets.append(allocator, 0);
             if (valid) {
                 const bytes = try elementBytes(node, source.?);
-                if (node.utf8 and !bits.isAscii(bytes) and !utf8.isValid(bytes)) return error.InvalidArray;
+                if (node.utf8 and !bits.isAscii(bytes) and !bits.isUtf8(bytes)) return error.InvalidArray;
                 try batch.bytes.appendSlice(allocator, bytes);
                 ctx.cost += 4 + bytes.len;
             } else ctx.cost += 4;
@@ -1397,7 +1381,7 @@ fn appendNested(ctx: *Shred, leaf: usize, def: u16, rep: u16, source: ?Source) E
             ctx.cost += 4;
             if (!valid) return;
             const bytes = try elementBytes(node, source.?);
-            if (node.utf8 and !bits.isAscii(bytes) and !utf8.isValid(bytes)) return error.InvalidArray;
+            if (node.utf8 and !bits.isAscii(bytes) and !bits.isUtf8(bytes)) return error.InvalidArray;
             entries.value_bytes += bytes.len;
             if (entries.value_bytes > std.math.maxInt(u32)) return error.OffsetOverflow;
             try entries.plain.ensureUnusedCapacity(allocator, 4 + bytes.len);
@@ -1598,7 +1582,7 @@ fn decimalRun(comptime width: usize, dst: []u8, source: []const u8, present: ?[*
 /// Appends rows `first..first + count` of a flat leaf whose rows cannot be lent (see
 /// `lendsRows`) to `batch` and returns the logical bytes they add. `first` is the physical
 /// index of the first row in `child`.
-fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *batch_mod.ColumnChunk, leaf: usize, child: *const Array, first: usize, count: usize) Error!usize {
+fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *reader.ColumnChunk, leaf: usize, child: *const Array, first: usize, count: usize) Error!usize {
     const column = records.columns[leaf];
     const node = records.leaf_nodes[leaf];
     if (child.dictionary != null) return error.UnsupportedType;
@@ -1656,7 +1640,7 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
                 const index = first + k;
                 if (bitmap == null or bitAt(bitmap.?, index)) {
                     const bytes = try viewBytes(child, index);
-                    if (node.utf8 and !bits.isAscii(bytes) and !utf8.isValid(bytes)) return error.InvalidArray;
+                    if (node.utf8 and !bits.isAscii(bytes) and !bits.isUtf8(bytes)) return error.InvalidArray;
                     try batch.bytes.appendSlice(allocator, bytes);
                     cost += bytes.len;
                 }
@@ -1681,7 +1665,7 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
                 for (0..count) |k| {
                     const end = try offsetAt(offsets, first + k + 1, true);
                     if (end < previous) return error.InvalidArray;
-                    if (!ascii and !utf8.isValid(data[previous..end])) return error.InvalidArray;
+                    if (!ascii and !bits.isUtf8(data[previous..end])) return error.InvalidArray;
                     cost += end - previous;
                     previous = end;
                     const total = stored + (end - base);
@@ -1696,7 +1680,7 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
                     const end = try offsetAt(offsets, index + 1, true);
                     if (end < begin) return error.InvalidArray;
                     const data = try bufferOf(child, 2);
-                    if (node.utf8 and !utf8.isValid(data[begin..end])) return error.InvalidArray;
+                    if (node.utf8 and !bits.isUtf8(data[begin..end])) return error.InvalidArray;
                     try batch.bytes.appendSlice(allocator, data[begin..end]);
                     cost += end - begin;
                 }
@@ -1711,4 +1695,21 @@ fn shredFlatLeaf(records: *const Records, allocator: std.mem.Allocator, batch: *
     batch.null_slots += nulls;
     batch.null_entries = batch.null_slots;
     return cost;
+}
+
+// --- Tests ---
+
+test "[failure] - [arrow views]: a value past the 32-bit offset range is refused before it is copied" {
+    // Only address space is reserved: `rawAlloc` and `rawFree` skip the fill that
+    // `alloc` and `free` write over the whole slice in the safe modes, and no
+    // byte is written when the value is refused.
+    const len = (@as(usize, 1) << 32) + 16;
+    const page = std.heap.page_allocator;
+    const reserved = (page.rawAlloc(len, .fromByteUnits(1), @returnAddress()) orelse return error.OutOfMemory)[0..len];
+    defer page.rawFree(reserved, .fromByteUnits(1), @returnAddress());
+    const stored = std.math.maxInt(u32) - 3;
+    var bytes: std.ArrayList(u8) = .initBuffer(reserved);
+    bytes.items.len = stored;
+    try std.testing.expectError(error.OffsetOverflow, appendViewValue(std.testing.allocator, &bytes, "abcdef"));
+    try std.testing.expectEqual(@as(usize, stored), bytes.items.len);
 }

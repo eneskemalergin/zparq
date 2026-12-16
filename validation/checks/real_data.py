@@ -80,7 +80,7 @@ MIB = 1 << 20
 DECODE_BUDGET = 64 * MIB
 OUTPUT_BUDGET = 8 * MIB
 HEADER_BUDGET = 64 * 1024
-# Per selected leaf, the stream's own state: the Leaf of record_batch.zig (its
+# Per selected leaf, the stream's own state: the Leaf of records.zig (its
 # PageReader, 1,280 bytes, and its two 200-byte batches) and the 24-byte view.
 LEAF_STATE = 1744
 SLACK = 32 * MIB

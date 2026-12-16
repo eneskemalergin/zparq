@@ -1,21 +1,23 @@
-//! Parses the Parquet `FileMetaData` footer into flat schema, column, and
-//! row-group tables.
+//! Parses what a file says about itself: the `FileMetaData` footer into flat
+//! schema, column, and row-group tables, page headers, and the page index of a
+//! column chunk.
 //!
-//! Every allocation comes from the allocator passed to `parse`, which callers
-//! use as an arena released with the reader. Names, key-value pairs, and
-//! statistics bytes borrow from the footer bytes, so the footer must outlive
-//! the returned `FileMetaData`.
+//! Every allocation of the footer comes from the allocator passed to `parse`,
+//! which callers use as an arena released with the reader. Names, key-value
+//! pairs, and statistics bytes borrow from the footer bytes, so the footer must
+//! outlive the returned `FileMetaData`. The bounds of a `ColumnIndex` borrow from
+//! the bytes of the index.
+//!
+//! Every size in a page header is checked before it is used as a slice bound:
+//! negative sizes, level lengths larger than the page, and payloads past the
+//! end of the chunk return named errors in every build mode.
 
 const std = @import("std");
-const budget_mod = @import("budget.zig");
-const compat = @import("compat.zig");
 
+const codec = @import("codec.zig");
+const compat = @import("compat.zig");
+const memory = @import("memory.zig");
 const thrift = @import("thrift.zig");
-const page_index = @import("page_index.zig");
-pub const PageLocation = page_index.PageLocation;
-pub const ColumnIndex = page_index.ColumnIndex;
-pub const parseOffsetIndex = page_index.parseOffsetIndex;
-pub const parseColumnIndex = page_index.parseColumnIndex;
 
 pub const PhysicalType = enum(i32) {
     boolean = 0,
@@ -338,8 +340,8 @@ pub const Error = error{
 /// before it is made. A parse past that budget, or a schema of more than
 /// `limits.max_schema_elements` nodes, returns `MetadataTooLarge`.
 pub fn parse(backing: std.mem.Allocator, footer: []const u8, limits: Limits) Error!FileMetaData {
-    var budget: budget_mod.Budget = .{ .used = 0, .limit = limits.max_metadata_bytes };
-    var charged: budget_mod.Allocator = .{ .backing = backing, .budget = &budget };
+    var budget: memory.Budget = .{ .used = 0, .limit = limits.max_metadata_bytes };
+    var charged: memory.BudgetAllocator = .{ .backing = backing, .budget = &budget };
     return parseCharged(charged.allocator(), footer, limits) catch |err| {
         return if (err == error.OutOfMemory and budget.denied) error.MetadataTooLarge else err;
     };
@@ -984,7 +986,7 @@ fn parseColumnMetaData(r: *thrift.Reader, chunk: *ColumnMetaData, path: []const 
 
 /// Parses a `Statistics` struct whose field header was just read. Page
 /// headers use the same struct.
-pub fn parseStatistics(r: *thrift.Reader) thrift.Error!Statistics {
+fn parseStatistics(r: *thrift.Reader) thrift.Error!Statistics {
     try r.enter();
     defer r.depth -= 1;
     var stats: Statistics = .{};
@@ -1072,6 +1074,370 @@ fn parseColumnOrders(allocator: std.mem.Allocator, r: *thrift.Reader) Error![]Co
     }
     return orders;
 }
+
+// --- Page headers ---
+
+const PageType = enum(i32) {
+    data_page = 0,
+    index_page = 1,
+    dictionary_page = 2,
+    data_page_v2 = 3,
+    _,
+};
+
+const DataPage = struct {
+    num_values: u32,
+    encoding: Encoding,
+    definition_level_encoding: Encoding,
+    repetition_level_encoding: Encoding,
+};
+
+const DataPageV2 = struct {
+    num_values: u32,
+    num_nulls: u32,
+    num_rows: u32,
+    encoding: Encoding,
+    definition_levels_byte_length: u32,
+    repetition_levels_byte_length: u32,
+    is_compressed: bool,
+};
+
+const DictionaryPage = struct {
+    num_values: u32,
+    encoding: Encoding,
+};
+
+pub const PageHeader = struct {
+    page_type: PageType,
+    uncompressed_size: u32,
+    compressed_size: u32,
+    crc: ?u32 = null,
+    data: ?DataPage = null,
+    data_v2: ?DataPageV2 = null,
+    dictionary: ?DictionaryPage = null,
+
+    /// The values a data page declares; 0 for other page types. `parsePageHeader`
+    /// rejects a data page without its header struct.
+    pub fn valueCount(header: PageHeader) u32 {
+        return switch (header.page_type) {
+            .data_page => if (header.data) |info| info.num_values else 0,
+            .data_page_v2 => if (header.data_v2) |info| info.num_values else 0,
+            else => 0,
+        };
+    }
+};
+
+pub const Page = struct {
+    header: PageHeader,
+    /// The stored page bytes after the header, `compressed_size` long.
+    payload: []const u8,
+    /// Offset of the page header from the start of the chunk.
+    offset: usize,
+};
+
+const PageError = error{ InvalidThrift, CorruptPage, Truncated };
+
+/// Parses one page header from the start of `bytes` and returns it with the
+/// number of header bytes consumed.
+pub fn parsePageHeader(bytes: []const u8) PageError!struct { header: PageHeader, len: usize } {
+    var r = thrift.Reader.init(bytes);
+    var header: PageHeader = .{ .page_type = .data_page, .uncompressed_size = 0, .compressed_size = 0 };
+    var seen: u8 = 0;
+    var last: i16 = 0;
+    while (try r.readFieldBegin(&last)) |field| switch (field.id) {
+        1 => if (field.type == .i32) {
+            header.page_type = compat.enumFromInt(PageType, try r.readI32());
+            seen |= 1;
+        } else return error.InvalidThrift,
+        2 => if (field.type == .i32) {
+            header.uncompressed_size = try readSize(&r);
+            seen |= 2;
+        } else return error.InvalidThrift,
+        3 => if (field.type == .i32) {
+            header.compressed_size = try readSize(&r);
+            seen |= 4;
+        } else return error.InvalidThrift,
+        4 => if (field.type == .i32) {
+            header.crc = @bitCast(try r.readI32());
+        } else return error.InvalidThrift,
+        5 => if (field.type == .@"struct") {
+            header.data = try parseDataPage(&r);
+        } else return error.InvalidThrift,
+        7 => if (field.type == .@"struct") {
+            header.dictionary = try parseDictionaryPage(&r);
+        } else return error.InvalidThrift,
+        8 => if (field.type == .@"struct") {
+            header.data_v2 = try parseDataPageV2(&r);
+        } else return error.InvalidThrift,
+        else => try r.skipField(field.type),
+    };
+    if (seen != 7) return error.InvalidThrift;
+    switch (header.page_type) {
+        .data_page => if (header.data == null) return error.InvalidThrift,
+        .dictionary_page => if (header.dictionary == null) return error.InvalidThrift,
+        .data_page_v2 => {
+            const v2 = header.data_v2 orelse return error.InvalidThrift;
+            const levels = @as(u64, v2.definition_levels_byte_length) + v2.repetition_levels_byte_length;
+            if (levels > header.compressed_size or levels > header.uncompressed_size) return error.CorruptPage;
+            if (v2.num_nulls > v2.num_values or v2.num_rows > v2.num_values) return error.CorruptPage;
+        },
+        else => {},
+    }
+    return .{ .header = header, .len = r.pos };
+}
+
+/// Returns whether `payload` matches the header's CRC-32 (the gzip
+/// polynomial over the stored page bytes). A header without a CRC matches.
+pub fn checksumMatches(header: PageHeader, payload: []const u8) bool {
+    const expected = header.crc orelse return true;
+    return codec.crc32(payload) == expected;
+}
+
+fn readSize(r: *thrift.Reader) thrift.Error!u32 {
+    const size = try r.readI32();
+    if (size < 0) return error.InvalidThrift;
+    return @intCast(size);
+}
+
+fn parseDataPage(r: *thrift.Reader) thrift.Error!DataPage {
+    try r.enter();
+    defer r.depth -= 1;
+    var page: DataPage = .{
+        .num_values = 0,
+        .encoding = .plain,
+        .definition_level_encoding = .rle,
+        .repetition_level_encoding = .rle,
+    };
+    var seen: u8 = 0;
+    var last: i16 = 0;
+    while (try r.readFieldBegin(&last)) |field| switch (field.id) {
+        1 => if (field.type == .i32) {
+            page.num_values = try readSize(r);
+            seen |= 1;
+        } else return error.InvalidThrift,
+        2 => if (field.type == .i32) {
+            page.encoding = compat.enumFromInt(Encoding, try r.readI32());
+            seen |= 2;
+        } else return error.InvalidThrift,
+        3 => if (field.type == .i32) {
+            page.definition_level_encoding = compat.enumFromInt(Encoding, try r.readI32());
+            seen |= 4;
+        } else return error.InvalidThrift,
+        4 => if (field.type == .i32) {
+            page.repetition_level_encoding = compat.enumFromInt(Encoding, try r.readI32());
+            seen |= 8;
+        } else return error.InvalidThrift,
+        else => try r.skipField(field.type),
+    };
+    if (seen != 15) return error.InvalidThrift;
+    return page;
+}
+
+fn parseDataPageV2(r: *thrift.Reader) thrift.Error!DataPageV2 {
+    try r.enter();
+    defer r.depth -= 1;
+    var page: DataPageV2 = .{
+        .num_values = 0,
+        .num_nulls = 0,
+        .num_rows = 0,
+        .encoding = .plain,
+        .definition_levels_byte_length = 0,
+        .repetition_levels_byte_length = 0,
+        .is_compressed = true,
+    };
+    var seen: u8 = 0;
+    var last: i16 = 0;
+    while (try r.readFieldBegin(&last)) |field| switch (field.id) {
+        1 => if (field.type == .i32) {
+            page.num_values = try readSize(r);
+            seen |= 1;
+        } else return error.InvalidThrift,
+        2 => if (field.type == .i32) {
+            page.num_nulls = try readSize(r);
+            seen |= 2;
+        } else return error.InvalidThrift,
+        3 => if (field.type == .i32) {
+            page.num_rows = try readSize(r);
+            seen |= 4;
+        } else return error.InvalidThrift,
+        4 => if (field.type == .i32) {
+            page.encoding = compat.enumFromInt(Encoding, try r.readI32());
+            seen |= 8;
+        } else return error.InvalidThrift,
+        5 => if (field.type == .i32) {
+            page.definition_levels_byte_length = try readSize(r);
+            seen |= 16;
+        } else return error.InvalidThrift,
+        6 => if (field.type == .i32) {
+            page.repetition_levels_byte_length = try readSize(r);
+            seen |= 32;
+        } else return error.InvalidThrift,
+        7 => if (field.isBool()) {
+            page.is_compressed = field.boolValue();
+        } else return error.InvalidThrift,
+        else => try r.skipField(field.type),
+    };
+    if (seen != 63) return error.InvalidThrift;
+    return page;
+}
+
+fn parseDictionaryPage(r: *thrift.Reader) thrift.Error!DictionaryPage {
+    try r.enter();
+    defer r.depth -= 1;
+    var page: DictionaryPage = .{ .num_values = 0, .encoding = .plain };
+    var seen: u8 = 0;
+    var last: i16 = 0;
+    while (try r.readFieldBegin(&last)) |field| switch (field.id) {
+        1 => if (field.type == .i32) {
+            page.num_values = try readSize(r);
+            seen |= 1;
+        } else return error.InvalidThrift,
+        2 => if (field.type == .i32) {
+            page.encoding = compat.enumFromInt(Encoding, try r.readI32());
+            seen |= 2;
+        } else return error.InvalidThrift,
+        else => try r.skipField(field.type),
+    };
+    if (seen != 3) return error.InvalidThrift;
+    return page;
+}
+
+// --- Page indexes ---
+
+/// One data page of a column chunk, from its OffsetIndex.
+pub const PageLocation = struct {
+    /// Absolute file offset of the page header.
+    offset: i64,
+    compressed_size: i32,
+    /// Index within the row group of the page's first row.
+    first_row: i64,
+};
+
+/// The ColumnIndex of a chunk, with one entry per data page. The bounds
+/// borrow from the index bytes.
+pub const ColumnIndex = struct {
+    null_pages: []const bool,
+    min_values: []const []const u8,
+    max_values: []const []const u8,
+    null_counts: ?[]const i64 = null,
+};
+
+/// Parses an OffsetIndex. Pages must start at non-decreasing rows, the first at row 0.
+pub fn parseOffsetIndex(allocator: std.mem.Allocator, bytes: []const u8) Error![]PageLocation {
+    var r = thrift.Reader.init(bytes);
+    var locations: ?[]PageLocation = null;
+    errdefer if (locations) |items| allocator.free(items);
+    var last: i16 = 0;
+    while (try r.readFieldBegin(&last)) |field| switch (field.id) {
+        1 => if (field.type == .list) {
+            if (locations != null) return error.InvalidThrift;
+            const list = try r.readListBegin();
+            if (list.elem != .@"struct") return error.InvalidThrift;
+            const items = try allocator.alloc(PageLocation, list.len);
+            locations = items;
+            for (items) |*location| location.* = try parsePageLocation(&r);
+        } else try r.skipField(field.type),
+        else => try r.skipField(field.type),
+    };
+    const items = locations orelse return error.InvalidMetadata;
+    var previous: i64 = 0;
+    for (items, 0..) |location, i| {
+        if (location.offset < 0 or location.compressed_size < 0) return error.InvalidMetadata;
+        if (i == 0 and location.first_row != 0) return error.InvalidMetadata;
+        if (location.first_row < previous) return error.InvalidMetadata;
+        previous = location.first_row;
+    }
+    return items;
+}
+
+fn parsePageLocation(r: *thrift.Reader) Error!PageLocation {
+    try r.enter();
+    defer r.depth -= 1;
+    var offset: ?i64 = null;
+    var size: ?i32 = null;
+    var first_row: ?i64 = null;
+    var last: i16 = 0;
+    while (try r.readFieldBegin(&last)) |field| switch (field.id) {
+        1 => if (field.type == .i64) {
+            offset = try r.readI64();
+        } else try r.skipField(field.type),
+        2 => if (field.type == .i32) {
+            size = try r.readI32();
+        } else try r.skipField(field.type),
+        3 => if (field.type == .i64) {
+            first_row = try r.readI64();
+        } else try r.skipField(field.type),
+        else => try r.skipField(field.type),
+    };
+    return .{
+        .offset = offset orelse return error.InvalidThrift,
+        .compressed_size = size orelse return error.InvalidThrift,
+        .first_row = first_row orelse return error.InvalidThrift,
+    };
+}
+
+/// Parses a ColumnIndex. The three page lists must have one entry per page;
+/// `null_counts` is optional and must match when present.
+pub fn parseColumnIndex(allocator: std.mem.Allocator, bytes: []const u8) Error!ColumnIndex {
+    var r = thrift.Reader.init(bytes);
+    var index: ColumnIndex = .{ .null_pages = &.{}, .min_values = &.{}, .max_values = &.{} };
+    var seen_nulls = false;
+    var seen_min = false;
+    var seen_max = false;
+    var last: i16 = 0;
+    while (try r.readFieldBegin(&last)) |field| switch (field.id) {
+        1 => if (field.type == .list) {
+            if (seen_nulls) return error.InvalidThrift;
+            const list = try r.readListBegin();
+            const flags = try allocator.alloc(bool, list.len);
+            for (flags) |*flag| {
+                if (list.elem != .bool_true and list.elem != .bool_false) return error.InvalidThrift;
+                // A bool list element is 1 for true and 2 for false, but the
+                // Go Thrift library writes 0 for false, so both mean false.
+                flag.* = switch (try r.readByte()) {
+                    1 => true,
+                    0, 2 => false,
+                    else => return error.InvalidThrift,
+                };
+            }
+            index.null_pages = flags;
+            seen_nulls = true;
+        } else try r.skipField(field.type),
+        2 => if (field.type == .list) {
+            if (seen_min) return error.InvalidThrift;
+            index.min_values = try parseBinaryList(allocator, &r);
+            seen_min = true;
+        } else try r.skipField(field.type),
+        3 => if (field.type == .list) {
+            if (seen_max) return error.InvalidThrift;
+            index.max_values = try parseBinaryList(allocator, &r);
+            seen_max = true;
+        } else try r.skipField(field.type),
+        5 => if (field.type == .list) {
+            const list = try r.readListBegin();
+            if (list.elem != .i64) return error.InvalidThrift;
+            const counts = try allocator.alloc(i64, list.len);
+            for (counts) |*count| count.* = try r.readI64();
+            index.null_counts = counts;
+        } else try r.skipField(field.type),
+        else => try r.skipField(field.type),
+    };
+    if (!seen_nulls or !seen_min or !seen_max) return error.InvalidMetadata;
+    const pages = index.null_pages.len;
+    if (index.min_values.len != pages or index.max_values.len != pages) return error.InvalidMetadata;
+    if (index.null_counts) |counts| if (counts.len != pages) return error.InvalidMetadata;
+    return index;
+}
+
+fn parseBinaryList(allocator: std.mem.Allocator, r: *thrift.Reader) Error![]const []const u8 {
+    const list = try r.readListBegin();
+    if (list.elem != .binary) return error.InvalidThrift;
+    const items = try allocator.alloc([]const u8, list.len);
+    for (items) |*item| item.* = try r.readBinary();
+    return items;
+}
+
+// --- Tests ---
 
 test "[failure] - [column metadata]: flags a path_in_schema that differs from the schema" {
     // INT32, path_in_schema ["y"], uncompressed, 2 values, 10 compressed
@@ -1373,4 +1739,75 @@ test "[failure] - [schema]: refuses a nesting depth past the limit" {
     _ = try buildColumns(arena.allocator(), &shallow, .{});
     var deep = [_]SchemaNode{root} ++ @as([64]SchemaNode, @splat(group)) ++ [_]SchemaNode{leaf};
     try std.testing.expectError(error.SchemaTooDeep, buildColumns(arena.allocator(), &deep, .{}));
+}
+
+test "[unit] - [page header]: parses a v1 data page header and leaves its payload after it" {
+    // type 0, uncompressed 3, compressed 3, crc -1, data_page_header
+    // { num_values 2, encoding PLAIN, def RLE, rep RLE }, then the payload.
+    const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15, 0x01, 0x1c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 'a', 'b', 'c' };
+    const parsed = try parsePageHeader(&bytes);
+    try std.testing.expectEqual(PageType.data_page, parsed.header.page_type);
+    try std.testing.expectEqual(@as(u32, 3), parsed.header.compressed_size);
+    try std.testing.expectEqual(@as(?u32, 0xffffffff), parsed.header.crc);
+    try std.testing.expectEqual(@as(u32, 2), parsed.header.data.?.num_values);
+    try std.testing.expectEqual(Encoding.plain, parsed.header.data.?.encoding);
+    try std.testing.expectEqual(Encoding.rle, parsed.header.data.?.definition_level_encoding);
+    try std.testing.expectEqualStrings("abc", bytes[parsed.len..]);
+}
+
+test "[failure] - [page header]: rejects negative sizes and oversized v2 level lengths" {
+    // compressed size -1.
+    const negative = [_]u8{ 0x15, 0x00, 0x15, 0x00, 0x15, 0x01, 0x00 };
+    try std.testing.expectError(error.InvalidThrift, parsePageHeader(&negative));
+    // v2 page, sizes 4, levels 3 + 2 > 4.
+    const v2 = [_]u8{ 0x15, 0x06, 0x15, 0x08, 0x15, 0x08, 0x5c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x04, 0x00, 0x00 };
+    try std.testing.expectError(error.CorruptPage, parsePageHeader(&v2));
+    // A data page without its data_page_header.
+    const missing = [_]u8{ 0x15, 0x00, 0x15, 0x00, 0x15, 0x00, 0x00 };
+    try std.testing.expectError(error.InvalidThrift, parsePageHeader(&missing));
+}
+
+test "[failure] - [page header]: rejects a known field with the wrong wire type" {
+    // The v1 data page header from the parsing test, with field 2 (uncompressed
+    // size) written as an empty binary.
+    const binary_size = [_]u8{ 0x15, 0x00, 0x18, 0x00, 0x15, 0x06, 0x15, 0x01, 0x1c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 'a', 'b', 'c' };
+    try std.testing.expectError(error.InvalidThrift, parsePageHeader(&binary_size));
+    // data_page_header (field 5) written as an i32 with value 1.
+    const struct_as_scalar = [_]u8{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15, 0x01, 0x15, 0x02, 0x00, 'a', 'b', 'c' };
+    try std.testing.expectError(error.InvalidThrift, parsePageHeader(&struct_as_scalar));
+}
+
+test "[unit] - [page header]: skips an unknown field id" {
+    // The v1 data page header from the parsing test, followed by field 9 (not
+    // defined by the format) as an i32 with value 7.
+    const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15, 0x01, 0x1c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x45, 0x0e, 0x00, 'a', 'b', 'c' };
+    const parsed = try parsePageHeader(&bytes);
+    try std.testing.expectEqual(@as(u32, 2), parsed.header.data.?.num_values);
+    try std.testing.expectEqual(bytes.len - 3, parsed.len);
+}
+
+test "[edge] - [column index]: reads 0 and 2 as false in the null_pages list" {
+    // Compact protocol, hand-built. Field 1 null_pages: list of 3 bools,
+    // written 0 (as the Go Thrift library writes false), 1, and 2. Fields 2
+    // and 3 min_values and max_values: lists of 3 binaries "a", "", "c" and
+    // "b", "", "d". Then stop.
+    const bytes = [_]u8{
+        0x19, 0x31, 0x00, 0x01, 0x02,
+        0x19, 0x38, 0x01, 'a',  0x00,
+        0x01, 'c',  0x19, 0x38, 0x01,
+        'b',  0x00, 0x01, 'd',  0x00,
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const index = try parseColumnIndex(arena.allocator(), &bytes);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, index.null_pages);
+    try std.testing.expectEqualStrings("c", index.min_values[2]);
+    try std.testing.expectEqualStrings("d", index.max_values[2]);
+}
+
+test "[failure] - [column index]: rejects a null_pages flag that is not a bool" {
+    const bytes = [_]u8{ 0x19, 0x11, 0x03, 0x19, 0x18, 0x00, 0x19, 0x18, 0x00, 0x00 };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidThrift, parseColumnIndex(arena.allocator(), &bytes));
 }
