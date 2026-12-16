@@ -2,103 +2,85 @@
 
 # Changelog
 
-All notable changes to zparq are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Each version starts with a short summary, followed by its changes grouped by type, each led by the area it touches. Until 1.0, a minor version may change the API, and every breaking change is listed under its version. Files written by any version stay standard Parquet that other readers read back with the same values.
+All notable changes to zparq are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Until 1.0, any version may change the API and how files are stored.
 
 ## [Unreleased]
 
+zparq reads ranges of rows and single nested columns, opens Parquet files inside other files, and compresses the files that it writes. Reading and writing take less time and less memory. Values are the same as in 0.2.0, except where a fault below is fixed. Some names and errors changed, so code may need edits before it compiles.
+
 Six changes need action:
 
-- **Remove the build option `snappy`.** A build that still passes `-Dsnappy`, or `.snappy` to `b.dependency`, stops with an error.
 - **Write files again that hold a dictionary view.** Versions 0.1.0 and 0.2.0 wrote wrong values without an error when `Writer` got a view of one of `dictionary_fields` without nulls, and its own dictionary was off or had passed `max_dictionary_page_bytes`.
 - **Read again what a filter with `lt` or `gt` selected from a FLOAT column.** Versions 0.1.0 and 0.2.0 rounded the literal to FLOAT first, so they could leave out rows that match it in double precision.
 - **Write files again that got shortened statistics (`truncate_bounds`).** Versions 0.1.0 and 0.2.0 shortened some bounds to values that their column cannot hold.
   - PyArrow aborts when it reads the statistics of a FIXED_LEN_BYTE_ARRAY column that is wider than the limit, and when it filters by such a column.
   - PyArrow raises an error when it reads the statistics of a text column whose bound ends inside a character.
-- **Name the codec and the dictionaries if a program relies on how its files are stored.** Two defaults of `WriterOptions` changed.
+- **Set the codec and the dictionaries if a reader relies on how files are stored.** Two defaults of `WriterOptions` changed.
   - Files are compressed with Zstd. Set `compression` to `.uncompressed` for readers without it.
   - Columns of numbers have a dictionary where one pays, and strings none where it does not. Set `dictionary` to `.byte_arrays` for the encodings of 0.2.0.
-- **Rename what a program calls by an old name, and look at the errors it handles by name.** The names and errors of the API have one form each now.
-  - `RowGroupError` is `RecordBatchError`, and `metadata.ColumnChunk` is `metadata.ColumnMetaData`.
-  - `metadata.PhysicalType`, `LogicalType`, `ConvertedType`, `Repetition`, `Encoding`, and `Codec` are at the top of the module alone, as `zparq.Codec`.
+- **Rename what has another name now, and look at the errors that code handles by name.** Each thing in the API has one name now, and each condition one error.
+  - `RowGroupError` is `RecordBatchError`, `metadata.ColumnChunk` is `metadata.ColumnMetaData`, and the error `UnsupportedFormat` is `UnsupportedType`.
+  - `PhysicalType`, `LogicalType`, `ConvertedType`, `Repetition`, `Encoding`, and `Codec` are at the top of the module alone, and no longer in `metadata` too.
   - A writer refuses an option with `InvalidOptions`, not `InvalidSchema`, and a footer past its limit with `FooterTooLarge`, not `MetadataTooLarge`.
-  - `UnsupportedFormat` is `UnsupportedType`.
+- **Remove the build option `snappy`.** A build that still passes it stops with an error.
 
 ### Added
 
-- **Reading rows by range:** `RecordBatchReader` takes `rows`, ranges of rows of a row group, and `selectRows` moves an open stream to others. A page index finds them, a page that is open is read on, and a chunk's dictionary is kept. `batchRange` gives the rows of the last batch, which a filter makes hard to count. `gather` fills batches from many ranges, so scattered rows come in full batches.
-- **Single columns inside structs and lists:** `RecordBatchReaderOptions.columns` lists the leaf columns to read, and the rest of their fields is left out.
-- **Key-value metadata:** `setKeyValue` on every writer stores a pair in the footer, at any time before `finish`.
-- **Smallest encodings** (`WriterOptions.encodings`): with `.auto`, each column chunk has the encoding of its type that makes it smallest. Files with timestamps, counters, or sorted keys shrink most. It can be set for integers, floats, or strings alone, since some readers do not know every encoding.
-- **Settings by column** (`WriterOptions.columns`): single leaves, named by their path, can have an encoding, a dictionary, a codec, and a level of their own.
-- **Page index for repeated columns:** every column with an order gets a ColumnIndex and an OffsetIndex. The pages of a repeated column then start at a record.
-- **Row order:** `WriterOptions.sorting_columns` declares the columns the rows are sorted by, and `metadata.RowGroup.sorting_columns` gives those of a file.
-- **Filters on columns inside structs:** a `predicate.Term` names a leaf by `column` in place of a top-level `field`, which is optional now.
-- **Names for error sets:** `CursorError`, `RecordBatchError`, and `arrow.Error` name the errors of the cursors, of the record batches, and of the Arrow exchange.
-- **Null count of a column** (`ColumnChunk.nullCount`): the level entries without a value, as the format counts them.
-- **Files inside files:** `openFileRegion` opens a Parquet file at an offset of another file, such as a member of an uncompressed ZIP archive.
+- **Rows by range** (`RecordBatchReader`): `rows` and `selectRows` read ranges of rows, and `gather` fills whole batches from scattered ones. `batchRange` tells which rows the last batch holds.
+- **Single nested columns** (`RecordBatchReaderOptions.columns`): a read can take some of the columns inside a struct or a list and leave out the others.
+- **Filters inside structs** (`predicate.Term`): a term can name any leaf that is not repeated by `column`, in place of a top-level `field`.
+- **Files inside files** (`openFileRegion`): a Parquet file opens at an offset of another file, such as a member of an uncompressed ZIP archive.
+- **Key-value metadata** (`setKeyValue`): every writer stores pairs of text in the footer.
+- **Order of the rows** (`WriterOptions.sorting_columns`): a file can declare the columns that its rows are sorted by, and `metadata.RowGroup.sorting_columns` has those of a file that is read.
+- **Settings by column** (`WriterOptions.columns`): single columns can have an encoding, a dictionary, a codec, and a level of their own.
+- **Smallest encodings** (`WriterOptions.encodings`): with `.auto`, each column chunk gets the encoding of its type that makes it smallest. Files with timestamps, counters, or sorted keys shrink most. Some readers do not know every encoding, so it can be set for integers, floats, or strings alone.
+- **Page index of columns inside lists**: they have one too, and their pages start at a record.
+- **Null count** (`ColumnChunk.nullCount`): the number of entries without a value, as the format counts them.
 
 ### Changed
 
-- **Zstd by default** (`WriterOptions.compression`): files are compressed with Zstd at level 3. They are much smaller than those without a codec, and take longer to write and read. Before, the default was no codec.
-- **Dictionaries by default** (`WriterOptions.dictionary`): the new policy `.auto` gives every type that can have a dictionary one, but only in the column chunks that it makes smaller. Files are smaller, most of all those written without a codec, and those with a codec are usually faster to read. Before, the default was a dictionary for byte arrays alone, whether it paid or not.
-- **Speed and memory** (`RecordBatchReader`, `RecordWriter`, `BufferedWriter`): reading and writing take less memory and less time, most of all for files that DuckDB wrote, for lists and structs, for Snappy pages, for delta encodings and split floats, and for writes with a codec.
-- **Large Snappy pages** (`RecordBatchReader`, `ColumnCursor`):
-  - A damaged page of 128 KiB or more that has no checksum can give the rows before the damage first, and then the error.
-  - A view of a page of that size has at most 4,096 rows.
-- **Size of a dictionary** (`max_dictionary_page_bytes`): a page of strings ends at the row that takes its dictionary past the limit. Before, the dictionary could pass it by a whole page.
-- **Arrow batches from `RecordBatchReader`:** a stream keeps one decoded window per column alive instead of two when each array is released before the next one is asked for, and each column gets its own released buffers back. Peak memory falls by 7 to 19% on the measured files, and reads are 3 to 11% faster with glibc's default settings.
-- **Large page bodies:** on Linux and with libc's allocator, zparq asks for huge pages for a decompressed page of 2 MiB or more. Files written by DuckDB read 10 to 15% faster with glibc's default settings.
-- **Writing levels and indices:** runs of equal values are found 64 values at a time, and the rest is packed eight at a time, not a byte at a time. With a dictionary on every column, the measured tables are written in 5 to 16% less time, and the files are the same byte for byte.
-- **Writing nested rows:** `RecordWriter` splits up to 1,024 rows at a time into columns, not one, and finds the end of most pages from counts of their entries. A file of a million nested events takes 44% less time to read and write again, and the files are the same byte for byte.
-- **Snappy pages** (`.compression = .snappy`): zparq encodes and decodes them itself. Their size stays about the same, and the same rows give the same bytes whatever processor zparq is built for.
-- **Clearing buffers:** null values and bitmaps are cleared 64 bytes at a time, not one. A table of mostly empty columns reads with 13% fewer instructions, and the benchmark files with up to 2.5% fewer.
-- **UTF-8 checks:** strings are checked 32 bytes at a time when they are read and written. A file of English text with some other characters reads 25% faster.
-- **Writer statistics:** the bounds of a page's numbers are taken over whole vectors, also where the column has nulls, and strings are compared by their first 16 bytes. Flat files are written 16 to 23% faster with statistics on, and the files are the same byte for byte.
-- **Writer dictionaries:** strings of up to 16 bytes are matched as one integer, a value that its page already holds is not measured again, and a column's hash table starts small. Decimals and 8- and 16-bit integers are converted a column at a time. The files are the same byte for byte.
-- **Nested reads:** repetition and definition levels are read 64 entries at a time into bit masks, from which rows, list offsets, and validity follow. Files of lists and structs read 26 to 36% faster.
-- **Fewer file reads:** a small page is read together with its header, and a small column chunk whole. A file of a thousand columns takes a quarter of the reads and 5% less time.
-- **Small packed values:** levels and dictionary indices of up to 4 bits are unpacked eight at a time from one load. Files of lists read 4% faster.
-- **Decimals:** decimals of up to 8 bytes are widened to Arrow's 16 without a test for each value. A file with four such columns reads 3% faster.
-- **Page checksums:** libdeflate computes them, for reading and writing. Uncompressed files whose pages carry checksums, as zparq writes them, read 3 to 7 times faster.
-- **Errors with one meaning each:**
-  - A writer that refuses an option fails with `InvalidOptions`, and one that refuses a schema with `InvalidSchema`. Before, both were `InvalidSchema`, which is also the error of a damaged file.
-  - A level that a codec does not have fails with `InvalidOptions`, also for a codec without levels. Before, that one failed with `UnsupportedCompression`.
-  - `max_footer_bytes` and `max_row_groups` of a writer fail with `FooterTooLarge`, as `max_footer_bytes` of a reader does.
+- **Speed and memory** (`RecordBatchReader`, `RecordWriter`, `BufferedWriter`): reading and writing take less time and less memory, most of all for files from DuckDB, for lists and structs, for Snappy pages, for delta encodings, for pages with checksums, and for writes with a codec.
+- **Compression** (`WriterOptions.compression`): the default is Zstd at level 3. Files are much smaller than without a codec, and take longer to write and to read.
+- **Dictionaries** (`WriterOptions.dictionary`):
+  - The new default `.auto` gives a column chunk a dictionary only as long as it makes the chunk smaller, and covers numbers as well as strings.
+  - A page of strings ends at the row that takes its dictionary past `max_dictionary_page_bytes`. Before, the dictionary could pass the limit by a whole page.
+- **Errors**:
+  - A compression level for a codec without levels fails with `InvalidOptions`, not `UnsupportedCompression`.
   - `limits.max_schema_elements` fails with `MetadataTooLarge`, not `InvalidSchema`.
-  - An Arrow type that `RecordWriter` does not write fails with `UnsupportedType`, as in Arrow IPC, not `UnsupportedFormat`.
-  - `readRowGroupFields` fails with `InvalidOptions` for a field listed twice, `setKeyValue` for text that is not UTF-8, and `appendLeaf` with `InvalidState` in a writer without a nested schema. Before, all three were `InvalidSchema`.
-- **Large row groups** (`BufferedWriter`): a group may have more than 4 GiB or 2^32 rows, as with `RecordWriter`.
-- **Footer entry of a column chunk** (`metadata.ColumnMetaData`): it has a name of its own. `ColumnChunk` is the decoded values alone.
+  - `readRowGroupFields` fails with `InvalidOptions` for a field listed twice, and `appendLeaf` with `InvalidState` in a writer without a nested schema. Before, both were `InvalidSchema`.
+- **Large Snappy pages** (`RecordBatchReader`, `ColumnCursor`):
+  - A damaged page of 128 KiB or more without a checksum can give the rows before the damage first, and then the error.
+  - A view of a page of that size has at most 4,096 rows.
+- **Large row groups** (`BufferedWriter`): a group can have more than 4 GiB or 2^32 rows, as with `RecordWriter`.
 
 ### Removed
 
-- **Internals among the public names:** `arrow.Records`, `writer.isText`, `writer.holdsCounts`, and of `metadata` the functions `parse`, `buildColumns`, `parseStatistics`, `convertedOf`, `pathEquals`, and `findColumn`. `openBuffer` parses a footer, and `Reader.findColumn` finds a column.
-- **Snappy library** (`-Dsnappy`): a build no longer downloads snappy 1.2.2, compiles C++, or links libsnappy.
+- **Internals among the public names**: `arrow.Records` and five functions of `metadata` are gone, none of which was documented: `parse`, `buildColumns`, `parseStatistics`, `convertedOf`, and `findColumn`. `openBuffer` parses a footer, and `Reader.findColumn` finds a column.
+- **Snappy library**: zparq reads and writes Snappy itself, so a build no longer downloads the library or compiles C++.
 
 ### Fixed
 
-- **Dictionary views** (`Writer.appendColumn`, `Writer.writeBatch`): a view of a field in dictionary form is written as its values.
+- **Dictionary views** (`Writer.appendColumn`, `Writer.writeBatch`): a view in dictionary form is written as its values.
 - **Filters on FLOAT columns** (`lt`, `gt`): a filter keeps every row that matches the literal in double precision.
-- **Lists inside null structs** (`RecordBatchReader`): a nullable struct with a required list or map below it is read when it is null in some rows. Before, such a file failed with `InvalidMetadata`.
-- **Null columns** (`RecordBatchReader`, `readRowGroup`):
-  - An Arrow null array comes without a buffer, as the Arrow format asks. Before, it claimed one, which a strict consumer can refuse.
-  - A null column inside a list or a map reads. Before, the file failed with `UnsupportedNesting`. PyArrow writes such a column when all of its lists are empty.
-- **Damaged runs** (`RecordBatchReader`, `readColumn`): a run whose value is wider than its bit width, or that has no values or more than the page holds, fails with `CorruptPage`. Before, such a page could give values.
 - **Shortened statistics** (`truncate_bounds`): bounds of text are cut between two characters, and those of FIXED_LEN_BYTE_ARRAY columns stay whole.
+- **Files that failed to read**:
+  - Files with a required list or map inside a nullable struct failed with `InvalidMetadata` when the struct was null in some rows.
+  - Files with a null column inside a list or a map failed with `UnsupportedNesting`. PyArrow writes such a column when all of its lists are empty.
+  - Files that DuckDB wrote as version 2 failed with `CorruptPage` when neighboring 32-bit numbers were more than 2,147,483,647 apart, or an unsigned column began with a number above that.
+  - Files of fastparquet, such as the tables of 10x Genomics Xenium, failed with `CorruptPage`, and those without rows with `InvalidThrift`.
+  - Files that Polars wrote with texts over 32 KiB failed with `HeaderTooLarge`. The default of `max_header_bytes` is 16 MiB now, not 64 KiB.
+- **Damaged files**:
+  - A page with a run that has no values, more values than the page, or a value wider than its bit width fails with `CorruptPage`. Before, it could give values.
+  - A `BYTE_STREAM_SPLIT` page that is longer than its values fails with `CorruptPage`. Before, it gave wrong numbers.
+  - An Arrow IPC schema with a field whose children do not fit its type fails with `InvalidSchema`. Before, zparq handed it out.
+- **Written files**:
+  - A version 2 page no longer splits a row of a repeated column, which the format forbids.
+  - `RecordWriter` names the parts of a map `key_value`, `key`, and `value`, as the format does. Before, it took the names of the Arrow schema.
+- **Null arrays**: an Arrow null array comes without a buffer, as the Arrow format asks. Before, it claimed one, which a strict consumer can refuse.
 - **Checks before writing** (`Writer`):
-  - `appendColumn` refuses text that is not UTF-8 with `InvalidBatch` in a writer opened with `initSchema` too. Before, only `appendLeaf` did.
-  - `appendColumn` and `appendLeaf` refuse a batch that holds fewer values than it counts, with `InvalidBatch`.
+  - `appendColumn` refuses text that is not UTF-8 with `InvalidBatch` in a writer opened with `initSchema` too.
+  - `appendColumn` and `appendLeaf` refuse a batch that holds fewer values than it counts, with `InvalidBatch` as well.
   - `init` refuses a page limit that a value of some column can never fit. Before, the first row failed.
-- **Footer metadata** (`setKeyValue`, `finish`):
-  - A value that another one replaces no longer takes memory until the end.
-  - An allocation that fails while the page index is written gives `OutOfMemory`. Before, it gave `WriteFailed`.
-- **Data page v2 of repeated columns:** a page no longer splits a row, which the format forbids for version 2 pages.
-- **Names inside maps:** `RecordWriter` names the parts of a map `key_value`, `key`, and `value`, as the format does, and not as the Arrow schema names them.
-- **Long text in page headers:** the default of `max_header_bytes` is 16 MiB instead of 64 KiB, as in Arrow C++. Polars stores the smallest and largest text of each page whole in its header, so a file it wrote with texts over 32 KiB failed with `HeaderTooLarge`.
-- **Files of DuckDB in version 2** (`PARQUET_VERSION V2`): a column of 32-bit numbers reads when neighboring values are more than 2,147,483,647 apart, and when an unsigned one begins with a number above that. Before, both failed with `CorruptPage`.
-- **Files of fastparquet:** its pages end with eight zero bytes, which failed with `CorruptPage`, and its files without rows failed with `InvalidThrift`. Both read now. The tables of 10x Genomics Xenium are such files.
-- **Damaged `BYTE_STREAM_SPLIT` pages:** a page whose value section is longer than its values fails with `CorruptPage`. It read as wrong numbers without an error.
-- **Damaged Arrow IPC schemas:** a field whose children do not fit its type, such as an integer with one, fails with `InvalidSchema`. It was handed out as an Arrow schema that no consumer can use.
 
 ## [0.2.0] - 2026-11-26
 
