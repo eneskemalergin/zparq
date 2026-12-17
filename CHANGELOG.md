@@ -78,6 +78,7 @@ Six changes need action:
   - A version 2 page no longer splits a row of a repeated column, which the format forbids.
   - `RecordWriter` names the parts of a map `key_value`, `key`, and `value`, as the format does. Before, it took the names of the Arrow schema.
 - **Null arrays**: an Arrow null array comes without a buffer, as the Arrow format asks. Before, it claimed one, which a strict consumer can refuse.
+- **Required fields in null structs** (`RecordBatchReader`, `readRowGroup`): their Arrow arrays have no nulls, as the schema says. Before, they counted each row in which the struct is null, and PyArrow refused to cast such a struct.
 - **Page index without statistics** (`WriterOptions.page_index`): the file states in which order its page bounds are, so readers can skip pages by them. Before, it did so only with `statistics`, and readers had to ignore the bounds.
 - **Checks before writing** (`Writer`):
   - `appendColumn` refuses text that is not UTF-8 with `InvalidBatch` in a writer opened with `initSchema` too.

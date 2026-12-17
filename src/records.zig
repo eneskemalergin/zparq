@@ -1465,7 +1465,8 @@ fn describe(node: *Node, owner: *BlockOwner) void {
     const out = &node.out;
     const room = &out.room;
     const buffers = room.buffers;
-    if (buffers.len > 0) buffers[0] = if (out.nulls == 0) null else out.validity.ptr;
+    const nulls = if (node.nullable) out.nulls else 0;
+    if (buffers.len > 0) buffers[0] = if (nulls == 0) null else out.validity.ptr;
     if (node.view) {
         buffers[1] = room.views.ptr;
         buffers[2] = pointer(out.values);
@@ -1480,7 +1481,7 @@ fn describe(node: *Node, owner: *BlockOwner) void {
     }
     room.arrays[0] = .{
         .length = @intCast(out.rows),
-        .null_count = @intCast(out.nulls),
+        .null_count = @intCast(nulls),
         .n_buffers = @intCast(buffers.len),
         .buffers = buffers.ptr,
         .n_children = @intCast(node.children.len),

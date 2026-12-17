@@ -293,6 +293,34 @@ test "[integration] - [Arrow stream]: every fixture streams the same arrays as r
     }
 }
 
+test "[regression] - [Arrow stream]: a required field has no nulls, not even in the null rows of its struct" {
+    var null_structs: i64 = 0;
+    inline for (comptime support.fixtureNames()) |name| {
+        var reader = try zparq.openBuffer(gpa, @field(support.fixtures, name), .{});
+        defer reader.deinit();
+        for (0..reader.metadata.row_groups.len) |group| {
+            var whole = try zparq.readRowGroup(gpa, &reader, group);
+            defer whole.deinit();
+            null_structs += try expectNoNullsInRequired(&whole.schema, &whole.array);
+        }
+    }
+    try std.testing.expect(null_structs > 0);
+}
+
+fn expectNoNullsInRequired(schema: *const Arrow.Schema, array: *const Arrow.Array) !i64 {
+    if (schema.n_children == 0) return 0;
+    var null_structs = if (std.mem.eql(u8, std.mem.span(schema.format.?), "+s")) array.null_count else 0;
+    for (schema.children.?[0..@intCast(schema.n_children)], array.children.?) |field, child| {
+        const nullable_flag = 2;
+        if (field.flags & nullable_flag == 0) {
+            try std.testing.expectEqual(0, child.null_count);
+            if (child.n_buffers > 0) try std.testing.expectEqual(null, child.buffers.?[0]);
+        }
+        null_structs += try expectNoNullsInRequired(field, child);
+    }
+    return null_structs;
+}
+
 test "[failure] - [Arrow stream]: the row comparison finds rows that start one row late" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
