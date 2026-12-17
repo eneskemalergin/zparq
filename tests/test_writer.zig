@@ -802,6 +802,46 @@ test "[edge] - [writer statistics]: a shortened bound is a value of its column a
     try file.expectBounds(1, .shortened, "a\u{e9}", "\u{17d}");
     try file.expectBounds(2, .exact, "\x00\x01\x02\x03", "\xfe\xff\xff\xff");
     try file.expectBounds(3, .exact, "\x00\x00\x00\x01", "\x00\x01\x00\x00");
+    var half = try File.of(.{ .truncate_bounds = 3 }, .{&[_][]const u8{ "ab", "cherry" }});
+    defer half.deinit();
+    const stated = half.chunk(0).statistics.?;
+    try std.testing.expect(stated.is_min_value_exact.? and !stated.is_max_value_exact.?);
+}
+
+test "[unit] - [page index]: names the rows, the bytes, the nulls, and the bounds of each page, and their order" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const falling = [_]?i32{ 5, 4, 3, null, null, null, 2, 1 };
+    const rising = [_]?i32{ 1, 2, 3, null, null, null, 4, 5 };
+    const rises_in_zigzag = 2 * 1;
+    const falls_in_zigzag = 2 * 2;
+    for ([_][8]?i32{ rising, falling }, [_]u8{ rises_in_zigzag, falls_in_zigzag }) |values, order| {
+        var file = try File.of(.{ .max_page_rows = 2, .dictionary = .off }, .{&values});
+        defer file.deinit();
+        const chunk = file.chunk(0);
+        var buffer: std.ArrayList(u8) = .empty;
+        const pages = try zparq.metadata.parseOffsetIndex(arena.allocator(), try file.reader.indexBytes(&buffer, chunk.offset_index.?));
+        var at = chunk.data_page_offset;
+        for (pages, [_]i64{ 0, 2, 4, 6 }) |page, first_row| {
+            try std.testing.expectEqual(first_row, page.first_row);
+            try std.testing.expectEqual(at, page.offset);
+            at += page.compressed_size;
+        }
+        try std.testing.expectEqual(chunk.data_page_offset + chunk.total_compressed_size, at);
+
+        const bytes = try file.reader.indexBytes(&buffer, chunk.column_index.?);
+        const index = try zparq.metadata.parseColumnIndex(arena.allocator(), bytes);
+        try std.testing.expectEqualSlices(bool, &.{ false, false, true, false }, index.null_pages);
+        try std.testing.expectEqualSlices(i64, &.{ 0, 1, 2, 0 }, index.null_counts.?);
+        for ([_]usize{ 0, 1, 3 }) |page| {
+            const present = [_]i32{ values[2 * page].?, values[2 * page + 1] orelse values[2 * page].? };
+            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&@min(present[0], present[1])), index.min_values[page]);
+            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&@max(present[0], present[1])), index.max_values[page]);
+        }
+        const i32_type = 5;
+        const fourth_field_in_zigzag = 2 * 4;
+        try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ i32_type, fourth_field_in_zigzag, order }) != null);
+    }
 }
 
 test "[edge] - [writer statistics]: bounds over max_bound_bytes are omitted with the column index" {

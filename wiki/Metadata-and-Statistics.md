@@ -16,7 +16,7 @@ A Parquet file says more about itself than its schema: pairs of text that a prog
 
 ## Statistics
 
-With the defaults (`statistics`), every column chunk carries its null count, for floats its NaN count, and its minimum and maximum when the column has an order and both bounds fit `max_bound_bytes`. PyArrow sees them like this in a file that zparq wrote:
+With the defaults (`statistics`), every column chunk carries its null count, for floats its NaN count, and, when the column has an order, its minimum and its maximum, each if it fits `max_bound_bytes`. PyArrow sees them like this in a file that zparq wrote:
 
 ```console
 $ ./zig-out/bin/examples copy tests/data/flat_plain.parquet zig-out/copy.parquet

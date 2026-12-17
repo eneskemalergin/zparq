@@ -866,6 +866,24 @@ test "[failure] - [columns]: a page that starts at its chunk's declared end is n
     try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 0, .{}));
 }
 
+test "[failure] - [columns]: a level above the highest of its column is corrupt" {
+    var column = int32_column;
+    column.max_definition_level = 2;
+    for ([_]u8{ 2, 3 }) |level| {
+        const two_levels_in_a_run = 2 * 2;
+        const body = [_]u8{ 2, 0, 0, 0, two_levels_in_a_run, level } ++ one_and_two;
+        var reader = try openChunk(gpa, &(pageHeader(body.len, body.len, 2, .plain) ++ body), column, 2, .uncompressed, .{});
+        defer reader.deinit();
+        if (level > column.max_definition_level) {
+            try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{}));
+            continue;
+        }
+        var batch = try reader.readColumn(gpa, 0, 0, .{});
+        defer batch.deinit(gpa);
+        try support.expectValues(i32, &.{ 1, 2 }, try batch.values(i32));
+    }
+}
+
 const repeated_column: zparq.metadata.Column = .{ .node = 0, .path = &.{"x"}, .physical_type = .int32, .type_length = 0, .max_definition_level = 1, .max_repetition_level = 1, .element_definition_level = 1, .list_definition_levels = &.{1} };
 
 test "[unit] - [columns]: levels in the old BIT_PACKED encoding start at the highest bit" {
@@ -999,6 +1017,29 @@ test "[integration] - [columns]: an index page between data pages, after them, o
         try std.testing.expectEqual(copies * expected.len, row);
         try std.testing.expectEqual(row, batch.rowCount());
     }
+}
+
+test "[integration] - [columns]: pages without values before others, between them, or after them are skipped" {
+    const one = one_and_two[0..4].*;
+    const two = one_and_two[4..8].*;
+    const version_1 = pageHeader(0, 0, 0, .plain) ++ pageHeader(4, 4, 1, .plain) ++ one ++ pageHeader(0, 0, 0, .plain) ++ pageHeader(4, 4, 1, .plain) ++ two ++ pageHeader(0, 0, 0, .plain);
+    const version_2 = plainPageHeaderV2(0, 0) ++ plainPageHeaderV2(4, 1) ++ one ++ plainPageHeaderV2(0, 0) ++ plainPageHeaderV2(4, 1) ++ two ++ plainPageHeaderV2(0, 0);
+    for ([_][]const u8{ &version_1, &version_2 }) |chunk| {
+        var reader = try openChunk(gpa, chunk, int32_column, 2, .uncompressed, .{});
+        defer reader.deinit();
+        var batch = try reader.readColumn(gpa, 0, 0, .{});
+        defer batch.deinit(gpa);
+        try support.expectValues(i32, &.{ 1, 2 }, try batch.values(i32));
+        var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 1 });
+        defer cursor.deinit();
+        try support.expectValues(i32, &.{1}, try (try cursor.next()).?.values(i32));
+        try support.expectValues(i32, &.{2}, try (try cursor.next()).?.values(i32));
+        try std.testing.expectEqual(null, try cursor.next());
+    }
+}
+
+fn plainPageHeaderV2(bytes: u8, values: u8) [21]u8 {
+    return .{ 0x15, 6, 0x15, 2 * bytes, 0x15, 2 * bytes, 0x5c, 0x15, 2 * values, 0x15, 0, 0x15, 2 * values, 0x15, 0, 0x15, 0, 0x15, 0, 0, 0 };
 }
 
 fn damagePageBytes(file: []const u8, first: usize, last: usize) !void {
