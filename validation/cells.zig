@@ -1,5 +1,14 @@
 //! The values of Arrow arrays, read from their buffers without the library, so that a check
 //! compares what was written with what was read, and not two results of the same code.
+//!
+//! A `Cell` is one value of an array in any layout that the library gives or takes. Its `index`
+//! counts from the start of the buffers. `visit` hands over the values of one leaf, and null for
+//! each entry that has none, which is a null at any depth or an empty list.
+//!
+//! `same` and `isRead` compare a source with what a file gives back for it. `kept` says for each
+//! leaf of the table whether it was read, and `first` is the first leaf of the compared field. A
+//! file gives back text, bytes, and lists in the `Form` that was asked for, and the times of any
+//! zone in UTC.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -7,7 +16,15 @@ const zparq = @import("zparq");
 const arrow = zparq.arrow;
 const Literal = zparq.predicate.Literal;
 
-/// One value of an array. `index` counts from the start of the array's buffers.
+pub const View = extern struct {
+    length: i32,
+    prefix: [4]u8,
+    buffer: i32,
+    offset: i32,
+
+    pub const inlined = 12;
+};
+
 pub const Cell = struct {
     schema: *const arrow.Schema,
     array: *const arrow.Array,
@@ -17,124 +34,113 @@ pub const Cell = struct {
         return std.mem.span(cell.schema.format.?);
     }
 
-    fn buffer(cell: Cell, number: usize) [*]const u8 {
+    pub fn at(cell: Cell, index: usize) Cell {
+        return .{ .schema = cell.schema, .array = cell.array, .index = index };
+    }
+
+    pub fn buffer(cell: Cell, number: usize) [*]const u8 {
         return @ptrCast(cell.array.buffers.?[number].?);
     }
 
-    pub fn isNull(cell: Cell) bool {
-        const validity: [*]const u8 = @ptrCast(cell.array.buffers.?[0] orelse return false);
-        return !bitAt(validity, cell.index);
+    pub fn validity(cell: Cell) ?[*]const u8 {
+        return if (cell.array.n_buffers == 0) null else @ptrCast(cell.array.buffers.?[0]);
     }
 
-    /// The value of child `k` of a struct's value.
+    pub fn isNull(cell: Cell) bool {
+        return !bitAt(cell.validity() orelse return false, cell.index);
+    }
+
     pub fn child(cell: Cell, k: usize) Cell {
         const array = cell.array.children.?[k];
         return .{ .schema = cell.schema.children.?[k], .array = array, .index = @as(usize, @intCast(array.offset)) + cell.index };
     }
 
-    /// Element `j` of the child of a list array.
-    fn element(cell: Cell, j: usize) Cell {
+    pub fn element(cell: Cell, j: usize) Cell {
         const array = cell.array.children.?[0];
         return .{ .schema = cell.schema.children.?[0], .array = array, .index = @as(usize, @intCast(array.offset)) + j };
     }
 
-    /// Where the elements of a list or the bytes of a byte array begin and end.
-    fn range(cell: Cell) [2]usize {
-        const offsets = cell.buffer(1);
-        const name = cell.format();
+    pub fn range(cell: Cell) [2]usize {
+        const name = cell.schema.format.?;
         const wide = if (name[0] == '+') name[1] == 'L' else name[0] == 'U' or name[0] == 'Z';
-        var ends: [2]usize = undefined;
-        for (&ends, cell.index..) |*end, i| end.* = if (wide) @intCast(std.mem.readInt(i64, offsets[i * 8 ..][0..8], .little)) else @intCast(std.mem.readInt(i32, offsets[i * 4 ..][0..4], .little));
-        return ends;
+        return if (wide) cell.offsets(i64) else cell.offsets(i32);
+    }
+
+    fn offsets(cell: Cell, comptime Offset: type) [2]usize {
+        const ends: [*]align(1) const Offset = @ptrCast(cell.buffer(1));
+        return .{ @intCast(ends[cell.index]), @intCast(ends[cell.index + 1]) };
     }
 
     pub fn boolean(cell: Cell) bool {
         return bitAt(cell.buffer(1), cell.index);
     }
 
-    /// The bytes of a value whose type is `Kind.bytes`.
     pub fn bytes(cell: Cell) []const u8 {
         if (cell.array.dictionary) |dictionary| {
-            const entry: Cell = .{ .schema = cell.schema.dictionary.?, .array = dictionary, .index = @intCast(std.mem.readInt(i32, cell.buffer(1)[cell.index * 4 ..][0..4], .little)) };
-            return entry.bytes();
+            const indices: [*]align(1) const i32 = @ptrCast(cell.buffer(1));
+            return (Cell{ .schema = cell.schema.dictionary.?, .array = dictionary, .index = @intCast(indices[cell.index]) }).bytes();
         }
-        if (cell.format()[0] == 'v') {
-            const view = cell.buffer(1)[cell.index * 16 ..][0..16];
-            const size: usize = @intCast(std.mem.readInt(i32, view[0..4], .little));
-            if (size <= 12) return view[4..][0..size];
-            const from: usize = @intCast(std.mem.readInt(i32, view[12..16], .little));
-            return cell.buffer(2 + @as(usize, @intCast(std.mem.readInt(i32, view[8..12], .little))))[from..][0..size];
+        if (cell.schema.format.?[0] == 'v') {
+            const views: [*]align(1) const View = @ptrCast(cell.buffer(1));
+            const view = &views[cell.index];
+            const size: usize = @intCast(view.length);
+            if (size <= View.inlined) return std.mem.asBytes(view)[4..][0..size];
+            return cell.buffer(2 + @as(usize, @intCast(view.buffer)))[@intCast(view.offset)..][0..size];
         }
-        const ends = cell.range();
-        return cell.buffer(2)[ends[0]..ends[1]];
+        const start, const end = cell.range();
+        return cell.buffer(2)[start..end];
     }
 
-    /// The bytes of a value whose type is `Kind.fixed`.
-    fn fixed(cell: Cell) []const u8 {
-        const name = cell.format();
-        const width: usize = if (std.mem.startsWith(u8, name, "w:"))
-            std.fmt.parseInt(usize, name[2..], 10) catch unreachable
-        else if (std.mem.startsWith(u8, name, "d:"))
-            16
-        else if (std.mem.eql(u8, name, "tdD") or std.mem.eql(u8, name, "ttm"))
-            4
-        else if (name.len > 1) 8 else switch (name[0]) {
-            'c', 'C' => 1,
-            's', 'S', 'e' => 2,
-            'i', 'I', 'f' => 4,
-            else => 8,
-        };
+    pub fn fixed(cell: Cell) []const u8 {
+        const width = widthOf(cell.schema).?;
         return cell.buffer(1)[cell.index * width ..][0..width];
     }
 
-    /// The value of an integer, a date, a time, or a decimal without its scale; null for a
-    /// value of another type.
     pub fn integer(cell: Cell) ?i128 {
-        if (kindOf(cell.schema) != .fixed) return null;
         const name = cell.format();
-        if (name[0] == 'w' or name[0] == 'e' or name[0] == 'f' or name[0] == 'g') return null;
+        if (kindOf(cell.schema) != .fixed or std.mem.indexOfScalar(u8, "nwefg", name[0]) != null) return null;
         const value = cell.fixed();
         return switch (value.len) {
-            1 => whole(u8, i8, cell),
-            2 => whole(u16, i16, cell),
-            4 => whole(u32, i32, cell),
-            8 => whole(u64, i64, cell),
+            inline 1, 2, 4, 8 => |width| blk: {
+                const bits = std.mem.readInt(@Int(.unsigned, width * 8), value[0..width], .little);
+                break :blk if (isUnsigned(cell.schema)) bits else @as(@Int(.signed, width * 8), @bitCast(bits));
+            },
             else => std.mem.readInt(i128, value[0..16], .little),
         };
     }
 
-    fn whole(comptime Unsigned: type, comptime Signed: type, cell: Cell) i128 {
-        const bytes_of = cell.fixed()[0..@sizeOf(Signed)];
-        return if (isUnsigned(cell.schema)) std.mem.readInt(Unsigned, bytes_of, .little) else std.mem.readInt(Signed, bytes_of, .little);
-    }
-
-    /// The place of a FLOAT16, FLOAT, or DOUBLE in the IEEE 754 total order; null for a value
-    /// of another type.
-    fn floatKey(cell: Cell) ?u64 {
+    pub fn float(cell: Cell) ?f64 {
         const name = cell.format();
-        if (name.len != 1 or std.mem.indexOfScalar(u8, "efg", name[0]) == null) return null;
-        return switch (cell.fixed().len) {
-            2 => total(u16, cell),
-            4 => total(u32, cell),
-            else => total(u64, cell),
+        if (name.len != 1) return null;
+        const value: [*]const u8 = cell.buffer(1);
+        return switch (name[0]) {
+            'e' => @as(f16, @bitCast(value[cell.index * 2 ..][0..2].*)),
+            'f' => @as(f32, @bitCast(value[cell.index * 4 ..][0..4].*)),
+            'g' => @bitCast(value[cell.index * 8 ..][0..8].*),
+            else => null,
         };
     }
 
-    fn total(comptime Bits: type, cell: Cell) u64 {
-        const bits = std.mem.readInt(Bits, cell.fixed()[0..@sizeOf(Bits)], .little);
-        const sign: Bits = 1 << (@bitSizeOf(Bits) - 1);
-        return if (bits & sign != 0) ~bits else bits | sign;
-    }
-
     pub fn isNan(cell: Cell) bool {
-        const name = cell.format();
-        if (!std.mem.eql(u8, name, "e")) return std.math.isNan(cell.float() orelse return false);
-        return std.mem.readInt(u16, cell.fixed()[0..2], .little) & 0x7fff > 0x7c00;
+        return std.math.isNan(cell.float() orelse return false);
     }
 
-    /// Whether a value comes before another of its type in the order of the type's statistics.
+    fn floatPlace(cell: Cell) ?u64 {
+        if (cell.float() == null) return null;
+        const value = cell.fixed();
+        switch (value.len) {
+            inline 2, 4, 8 => |width| {
+                const Bits = @Int(.unsigned, width * 8);
+                const bits = std.mem.readInt(Bits, value[0..width], .little);
+                const sign: Bits = 1 << (width * 8 - 1);
+                return if (bits & sign != 0) ~bits else bits | sign;
+            },
+            else => unreachable,
+        }
+    }
+
     pub fn precedes(cell: Cell, other: Cell) bool {
-        if (cell.floatKey()) |key| return key < other.floatKey().?;
+        if (cell.floatPlace()) |place| return place < other.floatPlace().?;
         if (cell.integer()) |value| return value < other.integer().?;
         return switch (kindOf(cell.schema)) {
             .boolean => !cell.boolean() and other.boolean(),
@@ -143,7 +149,6 @@ pub const Cell = struct {
         };
     }
 
-    /// The bytes of a value as a Parquet bound has them, for a column of this type and length.
     pub fn plain(cell: Cell, physical: zparq.PhysicalType, length: usize, out: *[16]u8) []const u8 {
         switch (physical) {
             .boolean => out[0] = @intFromBool(cell.boolean()),
@@ -151,7 +156,6 @@ pub const Cell = struct {
             .int64 => std.mem.writeInt(u64, out[0..8], @truncate(@as(u128, @bitCast(cell.integer().?))), .little),
             .byte_array => return cell.bytes(),
             else => {
-                // Only a decimal is not stored as Arrow has it.
                 const value = cell.integer() orelse return cell.fixed();
                 std.mem.writeInt(i128, out, value, .big);
                 return out[16 - length ..];
@@ -160,8 +164,6 @@ pub const Cell = struct {
         return out[0 .. physical.fixedWidth(0) orelse 1];
     }
 
-    /// Hands `each.add` the values of the leaf that `path` leads to, in their order, and null
-    /// for every entry that has none: a null at any depth, or an empty list.
     pub fn visit(cell: Cell, path: []const usize, each: anytype) void {
         if (cell.isNull()) return each.add(null);
         switch (kindOf(cell.schema)) {
@@ -175,16 +177,6 @@ pub const Cell = struct {
         }
     }
 
-    /// The value of a FLOAT or a DOUBLE; null for a value of another type.
-    pub fn float(cell: Cell) ?f64 {
-        const name = cell.format();
-        if (std.mem.eql(u8, name, "f")) return @as(f32, @bitCast(std.mem.readInt(u32, cell.fixed()[0..4], .little)));
-        if (std.mem.eql(u8, name, "g")) return @bitCast(std.mem.readInt(u64, cell.fixed()[0..8], .little));
-        return null;
-    }
-
-    /// The order of a value and a literal, or null when one of them is NaN. A literal is
-    /// compared with a FLOAT as it is, or `rounded` to one.
     fn order(cell: Cell, literal: Literal, rounded: bool) ?std.math.Order {
         switch (literal) {
             .signed => |value| return std.math.order(cell.integer().?, value),
@@ -198,7 +190,6 @@ pub const Cell = struct {
         }
     }
 
-    /// Whether a value that is not null matches a comparison of a filter.
     pub fn matches(cell: Cell, op: zparq.predicate.Op) bool {
         return cell.compares(op, false) or cell.compares(op, true);
     }
@@ -217,7 +208,6 @@ pub const Cell = struct {
     }
 };
 
-/// How the values of a type are stored.
 pub const Kind = enum { structure, list, bytes, boolean, fixed };
 
 pub fn kindOf(schema: *const arrow.Schema) Kind {
@@ -233,12 +223,25 @@ pub fn kindOf(schema: *const arrow.Schema) Kind {
     };
 }
 
+pub fn widthOf(schema: *const arrow.Schema) ?usize {
+    const name = std.mem.span(schema.format.?);
+    if (std.mem.cutPrefix(u8, name, "w:")) |width| return std.fmt.parseInt(usize, width, 10) catch null;
+    if (std.mem.startsWith(u8, name, "d:")) return 16;
+    if (std.mem.eql(u8, name, "tdD") or std.mem.eql(u8, name, "tts") or std.mem.eql(u8, name, "ttm")) return 4;
+    return switch (name[0]) {
+        'c', 'C' => 1,
+        's', 'S', 'e' => 2,
+        'i', 'I', 'f' => 4,
+        'l', 'L', 'g', 't' => 8,
+        else => null,
+    };
+}
+
 pub fn isText(schema: *const arrow.Schema) bool {
     const name = std.mem.span(schema.format.?);
     return name[name.len - 1] == 'u' and (name.len == 1 or name[0] == 'v') or name[0] == 'U';
 }
 
-/// Whether two types are the same down to their names.
 pub fn isType(source: *const arrow.Schema, read: *const arrow.Schema) bool {
     if ((source.flags ^ read.flags) & 2 != 0 or source.n_children != read.n_children) return false;
     if (!std.mem.eql(u8, std.mem.span(source.format.?), std.mem.span(read.format.?)) or !std.mem.eql(u8, std.mem.span(source.name.?), std.mem.span(read.name.?))) return false;
@@ -246,8 +249,6 @@ pub fn isType(source: *const arrow.Schema, read: *const arrow.Schema) bool {
     return true;
 }
 
-/// Whether Arrow and Parquet have the same values of a type, so that `importArray` takes it
-/// and `exportBatch` gives it back.
 pub fn isPrimitive(schema: *const arrow.Schema) bool {
     const name = std.mem.span(schema.format.?);
     if (name.len == 1) return std.mem.indexOfScalar(u8, "biIlLfgzuZU", name[0]) != null;
@@ -259,7 +260,6 @@ pub fn isUnsigned(schema: *const arrow.Schema) bool {
     return name.len == 1 and std.mem.indexOfScalar(u8, "CSIL", name[0]) != null;
 }
 
-/// How many leaves a type has.
 pub fn leafCount(schema: *const arrow.Schema) usize {
     if (schema.n_children == 0) return 1;
     var count: usize = 0;
@@ -267,8 +267,6 @@ pub fn leafCount(schema: *const arrow.Schema) usize {
     return count;
 }
 
-/// Whether `read` is the value `source`, whatever the layout of their arrays. `kept` says for
-/// each leaf of the table whether `read` has it, and `first` is the first leaf of `source`.
 pub fn same(source: Cell, read: Cell, kept: []const bool, first: usize) bool {
     if (source.isNull() or read.isNull()) return source.isNull() and read.isNull();
     const kind = kindOf(source.schema);
@@ -300,12 +298,8 @@ pub fn same(source: Cell, read: Cell, kept: []const bool, first: usize) bool {
     }
 }
 
-/// The forms in which a stream gives byte arrays and lists.
 pub const Form = struct { large: bool = false, view: bool = false, dictionary: bool = false };
 
-/// Whether `read` is the type in which a Parquet file gives back the type `source`: strings,
-/// bytes, and lists in the asked `form`, and times of a zone in UTC. `kept` and `first` are
-/// those of `same`.
 pub fn isRead(source: *const arrow.Schema, read: *const arrow.Schema, form: Form, kept: []const bool, first: usize) bool {
     if ((source.flags ^ read.flags) & 2 != 0) return false;
     if (form.dictionary) {
@@ -348,13 +342,12 @@ fn formatOf(source: *const arrow.Schema, form: Form) []const u8 {
     };
 }
 
-fn bitAt(bits: [*]const u8, index: usize) bool {
+pub fn bitAt(bits: [*]const u8, index: usize) bool {
     return bits[index / 8] >> @intCast(index % 8) & 1 == 1;
 }
 
 // --- Tests ---
 
-/// An array and its type, for the tests: text in one of its layouts, and lists of it.
 const Example = struct {
     schema: arrow.Schema,
     array: arrow.Array,
@@ -418,7 +411,6 @@ test "[unit] - [cells]: a filter's comparison keeps what matches a FLOAT in eith
     const schema: arrow.Schema = .{ .format = "f", .name = "" };
     const array: arrow.Array = .{ .length = 1, .n_buffers = 2, .buffers = &buffers };
     const value: Cell = .{ .schema = &schema, .array = &array, .index = 0 };
-    // The FLOAT is a little more than the DOUBLE that is written alike.
     try std.testing.expect(value.matches(.{ .eq = .{ .float = 0.1 } }));
     try std.testing.expect(value.matches(.{ .gt = .{ .float = 0.1 } }));
     try std.testing.expect(!value.matches(.{ .lt = .{ .float = 0.1 } }));

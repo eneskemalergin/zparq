@@ -1,34 +1,24 @@
-//! The validation program: the adapters that drive the zparq module and the
-//! whole-file validator, compiled once. The program runs as one of its commands
-//! by its own name, so each name is a copy of this program:
+//! One program for every command of validation. It is compiled once and installed under several
+//! names: as `zparq-NAME` it runs the command NAME, and under any other name, such as `validate`,
+//! the command that its first word names.
 //!
-//!   zparq-dump, zparq-rewrite, zparq-record-write, zparq-ingest, zparq-stream,
-//!   zparq-ipc-write, zparq-ipc-rewrite, zparq-prune, zparq-table  the adapters
-//!   validate                                                     leaks, corrupt, sources, single-stream
+//! The exit status is 0 when a command found nothing wrong, 1 when it did or could not go on, 2 for
+//! words that it does not know, and 3 when there was nothing to check.
 //!
-//! Also `zparq-validate COMMAND OPERANDS...` runs any of them. A command reads
-//! its operands as its own program did: `zparq-dump FILE file spaced` and
-//! `zparq-validate dump FILE file spaced` are the same run.
+//! A safety build fills every new and every freed allocation. The `memset` that Zig 0.16 links for
+//! this stores one byte at a time, which would take most of a sweep, so such a build has its own.
 
 const builtin = @import("builtin");
 const std = @import("std");
-const dump = @import("adapters/dump.zig");
-const ingest = @import("adapters/ingest.zig");
-const ipc = @import("adapters/ipc.zig");
-const prune = @import("adapters/prune.zig");
-const record_write = @import("adapters/record_write.zig");
-const rewrite = @import("adapters/rewrite.zig");
-const stream = @import("adapters/stream.zig");
-const table = @import("adapters/table.zig");
-const validate = @import("validate.zig");
 
-// In a safety build, Zig fills every new and every freed allocation. The memset that Zig
-// 0.16 links for that stores one byte at a time, which takes most of a sweep's time, so
-// this program brings its own. The timed ReleaseFast build keeps what a user's program has.
+const support = @import("support.zig");
+
+const commands = @import("adapters/dump.zig").commands ++ @import("adapters/ipc.zig").commands ++ @import("adapters/prune.zig").commands ++
+    @import("adapters/records.zig").commands ++ @import("adapters/rewrite.zig").commands ++ @import("adapters/stream.zig").commands ++
+    @import("validate.zig").commands ++ @import("fuzz.zig").commands ++ @import("random.zig").commands;
+
 comptime {
-    if (std.debug.runtime_safety and builtin.cpu.arch == .x86_64 and builtin.zig_version.minor < 17) {
-        @export(&fill, .{ .name = "memset", .linkage = .strong });
-    }
+    if (std.debug.runtime_safety and builtin.cpu.arch == .x86_64 and builtin.zig_version.minor < 17) @export(&fill, .{ .name = "memset", .linkage = .strong });
 }
 
 fn fill(target: [*]u8, value: c_int, count: usize) callconv(.c) [*]u8 {
@@ -44,59 +34,29 @@ fn fill(target: [*]u8, value: c_int, count: usize) callconv(.c) [*]u8 {
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(arena);
-    // args[0] is the command and args[1..] its operands. A copy named for an
-    // adapter has the command in its name; otherwise the command is argv[1].
-    const args: []const []const u8 = if (adapterName(std.fs.path.basename(argv[0]))) |name| blk: {
-        const list = try arena.alloc([]const u8, argv.len);
-        list[0] = name;
-        for (argv[1..], list[1..]) |arg, *slot| slot.* = arg;
-        break :blk list;
-    } else blk: {
-        const list = try arena.alloc([]const u8, argv.len - 1);
-        for (argv[1..], list) |arg, *slot| slot.* = arg;
-        break :blk list;
+    var args: support.Arguments = try .init(arena, argv[1..]);
+    const program = std.fs.path.basename(argv[0]);
+    const command = named(std.mem.cutPrefix(u8, program, "zparq-") orelse "") orelse named(args.next() orelse "") orelse {
+        for (commands) |command| std.debug.print("{s} {s}\n\n", .{ command.name, command.usage });
+        return 2;
     };
-    if (args.len == 0) return validate.usage();
-    const command = args[0];
-    if (std.mem.eql(u8, command, "dump")) {
-        try dump.run(init, args);
-        return 0;
-    }
-    if (std.mem.eql(u8, command, "rewrite")) {
-        try rewrite.run(init, args);
-        return 0;
-    }
-    if (std.mem.eql(u8, command, "record-write")) {
-        try record_write.run(init, args);
-        return 0;
-    }
-    if (std.mem.eql(u8, command, "ingest")) {
-        try ingest.run(init, args);
-        return 0;
-    }
-    if (std.mem.eql(u8, command, "stream")) {
-        try stream.run(init, args);
-        return 0;
-    }
-    if (std.mem.eql(u8, command, "ipc-write") or std.mem.eql(u8, command, "ipc-rewrite")) {
-        try ipc.run(init, args);
-        return 0;
-    }
-    if (std.mem.eql(u8, command, "prune")) {
-        try prune.run(init, args);
-        return 0;
-    }
-    if (std.mem.eql(u8, command, "table")) {
-        try table.run(init, args);
-        return 0;
-    }
-    return validate.run(init, args);
+    var buffer: [65_536]u8 = undefined;
+    var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    const status = command.run(init, &args, &out.interface) catch |err| {
+        if (err != error.Usage) return err;
+        std.debug.print("usage: {s} {s}\n", .{ command.name, command.usage });
+        return 2;
+    };
+    try out.interface.flush();
+    return status;
 }
 
-/// The adapter that a program of this name runs as, or null for any other name.
-fn adapterName(program: []const u8) ?[]const u8 {
-    inline for (.{ "dump", "rewrite", "record-write", "ingest", "stream", "ipc-write", "ipc-rewrite", "prune", "table" }) |name| {
-        if (std.mem.eql(u8, program, "zparq-" ++ name)) return name;
-    }
-    return null;
+fn named(name: []const u8) ?support.Command {
+    return for (commands) |command| {
+        if (support.is(command.name, name)) break command;
+    } else null;
+}
+
+test {
+    _ = commands;
 }

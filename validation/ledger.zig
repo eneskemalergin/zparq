@@ -1,34 +1,33 @@
-//! An allocator for sweeps that run the same reads thousands of times. It records every
-//! live allocation, so it finds each leak and each free of memory that is not live or has
-//! another size, and it keeps freed blocks for the next case. A debug allocator maps and
-//! unmaps every large block of every case, which takes most of a sweep's time.
+//! An allocator for sweeps that run the same reads thousands of times. It records every live
+//! allocation, so it finds each leak, and each free or resize of memory that is not live or has
+//! another size. A debug allocator maps and unmaps every large block of every case, which takes
+//! most of the time of a sweep.
+//!
+//! `settle` ends a case, says whether it was clean, and takes back what it left. Freed blocks serve
+//! the next cases, and live until the process ends. A block has a power of two as its size, and
+//! lies at a multiple of it or of a page. `peak` is the most bytes live at once since the caller
+//! cleared it.
 
 const std = @import("std");
 
 const Alignment = std.mem.Alignment;
 
 pub const Ledger = struct {
-    /// Blocks not in use, by the power of two that is their size.
     free: [64]?*Block = @splat(null),
     live: std.AutoHashMapUnmanaged(usize, Entry) = .empty,
-    /// A free or a resize named memory that is not live, or gave another size or alignment.
     misused: bool = false,
-    /// Bytes of the live allocations, and the most of them since the caller cleared it.
     bytes: usize = 0,
     peak: usize = 0,
 
     const Block = struct { next: ?*Block };
     const Entry = struct { len: usize, alignment: Alignment };
-    /// The smallest block. Every block lies at a multiple of its size or of a page.
-    const least = 6;
+    const least_class = 6;
     const pages = std.heap.page_allocator;
 
     pub fn allocator(ledger: *Ledger) std.mem.Allocator {
         return .{ .ptr = ledger, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = release } };
     }
 
-    /// Ends a case: whether it left no allocation and freed nothing wrongly. What it left
-    /// goes back to the ledger, which starts the next case clean.
     pub fn settle(ledger: *Ledger) bool {
         const clean = ledger.live.count() == 0 and !ledger.misused;
         var entries = ledger.live.iterator();
@@ -42,12 +41,11 @@ pub const Ledger = struct {
     pub fn deinit(ledger: *Ledger) void {
         _ = ledger.settle();
         ledger.live.deinit(pages);
-        // The blocks live until the process ends: small ones share pages.
         ledger.* = undefined;
     }
 
     fn class(entry: Entry) u6 {
-        return @intCast(@max(least, std.math.log2_int_ceil(usize, @max(entry.len, entry.alignment.toByteUnits(), 1))));
+        return @intCast(@max(least_class, std.math.log2_int_ceil(usize, @max(entry.len, entry.alignment.toByteUnits(), 1))));
     }
 
     fn keep(ledger: *Ledger, address: usize, entry: Entry) void {
@@ -57,7 +55,6 @@ pub const Ledger = struct {
         ledger.free[size] = block;
     }
 
-    /// Maps blocks of 2^`size` bytes: one, or as many as 64 KiB hold.
     fn refill(ledger: *Ledger, size: u6) ?*Block {
         const bytes = @as(usize, 1) << size;
         const span = @max(bytes, 64 * 1024);
@@ -91,7 +88,6 @@ pub const Ledger = struct {
         ledger.peak = @max(ledger.peak, ledger.bytes);
     }
 
-    /// The live entry of `memory`, or null, noted as misuse, when it is not one.
     fn find(ledger: *Ledger, memory: []u8, alignment: Alignment) ?*Entry {
         if (ledger.live.getPtr(@intFromPtr(memory.ptr))) |entry| {
             if (entry.len == memory.len and entry.alignment == alignment) return entry;
@@ -130,7 +126,6 @@ test "[failure] - [ledger]: a leak and every wrong free are found, and the next 
     const first = try gpa.alloc(u8, 100);
     try std.testing.expect(!ledger.settle());
     try std.testing.expect(ledger.settle());
-    // The block of the leaked allocation serves again.
     const again = try gpa.alloc(u8, 90);
     try std.testing.expectEqual(first.ptr, again.ptr);
     gpa.free(again);

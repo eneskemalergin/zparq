@@ -1,11 +1,20 @@
-//! Reads a file of a case on every path, and compares it with the source.
+//! Reads a file of a case on every path, and compares it with the source: what it states of its
+//! columns, its records three times with other options, one row group at once, and each flat column
+//! by a cursor. Some arrays are compared only after later ones have been read, which must not
+//! change them.
+//!
+//! A `Reading` is what a stream is asked for, and the fields, the leaves, and the rows of the
+//! source that it must give for it. It is `typed` when the types must be those of the source, which
+//! a Parquet file does not keep as they are. Of a map, some leaves of the keys and some of the
+//! values are read, or none.
 
 const std = @import("std");
 const zparq = @import("zparq");
 
-const cells = @import("cells.zig");
+const cells = @import("../cells.zig");
 const filter = @import("filter.zig");
 const statistics = @import("statistics.zig");
+const support = @import("../support.zig");
 const write = @import("write.zig");
 const Case = @import("case.zig").Case;
 
@@ -16,13 +25,13 @@ const RecordBatchReader = zparq.RecordBatchReader;
 const Wyhash = std.hash.Wyhash;
 const arrow = zparq.arrow;
 
-/// What a stream is asked for, and the fields, leaves, and rows of the source that it must give.
+pub const ample_output_bytes = 8 << 20;
+
 pub const Reading = struct {
     options: zparq.RecordBatchReaderOptions = .{},
     fields: []const usize,
     kept: []const bool,
     rows: []const usize,
-    /// Whether the types are those of the source, which a Parquet file does not keep as they are.
     typed: bool = false,
 
     pub fn everything(case: *Case) !Reading {
@@ -31,7 +40,6 @@ pub const Reading = struct {
         return .{ .fields = case.source.fields, .kept = kept, .rows = case.source.rows };
     }
 
-    /// Any fields or leaves, any rows, and any other options.
     pub fn choose(case: *Case, reader: *const zparq.Reader) !Reading {
         const random = case.random;
         const arena = case.arena;
@@ -41,11 +49,10 @@ pub const Reading = struct {
         options.large_offsets = random.boolean();
         options.gather = random.boolean();
         options.max_rows = case.usually(65_536, 1, 70);
-        options.max_output_bytes = case.usually(8 << 20, 2000, 40_000);
+        options.max_output_bytes = case.usually(ample_output_bytes, 2000, 40_000);
 
         var fields: std.ArrayList(usize) = .empty;
         if (case.oneIn(3)) {
-            // Some leaves, which bring the fields that they lie in.
             const kept = try arena.alloc(bool, source.leaves.len);
             for (source.fields) |field| {
                 const type_of = source.typeOf(field);
@@ -88,7 +95,7 @@ pub const Reading = struct {
         reading.rows = try rowsOf(case, reader, options.*);
         if (options.filter.len > 0) {
             try case.at("filter ({s})", .{try reading.describe(case)});
-            reading.rows = try filter.compare(case, reader, options.*, reading.rows);
+            reading.rows = try filter.rowsRead(case, reader, options.*, reading.rows);
         }
         return reading;
     }
@@ -111,8 +118,6 @@ pub const Reading = struct {
     }
 };
 
-/// Marks some of the leaves of a type, and says whether it marked any. A map keeps some leaves
-/// of its keys and some of its values, or none.
 fn markLeaves(case: *Case, schema: *const arrow.Schema, kept: []bool) bool {
     if (schema.n_children == 0) {
         kept[0] = case.random.boolean();
@@ -134,7 +139,6 @@ fn markLeaves(case: *Case, schema: *const arrow.Schema, kept: []bool) bool {
     return any;
 }
 
-/// Some of the row groups, in any order.
 fn chooseGroups(case: *Case, reader: *const zparq.Reader) ![]const usize {
     const groups = try case.arena.alloc(usize, reader.metadata.row_groups.len);
     for (groups, 0..) |*group, i| group.* = i;
@@ -142,7 +146,6 @@ fn chooseGroups(case: *Case, reader: *const zparq.Reader) ![]const usize {
     return groups[0..case.random.uintAtMost(usize, groups.len)];
 }
 
-/// Ranges of rows that do not overlap, in the order of the file or in any other.
 fn chooseRows(case: *Case, reader: *const zparq.Reader) ![]const zparq.RowRange {
     var ranges: std.ArrayList(zparq.RowRange) = .empty;
     for (reader.metadata.row_groups, 0..) |group, g| {
@@ -158,7 +161,6 @@ fn chooseRows(case: *Case, reader: *const zparq.Reader) ![]const zparq.RowRange 
     return ranges.items;
 }
 
-/// The rows that a stream with these options has to choose from, in their order.
 fn rowsOf(case: *Case, reader: *const zparq.Reader, options: zparq.RecordBatchReaderOptions) ![]const usize {
     const all = case.source.rows;
     var rows: std.ArrayList(usize) = .empty;
@@ -170,14 +172,12 @@ fn rowsOf(case: *Case, reader: *const zparq.Reader, options: zparq.RecordBatchRe
     return rows.items;
 }
 
-/// The rows of a file before row group `group`.
 pub fn firstRow(reader: *const zparq.Reader, group: usize) usize {
     var row: usize = 0;
     for (reader.metadata.row_groups[0..group]) |before| row += @intCast(before.num_rows);
     return row;
 }
 
-/// A reader of `bytes`, or of a file that holds them somewhere.
 fn open(case: *Case, bytes: []const u8) !zparq.Reader {
     if (case.random.boolean()) return zparq.openBuffer(case.gpa, bytes, .{});
     const start = case.usually(0, 1, 100);
@@ -186,8 +186,6 @@ fn open(case: *Case, bytes: []const u8) !zparq.Reader {
     return zparq.openFileRegion(case.gpa, case.io, case.file, start, bytes.len, .{});
 }
 
-/// Reads a file that was written with `options`: what it states of its columns, its records
-/// three times, one row group at once, and each flat column.
 pub fn compare(case: *Case, bytes: []const u8, written: []const u8, options: zparq.writer.WriterOptions) !void {
     const random = case.random;
     var reader = try open(case, bytes);
@@ -239,8 +237,6 @@ pub fn compare(case: *Case, bytes: []const u8, written: []const u8, options: zpa
     }
 }
 
-/// Takes the arrays of a stream, and compares each with the source, some of them only after
-/// others have been read.
 pub fn compareArrays(case: *Case, stream: anytype, reading: Reading) !void {
     const random = case.random;
     var schema = try stream.arrowSchema();
@@ -252,15 +248,13 @@ pub fn compareArrays(case: *Case, stream: anytype, reading: Reading) !void {
     var first: usize = 0;
     while (true) {
         var array = (stream.nextArray() catch |err| {
-            // A record may be larger than the smallest batch.
-            if (@as(anyerror, err) == error.OutputTooLarge and reading.options.max_output_bytes < 8 << 20) return;
-            return err;
+            const one_record_may_be_larger = reading.options.max_output_bytes < ample_output_bytes;
+            return if (@as(anyerror, err) == error.OutputTooLarge and one_record_may_be_larger) {} else err;
         }) orelse break;
         const slot = &held[random.uintLessThan(usize, held.len)];
         const keeps = case.oneIn(3);
         defer if (!keeps) array.release.?(&array);
         if (@TypeOf(stream) == *RecordBatchReader) {
-            // The stream names the first and the last row of the batch.
             const range = stream.batchRange();
             const before = firstRow(stream.reader, range.group);
             const rows = reading.rows[@min(first, reading.rows.len)..@min(first + @as(usize, @intCast(array.length)), reading.rows.len)];
@@ -293,7 +287,6 @@ fn compareTypes(case: *Case, schema: *const arrow.Schema, reading: Reading) !voi
     }
 }
 
-/// Compares an array with the rows of `reading` from `first` on.
 fn compareRows(case: *Case, schema: *const arrow.Schema, array: *const arrow.Array, reading: Reading, first: usize) !void {
     const count: usize = @intCast(array.length);
     if (count > reading.rows.len - first) return case.fail("more than the {d} rows asked for", .{reading.rows.len});
@@ -309,8 +302,6 @@ fn compareRows(case: *Case, schema: *const arrow.Schema, array: *const arrow.Arr
 
 // --- Columns ---
 
-/// Compares the columns of a file with those of the first file, for a writer that keeps
-/// physical types alone.
 pub fn compareColumns(case: *Case, first: *zparq.Reader, bytes: []const u8) !void {
     var copy = try open(case, bytes);
     defer copy.deinit();
@@ -320,8 +311,6 @@ pub fn compareColumns(case: *Case, first: *zparq.Reader, bytes: []const u8) !voi
     }
 }
 
-/// Imports a random field from one of the source's arrays, if its type allows it, and exports
-/// it again.
 pub fn compareImport(case: *Case) !void {
     const field = case.random.uintLessThan(usize, case.source.fields.len);
     const number = case.random.uintLessThan(usize, case.source.arrays.len);
@@ -335,7 +324,6 @@ pub fn compareImport(case: *Case) !void {
     try compareExport(case, &batch, field, case.source.rows[first..][0..@intCast(array.length)]);
 }
 
-/// Moves a flat column into an Arrow array, and compares it with rows of the source.
 fn compareExport(case: *Case, batch: *zparq.ColumnChunk, field: usize, rows: []const usize) !void {
     var exported = try arrow.exportBatch(case.gpa, batch, "column");
     defer exported.deinit();
@@ -346,7 +334,6 @@ fn compareExport(case: *Case, batch: *zparq.ColumnChunk, field: usize, rows: []c
     }
 }
 
-/// A hash of a flat leaf's values and nulls over the whole file, read as whole columns.
 fn columnHash(case: *Case, reader: *zparq.Reader, leaf: usize) !u64 {
     var hash: Wyhash = .init(0);
     var batch: zparq.ColumnChunk = .{};
@@ -358,7 +345,6 @@ fn columnHash(case: *Case, reader: *zparq.Reader, leaf: usize) !u64 {
     return hash.final();
 }
 
-/// The same hash from the batches of a cursor, which moves from chunk to chunk.
 fn cursorHash(case: *Case, reader: *const zparq.Reader, cursor: *?zparq.ColumnCursor, leaf: usize) !u64 {
     var hash: Wyhash = .init(0);
     for (0..reader.metadata.row_groups.len) |group| {
@@ -369,20 +355,10 @@ fn cursorHash(case: *Case, reader: *const zparq.Reader, cursor: *?zparq.ColumnCu
 }
 
 fn hashRows(hash: *Wyhash, view: ColumnView) void {
-    const width = view.batch.physical_type.fixedWidth(view.batch.type_length);
     for (0..view.len) |i| {
-        if (view.isNull(i)) {
-            hash.update("N");
-            continue;
-        }
-        switch (view.batch.physical_type) {
-            .boolean => hash.update(if (view.boolean(i)) "T" else "F"),
-            .byte_array => {
-                const value = view.byteArray(i);
-                hash.update(std.mem.asBytes(&value.len));
-                hash.update(value);
-            },
-            else => hash.update(view.batch.valueBytes()[(view.offset + i) * width.? ..][0..width.?]),
-        }
+        const value = if (view.isNull(i)) null else support.valueOf(view.batch, view.offset + i);
+        const length = if (value) |bytes| bytes.len else std.math.maxInt(usize);
+        hash.update(std.mem.asBytes(&length));
+        hash.update(value orelse "");
     }
 }

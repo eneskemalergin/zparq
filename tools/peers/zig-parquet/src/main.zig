@@ -1,10 +1,6 @@
-//! Streams the columns of a Parquet file as Arrow batches of 65,536 rows through zig-parquet's
-//! ArrowBatchReader, on one thread, and reads every byte of every buffer. With --digest it prints
-//! the digests that the other stream programs print (tools/peers/py/stream_common.py).
-//!
-//!   zig-parquet-stream [--digest] [--columns A,B] FILE
-//!
-//! Flat columns only.
+//! Streams the flat columns of a Parquet file through zig-parquet, in Arrow batches of 65,536 rows
+//! on one thread, and reads every byte of every buffer. With `--digest`, it prints the digests of
+//! the other stream programs, which `tools/peers/py/stream_common.py` describes.
 
 const std = @import("std");
 const parquet = @import("parquet");
@@ -33,7 +29,7 @@ pub fn main(init: std.process.Init) !void {
     var columns: std.ArrayList(usize) = .empty;
     var wanted = std.mem.tokenizeScalar(u8, names, ',');
     while (wanted.next()) |name| try columns.append(arena, try columnIndex(reader.getSchema(), name));
-    std.mem.sort(usize, columns.items, {}, std.sort.asc(usize)); // in file order, as in the other programs
+    std.mem.sort(usize, columns.items, {}, std.sort.asc(usize));
     var batches = try reader.columnBatches(.{ .columns = if (names.len > 0) columns.items else null });
     defer batches.deinit();
     var schema = try batches.schema();
@@ -69,7 +65,6 @@ pub fn main(init: std.process.Init) !void {
     try out.flush();
 }
 
-/// The top-level columns of a flat file are the schema elements after the root.
 fn columnIndex(schema: anytype, name: []const u8) !usize {
     for (schema[1..], 0..) |element, index| {
         if (std.mem.eql(u8, element.name, name)) return index;
@@ -84,7 +79,6 @@ const Field = struct {
     values: Sha256 = .init(.{}),
 };
 
-/// The bytes of a value of a fixed-width format, or null for text and booleans.
 fn width(format: []const u8) !?usize {
     if (format.len == 1) return switch (format[0]) {
         'b', 'u', 'z' => null,
@@ -105,8 +99,6 @@ fn bit(bits: [*]const u8, index: usize) u8 {
     return (bits[index >> 3] >> @intCast(index & 7)) & 1;
 }
 
-/// Adds the rows of one batch to the digests of a field: one byte per row for its validity, and
-/// for each present value its length, if it is text, and its bytes.
 fn add(field: *Field, format: []const u8, array: *const parquet.ArrowArray) !void {
     const first: usize = @intCast(array.offset);
     const valid: ?[*]const u8 = if (array.buffers[0]) |bits| @ptrCast(bits) else null;
@@ -131,7 +123,6 @@ fn add(field: *Field, format: []const u8, array: *const parquet.ArrowArray) !voi
     }
 }
 
-/// Reads every byte of the buffers of one array, as a consumer does.
 fn touch(format: []const u8, array: *const parquet.ArrowArray) !u64 {
     const rows: usize = @intCast(array.offset + array.length);
     var sum: u64 = if (array.buffers[0]) |bits| xor(@ptrCast(bits), (rows + 7) / 8) else 0;

@@ -25,7 +25,7 @@ import pyarrow.parquet as pq
 
 from equality import equal_values, plain, plain_uuids
 
-CODECS = (("none", None), ("zstd", "zstd"), ("lz4", "lz4"))
+CODECS = (("none", None), ("zstd", "zstd"), ("lz4_frame", "lz4"))
 KINDS = ("stream", "file")
 
 
@@ -118,13 +118,13 @@ def main():
         for kind in KINDS:
             for label, codec in CODECS:
                 target = fresh(args.directory / f"{number}-zparq-{kind}-{label}.arrow")
-                command = [args.write.resolve(), source, target, kind, codec or "none"]
+                command = [args.write.resolve(), source, target, kind, label]
                 subprocess.run([str(part) for part in command], check=True, capture_output=True, timeout=600)
                 check(f"{source.name} zparq {kind} {label}", table, read_ipc(target, kind))
             if strings:
                 for mode, flag in (("dictionary", "--dictionary"), ("views", "--views")):
                     target = fresh(args.directory / f"{number}-zparq-{kind}-{mode}.arrow")
-                    command = [args.write.resolve(), source, target, kind, "none", flag, *map(str, strings)]
+                    command = [args.write.resolve(), source, target, kind, "none", flag, ",".join(map(str, strings))]
                     name = f"{source.name} zparq {kind} {mode}"
                     if kind == "file" and mode == "dictionary" and not pyarrow_files(args.directory / f"{number}-zparq-stream-{mode}.arrow"):
                         # A file holds one dictionary per field. PyArrow refuses these

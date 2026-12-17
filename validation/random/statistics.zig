@@ -1,16 +1,19 @@
-//! What a file states of its column chunks and pages, compared with the source.
+//! What a file states of its column chunks and pages, compared with the source. A `Summary` has the
+//! least and the greatest value of some rows, of the NaN values only when there are no others.
+//!
+//! A file states both bounds, or neither when there are no values or one bound is too long. A
+//! stated bound is the value itself, or a shorter byte array that bounds it as well, and is a text
+//! if the value is one.
 
 const std = @import("std");
 const zparq = @import("zparq");
 
-const cells = @import("cells.zig");
+const cells = @import("../cells.zig");
 const Case = @import("case.zig").Case;
 
 const Cell = cells.Cell;
 const metadata = zparq.metadata;
 
-/// What some values of a leaf come to: how many entries have none, how many are NaN, and the
-/// least and the greatest of the others, or of the NaNs when there is nothing else.
 pub const Summary = struct {
     nulls: u64 = 0,
     nans: u64 = 0,
@@ -34,7 +37,6 @@ pub const Summary = struct {
     }
 };
 
-/// Compares the statistics and the page index of a column, written with `options`.
 pub fn compare(case: *Case, reader: *const zparq.Reader, number: usize, options: zparq.writer.WriterOptions) !void {
     const column = reader.metadata.columns[number];
     const leaf = case.source.leaves[number];
@@ -48,7 +50,7 @@ pub fn compare(case: *Case, reader: *const zparq.Reader, number: usize, options:
         if (chunk.statistics) |stated| {
             if (stated.null_count != @as(i64, @intCast(summary.nulls))) return case.fail("column {d} of group {d}: {?d} nulls of {d}", .{ number, g, stated.null_count, summary.nulls });
             if (stated.nan_count) |nans| if (nans != summary.nans) return case.fail("column {d} of group {d}: {d} NaNs of {d}", .{ number, g, nans, summary.nans });
-            if (!bounds.describe(summary, stated.min_value, stated.max_value, stated.is_min_value_exact, stated.is_max_value_exact))
+            if (!bounds.states(summary, stated.min_value, stated.max_value, stated.is_min_value_exact, stated.is_max_value_exact))
                 return case.fail("column {d} of group {d}: bounds {?x} to {?x}", .{ number, g, stated.min_value, stated.max_value });
         } else if (options.statistics) return case.fail("column {d} of group {d} has no statistics", .{ number, g });
 
@@ -69,7 +71,7 @@ pub fn compare(case: *Case, reader: *const zparq.Reader, number: usize, options:
             const stated = index orelse continue;
             if (p >= stated.null_pages.len or stated.null_pages[p] != (held.values == 0) or stated.null_counts.?[p] != held.nulls)
                 return case.fail("column {d} of group {d}: page {d}, of rows {d} to {d}, has {d} nulls", .{ number, g, p, start, end, held.nulls });
-            if (held.values > 0 and !bounds.describe(held, stated.min_values[p], stated.max_values[p], null, null))
+            if (held.values > 0 and !bounds.states(held, stated.min_values[p], stated.max_values[p], null, null))
                 return case.fail("column {d} of group {d}: page {d}, of rows {d} to {d}, has bounds {x} to {x}", .{ number, g, p, start, end, stated.min_values[p], stated.max_values[p] });
         }
         if (index == null and fits) return case.fail("column {d} of group {d} has no bounds of its pages", .{ number, g });
@@ -80,14 +82,11 @@ const Bounds = struct {
     column: metadata.Column,
     options: zparq.writer.WriterOptions,
 
-    /// Whether these are the bounds that a file states for the values of `summary`: both, or
-    /// neither when there are no values or one of the bounds is too long.
-    fn describe(bounds: Bounds, summary: Summary, min: ?[]const u8, max: ?[]const u8, min_exact: ?bool, max_exact: ?bool) bool {
+    fn states(bounds: Bounds, summary: Summary, min: ?[]const u8, max: ?[]const u8, min_exact: ?bool, max_exact: ?bool) bool {
         if (min == null or max == null) return summary.values == 0 or !bounds.fit(summary);
         return summary.values > 0 and bounds.isBound(summary.least.?, min.?, false, min_exact) and bounds.isBound(summary.greatest.?, max.?, true, max_exact);
     }
 
-    /// Whether the least and the greatest value are short enough to be bounds as they are.
     fn fit(bounds: Bounds, summary: Summary) bool {
         var buffer: [16]u8 = undefined;
         for ([_]?Cell{ summary.least, summary.greatest }) |value| {
@@ -100,8 +99,6 @@ const Bounds = struct {
         return value.plain(bounds.column.physical_type, @intCast(@max(0, bounds.column.type_length)), buffer);
     }
 
-    /// Whether `stated` is `value`, or a shorter byte array that bounds it as well and is a
-    /// text if the value is. `exact` is what the file says of it, if anything.
     fn isBound(bounds: Bounds, value: Cell, stated: []const u8, is_max: bool, exact: ?bool) bool {
         var buffer: [16]u8 = undefined;
         const whole = bounds.plain(value, &buffer);

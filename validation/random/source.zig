@@ -1,33 +1,31 @@
-//! The source of a case: Arrow arrays of a random schema, which the files are compared with.
+//! The source of a case: Arrow arrays of a random schema, with which its files are compared. One
+//! source in ten is broken, and only a `sound` one must be written.
+//!
+//! Rows are numbered over all arrays, and leaves in the order of the file's columns. The path of a
+//! leaf names the children that lead to it from its top-level field. A row may have any number of
+//! values of a leaf that is `listed`.
 
 const std = @import("std");
 const zparq = @import("zparq");
 const random_arrays = @import("random_arrays");
 
-const cells = @import("cells.zig");
+const cells = @import("../cells.zig");
 const Case = @import("case.zig").Case;
 const Summary = @import("statistics.zig").Summary;
 
 const Cell = cells.Cell;
 const arrow = zparq.arrow;
 
-/// A leaf of the schema: its top-level field, and the children that lead to it from there. A
-/// row has any number of values of a leaf that is `listed`.
 pub const Leaf = struct { schema: *const arrow.Schema, field: usize, path: []const usize, listed: bool };
 
 pub const Source = struct {
     schema: *const arrow.Schema,
     arrays: []const *arrow.Array,
-    /// The rows of all the arrays, and their numbers.
     rows: []const usize,
-    /// Every top-level field, and every leaf, in the order of the file's columns.
     fields: []const usize,
     leaves: []const Leaf,
-    /// Whether nothing is wrong with the arrays.
     sound: bool,
 
-    /// Flat or `nested` arrays of up to a few thousand rows, or a few hundred of `long` texts.
-    /// One source of ten is broken.
     pub fn make(case: *Case, nested: bool, long: bool) !Source {
         const random = case.random;
         const arena = case.arena;
@@ -40,8 +38,8 @@ pub const Source = struct {
             .breaks = !sound,
             .repeats = random.boolean(),
         };
-        // Rows are converted and paged by the thousand, which only a long array shows.
-        const most: usize = if (long) 200 else if (!nested and case.oneIn(100)) 30_000 else if (case.oneIn(20)) 2000 else 120;
+        const more_than_a_block = 30_000;
+        const most: usize = if (long) 200 else if (!nested and case.oneIn(100)) more_than_a_block else if (case.oneIn(20)) 2000 else 120;
         const arrays = try arena.alloc(*arrow.Array, random.intRangeAtMost(usize, 1, 4));
         const schema = try arena.create(arrow.Schema);
         schema.* = try maker.table(if (nested) random.intRangeAtMost(usize, 1, 3) else 0, arrays, most);
@@ -54,7 +52,6 @@ pub const Source = struct {
         return .{ .schema = schema, .arrays = arrays, .rows = try numbers(arena, count), .fields = fields, .leaves = leaves.items, .sound = sound };
     }
 
-    /// Adds the leaves of the type that `place` stands for.
     fn addLeaves(arena: std.mem.Allocator, leaves: *std.ArrayList(Leaf), place: Leaf) !void {
         if (place.schema.n_children == 0) return leaves.append(arena, place);
         const listed = place.listed or cells.kindOf(place.schema) == .list;
@@ -80,7 +77,6 @@ pub const Source = struct {
         } else unreachable;
     }
 
-    /// Field `number` of row `row`.
     pub fn cell(source: Source, row: usize, number: usize) Cell {
         var left = row;
         for (source.arrays) |array| {
@@ -91,7 +87,6 @@ pub const Source = struct {
         unreachable;
     }
 
-    /// The value of a leaf in a row, or null when the leaf or a struct around it is null.
     pub fn value(source: Source, row: usize, leaf: Leaf) ?Cell {
         var place = source.cell(row, leaf.field);
         for (leaf.path) |k| {
@@ -101,15 +96,12 @@ pub const Source = struct {
         return if (place.isNull()) null else place;
     }
 
-    /// What the values of a leaf in `count` rows from `first` on come to.
     pub fn summarize(source: Source, leaf: Leaf, first: usize, count: usize) Summary {
         var summary: Summary = .{};
         for (first..first + count) |row| source.cell(row, leaf.field).visit(leaf.path, &summary);
         return summary;
     }
 
-    /// Hands the arrays to a writer, whole or in slices of random sizes, and finishes it. A
-    /// `RecordWriter` ends its row group after an array that `ends_group` marks.
     pub fn write(source: Source, case: *Case, writer: anytype, ends_group: []const bool) !void {
         const longest = case.usually(std.math.maxInt(usize), 1, 200);
         for (source.arrays, 0..) |array, i| {

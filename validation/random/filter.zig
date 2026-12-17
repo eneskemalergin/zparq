@@ -1,16 +1,17 @@
-//! Random filters, and the rows that they must keep.
+//! Random filters, and the rows that a stream reads under them. A stream may leave out any row that
+//! does not match, but no other. A filter has one or two terms, on leaves with at most one value in
+//! a row. A literal is a value of the source or one close to it.
 
 const std = @import("std");
 const zparq = @import("zparq");
 
-const cells = @import("cells.zig");
+const cells = @import("../cells.zig");
 const Case = @import("case.zig").Case;
 const Leaf = @import("source.zig").Leaf;
 const firstRow = @import("read.zig").firstRow;
 
 const predicate = zparq.predicate;
 
-/// One or two conditions, or none when a row may have several values of the chosen leaves.
 pub fn choose(case: *Case, reader: *const zparq.Reader) ![]const predicate.Term {
     var terms: std.ArrayList(predicate.Term) = .empty;
     for (0..case.random.intRangeAtMost(usize, 1, 2)) |_| {
@@ -40,8 +41,6 @@ fn chooseTerm(case: *Case, reader: *const zparq.Reader, number: usize) !predicat
     return term;
 }
 
-/// A value of `leaf` in some row, or one close to it. Null when it finds none, and when filters
-/// do not compare values of the type.
 fn chooseLiteral(case: *Case, leaf: Leaf, physical: zparq.PhysicalType) !?predicate.Literal {
     const random = case.random;
     const rows = case.source.rows.len;
@@ -59,9 +58,9 @@ fn chooseLiteral(case: *Case, leaf: Leaf, physical: zparq.PhysicalType) !?predic
     }
     if (value.float()) |number| {
         if (std.math.isNan(number)) return .{ .float = 0 };
-        // The next DOUBLE lies between two values of a FLOAT.
         const toward: f64 = if (random.boolean()) std.math.inf(f64) else -std.math.inf(f64);
-        return .{ .float = if (random.boolean()) number else std.math.nextAfter(f64, number, toward) };
+        const between_two_floats = std.math.nextAfter(f64, number, toward);
+        return .{ .float = if (random.boolean()) number else between_two_floats };
     }
     const unsigned = cells.isUnsigned(leaf.schema);
     const signed_most: i128 = if (physical == .int32) std.math.maxInt(i32) else std.math.maxInt(i64);
@@ -72,11 +71,15 @@ fn chooseLiteral(case: *Case, leaf: Leaf, physical: zparq.PhysicalType) !?predic
     return .{ .signed = @intCast(number) };
 }
 
-/// The rows of `rows` that a stream reads under the filter of `options`. It may leave out any
-/// row that does not match.
-pub fn compare(case: *Case, reader: *const zparq.Reader, options: zparq.RecordBatchReaderOptions, rows: []const usize) ![]const usize {
-    // A stream that gathers no ranges names the rows of each batch.
-    var stream = try zparq.RecordBatchReader.init(case.gpa, reader, .{ .fields = &.{0}, .rows = options.rows, .row_groups = options.row_groups, .filter = options.filter, .max_rows = case.usually(65_536, 1, 200) });
+pub fn rowsRead(case: *Case, reader: *const zparq.Reader, options: zparq.RecordBatchReaderOptions, rows: []const usize) ![]const usize {
+    var stream = try zparq.RecordBatchReader.init(case.gpa, reader, .{
+        .fields = &.{0},
+        .rows = options.rows,
+        .row_groups = options.row_groups,
+        .gather = false,
+        .filter = options.filter,
+        .max_rows = case.usually(65_536, 1, 200),
+    });
     defer stream.deinit();
     var read: std.ArrayList(usize) = .empty;
     while (try stream.next()) |batch| {

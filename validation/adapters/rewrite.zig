@@ -1,180 +1,177 @@
-//! Rewrites Parquet columns, preserving their schema and nested levels.
-//! Primitive inputs use page cursors; nested/logical inputs use owned leaf
-//! batches. The destination must not exist. Unsupported annotations fail.
+//! Two commands that write the columns of a Parquet file as a new one: `rewrite` by a `Writer`,
+//! which keeps the row groups, and `ingest` by a `BufferedWriter`, which gets small batches and
+//! makes row groups of its own.
 //!
-//! Flags, anywhere after the program name: `--page-v2` writes data page v2,
-//! `--level N` sets the Zstd level or Brotli quality, `--name=value` options
-//! set the dictionary encoding, the bounds, and the statistics and page index
-//! switches (see `parseOption`), and `--annotate=NAME:KIND` gives a byte-array
-//! column the JSON, ENUM, or BSON annotation (`json`, `enum`, or `bson`).
+//! `rewrite` names the columns as a list of fields and writes the views of a cursor, if all of
+//! them are flat and of types that such a list can say. Otherwise, or with an annotation, it
+//! writes whole columns under the schema of the source.
 
 const std = @import("std");
 const zparq = @import("zparq");
-const annotation = @import("annotation.zig");
-const Buffering = enum { immediate, buffered };
 
-/// One `--annotate` option: the column's name and the annotation it takes.
-const Annotation = struct { name: []const u8, logical: zparq.LogicalType };
+const support = @import("../support.zig");
 
-fn parseAnnotation(text: []const u8) !Annotation {
-    const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidArgument;
-    const kind = text[colon + 1 ..];
-    const logical: zparq.LogicalType = if (std.mem.eql(u8, kind, "json"))
-        .json
-    else if (std.mem.eql(u8, kind, "enum"))
-        .@"enum"
-    else if (std.mem.eql(u8, kind, "bson"))
-        .bson
-    else
-        return error.InvalidArgument;
-    return .{ .name = text[0..colon], .logical = logical };
-}
+const Init = std.process.Init;
+const SchemaNode = zparq.metadata.SchemaNode;
+const writers = zparq.writer;
 
-/// `on` or `off`, for the switches of the writer.
-fn parseSwitch(value: []const u8) !bool {
-    if (std.mem.eql(u8, value, "on")) return true;
-    if (std.mem.eql(u8, value, "off")) return false;
-    return error.InvalidArgument;
-}
+pub const commands = [_]support.Command{
+    .{ .name = "rewrite", .run = rewrite, .usage =
+    \\SOURCE DEST|--discard [CODEC [immediate|buffered [COLUMN...]]] [OPTION...]
+    \\  --level N                      the level of the codec
+    \\  --page-v2                      data pages of version 2
+    \\  --page-rows N                  the most rows of a page
+    \\  --dictionary off|byte_arrays|all|auto
+    \\  --dictionary-bytes N           the most bytes of a dictionary page
+    \\  --integer, --byte-array, --float, --fixed-len, --boolean ENCODING
+    \\  --statistics on|off
+    \\  --page-index on|off
+    \\  --truncate-bounds N            the most bytes of the bound of a byte array
+    \\  --max-bound-bytes N            the most bytes of a bound that is written
+    \\  --annotate NAME:json|enum|bson
+    },
+    .{ .name = "ingest", .run = ingest, .usage = "SOURCE DEST|--discard CODEC BATCH_ROWS GROUP_ROWS" },
+};
 
-/// Applies one `--name=value` option. `dictionary` takes off, byte_arrays, all, or
-/// auto; `dictionary-bytes` takes the dictionary page bound in bytes, and `page-rows`
-/// the most rows of a page; `integer`, `byte-array`, `float`, `fixed-len`, and
-/// `boolean` take the value encodings of the writer's `Encodings`, spelled as their
-/// enum names; `truncate-bounds` and `max-bound-bytes` take the writer's byte-array
-/// bound limits in bytes, and `statistics` and `page-index` take `on` or `off`.
-fn parseOption(options: *zparq.writer.WriterOptions, arg: []const u8) !void {
-    const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return error.InvalidArgument;
-    const name = arg[2..eq];
-    const value = arg[eq + 1 ..];
-    if (std.mem.eql(u8, name, "dictionary")) {
-        options.dictionary = std.meta.stringToEnum(zparq.writer.DictionaryPolicy, value) orelse return error.InvalidArgument;
-    } else if (std.mem.eql(u8, name, "dictionary-bytes")) {
-        options.max_dictionary_page_bytes = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArgument;
-    } else if (std.mem.eql(u8, name, "page-rows")) {
-        options.max_page_rows = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArgument;
-    } else if (std.mem.eql(u8, name, "statistics")) {
-        options.statistics = try parseSwitch(value);
-    } else if (std.mem.eql(u8, name, "page-index")) {
-        options.page_index = try parseSwitch(value);
-    } else if (std.mem.eql(u8, name, "truncate-bounds")) {
-        options.truncate_bounds = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArgument;
-    } else if (std.mem.eql(u8, name, "max-bound-bytes")) {
-        options.max_bound_bytes = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArgument;
-    } else if (std.mem.eql(u8, name, "integer")) {
-        options.encodings.integer = std.meta.stringToEnum(zparq.writer.IntegerEncoding, value) orelse return error.InvalidArgument;
-    } else if (std.mem.eql(u8, name, "byte-array")) {
-        options.encodings.byte_array = std.meta.stringToEnum(zparq.writer.ByteArrayEncoding, value) orelse return error.InvalidArgument;
-    } else if (std.mem.eql(u8, name, "float")) {
-        options.encodings.float = std.meta.stringToEnum(zparq.writer.FloatEncoding, value) orelse return error.InvalidArgument;
-    } else if (std.mem.eql(u8, name, "fixed-len")) {
-        options.encodings.fixed_len_byte_array = std.meta.stringToEnum(zparq.writer.FixedLenEncoding, value) orelse return error.InvalidArgument;
-    } else if (std.mem.eql(u8, name, "boolean")) {
-        options.encodings.boolean = std.meta.stringToEnum(zparq.writer.BooleanEncoding, value) orelse return error.InvalidArgument;
-    } else return error.InvalidArgument;
-}
+const Options = struct {
+    discard: bool = false,
+    level: ?i32 = null,
+    page_v2: bool = false,
+    page_rows: usize = defaults.max_page_rows,
+    dictionary: writers.DictionaryPolicy = defaults.dictionary,
+    dictionary_bytes: usize = defaults.max_dictionary_page_bytes,
+    integer: writers.IntegerEncoding = .plain,
+    byte_array: writers.ByteArrayEncoding = .plain,
+    float: writers.FloatEncoding = .plain,
+    fixed_len: writers.FixedLenEncoding = .plain,
+    boolean: writers.BooleanEncoding = .plain,
+    statistics: Switch = .on,
+    page_index: Switch = .on,
+    truncate_bounds: ?usize = null,
+    max_bound_bytes: usize = defaults.max_bound_bytes,
+    annotate: std.ArrayList([]const u8) = .empty,
 
-/// `raw_args[0]` is the command name; the operands follow it.
-pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
-    var operands: std.ArrayList([]const u8) = .empty;
-    defer operands.deinit(init.gpa);
-    var annotations: std.ArrayList(Annotation) = .empty;
-    defer annotations.deinit(init.gpa);
-    var options: zparq.writer.WriterOptions = .{};
-    var level: ?i32 = null;
-    var expect_level = false;
-    try operands.append(init.gpa, raw_args[0]);
-    for (raw_args[1..]) |arg| {
-        if (expect_level) {
-            level = std.fmt.parseInt(i32, arg, 10) catch return error.InvalidArgument;
-            expect_level = false;
-        } else if (std.mem.eql(u8, arg, "--page-v2")) {
-            options.page_version = .v2;
-        } else if (std.mem.eql(u8, arg, "--level")) {
-            expect_level = true;
-        } else if (std.mem.startsWith(u8, arg, "--annotate=")) {
-            try annotations.append(init.gpa, try parseAnnotation(arg["--annotate=".len..]));
-        } else if (std.mem.startsWith(u8, arg, "--") and std.mem.indexOfScalar(u8, arg, '=') != null) {
-            try parseOption(&options, arg);
-        } else {
-            try operands.append(init.gpa, arg);
-        }
-    }
-    if (expect_level) return error.InvalidArgument;
-    const args = operands.items;
-    if (args.len < 3) return error.InvalidArgument;
-    const compression = if (args.len >= 4) std.meta.stringToEnum(zparq.Codec, args[3]) orelse return error.InvalidArgument else .uncompressed;
-    const buffering: Buffering = if (args.len >= 5) std.meta.stringToEnum(Buffering, args[4]) orelse return error.InvalidArgument else if (compression != .uncompressed) .buffered else .immediate;
-    const file = try std.Io.Dir.cwd().openFile(init.io, args[1], .{});
-    defer file.close(init.io);
-    var reader = try zparq.openFile(init.gpa, init.io, file, .{});
-    defer reader.deinit();
-    const projected = args.len > 5;
-    const indices = try init.gpa.alloc(usize, if (projected) args.len - 5 else reader.metadata.columns.len);
-    defer init.gpa.free(indices);
-    for (indices, 0..) |*index, i| {
-        index.* = if (projected) reader.findColumn(args[i + 5]) orelse return error.MissingColumn else i;
-        for (indices[0..i]) |previous| if (previous == index.*) return error.InvalidArgument;
-    }
-    const fields = try init.gpa.alloc(zparq.writer.Field, indices.len);
-    defer init.gpa.free(fields);
-    var schema_mode = false;
-    for (fields, indices) |*field, index| {
-        const column = reader.metadata.columns[index];
-        if (column.path.len != 1 or column.max_repetition_level != 0) schema_mode = true;
-        const text = annotation.annotation(reader.metadata.schema[column.node]);
-        if (text == .other) schema_mode = true;
-        field.* = .{ .name = column.path[0], .physical_type = column.physical_type, .type_length = @intCast(column.type_length), .nullable = column.max_definition_level != 0, .utf8 = text == .text };
-    }
-    if (annotations.items.len > 0) schema_mode = true;
-    if (projected and schema_mode) return error.UnsupportedProjection;
-    const discard = std.mem.eql(u8, args[2], "--discard");
-    const destination = if (discard) null else try std.Io.Dir.cwd().createFile(init.io, args[2], .{ .exclusive = true });
-    defer if (destination) |output| output.close(init.io);
-    var buffer: [65_536]u8 = undefined;
-    var sink: std.Io.File.Writer = undefined;
-    var counting = std.Io.Writer.Discarding.init(&buffer);
-    if (destination) |output| sink = output.writerStreaming(init.io, &buffer);
-    options.compression = compression;
-    options.compression_level = level;
-    options.coalesce_pages = buffering == .buffered;
-    const destination_writer = if (discard) &counting.writer else &sink.interface;
-    // The writer borrows these nodes until it is destroyed, so they are freed after it.
-    const nodes = try init.gpa.dupe(zparq.metadata.SchemaNode, reader.metadata.schema);
-    defer init.gpa.free(nodes);
-    for (annotations.items) |item| {
-        const node = for (nodes) |*candidate| {
-            if (std.mem.eql(u8, candidate.name, item.name)) break candidate;
-        } else return error.MissingColumn;
-        node.logical_type = item.logical;
-        node.converted_type = null;
-    }
-    var writer = if (schema_mode)
-        try zparq.writer.Writer.initSchema(init.gpa, destination_writer, nodes, options)
-    else
-        try zparq.writer.Writer.init(init.gpa, destination_writer, fields, options);
+    const Switch = enum { off, on };
+    const defaults: writers.WriterOptions = .{};
+};
+
+fn rewrite(init: Init, args: *support.Arguments, out: *std.Io.Writer) !u8 {
+    const arena = init.arena.allocator();
+    const options = try args.options(Options);
+    var input: support.Input = try .open(init, try args.take([]const u8));
+    defer input.close();
+    const reader = &input.reader;
+    const path = if (options.discard) null else try args.take([]const u8);
+    const codec = try args.takeOr(zparq.Codec, .uncompressed);
+    const pages = try args.takeOr(enum { immediate, buffered }, if (codec == .uncompressed) .immediate else .buffered);
+    const names = args.rest;
+
+    const columns = try arena.alloc(usize, if (names.len > 0) names.len else reader.metadata.columns.len);
+    for (columns, 0..) |*column, i| column.* = if (names.len > 0) reader.findColumn(names[i]) orelse return error.MissingColumn else i;
+    const fields = try arena.alloc(writers.Field, columns.len);
+    const flat = for (fields, columns) |*field, column| {
+        field.* = fieldOf(reader, column) orelse break false;
+    } else options.annotate.items.len == 0;
+    if (!flat and names.len > 0) return error.UnsupportedProjection;
+
+    var output: support.Output = .{ .io = init.io };
+    const sink = try output.open(path);
+    defer output.close();
+    const settings: writers.WriterOptions = .{
+        .compression = codec,
+        .compression_level = options.level,
+        .page_version = if (options.page_v2) .v2 else .v1,
+        .max_page_rows = options.page_rows,
+        .coalesce_pages = pages == .buffered,
+        .dictionary = options.dictionary,
+        .max_dictionary_page_bytes = options.dictionary_bytes,
+        .encodings = .{ .integer = options.integer, .byte_array = options.byte_array, .float = options.float, .fixed_len_byte_array = options.fixed_len, .boolean = options.boolean },
+        .statistics = options.statistics == .on,
+        .page_index = options.page_index == .on,
+        .truncate_bounds = options.truncate_bounds,
+        .max_bound_bytes = options.max_bound_bytes,
+    };
+    var writer: writers.Writer = if (flat) try .init(init.gpa, sink, fields, settings) else try .initSchema(init.gpa, sink, try annotated(arena, reader.metadata.schema, options.annotate.items), settings);
     defer writer.deinit();
-    for (reader.metadata.row_groups, 0..) |group, index| {
+    for (reader.metadata.row_groups, 0..) |group, g| {
         if (group.num_rows == 0) continue;
         try writer.beginRowGroup(@intCast(group.num_rows));
-        for (indices) |column| {
-            if (schema_mode) {
-                var batch = try reader.readColumn(init.gpa, index, column, .{});
-                defer batch.deinit(init.gpa);
-                try writer.appendLeaf(&batch);
-            } else {
-                var cursor = try zparq.ColumnCursor.init(&reader, index, column, .{});
+        for (columns) |column| {
+            if (flat) {
+                var cursor: zparq.ColumnCursor = try .init(reader, g, column, .{});
                 defer cursor.deinit();
                 while (try cursor.next()) |view| try writer.appendColumn(view);
+            } else {
+                var batch = try reader.readColumn(init.gpa, g, column, .{});
+                defer batch.deinit(init.gpa);
+                try writer.appendLeaf(&batch);
             }
             try writer.endColumn();
         }
     }
     try writer.finish();
-    if (discard) {
-        var text: [128]u8 = undefined;
-        var stdout = std.Io.File.stdout().writerStreaming(init.io, &text);
-        try stdout.interface.print("rows={d} bytes={d}\n", .{ reader.metadata.num_rows, counting.fullCount() });
-        try stdout.interface.flush();
+    try output.report(out, reader.metadata.num_rows);
+    return 0;
+}
+
+fn ingest(init: Init, args: *support.Arguments, out: *std.Io.Writer) !u8 {
+    const arena = init.arena.allocator();
+    const options = try args.options(struct { discard: bool = false });
+    var input: support.Input = try .open(init, try args.take([]const u8));
+    defer input.close();
+    const reader = &input.reader;
+    const path = if (options.discard) null else try args.take([]const u8);
+    const codec = try args.take(zparq.Codec);
+    const batch_rows = @max(1, try args.take(usize));
+    const group_rows = try args.take(usize);
+
+    const fields = try arena.alloc(writers.Field, reader.metadata.columns.len);
+    for (fields, 0..) |*field, column| field.* = fieldOf(reader, column) orelse return error.UnsupportedType;
+    const views = try arena.alloc(zparq.ColumnView, fields.len);
+    const batches = try arena.alloc(zparq.ColumnChunk, fields.len);
+    @memset(batches, .{});
+    defer for (batches) |*batch| batch.deinit(init.gpa);
+    var output: support.Output = .{ .io = init.io };
+    const sink = try output.open(path);
+    defer output.close();
+    var writer: writers.BufferedWriter = try .init(init.gpa, sink, fields, .{ .max_group_rows = group_rows, .writer = .{ .compression = codec } });
+    defer writer.deinit();
+    for (reader.metadata.row_groups, 0..) |group, g| {
+        for (batches, 0..) |*batch, column| try reader.readColumnInto(init.gpa, g, column, .{}, batch);
+        const rows: usize = @intCast(group.num_rows);
+        var row: usize = 0;
+        while (row < rows) : (row += batch_rows) {
+            for (views, batches) |*view, *batch| view.* = .{ .batch = batch, .offset = row, .len = @min(batch_rows, rows - row) };
+            try writer.writeBatch(views);
+        }
     }
+    try writer.finish();
+    try output.report(out, reader.metadata.num_rows);
+    return 0;
+}
+
+fn fieldOf(reader: *const zparq.Reader, number: usize) ?writers.Field {
+    const column = reader.metadata.columns[number];
+    const node = reader.metadata.schema[column.node];
+    if (column.path.len > 1 or column.max_repetition_level > 0) return null;
+    const text = if (node.logical_type) |logical| logical == .string else node.converted_type == .utf8;
+    if (!text and (node.logical_type != null or node.converted_type != null)) return null;
+    return .{ .name = node.name, .physical_type = column.physical_type, .type_length = @intCast(column.type_length), .nullable = column.max_definition_level > 0, .utf8 = text };
+}
+
+fn annotated(arena: std.mem.Allocator, schema: []const SchemaNode, annotations: []const []const u8) ![]const SchemaNode {
+    const nodes = try arena.dupe(SchemaNode, schema);
+    for (annotations) |text| {
+        const name, const kind = std.mem.cutScalar(u8, text, ':') orelse return error.Usage;
+        const node = for (nodes) |*node| {
+            if (support.is(node.name, name)) break node;
+        } else return error.MissingColumn;
+        node.converted_type = null;
+        node.logical_type = switch (std.meta.stringToEnum(enum { json, @"enum", bson }, kind) orelse return error.Usage) {
+            .json => .json,
+            .@"enum" => .@"enum",
+            .bson => .bson,
+        };
+    }
+    return nodes;
 }

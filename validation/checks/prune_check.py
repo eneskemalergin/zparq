@@ -44,7 +44,7 @@ MOST_FIELDS = 12
 # uncompressed. A copy has four row groups, each written from memory, and the
 # larger files repeat the schemas and writers of smaller ones.
 COPY_LIMIT = 1 << 30
-OPS = ["eq", "lt", "le", "gt", "ge", "between", "isnull", "notnull"]
+OPS = ["eq", "lt", "le", "gt", "ge", "between", "is_null", "is_not_null"]
 
 
 # The longest text of a literal, since a program's argument has a limit. A longer value is
@@ -131,11 +131,11 @@ class Case:
                 values[index] = Values(path, schema.field(index).name)
             drawn = values[index]
             column = fields.index(index)
-            if op in ("isnull", "notnull") or not drawn.count:
+            if op in ("is_null", "is_not_null") or not drawn.count:
                 if not drawn.count:
-                    op = "isnull"
+                    op = "is_null"
                 text = f"{index} {op}"
-                mask = (column, pc.is_null if op == "isnull" else pc.is_valid, [])
+                mask = (column, pc.is_null if op == "is_null" else pc.is_valid, [])
             elif op == "between":
                 lo, hi = sorted([pick(rng, drawn), pick(rng, drawn)])
                 text = f"{index} between {literal_text(lo, field_type)} {literal_text(hi, field_type)}"

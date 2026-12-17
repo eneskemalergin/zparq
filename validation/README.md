@@ -104,11 +104,17 @@ Each run creates a directory under `tmp/validation/` (or `--output DIR`) with on
 ```text
 validation/
   run.sh, build.zig, build.zig.zon
-  program.zig        one program, compiled once, that runs as each command by its name:
-                      zparq-dump, zparq-rewrite, zparq-record-write, zparq-ingest, zparq-stream, and validate
-  validate.zig        in-process checks: leaks, corrupt, sources, allocators, single-stream (and its own tests)
+  program.zig         one program, compiled once and installed under the name of each command: zparq-dump, zparq-stream,
+                      and so on, and validate. Without a command, it prints the usage of all
+  support.zig         what the commands share: options, the file they read, the file they write
+  validate.zig        in-process checks: leaks, corrupt, sources, allocators, single-stream, stats
+  fuzz.zig            damaged files, read in process
   random.zig, random/ random tables, written and read back
-  adapters/           dump, rewrite, record-write, ingest, stream (the default reader's Arrow stream, for real), ipc-write and ipc-rewrite (Arrow IPC streams and files), annotation (the UTF-8 rule both writers share), and the C Data library the checks drive
+  cells.zig           the values of Arrow arrays, read without zparq, for the random tables and the digests
+  ledger.zig          the allocator of the sweeps, which finds leaks and wrong frees
+  adapters/           commands for the scripts: dump; stream (the default reader's Arrow stream); prune (filters);
+                      rewrite and ingest (columns); record-write and table (records); ipc-write and ipc-rewrite
+  arrow_bridge.zig    the C Data library that the Python checks load
   checks/             comparators and their self-tests, the record identity check, the Arrow equality helper and the DuckDB row difference (equality.py), the dump runners (dumps.py), the random tables of zparq and of other writers (random_check.py, foreign_check.py), the limit of one thread for their libraries (single_thread.py), the installer test, the features check, the real-file checks (real_data.py), and the peers on the real files (real_peers.py)
   conformance/        expected.tsv (corpus outcomes), expected-record.tsv (default-reader overrides), differ.tsv (zparq's output for recorded differs), features.tsv (feature to checks)
   mutate/rules.tsv    explained disagreements on damaged files

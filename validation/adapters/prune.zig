@@ -1,198 +1,84 @@
-//! Streams selected top-level fields through a filtered RecordBatchReader and
-//! writes the rows it returns, for the pruning check (checks/prune_check.py).
-//!
-//!   zparq-prune [--count] [--fields LIST] [--filter SPEC]... FILE
-//!
-//! SPEC is `FIELD OP ARG...` with FIELD a top-level field index and OP one of
-//! eq, lt, le, gt, ge (one argument), between (two, inclusive), isnull, notnull.
-//! An argument is read as the leaf's physical type: integers in decimal,
-//! floats in decimal (a float column rounds it to its width), and bytes as hex
-//! behind an `x`. LIST is comma-separated field indices; the default is every
-//! top-level leaf of an integer, float, or byte-array type.
-//!
-//! The output is an Arrow IPC stream of the selected fields. With --count, it is
-//! the line `rows N batches M read BYTES` instead. A refused stream ends in the
-//! error's name on stderr and a failing exit status.
+//! `prune` reads fields of a file through a filtered default reader, and writes the rows that it
+//! returns to its output, as an Arrow IPC stream. `checks/prune_check.py` compares them with the
+//! rows that PyArrow keeps. Every number of a field counts the top-level fields of the file, and
+//! a filter names one that is a leaf.
 
 const std = @import("std");
 const zparq = @import("zparq");
 
+const support = @import("../support.zig");
+
+const Writer = std.Io.Writer;
 const predicate = zparq.predicate;
 
-/// The physical type of a leaf and whether its integer annotation is unsigned.
-const Kind = struct { physical: zparq.PhysicalType, unsigned: bool };
+pub const commands = [_]support.Command{.{ .name = "prune", .run = run, .usage =
+    \\[OPTION...] FILE
+    \\  --fields 0,3           the fields to read, by default all
+    \\  --filter 'FIELD OP'    leaves out rows that do not match, and OP is one of
+    \\                         is_null, is_not_null, eq V, lt V, le V, gt V, ge V, between V V.
+    \\                         V is a decimal number, or as x6162 the bytes of a byte array
+}};
 
-/// Whether the annotation of a schema node makes its integers unsigned.
-fn unsignedAnnotation(node: zparq.metadata.SchemaNode) bool {
-    if (node.logical_type) |logical| return switch (logical) {
-        .integer => |integer| !integer.signed,
-        else => false,
+fn run(init: std.process.Init, args: *support.Arguments, out: *Writer) !u8 {
+    const arena = init.arena.allocator();
+    const options = try args.options(struct { fields: []const usize = &.{}, filter: std.ArrayList([]const u8) = .empty });
+    var input: support.Input = try .open(init, try args.take([]const u8));
+    defer input.close();
+    const terms = try arena.alloc(predicate.Term, options.filter.items.len);
+    for (terms, options.filter.items) |*term, text| term.* = try parseTerm(arena, &input.reader, text);
+
+    var stream: zparq.RecordBatchReader = try .init(init.gpa, &input.reader, .{ .fields = options.fields, .filter = terms });
+    defer stream.deinit();
+    var schema = try stream.arrowSchema();
+    defer schema.release.?(&schema);
+    var writer: zparq.ipc.StreamWriter = try .init(init.gpa, out, &schema, .{});
+    defer writer.deinit();
+    while (try stream.nextArray()) |next| {
+        var array = next;
+        defer array.release.?(&array);
+        try writer.writeArray(&array);
+    }
+    try writer.finish();
+    return 0;
+}
+
+fn parseTerm(arena: std.mem.Allocator, reader: *const zparq.Reader, text: []const u8) !predicate.Term {
+    var words: std.ArrayList([]const u8) = .empty;
+    var parts = std.mem.tokenizeScalar(u8, text, ' ');
+    while (parts.next()) |part| try words.append(arena, part);
+    var args: support.Arguments = .{ .arena = arena, .rest = words.items };
+
+    const number = try args.take(usize);
+    var fields: support.Fields = .{ .columns = reader.metadata.columns };
+    const leaf = while (fields.next()) |field| {
+        if (field.number == number and field.leaves[0].path.len == 1) break field.leaves[0];
+    } else return error.Usage;
+    const unsigned = isUnsigned(reader.metadata.schema[leaf.node]);
+    const op: predicate.Op = switch (try args.take(std.meta.Tag(predicate.Op))) {
+        .is_null => .is_null,
+        .is_not_null => .is_not_null,
+        .between => .{ .between = .{ .lo = try takeLiteral(&args, leaf, unsigned), .hi = try takeLiteral(&args, leaf, unsigned) } },
+        inline else => |tag| @unionInit(predicate.Op, @tagName(tag), try takeLiteral(&args, leaf, unsigned)),
     };
-    const converted = node.converted_type orelse return false;
-    return switch (converted) {
+    return if (args.rest.len == 0) .{ .field = number, .op = op } else error.Usage;
+}
+
+fn takeLiteral(args: *support.Arguments, leaf: zparq.metadata.Column, unsigned: bool) !predicate.Literal {
+    switch (leaf.physical_type) {
+        .int32, .int64 => return if (unsigned) .{ .unsigned = try args.take(u64) } else .{ .signed = try args.take(i64) },
+        .float, .double => return .{ .float = try std.fmt.parseFloat(f64, try args.take([]const u8)) },
+        .byte_array => {
+            const digits = std.mem.cutPrefix(u8, try args.take([]const u8), "x") orelse return error.Usage;
+            return .{ .bytes = try std.fmt.hexToBytes(try args.arena.alloc(u8, digits.len / 2), digits) };
+        },
+        else => return error.Usage,
+    }
+}
+
+fn isUnsigned(node: zparq.metadata.SchemaNode) bool {
+    if (node.logical_type) |logical| return logical == .integer and !logical.integer.signed;
+    return switch (node.converted_type orelse return false) {
         .uint_8, .uint_16, .uint_32, .uint_64 => true,
         else => false,
-    };
-}
-
-/// The top-level fields of a file: each one's column kind when it is a leaf, and
-/// the leaf's column index.
-const Field = struct { kind: ?Kind, column: ?usize };
-
-pub fn run(init: std.process.Init, args: []const []const u8) !void {
-    const gpa = init.gpa;
-    const io = init.io;
-    const arena = init.arena.allocator();
-    var count_only = false;
-    var fields_arg: ?[]const u8 = null;
-    var specs: std.ArrayList([]const u8) = .empty;
-    var path: ?[]const u8 = null;
-    var index: usize = 1;
-    while (index < args.len) : (index += 1) {
-        if (std.mem.eql(u8, args[index], "--count")) {
-            count_only = true;
-        } else if (std.mem.eql(u8, args[index], "--fields")) {
-            index += 1;
-            if (index >= args.len) return error.Usage;
-            fields_arg = args[index];
-        } else if (std.mem.eql(u8, args[index], "--filter")) {
-            index += 1;
-            if (index >= args.len) return error.Usage;
-            try specs.append(arena, args[index]);
-        } else {
-            path = args[index];
-        }
-    }
-    const file_path = path orelse return error.Usage;
-    const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
-    defer file.close(io);
-    var reader = try zparq.openFile(gpa, io, file, .{});
-    defer reader.deinit();
-
-    const fields = try topLevelFields(arena, &reader);
-    var selected: std.ArrayList(usize) = .empty;
-    if (fields_arg) |list| {
-        var parts = std.mem.splitScalar(u8, list, ',');
-        while (parts.next()) |part| try selected.append(arena, try std.fmt.parseInt(usize, part, 10));
-    } else for (fields, 0..) |field, i| {
-        const kind = field.kind orelse continue;
-        if (kind.physical == .int32 or kind.physical == .int64 or kind.physical == .float or kind.physical == .double or kind.physical == .byte_array) try selected.append(arena, i);
-    }
-    for (selected.items) |field| {
-        if (field >= fields.len or fields[field].kind == null) return error.Usage;
-    }
-    var terms: std.ArrayList(predicate.Term) = .empty;
-    for (specs.items) |spec| try terms.append(arena, try parseTerm(arena, fields, spec));
-
-    var buffer: [65_536]u8 = undefined;
-    var output = std.Io.File.stdout().writerStreaming(io, &buffer);
-    const sink = &output.interface;
-    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = selected.items, .filter = terms.items });
-    defer stream.deinit();
-    if (count_only) {
-        var rows: usize = 0;
-        var batches: usize = 0;
-        while (try stream.next()) |batch| {
-            rows += batch.rows;
-            batches += 1;
-        }
-        try sink.print("rows {d} batches {d} read {d}\n", .{ rows, batches, try readBytes(init) });
-    } else {
-        var schema = try stream.arrowSchema();
-        defer schema.release.?(&schema);
-        var writer = try zparq.ipc.StreamWriter.init(gpa, sink, &schema, .{});
-        defer writer.deinit();
-        while (try stream.nextArray()) |batch| {
-            var array = batch;
-            defer array.release.?(&array);
-            try writer.writeArray(&array);
-        }
-        try writer.finish();
-    }
-    try sink.flush();
-}
-
-/// The bytes this process has read from storage so far (the `rchar` of
-/// /proc/self/io, which counts every read and pread).
-fn readBytes(init: std.process.Init) !u64 {
-    // A /proc file reports size 0, so it is read at a fixed size rather than to its end.
-    const file = try std.Io.Dir.cwd().openFile(init.io, "/proc/self/io", .{});
-    defer file.close(init.io);
-    var buffer: [1024]u8 = undefined;
-    const text = buffer[0..try file.readPositionalAll(init.io, &buffer, 0)];
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "rchar: ")) continue;
-        return std.fmt.parseInt(u64, line["rchar: ".len..], 10);
-    }
-    return error.InvalidMetadata;
-}
-
-/// The top-level fields in order. A leaf has its kind and column; a group has neither.
-fn topLevelFields(arena: std.mem.Allocator, reader: *const zparq.Reader) ![]Field {
-    const schema = reader.metadata.schema;
-    const fields = try arena.alloc(Field, schema[0].num_children);
-    var node: usize = 1;
-    for (fields) |*field| {
-        if (schema[node].isGroup()) {
-            field.* = .{ .kind = null, .column = null };
-        } else {
-            const column = for (reader.metadata.columns, 0..) |leaf, c| {
-                if (leaf.node == node) break c;
-            } else return error.InvalidMetadata;
-            const leaf = reader.metadata.columns[column];
-            field.* = .{ .kind = .{ .physical = leaf.physical_type, .unsigned = unsignedAnnotation(schema[node]) }, .column = column };
-        }
-        node = skipSubtree(schema, node);
-    }
-    return fields;
-}
-
-fn skipSubtree(schema: []const zparq.metadata.SchemaNode, index: usize) usize {
-    if (!schema[index].isGroup()) return index + 1;
-    var next = index + 1;
-    for (0..schema[index].num_children) |_| next = skipSubtree(schema, next);
-    return next;
-}
-
-/// Parses `FIELD OP ARG...` into a term, reading each argument as the field's type.
-fn parseTerm(arena: std.mem.Allocator, fields: []const Field, spec: []const u8) !predicate.Term {
-    var tokens = std.mem.tokenizeScalar(u8, spec, ' ');
-    const field = try std.fmt.parseInt(usize, tokens.next() orelse return error.Usage, 10);
-    if (field >= fields.len) return error.Usage;
-    const kind = fields[field].kind orelse return error.Usage;
-    const op = tokens.next() orelse return error.Usage;
-    const op_value: predicate.Op = if (std.mem.eql(u8, op, "isnull"))
-        .is_null
-    else if (std.mem.eql(u8, op, "notnull"))
-        .is_not_null
-    else if (std.mem.eql(u8, op, "between")) .{ .between = .{
-        .lo = try literal(arena, kind, tokens.next() orelse return error.Usage),
-        .hi = try literal(arena, kind, tokens.next() orelse return error.Usage),
-    } } else blk: {
-        const value = try literal(arena, kind, tokens.next() orelse return error.Usage);
-        if (std.mem.eql(u8, op, "eq")) break :blk .{ .eq = value };
-        if (std.mem.eql(u8, op, "lt")) break :blk .{ .lt = value };
-        if (std.mem.eql(u8, op, "le")) break :blk .{ .le = value };
-        if (std.mem.eql(u8, op, "gt")) break :blk .{ .gt = value };
-        if (std.mem.eql(u8, op, "ge")) break :blk .{ .ge = value };
-        return error.Usage;
-    };
-    if (tokens.next() != null) return error.Usage;
-    return .{ .field = field, .op = op_value };
-}
-
-fn literal(arena: std.mem.Allocator, kind: Kind, token: []const u8) !predicate.Literal {
-    return switch (kind.physical) {
-        .int32, .int64 => if (kind.unsigned)
-            .{ .unsigned = try std.fmt.parseInt(u64, token, 10) }
-        else
-            .{ .signed = try std.fmt.parseInt(i64, token, 10) },
-        .float, .double => .{ .float = try std.fmt.parseFloat(f64, token) },
-        .byte_array => if (token.len > 0 and token[0] == 'x') blk: {
-            const bytes = try arena.alloc(u8, (token.len - 1) / 2);
-            break :blk .{ .bytes = try std.fmt.hexToBytes(bytes, token[1..]) };
-        } else .{ .bytes = token },
-        else => error.Usage,
     };
 }

@@ -1,6 +1,11 @@
-//! Builds what validation runs: the adapters that drive the zparq public
-//! module for the checks in `checks/`, the in-process validator, and the unit
-//! tests again, timed or for coverage. The root build knows nothing of this.
+//! Builds what validation runs: one program for all commands, the C library for the Python checks,
+//! the tests of the program, and the unit tests of zparq again, timed or for coverage. The root
+//! build knows nothing of it.
+//!
+//! The program is compiled once and installed under each name that it runs as, which `program.zig`
+//! reads. The unit tests have the roots of the root `build.zig`, so a change to one is made in
+//! both. The timed ones have a runner of their own, and kcov reads the line tables of the LLVM
+//! backend.
 
 const std = @import("std");
 
@@ -9,7 +14,6 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const dependency = b.dependency("zparq", .{ .target = target, .optimize = optimize });
     const zparq = dependency.module("zparq");
-    // The unit tests make their random tables with the same file.
     const random_arrays = b.createModule(.{
         .root_source_file = dependency.path("tests/random_arrays.zig"),
         .target = target,
@@ -18,9 +22,6 @@ pub fn build(b: *std.Build) void {
     });
     const imports: []const std.Build.Module.Import = &.{ .{ .name = "zparq", .module = zparq }, .{ .name = "random_arrays", .module = random_arrays } };
 
-    // One program, compiled once (zparq is compiled once per program otherwise), and
-    // installed under each name it runs as: the adapters and the validator. See
-    // program.zig.
     const program = b.addExecutable(.{
         .name = "zparq-validate",
         .root_module = b.createModule(.{
@@ -39,7 +40,7 @@ pub fn build(b: *std.Build) void {
         .name = "zparq_interop",
         .linkage = .dynamic,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("adapters/arrow_bridge.zig"),
+            .root_source_file = b.path("arrow_bridge.zig"),
             .target = target,
             .optimize = optimize,
             .imports = imports,
@@ -47,20 +48,16 @@ pub fn build(b: *std.Build) void {
     }));
 
     const validator_tests = b.addTest(.{
-        .root_module = b.createModule(.{ .root_source_file = b.path("validate.zig"), .target = target, .optimize = optimize, .imports = imports }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("program.zig"), .target = target, .optimize = optimize, .imports = imports }),
     });
-    b.step("validate-test", "Run the validator's own tests").dependOn(&b.addRunArtifact(validator_tests).step);
+    b.step("validate-test", "Run the tests of the program").dependOn(&b.addRunArtifact(validator_tests).step);
 
-    // The unit tests, once with the timing runner and once with the LLVM
-    // backend, whose line tables kcov reads. The root build.zig defines the same
-    // test roots for `zig build test`; a change to either is made in both.
     const timing = b.step("unit-timing", "Install the unit tests built with the timing runner");
     const coverage = b.step("unit-coverage", "Install the unit tests built for kcov");
     const runner: std.Build.Step.Compile.TestRunner = .{ .path = b.path("unit/timing_runner.zig"), .mode = .simple };
     for ([_]bool{ false, true }) |for_coverage| {
         const internal = b.addTest(.{
             .name = "internal",
-            // The zparq module itself, so its tests link what the root build links.
             .root_module = zparq,
             .test_runner = if (for_coverage) null else runner,
             .use_llvm = for_coverage,

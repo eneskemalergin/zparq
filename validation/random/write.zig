@@ -1,10 +1,13 @@
-//! Writes the table of a case as Parquet: its source, or what was read of a file of it.
+//! Writes the table of a case as Parquet: its source by a `RecordWriter`, or what was read of a
+//! file of it by any of the writers. The options are any under which a writer takes every sound
+//! table. Most tables of long values get large Snappy pages, which a reader takes in parts.
 
 const std = @import("std");
 const zparq = @import("zparq");
 
-const cells = @import("cells.zig");
+const cells = @import("../cells.zig");
 const ipc = @import("ipc.zig");
+const support = @import("../support.zig");
 const Case = @import("case.zig").Case;
 
 const RecordBatchReader = zparq.RecordBatchReader;
@@ -12,8 +15,9 @@ const Sink = std.Io.Writer;
 const arrow = zparq.arrow;
 const writers = zparq.writer;
 
-/// Any options under which a writer takes every sound table. Most tables of `long` values get
-/// large Snappy pages, which are read in parts.
+const holds_a_long_value = 12_100;
+const holds_a_short_value = 80;
+
 pub fn chooseOptions(case: *Case, long: bool) writers.WriterOptions {
     const random = case.random;
     const large = long and !case.oneIn(3);
@@ -34,9 +38,7 @@ pub fn chooseOptions(case: *Case, long: bool) writers.WriterOptions {
         .max_dictionary_page_bytes = case.usually(1 << 20, 1, 400),
         .coalesce_pages = case.oneIn(4),
         .max_page_rows = if (large) 20_000 else case.usually(20_000, 1, 60),
-        // A long value has up to 12,000 bytes, and any other 56, beside 18 for its length and
-        // levels.
-        .max_page_bytes = if (large) 1 << 20 else if (long) case.usually(1 << 20, 12_100, 60_000) else case.usually(1 << 20, 80, 900),
+        .max_page_bytes = if (large) 1 << 20 else if (long) case.usually(1 << 20, holds_a_long_value, 60_000) else case.usually(1 << 20, holds_a_short_value, 900),
         .checksums = random.boolean(),
         .statistics = random.boolean(),
         .page_index = random.boolean(),
@@ -61,7 +63,6 @@ pub fn describe(case: *Case, o: writers.WriterOptions) ![]const u8 {
     return std.fmt.allocPrint(case.arena, "{t} {t}, dictionary {t} to {d}, {t}/{t}/{t}/{t}/{t}, pages of {d} rows or {d} bytes{s}{s}{s}{s}, bounds {?d}/{d}", .{ o.compression, o.page_version, o.dictionary, o.max_dictionary_page_bytes, o.encodings.integer, o.encodings.byte_array, o.encodings.float, o.encodings.fixed_len_byte_array, o.encodings.boolean, o.max_page_rows, o.max_page_bytes, if (o.coalesce_pages) " together" else "", if (o.checksums) ", checksums" else "", if (o.statistics) ", statistics" else "", if (o.page_index) ", page index" else "", o.truncate_bounds, o.max_bound_bytes });
 }
 
-/// Settings of their own for some of the leaves.
 fn chooseColumns(case: *Case, reader: *const zparq.Reader) ![]const writers.ColumnOptions {
     const random = case.random;
     var list: std.ArrayList(writers.ColumnOptions) = .empty;
@@ -87,15 +88,12 @@ fn chooseColumns(case: *Case, reader: *const zparq.Reader) ![]const writers.Colu
     return list.items;
 }
 
-/// The source, by a `RecordWriter`.
 pub fn source(case: *Case, sink: *Sink, options: writers.RecordWriterOptions, ends_group: []const bool) !void {
     var writer = try writers.RecordWriter.init(case.gpa, sink, case.source.schema, options);
     defer writer.deinit();
     try case.source.write(case, &writer, ends_group);
 }
 
-/// Every row group of `reader`, by a `Writer`: a flat field from the views of a stream, which
-/// may be dictionaries, and other leaves as whole columns.
 pub fn columns(case: *Case, reader: *zparq.Reader, sink: *Sink, given: writers.WriterOptions) !void {
     const random = case.random;
     const gpa = case.gpa;
@@ -129,8 +127,6 @@ pub fn columns(case: *Case, reader: *zparq.Reader, sink: *Sink, given: writers.W
     try writer.finish();
 }
 
-/// A table of flat fields, by a `BufferedWriter`: the source's arrays imported, if all are of
-/// types that both formats have, or the batches of a stream.
 pub fn buffered(case: *Case, reader: *const zparq.Reader, sink: *Sink, options: writers.WriterOptions) !void {
     const random = case.random;
     const gpa = case.gpa;
@@ -169,8 +165,6 @@ pub fn buffered(case: *Case, reader: *const zparq.Reader, sink: *Sink, options: 
     try writer.finish();
 }
 
-/// A field of one of the source's arrays as a column. Arrow and Parquet have the same values
-/// of its type.
 pub fn import(case: *Case, array: *const arrow.Array, field: usize) !zparq.ColumnChunk {
     var child = array.children.?[field].*;
     var schema = case.source.typeOf(field).*;
@@ -179,53 +173,32 @@ pub fn import(case: *Case, array: *const arrow.Array, field: usize) !zparq.Colum
     return arrow.importArray(case.gpa, &child, &schema);
 }
 
-// The arena holds the arrays that these release.
 fn keepArray(_: *arrow.Array) callconv(.c) void {}
 fn keepSchema(_: *arrow.Schema) callconv(.c) void {}
 
-/// The records of `reader`, from its Arrow stream into a `RecordWriter`.
 pub fn records(case: *Case, reader: *const zparq.Reader, sink: *Sink, options: writers.WriterOptions) !void {
     var views: std.ArrayList(usize) = .empty;
     for (case.source.fields) |field| if (cells.kindOf(case.source.typeOf(field)) == .bytes and case.random.boolean()) try views.append(case.arena, field);
-    var stream = try exportRecords(case, reader, .{ .view_fields = views.items, .large_offsets = case.random.boolean(), .max_rows = case.usually(65_536, 1, 200) });
+    var stream = try support.streamOf(try RecordBatchReader.init(case.gpa, reader, .{ .view_fields = views.items, .large_offsets = case.random.boolean(), .max_rows = case.usually(65_536, 1, 200) }));
     defer stream.release.?(&stream);
     try arrays(case, &stream, sink, options);
 }
 
-/// The source as an Arrow IPC stream, and from there into a `RecordWriter`.
 pub fn ipcStream(case: *Case, sink: *Sink, options: writers.WriterOptions) !void {
     var bytes: Sink.Allocating = .init(case.gpa);
     defer bytes.deinit();
     try ipc.writeSource(case, zparq.ipc.StreamWriter, &bytes.writer);
     var input: std.Io.Reader = .fixed(bytes.written());
-    var reader = try zparq.ipc.StreamReader.init(case.gpa, &input, .{});
-    var stream = zparq.ipc.exportStream(reader) catch |err| {
-        reader.deinit();
-        return err;
-    };
+    var stream = try support.streamOf(try zparq.ipc.StreamReader.init(case.gpa, &input, .{}));
     defer stream.release.?(&stream);
     try arrays(case, &stream, sink, options);
 }
 
 fn arrays(case: *Case, stream: *arrow.Stream, sink: *Sink, options: writers.WriterOptions) !void {
-    var schema = try schemaOf(stream);
+    var schema = try support.schemaOf(stream);
     defer schema.release.?(&schema);
     var writer = try writers.RecordWriter.init(case.gpa, sink, &schema, .{ .writer = options, .max_group_rows = case.usually(1 << 20, 1, 300) });
     defer writer.deinit();
     try writer.writeStream(stream);
     try writer.finish();
-}
-
-pub fn exportRecords(case: *Case, reader: *const zparq.Reader, options: zparq.RecordBatchReaderOptions) !arrow.Stream {
-    var stream = try RecordBatchReader.init(case.gpa, reader, options);
-    return arrow.exportRecordStream(stream) catch |err| {
-        stream.deinit();
-        return err;
-    };
-}
-
-pub fn schemaOf(stream: *arrow.Stream) !arrow.Schema {
-    var schema: arrow.Schema = .{};
-    if (stream.get_schema.?(stream, &schema) != 0) return error.StreamFailed;
-    return schema;
 }

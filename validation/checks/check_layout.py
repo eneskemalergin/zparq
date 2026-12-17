@@ -29,7 +29,7 @@ QUERIES = 12
 PAGES = ([], ["--page-rows", "50", "--uncompressed"], ["--page-rows", "50", "--v2", "--snappy"], ["--page-rows", "700", "--v2"], ["--page-rows", "7"])
 ENCODINGS = {"id": "DELTA_BINARY_PACKED", "mz": "BYTE_STREAM_SPLIT", "point.values.list.element": "BYTE_STREAM_SPLIT", "names.list.element": "DELTA_LENGTH_BYTE_ARRAY"}
 # The codec and the level of single columns; the others have the file's codec.
-CODECS = {"mz": ("UNCOMPRESSED", "-"), "point.n": ("SNAPPY", "-"), "names.list.element": ("ZSTD", "9")}
+CODECS = {"mz": ("UNCOMPRESSED", "none"), "point.n": ("SNAPPY", "none"), "names.list.element": ("ZSTD", "9")}
 METADATA = {b"run": json.dumps({"instrument": "é"}).encode(), b"empty": b"", b"count": str(ROWS).encode()}
 
 
@@ -101,8 +101,9 @@ def main():
     source = args.directory / "source.parquet"
     pq.write_table(table, source)
     failures = 0
-    settings = [part for path, encoding in ENCODINGS.items() for part in ("--column", path, encoding.lower())]
-    settings += [part for path, (codec, level) in CODECS.items() for part in ("--column-codec", path, codec.lower(), level)]
+    settings = []
+    for path in {**ENCODINGS, **CODECS}:
+        settings += ["--column", path, ENCODINGS.get(path, "none").lower(), *(part.lower() for part in CODECS.get(path, ("none", "none")))]
     for number, pages in enumerate(PAGES):
         target = args.directory / f"layout-{number}.parquet"
         subprocess.run([str(args.record_write.resolve()), str(source), str(target), "--keep-metadata", "--sorted", "0", "--group-rows", "2500", *settings, *pages], check=True, timeout=60)
