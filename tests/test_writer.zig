@@ -830,6 +830,16 @@ test "[unit] - [writer statistics]: statistics and page index are off on request
     try std.testing.expectEqual(@as(usize, 0), file.reader.metadata.column_orders.len);
 }
 
+test "[regression] - [writer statistics]: page bounds without statistics state their order, so a filter skips pages" {
+    var file = try File.of(.{ .statistics = false, .max_page_rows = 2 }, .{ &[_]i32{ 1, 2, 3, 4 }, &[_]f64{ 1, 2, 3, 4 } });
+    defer file.deinit();
+    try std.testing.expect(file.chunk(0).statistics == null and file.chunk(0).column_index != null);
+    try std.testing.expectEqualSlices(zparq.metadata.ColumnOrder, &.{ .type_defined, .ieee_754_total }, file.reader.metadata.column_orders);
+    var stream = try zparq.RecordBatchReader.init(gpa, &file.reader, .{ .filter = &.{.{ .field = 0, .op = .{ .gt = .{ .signed = 2 } } }} });
+    defer stream.deinit();
+    try support.expectValues(i32, &.{ 3, 4 }, try (try stream.next()).?.columns[0].values(i32));
+}
+
 test "[unit] - [writer statistics]: INT96 chunks carry null counts and no column orders" {
     var file = try File.of(.{}, .{&[_]?[12]u8{ @splat(7), null, @splat(1) }});
     defer file.deinit();

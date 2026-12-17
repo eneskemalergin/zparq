@@ -345,7 +345,7 @@ pub const Writer = struct {
             try c.stop();
         }
         try c.put(6, "zparq version " ++ @import("build_options").version);
-        if (out.options.statistics and writer.hasOrders()) {
+        if ((out.options.statistics or out.options.page_index) and writer.hasOrders()) {
             try c.list(7, writer.columns.len, .@"struct");
             for (writer.columns) |leaf| {
                 try c.field(if (leaf.order == .ieee) 2 else 1, .@"struct");
