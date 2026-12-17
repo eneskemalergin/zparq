@@ -30,6 +30,10 @@ pub const Cell = struct {
     array: *const arrow.Array,
     index: usize,
 
+    pub fn of(schema: *const arrow.Schema, array: *const arrow.Array, row: usize) Cell {
+        return .{ .schema = schema, .array = array, .index = @as(usize, @intCast(array.offset)) + row };
+    }
+
     pub fn format(cell: Cell) []const u8 {
         return std.mem.span(cell.schema.format.?);
     }
@@ -43,7 +47,8 @@ pub const Cell = struct {
     }
 
     pub fn validity(cell: Cell) ?[*]const u8 {
-        return if (cell.array.n_buffers == 0) null else @ptrCast(cell.array.buffers.?[0]);
+        const buffers = cell.array.buffers orelse return null;
+        return if (cell.array.n_buffers == 0) null else @ptrCast(buffers[0]);
     }
 
     pub fn isNull(cell: Cell) bool {
@@ -51,13 +56,11 @@ pub const Cell = struct {
     }
 
     pub fn child(cell: Cell, k: usize) Cell {
-        const array = cell.array.children.?[k];
-        return .{ .schema = cell.schema.children.?[k], .array = array, .index = @as(usize, @intCast(array.offset)) + cell.index };
+        return .of(cell.schema.children.?[k], cell.array.children.?[k], cell.index);
     }
 
     pub fn element(cell: Cell, j: usize) Cell {
-        const array = cell.array.children.?[0];
-        return .{ .schema = cell.schema.children.?[0], .array = array, .index = @as(usize, @intCast(array.offset)) + j };
+        return .of(cell.schema.children.?[0], cell.array.children.?[0], j);
     }
 
     pub fn range(cell: Cell) [2]usize {
@@ -78,7 +81,7 @@ pub const Cell = struct {
     pub fn bytes(cell: Cell) []const u8 {
         if (cell.array.dictionary) |dictionary| {
             const indices: [*]align(1) const i32 = @ptrCast(cell.buffer(1));
-            return (Cell{ .schema = cell.schema.dictionary.?, .array = dictionary, .index = @intCast(indices[cell.index]) }).bytes();
+            return Cell.of(cell.schema.dictionary.?, dictionary, @intCast(indices[cell.index])).bytes();
         }
         if (cell.schema.format.?[0] == 'v') {
             const views: [*]align(1) const View = @ptrCast(cell.buffer(1));
@@ -267,40 +270,71 @@ pub fn leafCount(schema: *const arrow.Schema) usize {
     return count;
 }
 
-pub fn same(source: Cell, read: Cell, kept: []const bool, first: usize) bool {
-    if (source.isNull() or read.isNull()) return source.isNull() and read.isNull();
+pub fn difference(source: Cell, read: Cell, rows: usize, kept: ?[]const bool) ?usize {
+    return firstOther(source, read, rows, kept, 0);
+}
+
+pub fn same(source: Cell, read: Cell, kept: ?[]const bool, first: usize) bool {
+    return firstOther(source, read, 1, kept, first) == null;
+}
+
+fn firstOther(source: Cell, read: Cell, count: usize, kept: ?[]const bool, first: usize) ?usize {
     const kind = kindOf(source.schema);
-    if (kind != kindOf(read.schema)) return false;
-    switch (kind) {
-        .structure => {
-            var leaf = first;
-            var k: usize = 0;
-            for (0..@intCast(source.array.n_children)) |i| {
-                const child = source.child(i);
-                const end = leaf + leafCount(child.schema);
-                defer leaf = end;
-                if (std.mem.indexOfScalar(bool, kept[leaf..end], true) == null) continue;
-                if (k == read.array.n_children or !same(child, read.child(k), kept, leaf)) return false;
-                k += 1;
-            }
-            return k == read.array.n_children;
-        },
-        .list => {
-            const from = source.range();
-            const to = read.range();
-            if (from[1] - from[0] != to[1] - to[0]) return false;
-            for (from[0]..from[1], to[0]..) |i, j| if (!same(source.element(i), read.element(j), kept, first)) return false;
-            return true;
-        },
-        .bytes => return std.mem.eql(u8, source.bytes(), read.bytes()),
-        .boolean => return source.boolean() == read.boolean(),
-        .fixed => return std.mem.eql(u8, source.fixed(), read.fixed()),
+    const width = if (kind == .fixed) widthOf(source.schema) else null;
+    const alike = kind == kindOf(read.schema) and (kind != .fixed or width == widthOf(read.schema));
+    return for (0..count) |i| {
+        const a = source.at(source.index + i);
+        const b = read.at(read.index + i);
+        if (a.isNull() and b.isNull()) continue;
+        if (a.isNull() or b.isNull() or !alike) break i;
+        const equal = switch (kind) {
+            .structure => sameFields(a, b, kept, first),
+            .list => sameElements(a, b, kept, first),
+            .bytes => std.mem.eql(u8, a.bytes(), b.bytes()),
+            .boolean => a.boolean() == b.boolean(),
+            .fixed => std.mem.eql(u8, a.buffer(1)[a.index * width.? ..][0..width.?], b.buffer(1)[b.index * width.? ..][0..width.?]),
+        };
+        if (!equal) break i;
+    } else null;
+}
+
+fn sameElements(source: Cell, read: Cell, kept: ?[]const bool, first: usize) bool {
+    const from = source.range();
+    const to = read.range();
+    const count = from[1] - from[0];
+    return count == to[1] - to[0] and firstOther(source.element(from[0]), read.element(to[0]), count, kept, first) == null;
+}
+
+fn sameFields(source: Cell, read: Cell, kept: ?[]const bool, first: usize) bool {
+    var leaf = first;
+    var k: usize = 0;
+    for (0..@intCast(source.array.n_children)) |i| {
+        const child = source.child(i);
+        const end = leaf + leafCount(child.schema);
+        defer leaf = end;
+        if (!isKept(kept, leaf, end)) continue;
+        if (k == read.array.n_children or !same(child, read.child(k), kept, leaf)) return false;
+        k += 1;
     }
+    return k == read.array.n_children;
+}
+
+fn isKept(kept: ?[]const bool, first: usize, end: usize) bool {
+    return std.mem.indexOfScalar(bool, (kept orelse return true)[first..end], true) != null;
+}
+
+pub fn countsNulls(schema: *const arrow.Schema, array: *const arrow.Array) bool {
+    var nulls: i64 = 0;
+    for (0..@intCast(array.length)) |row| nulls += @intFromBool(Cell.of(schema, array, row).isNull());
+    if (array.null_count != -1 and array.null_count != nulls) return false;
+    return for (0..@intCast(array.n_children)) |k| {
+        if (!countsNulls(schema.children.?[k], array.children.?[k])) break false;
+    } else true;
 }
 
 pub const Form = struct { large: bool = false, view: bool = false, dictionary: bool = false };
 
-pub fn isRead(source: *const arrow.Schema, read: *const arrow.Schema, form: Form, kept: []const bool, first: usize) bool {
+pub fn isRead(source: *const arrow.Schema, read: *const arrow.Schema, form: Form, kept: ?[]const bool, first: usize) bool {
     if ((source.flags ^ read.flags) & 2 != 0) return false;
     if (form.dictionary) {
         const values = read.dictionary orelse return false;
@@ -315,7 +349,7 @@ pub fn isRead(source: *const arrow.Schema, read: *const arrow.Schema, form: Form
         const child = source.children.?[i];
         const end = leaf + leafCount(child);
         defer leaf = end;
-        if (std.mem.indexOfScalar(bool, kept[leaf..end], true) == null) continue;
+        if (!isKept(kept, leaf, end)) continue;
         if (k == read.n_children) return false;
         const other = read.children.?[k];
         if (structure and !std.mem.eql(u8, std.mem.span(child.name.?), std.mem.span(other.name.?))) return false;
@@ -348,61 +382,25 @@ pub fn bitAt(bits: [*]const u8, index: usize) bool {
 
 // --- Tests ---
 
-const Example = struct {
-    schema: arrow.Schema,
-    array: arrow.Array,
-
-    fn at(example: *const Example, index: usize) Cell {
-        return .{ .schema = &example.schema, .array = &example.array, .index = index };
-    }
-};
-
-fn strings(arena: std.mem.Allocator, format: [*:0]const u8, values: []const ?[]const u8) !Example {
-    const views = format[0] == 'v';
-    const validity = try arena.alloc(u8, values.len / 8 + 1);
-    @memset(validity, 0);
-    var data: std.ArrayList(u8) = .empty;
-    const slots = try arena.alloc(u8, (values.len + 1) * 16);
-    @memset(slots, 0);
-    for (values, 0..) |value, i| {
-        const bytes = value orelse "";
-        if (value != null) validity[i / 8] |= @as(u8, 1) << @intCast(i % 8);
-        if (views) {
-            std.mem.writeInt(i32, slots[i * 16 ..][0..4], @intCast(bytes.len), .little);
-            if (bytes.len <= 12) @memcpy(slots[i * 16 + 4 ..][0..bytes.len], bytes) else std.mem.writeInt(i32, slots[i * 16 + 12 ..][0..4], @intCast(data.items.len), .little);
-        }
-        try data.appendSlice(arena, bytes);
-        if (!views) std.mem.writeInt(i32, slots[(i + 1) * 4 ..][0..4], @intCast(data.items.len), .little);
-    }
-    const buffers = try arena.dupe(?*const anyopaque, &.{ validity.ptr, slots.ptr, data.items.ptr });
-    return .{ .schema = .{ .format = format, .name = "", .flags = 2 }, .array = .{ .length = @intCast(values.len), .n_buffers = 3, .buffers = buffers.ptr } };
-}
-
-fn listOf(arena: std.mem.Allocator, element: *Example, ends: []const i32) !Example {
-    const buffers = try arena.dupe(?*const anyopaque, &.{ null, ends.ptr });
-    const schemas = try arena.dupe(*arrow.Schema, &.{&element.schema});
-    const arrays = try arena.dupe(*arrow.Array, &.{&element.array});
-    return .{
-        .schema = .{ .format = "+l", .name = "", .n_children = 1, .children = schemas.ptr },
-        .array = .{ .length = @intCast(ends.len - 1), .n_buffers = 2, .buffers = buffers.ptr, .n_children = 1, .children = arrays.ptr },
-    };
-}
+const Typed = @import("support.zig").Typed;
 
 test "[unit] - [cells]: values are the same in any layout, and another value, null, or length is seen" {
-    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const kept = [_]bool{true};
     const values = [_]?[]const u8{ "short", null, "longer than a view holds", "" };
-    var plain_values = try strings(arena, "u", &values);
-    var views = try strings(arena, "vu", &values);
-    for (0..values.len) |i| for (0..values.len) |j| try std.testing.expectEqual(i == j, same(plain_values.at(i), views.at(j), &kept, 0));
-
-    const lists = try listOf(arena, &plain_values, &.{ 0, 1, 3, 4 });
-    const others = try listOf(arena, &views, &.{ 0, 1, 2, 4 });
-    try std.testing.expect(same(lists.at(0), others.at(0), &kept, 0));
-    try std.testing.expect(!same(lists.at(1), others.at(1), &kept, 0));
-    try std.testing.expect(!same(lists.at(2), others.at(2), &kept, 0));
+    var layouts: [6]*Typed = undefined;
+    for (&layouts, [_][*:0]const u8{ "u", "U", "z", "Z", "vu", "vz" }) |*layout, format| layout.* = try .texts(arena, format, "", &values);
+    for (layouts) |a| for (layouts) |b| for (0..values.len) |i| for (0..values.len) |j| {
+        try std.testing.expectEqual(i == j, same(.of(&a.schema, &a.array, i), .of(&b.schema, &b.array, j), null, 0));
+    };
+    const lists: *Typed = try .make(arena, "+l", "", 3, &.{ null, &[_]i32{ 0, 1, 3, 4 } }, .{ .children = layouts[0..1] });
+    const others: *Typed = try .make(arena, "+L", "", 3, &.{ null, &[_]i64{ 0, 1, 2, 4 } }, .{ .children = layouts[4..5] });
+    for ([_]bool{ true, false, false }, 0..) |equal, row| try std.testing.expectEqual(equal, same(.of(&lists.schema, &lists.array, row), .of(&others.schema, &others.array, row), null, 0));
+    try std.testing.expectEqual(1, difference(.of(&lists.schema, &lists.array, 0), .of(&others.schema, &others.array, 0), 3, null));
+    try std.testing.expect(countsNulls(&lists.schema, &lists.array));
+    layouts[0].array.null_count = 2;
+    try std.testing.expect(!countsNulls(&lists.schema, &lists.array));
 }
 
 test "[unit] - [cells]: a filter's comparison keeps what matches a FLOAT in either precision" {

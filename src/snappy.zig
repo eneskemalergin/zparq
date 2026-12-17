@@ -839,6 +839,32 @@ test "[failure] - [snappy]: rejects truncation, invalid offsets, and size mismat
     try std.testing.expectError(error.CorruptCompressedData, decode(&.{ 0, 0, 'x' }, out[0..0]));
 }
 
+test "[edge] - [snappy]: both loops refuse a copy from before the output and repeat one that overlaps, wherever it stands" {
+    const gpa = std.testing.allocator;
+    const count = 100;
+    for (std.enums.values(Loop)) |loop| for ([_]usize{ 0, 1 }) |literal| for (0..count) |odd| for ([_]bool{ false, true }) |overlaps| {
+        var elements: std.ArrayList(u8) = .empty;
+        defer elements.deinit(gpa);
+        try elements.appendSlice(gpa, &.{ 3 << 2, 'a', 'b', 'c', 'd' });
+        var size: usize = 4;
+        for (0..count) |i| {
+            if (literal == 1) try elements.appendSlice(gpa, &.{ 0, @truncate(i) });
+            size += literal;
+            const offset: u16 = @intCast(if (i != odd) 4 + literal else if (overlaps) 1 else size + 1);
+            try elements.appendSlice(gpa, &.{ 3 << 2 | 2, @truncate(offset), @intCast(offset >> 8) });
+            size += 4;
+        }
+        const output = try gpa.alloc(u8, 2 * size);
+        defer gpa.free(output);
+        const actual, const expected = .{ output[0..size], output[size..] };
+        var decoder: Decoder = .{ .loop = loop, .bytes_until_survey = std.math.maxInt(usize) };
+        const part = decoder.decode(elements.items, true, actual, 0);
+        try std.testing.expectEqual(overlaps, decoder.isDone() and part.read == elements.items.len and part.end == size);
+        try std.testing.expectEqual(overlaps, expand(elements.items, expected) == size);
+        if (overlaps) try std.testing.expectEqualSlices(u8, expected, actual);
+    };
+}
+
 test "[failure] - [snappy]: rejects a block that ends in the length of a literal" {
     const gpa = std.testing.allocator;
     const output = try gpa.alloc(u8, 1 << 24);

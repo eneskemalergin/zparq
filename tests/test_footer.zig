@@ -4,9 +4,8 @@
 //! Some tests change one number of a footer in place, and a constant names its byte.
 
 const std = @import("std");
-
 const zparq = @import("zparq");
-const support = @import("../support.zig");
+const support = @import("support.zig");
 
 const flat_plain = support.fixtures.flat_plain;
 const nested = support.fixtures.nested;

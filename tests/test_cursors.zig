@@ -6,8 +6,11 @@
 
 const std = @import("std");
 const zparq = @import("zparq");
-const support = @import("../support.zig");
+const support = @import("support.zig");
+
+const Table = support.Table;
 const gpa = std.testing.allocator;
+
 const fixtures = .{
     support.fixtures.brotli_v1,
     support.fixtures.zstd_v1,
@@ -34,26 +37,12 @@ fn compareRows(reader: *zparq.Reader, expected: *const zparq.ColumnChunk, group:
     var cursor = try zparq.ColumnCursor.init(reader, group, column, .{ .max_rows = rows });
     defer cursor.deinit();
     var offset: usize = 0;
-    var nulls: usize = 0;
     while (try cursor.next()) |view| {
         try std.testing.expect(view.len > 0 and view.len <= rows);
-        nulls += view.nullCount();
-        for (0..view.len) |i| {
-            try std.testing.expectEqual(expected.isNull(offset + i), view.isNull(i));
-            switch (expected.physical_type) {
-                .boolean => try std.testing.expectEqual(expected.boolean(offset + i), view.boolean(i)),
-                .int32 => try std.testing.expectEqual((try expected.values(i32))[offset + i], (try view.values(i32))[i]),
-                .int64 => try std.testing.expectEqual((try expected.values(i64))[offset + i], (try view.values(i64))[i]),
-                .float => try std.testing.expectEqual(@as(u32, @bitCast((try expected.values(f32))[offset + i])), @as(u32, @bitCast((try view.values(f32))[i]))),
-                .double => try std.testing.expectEqual(@as(u64, @bitCast((try expected.values(f64))[offset + i])), @as(u64, @bitCast((try view.values(f64))[i]))),
-                .byte_array, .fixed_len_byte_array => try std.testing.expectEqualSlices(u8, expected.byteArray(offset + i), view.byteArray(i)),
-                else => return error.TestUnexpectedResult,
-            }
-        }
+        try support.expectSameSlots(.{ .batch = expected, .offset = offset, .len = view.len }, view);
         offset += view.len;
     }
     try std.testing.expectEqual(expected.rowCount(), offset);
-    try std.testing.expectEqual(expected.nullCount(), nulls);
     try std.testing.expectEqual(@as(?zparq.ColumnView, null), try cursor.next());
 }
 
@@ -226,95 +215,45 @@ test "[unit] - [view copy]: a view past the first rows copies its own values for
         defer owned.deinit(gpa);
 
         try std.testing.expectEqual(view.len, owned.rowCount());
-        for (0..view.len) |i| {
-            const row = view.offset + i;
-            try std.testing.expectEqual(whole.isNull(row), owned.isNull(i));
-            if (whole.isNull(row)) continue;
-            switch (whole.physical_type) {
-                .boolean => try std.testing.expectEqual(whole.boolean(row), owned.boolean(i)),
-                .int32 => try std.testing.expectEqual((try whole.values(i32))[row], (try owned.values(i32))[i]),
-                .byte_array, .fixed_len_byte_array => try std.testing.expectEqualStrings(whole.byteArray(row), owned.byteArray(i)),
-                else => return error.TestUnexpectedResult,
-            }
-        }
+        try support.expectSameSlots(.{ .batch = &whole, .offset = view.offset, .len = view.len }, support.whole(&owned));
     }
 }
 
 const lend_rows = 3000;
 const lend_page_rows = 1000;
 
-fn lendingFile(options: zparq.writer.WriterOptions) !std.Io.Writer.Allocating {
+fn lendingTable(arena: std.mem.Allocator) !Table {
     var ids: [lend_rows]i64 = undefined;
     var xs: [lend_rows]f64 = undefined;
-    var ns: [lend_rows]i32 = undefined;
-    var id_batch: zparq.ColumnChunk = .{ .physical_type = .int64, .len = lend_rows, .value_count = lend_rows, .row_count = lend_rows };
-    defer id_batch.deinit(gpa);
-    var x_batch: zparq.ColumnChunk = .{ .physical_type = .double, .len = lend_rows, .value_count = lend_rows, .row_count = lend_rows };
-    defer x_batch.deinit(gpa);
-    var n_batch: zparq.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = 1, .len = lend_rows, .value_count = lend_rows, .row_count = lend_rows };
-    defer n_batch.deinit(gpa);
-    try n_batch.validity_bits.appendNTimes(gpa, 0, (lend_rows + 7) / 8);
-    for (0..lend_rows) |row| {
-        ids[row] = @intCast(row);
-        xs[row] = @as(f64, @floatFromInt(row)) / 4;
-        const present = row % 7 != 0;
-        ns[row] = if (present) @intCast(row) else 0;
-        if (present) n_batch.validity_bits.items[row / 8] |= @as(u8, 1) << @intCast(row % 8) else n_batch.null_slots += 1;
+    var ns: [lend_rows]?i32 = undefined;
+    for (&ids, &xs, &ns, 0..) |*id, *x, *n, row| {
+        id.* = @intCast(row);
+        x.* = @as(f64, @floatFromInt(row)) / 4;
+        n.* = if (row % 7 != 0) @intCast(row) else null;
     }
-    n_batch.null_entries = n_batch.null_slots;
-    try id_batch.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&ids));
-    try x_batch.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&xs));
-    try n_batch.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&ns));
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    errdefer output.deinit();
-    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &lend_fields, options);
-    defer writer.deinit();
-    try writer.beginRowGroup(lend_rows);
-    for ([_]*const zparq.ColumnChunk{ &id_batch, &x_batch, &n_batch }) |batch| {
-        try writer.appendColumn(.{ .batch = batch, .offset = 0, .len = lend_rows });
-        try writer.endColumn();
-    }
-    try writer.finish();
-    return output;
+    return .of(arena, .{ .id = &ids, .x = &xs, .n = &ns });
 }
 
-const lend_fields = [_]zparq.writer.Field{
-    .{ .name = "id", .physical_type = .int64, .nullable = false },
-    .{ .name = "x", .physical_type = .double, .nullable = false },
-    .{ .name = "n", .physical_type = .int32 },
-};
-
-fn expectLent(reader: *zparq.Reader, buffer: ?[]const u8) !void {
-    for (0..3) |column| {
+fn expectLent(reader: *zparq.Reader, columns: []const zparq.ColumnChunk, buffer: ?[]const u8) !void {
+    for (columns, 0..) |*expected, column| {
         var cursor = try zparq.ColumnCursor.init(reader, 0, column, .{ .max_rows = 300 });
         defer cursor.deinit();
         var row: usize = 0;
         while (try cursor.next()) |view| {
             try std.testing.expectEqual(@as(usize, 0), view.offset);
-            const lent = view.batch.borrowed_values;
-            for (0..view.len) |i| {
-                const at = row + i;
-                switch (column) {
-                    0 => try std.testing.expectEqual(@as(i64, @intCast(at)), (try view.values(i64))[i]),
-                    1 => try std.testing.expectEqual(@as(f64, @floatFromInt(at)) / 4, (try view.values(f64))[i]),
-                    else => {
-                        try std.testing.expectEqual(at % 7 == 0, view.isNull(i));
-                        if (!view.isNull(i)) try std.testing.expectEqual(@as(i32, @intCast(at)), (try view.values(i32))[i]);
-                    },
-                }
-            }
-            if (column == 2) {
-                try std.testing.expectEqual(@as(?[]const u8, null), lent);
-            } else {
-                const bytes = lent orelse return error.TestUnexpectedResult;
-                try std.testing.expectEqual(view.len * 8, bytes.len);
-                try std.testing.expectEqual(@as(usize, 0), view.batch.value_bytes.items.len);
-                if (buffer) |source| {
-                    const start = @intFromPtr(source.ptr);
-                    try std.testing.expect(@intFromPtr(bytes.ptr) >= start and @intFromPtr(bytes.ptr) + bytes.len <= start + source.len);
-                }
-            }
+            try support.expectSameSlots(.{ .batch = expected, .offset = row, .len = view.len }, view);
             row += view.len;
+            if (column == 2) {
+                try std.testing.expectEqual(@as(?[]const u8, null), view.batch.borrowed_values);
+                continue;
+            }
+            const bytes = view.batch.borrowed_values orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(view.len * 8, bytes.len);
+            try std.testing.expectEqual(@as(usize, 0), view.batch.value_bytes.items.len);
+            if (buffer) |source| {
+                const start = @intFromPtr(source.ptr);
+                try std.testing.expect(@intFromPtr(bytes.ptr) >= start and @intFromPtr(bytes.ptr) + bytes.len <= start + source.len);
+            }
         }
         try std.testing.expectEqual(@as(usize, lend_rows), row);
     }
@@ -326,13 +265,15 @@ test "[integration] - [column cursor]: a page whose values are all present lends
         .{ .max_page_rows = lend_page_rows, .compression = .snappy, .page_version = .v2 },
         .{ .max_page_rows = lend_page_rows, .compression = .zstd },
     };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const table = try lendingTable(arena.allocator());
     for (cases) |options| {
-        var file = try lendingFile(options);
-        defer file.deinit();
-        const bytes = file.written();
+        const bytes = try table.file(options, Table.one_group);
+        defer gpa.free(bytes);
         var reader = try zparq.openBuffer(gpa, bytes, .{});
         defer reader.deinit();
-        try expectLent(&reader, if (options.compression == .uncompressed) bytes else null);
+        try expectLent(&reader, table.columns, if (options.compression == .uncompressed) bytes else null);
 
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -341,14 +282,16 @@ test "[integration] - [column cursor]: a page whose values are all present lends
         defer handle.close(std.testing.io);
         var file_reader = try zparq.openFile(gpa, std.testing.io, handle, .{});
         defer file_reader.deinit();
-        try expectLent(&file_reader, null);
+        try expectLent(&file_reader, table.columns, null);
     }
 }
 
 test "[unit] - [view copy]: a copy of a lent view owns its values after the cursor moves on" {
-    var file = try lendingFile(.{ .max_page_rows = lend_page_rows });
-    defer file.deinit();
-    var reader = try zparq.openBuffer(gpa, file.written(), .{});
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const bytes = try (try lendingTable(arena.allocator())).file(.{ .max_page_rows = lend_page_rows }, Table.one_group);
+    defer gpa.free(bytes);
+    var reader = try zparq.openBuffer(gpa, bytes, .{});
     defer reader.deinit();
     var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 300 });
     var owned = owned: {
@@ -369,9 +312,12 @@ test "[unit] - [view copy]: a copy of a lent view owns its values after the curs
 const CopyRoute = enum { append_column, append_leaf, write_batch, buffered };
 
 fn copyLent(route: CopyRoute, options: zparq.writer.WriterOptions) !void {
-    var file = try lendingFile(.{ .max_page_rows = lend_page_rows, .compression = .uncompressed });
-    defer file.deinit();
-    var source = try zparq.openBuffer(gpa, file.written(), .{});
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const table = try lendingTable(arena.allocator());
+    const bytes = try table.file(.{ .max_page_rows = lend_page_rows, .compression = .uncompressed }, Table.one_group);
+    defer gpa.free(bytes);
+    var source = try zparq.openBuffer(gpa, bytes, .{});
     defer source.deinit();
     var cursors: [3]zparq.ColumnCursor = undefined;
     for (&cursors, 0..) |*cursor, column| cursor.* = try zparq.ColumnCursor.init(&source, 0, column, .{ .max_rows = 300 });
@@ -380,11 +326,11 @@ fn copyLent(route: CopyRoute, options: zparq.writer.WriterOptions) !void {
     defer output.deinit();
     var writer: ?zparq.writer.Writer = switch (route) {
         .append_leaf => try zparq.writer.Writer.initSchema(gpa, &output.writer, source.metadata.schema, options),
-        .append_column, .write_batch => try zparq.writer.Writer.init(gpa, &output.writer, &lend_fields, options),
+        .append_column, .write_batch => try zparq.writer.Writer.init(gpa, &output.writer, table.fields, options),
         .buffered => null,
     };
     defer if (writer) |*w| w.deinit();
-    var buffered: ?zparq.writer.BufferedWriter = if (route == .buffered) try zparq.writer.BufferedWriter.init(gpa, &output.writer, &lend_fields, .{ .max_group_rows = 1000, .writer = options }) else null;
+    var buffered: ?zparq.writer.BufferedWriter = if (route == .buffered) try zparq.writer.BufferedWriter.init(gpa, &output.writer, table.fields, .{ .max_group_rows = 1000, .writer = options }) else null;
     defer if (buffered) |*b| b.deinit();
     var lent: usize = 0;
     var windows: usize = 0;
@@ -410,25 +356,7 @@ fn copyLent(route: CopyRoute, options: zparq.writer.WriterOptions) !void {
     if (buffered) |*b| try b.finish() else try writer.?.finish();
     var copy = try zparq.openBuffer(gpa, output.written(), .{});
     defer copy.deinit();
-    for (0..3) |column| {
-        var expected = try source.readColumn(gpa, 0, column, .{});
-        defer expected.deinit(gpa);
-        var offset: usize = 0;
-        for (0..copy.metadata.row_groups.len) |group| {
-            var actual = try copy.readColumn(gpa, group, column, .{});
-            defer actual.deinit(gpa);
-            for (0..actual.valueCount()) |i| {
-                try std.testing.expectEqual(expected.isNull(offset + i), actual.isNull(i));
-                switch (expected.physical_type) {
-                    .int64 => try std.testing.expectEqual((try expected.values(i64))[offset + i], (try actual.values(i64))[i]),
-                    .double => try std.testing.expectEqual((try expected.values(f64))[offset + i], (try actual.values(f64))[i]),
-                    else => try std.testing.expectEqual((try expected.values(i32))[offset + i], (try actual.values(i32))[i]),
-                }
-            }
-            offset += actual.valueCount();
-        }
-        try std.testing.expectEqual(@as(usize, lend_rows), offset);
-    }
+    try support.expectColumns(&copy, table.columns);
 }
 
 test "[integration] - [writer]: every writer route copies lent values into its pages" {
@@ -439,31 +367,14 @@ test "[integration] - [writer]: every writer route copies lent values into its p
 }
 
 test "[unit] - [view copy]: a BOOLEAN view past the first rows copies its bits and nulls" {
-    const rows = 100;
-    var column: zparq.ColumnChunk = .{ .physical_type = .boolean, .max_definition_level = 1, .len = rows, .value_count = rows, .row_count = rows };
-    defer column.deinit(gpa);
-    try column.value_bytes.appendNTimes(gpa, 0, (rows + 7) / 8);
-    try column.validity_bits.appendNTimes(gpa, 0, (rows + 7) / 8);
-    for (0..rows) |i| {
-        if (i % 7 == 3) {
-            column.null_slots += 1;
-            continue;
-        }
-        column.validity_bits.items[i / 8] |= @as(u8, 1) << @intCast(i % 8);
-        if (i % 3 == 0) column.value_bytes.items[i / 8] |= @as(u8, 1) << @intCast(i % 8);
-    }
-    column.null_entries = column.null_slots;
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    defer out.deinit();
-    {
-        var writer = try zparq.writer.Writer.init(gpa, &out.writer, &.{.{ .name = "flag", .physical_type = .boolean }}, .{});
-        defer writer.deinit();
-        try writer.beginRowGroup(rows);
-        try writer.appendColumn(.{ .batch = &column, .offset = 0, .len = rows });
-        try writer.endColumn();
-        try writer.finish();
-    }
-    var reader = try zparq.openBuffer(gpa, out.written(), .{});
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var flags: [100]?bool = undefined;
+    for (&flags, 0..) |*flag, i| flag.* = if (i % 7 == 3) null else i % 3 == 0;
+    const table: Table = try .of(arena.allocator(), .{&flags});
+    const bytes = try table.file(.{}, Table.one_group);
+    defer gpa.free(bytes);
+    var reader = try zparq.openBuffer(gpa, bytes, .{});
     defer reader.deinit();
     const bits_and_validity_of_16_rows = 4;
     var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_output_bytes = bits_and_validity_of_16_rows });
@@ -475,14 +386,10 @@ test "[unit] - [view copy]: a BOOLEAN view past the first rows copies its bits a
         var owned = try view.copy(gpa);
         defer owned.deinit(gpa);
         try std.testing.expectEqual(view.len, owned.rowCount());
-        for (0..view.len) |k| {
-            const row = copied + k;
-            try std.testing.expectEqual(row % 7 == 3, owned.isNull(k));
-            if (row % 7 != 3) try std.testing.expectEqual(row % 3 == 0, owned.boolean(k));
-        }
+        try support.expectSameSlots(.{ .batch = &table.columns[0], .offset = copied, .len = view.len }, support.whole(&owned));
         try std.testing.expectEqual(view.countTrue(), owned.countTrue());
         copied += view.len;
     }
-    try std.testing.expectEqual(@as(usize, rows), copied);
+    try std.testing.expectEqual(flags.len, copied);
     try std.testing.expect(past_first);
 }

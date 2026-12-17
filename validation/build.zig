@@ -14,13 +14,13 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const dependency = b.dependency("zparq", .{ .target = target, .optimize = optimize });
     const zparq = dependency.module("zparq");
-    const random_arrays = b.createModule(.{
-        .root_source_file = dependency.path("tests/random_arrays.zig"),
+    var imports: [3]std.Build.Module.Import = .{ .{ .name = "zparq", .module = zparq }, undefined, undefined };
+    for (imports[1..], [_][]const u8{ "cells", "random_arrays" }) |*import, name| import.* = .{ .name = name, .module = b.createModule(.{
+        .root_source_file = dependency.path(b.fmt("tests/{s}.zig", .{name})),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "zparq", .module = zparq }},
-    });
-    const imports: []const std.Build.Module.Import = &.{ .{ .name = "zparq", .module = zparq }, .{ .name = "random_arrays", .module = random_arrays } };
+        .imports = imports[0..1],
+    }) };
 
     const program = b.addExecutable(.{
         .name = "zparq-validate",
@@ -29,7 +29,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .strip = optimize == @TypeOf(optimize).ReleaseFast,
-            .imports = imports,
+            .imports = &imports,
         }),
     });
     b.installArtifact(program);
@@ -43,12 +43,12 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("arrow_bridge.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = imports,
+            .imports = &imports,
         }),
     }));
 
     const validator_tests = b.addTest(.{
-        .root_module = b.createModule(.{ .root_source_file = b.path("program.zig"), .target = target, .optimize = optimize, .imports = imports }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("program.zig"), .target = target, .optimize = optimize, .imports = &imports }),
     });
     b.step("validate-test", "Run the tests of the program").dependOn(&b.addRunArtifact(validator_tests).step);
 
@@ -64,7 +64,7 @@ pub fn build(b: *std.Build) void {
         });
         const public = b.addTest(.{
             .name = "public",
-            .root_module = b.createModule(.{ .root_source_file = dependency.path("tests/root.zig"), .target = target, .optimize = optimize, .imports = imports }),
+            .root_module = b.createModule(.{ .root_source_file = dependency.path("tests/root.zig"), .target = target, .optimize = optimize, .imports = &imports }),
             .test_runner = if (for_coverage) null else runner,
             .use_llvm = for_coverage,
         });

@@ -10,7 +10,7 @@
 const std = @import("std");
 const zparq = @import("zparq");
 
-const cells = @import("../cells.zig");
+const cells = @import("cells");
 const support = @import("../support.zig");
 
 const Cell = cells.Cell;

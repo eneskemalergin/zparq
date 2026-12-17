@@ -5,7 +5,7 @@
 const std = @import("std");
 const zparq = @import("zparq");
 
-const cells = @import("../cells.zig");
+const cells = @import("cells");
 const ipc = @import("ipc.zig");
 const support = @import("../support.zig");
 const Case = @import("case.zig").Case;

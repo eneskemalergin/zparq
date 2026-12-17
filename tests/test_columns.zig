@@ -9,87 +9,29 @@
 //! named error, and the testing allocator finds what is left behind.
 
 const std = @import("std");
-
 const zparq = @import("zparq");
-const support = @import("../support.zig");
+const support = @import("support.zig");
 
 const flat_plain = support.fixtures.flat_plain;
 const nested = support.fixtures.nested;
 const dictionary_v2 = support.fixtures.dictionary_v2;
-const duckdb_flat_plain = support.fixtures.duckdb_flat_plain;
-const duckdb_nullable = support.fixtures.duckdb_nullable;
 const plain_crc = support.fixtures.plain_crc;
 const snappy_v1 = support.fixtures.snappy_v1;
 const snappy_v2 = support.fixtures.snappy_v2;
 
+const Table = support.Table;
 const gpa = std.testing.allocator;
 
-fn expectValidity(batch: *const zparq.ColumnChunk, expected: []const bool) !void {
-    try std.testing.expectEqual(expected.len, batch.len);
-    var nulls: usize = 0;
-    for (expected, 0..) |present, i| {
-        try std.testing.expectEqual(!present, batch.isNull(i));
-        nulls += @intFromBool(!present);
-    }
-    try std.testing.expectEqual(nulls, batch.nullCount());
-}
-
-fn expectFlatColumns(bytes: []const u8) !void {
-    var reader = try zparq.openBuffer(gpa, bytes, .{});
-    defer reader.deinit();
-
-    {
-        var batch = try reader.readColumn(gpa, 0, 0, .{});
-        defer batch.deinit(gpa);
-        try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
-        const want = [_]bool{ true, false, false, true, false, false, true, true };
-        for (want, 0..) |value, i| try std.testing.expectEqual(value, batch.boolean(i));
-    }
-    {
-        var batch = try reader.readColumn(gpa, 0, 1, .{});
-        defer batch.deinit(gpa);
-        try std.testing.expectEqual(@as(usize, 0), batch.nullCount());
-        try support.expectValues(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try batch.values(i32));
-        try std.testing.expectError(error.TypeMismatch, batch.values(i64));
-    }
-    {
-        var batch = try reader.readColumn(gpa, 0, 2, .{});
-        defer batch.deinit(gpa);
-        try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
-        try support.expectValues(i64, &.{ 10, 0, -30, 40, 0, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
-    }
-    {
-        var batch = try reader.readColumn(gpa, 0, 3, .{});
-        defer batch.deinit(gpa);
-        try expectValidity(&batch, &.{ true, true, true, false, true, true, true, true });
-        const values = try batch.values(f32);
-        try support.expectValues(f32, &.{ 0.5, 1.5, -2.25, 0, 4.0, 5.5 }, values[0..6]);
-        try std.testing.expect(std.math.isPositiveInf(values[6]));
-        try std.testing.expect(std.math.signbit(values[7]) and values[7] == 0);
-    }
-    {
-        var batch = try reader.readColumn(gpa, 0, 4, .{});
-        defer batch.deinit(gpa);
-        try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
-        const values = try batch.values(f64);
-        try support.expectValues(f64, &.{ 1.0, 0, 3.25, -4.5, 0, 6.0, 7.75 }, values[0..7]);
-        try std.testing.expect(std.math.isNan(values[7]));
-    }
-    {
-        var batch = try reader.readColumn(gpa, 0, 5, .{});
-        defer batch.deinit(gpa);
-        try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
-        const want = [_][]const u8{ "a", "", "", "hello", "", "zz", "été", comptime support.repeat("x", 40) };
-        for (want, 0..) |value, i| try std.testing.expectEqualStrings(value, batch.byteArray(i));
-        try std.testing.expectEqual(@as(usize, 9), batch.byteArrayOffsets().len);
-    }
-    {
-        var batch = try reader.readColumn(gpa, 0, 6, .{});
-        defer batch.deinit(gpa);
-        try expectValidity(&batch, &.{ true, true, false, true, true, false, true, true });
-        const want = [_][]const u8{ "abcd", "efgh", "\x00\x00\x00\x00", "ijkl", "mnop", "\x00\x00\x00\x00", "qrst", "uvwx" };
-        for (want, 0..) |value, i| try std.testing.expectEqualStrings(value, batch.byteArray(i));
-    }
+fn flatTable(arena: std.mem.Allocator) !Table {
+    return .of(arena, .{
+        &[_]?bool{ true, null, false, true, null, false, true, true },
+        &[_]?i32{ 1, -2, 3, -4, 5, -6, 7, -8 },
+        &[_]?i64{ 10, null, -30, 40, null, 1 << 62, std.math.minInt(i64), 0 },
+        &[_]?f32{ 0.5, 1.5, -2.25, null, 4.0, 5.5, std.math.inf(f32), -0.0 },
+        &[_]?f64{ 1.0, null, 3.25, -4.5, null, 6.0, 7.75, std.math.nan(f64) },
+        &[_]?[]const u8{ "a", null, "", "hello", null, "zz", "été", comptime support.repeat("x", 40) },
+        &[_]?[4]u8{ "abcd".*, "efgh".*, null, "ijkl".*, "mnop".*, null, "qrst".*, "uvwx".* },
+    });
 }
 
 test "[failure] - [columns]: the comparison finds a moved null, a changed value, and a missing row" {
@@ -101,124 +43,78 @@ test "[failure] - [columns]: the comparison finds a moved null, a changed value,
     defer expected.deinit(gpa);
     var changed = try reader.readColumn(gpa, 0, column, .{});
     defer changed.deinit(gpa);
-    try std.testing.expectEqual(@as(?usize, null), try support.firstDifference(&expected, &changed));
+    try std.testing.expectEqual(@as(?usize, null), try support.firstDifference(support.whole(&expected), support.whole(&changed)));
     changed.validity_bits.items[0] ^= rows_1_and_2;
-    try std.testing.expectEqual(@as(?usize, 1), try support.firstDifference(&expected, &changed));
+    try std.testing.expectEqual(@as(?usize, 1), try support.firstDifference(support.whole(&expected), support.whole(&changed)));
     changed.validity_bits.items[0] ^= rows_1_and_2;
     changed.value_bytes.items[0] ^= 1;
-    try std.testing.expectEqual(@as(?usize, 0), try support.firstDifference(&expected, &changed));
+    try std.testing.expectEqual(@as(?usize, 0), try support.firstDifference(support.whole(&expected), support.whole(&changed)));
     changed.value_bytes.items[0] ^= 1;
     changed.len -= 1;
-    try std.testing.expectEqual(@as(?usize, 7), try support.firstDifference(&expected, &changed));
+    try std.testing.expectEqual(@as(?usize, 7), try support.firstDifference(support.whole(&expected), support.whole(&changed)));
 }
 
-test "[integration] - [plain columns]: preserves physical values and nulls in uncompressed and Snappy pages" {
-    for ([_][]const u8{ flat_plain, snappy_v1, snappy_v2 }) |bytes| try expectFlatColumns(bytes);
-}
-
-test "[integration] - [plain columns]: preserves physical values and nulls in Brotli pages" {
-    try expectFlatColumns(support.fixtures.brotli_v1);
-}
-
-test "[integration] - [encoded columns]: preserves independently written Gzip and byte-stream-split values" {
-    try expectFlatColumns(support.fixtures.gzip_v1);
-    try expectFlatColumns(support.fixtures.gzip_v2);
-    try expectFlatColumns(support.fixtures.byte_stream_split);
-    try expectFlatColumns(support.fixtures.zstd_v1);
-    try expectFlatColumns(support.fixtures.zstd_v2);
-    try expectFlatColumns(support.fixtures.delta_length_byte_array);
-    try expectFlatColumns(support.fixtures.delta_byte_array);
-    try expectFlatColumns(support.fixtures.delta_fixed);
-}
-
-test "[regression] - [columns]: DuckDB-written copies read every value" {
-    {
-        var reader = try zparq.openBuffer(gpa, duckdb_flat_plain, .{});
+test "[integration] - [columns]: a table reads the same from every codec, encoding, and page version" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const table = try flatTable(arena.allocator());
+    inline for (.{ "flat_plain", "snappy_v1", "snappy_v2", "brotli_v1", "gzip_v1", "gzip_v2", "zstd_v1", "zstd_v2", "byte_stream_split", "delta_length_byte_array", "delta_byte_array", "delta_fixed" }) |name| {
+        errdefer std.debug.print("in {s}\n", .{name});
+        var reader = try zparq.openBuffer(gpa, @field(support.fixtures, name), .{});
         defer reader.deinit();
-        {
-            var batch = try reader.readColumn(gpa, 0, 0, .{});
-            defer batch.deinit(gpa);
-            try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
-            const want = [_]bool{ true, false, false, true, false, false, true, true };
-            for (want, 0..) |value, i| try std.testing.expectEqual(value, batch.boolean(i));
-        }
-        {
-            var batch = try reader.readColumn(gpa, 0, 2, .{});
-            defer batch.deinit(gpa);
-            try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
-            try support.expectValues(i64, &.{ 10, 0, -30, 40, 0, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
-        }
-        {
-            var batch = try reader.readColumn(gpa, 0, 5, .{});
-            defer batch.deinit(gpa);
-            try expectValidity(&batch, &.{ true, false, true, true, false, true, true, true });
-            const want = [_][]const u8{ "a", "", "", "hello", "", "zz", "été", comptime support.repeat("x", 40) };
-            for (want, 0..) |value, i| try std.testing.expectEqualStrings(value, batch.byteArray(i));
-        }
+        try support.expectColumns(&reader, table.columns);
     }
-
-    var reader = try zparq.openBuffer(gpa, duckdb_nullable, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.duckdb_flat_plain, .{});
     defer reader.deinit();
-
-    {
-        var batch = try reader.readColumn(gpa, 0, 0, .{});
+    for ([_]usize{ 0, 2, 5 }) |column| {
+        var batch = try reader.readColumn(gpa, 0, column, .{});
         defer batch.deinit(gpa);
-        var present: [64]bool = undefined;
-        for (&present, 0..) |*value, i| value.* = i % 5 != 2;
-        try expectValidity(&batch, &present);
-        var want: [64]i64 = undefined;
-        for (&want, 0..) |*value, i| value.* = if (i % 5 == 2) 0 else @as(i64, @intCast(i)) * 7919 - 1000;
-        try support.expectValues(i64, &want, try batch.values(i64));
-    }
-    {
-        var batch = try reader.readColumn(gpa, 0, 1, .{});
-        defer batch.deinit(gpa);
-        var present: [64]bool = undefined;
-        for (&present, 0..) |*value, i| value.* = i % 9 != 4;
-        try expectValidity(&batch, &present);
-        const colors = [_][]const u8{ "red", "green", "blue", "amber" };
-        for (0..64) |i| {
-            const want: []const u8 = if (i % 9 == 4) "" else colors[i % 4];
-            try std.testing.expectEqualStrings(want, batch.byteArray(i));
-        }
-    }
-    {
-        const names = [_][]const u8{ "t0", "t1", "t2" };
-        var want: [82]?[]const u8 = undefined;
-        var n: usize = 0;
-        for (0..64) |i| {
-            if (i % 7 == 3 or i % 4 == 0) continue;
-            want[n] = names[i % 3];
-            want[n + 1] = null;
-            n += 2;
-        }
-        try std.testing.expectEqual(want.len, n);
-        var batch = try reader.readColumn(gpa, 0, 2, .{});
-        defer batch.deinit(gpa);
-        try std.testing.expectEqual(@as(usize, 105), batch.len);
-        try std.testing.expectEqual(@as(usize, 64), batch.nullCount());
-        try std.testing.expectEqual(want.len, batch.valueCount());
-        for (want, 0..) |entry, e| {
-            try std.testing.expectEqual(entry == null, batch.isNull(e));
-            if (entry) |value| try std.testing.expectEqualStrings(value, batch.byteArray(e));
-        }
+        try support.expectSameBatch(&table.columns[column], &batch);
     }
 }
 
-test "[integration] - [plain columns]: dense layout keeps only present values" {
+test "[regression] - [columns]: long columns and lists that DuckDB wrote read every value" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var numbers: [64]?i64 = undefined;
+    var colors: [64]?[]const u8 = undefined;
+    var tags: [82]?[]const u8 = undefined;
+    var listed: usize = 0;
+    for (&numbers, &colors, 0..) |*number, *color, i| {
+        number.* = if (i % 5 == 2) null else @as(i64, @intCast(i)) * 7919 - 1000;
+        color.* = if (i % 9 == 4) null else ([_][]const u8{ "red", "green", "blue", "amber" })[i % 4];
+        if (i % 7 == 3 or i % 4 == 0) continue;
+        tags[listed] = ([_][]const u8{ "t0", "t1", "t2" })[i % 3];
+        tags[listed + 1] = null;
+        listed += 2;
+    }
+    try std.testing.expectEqual(tags.len, listed);
+    const table: Table = try .of(arena.allocator(), .{ &numbers, &colors });
+    const elements = try support.columnOf(arena.allocator(), ?[]const u8, &tags);
+    var reader = try zparq.openBuffer(gpa, support.fixtures.duckdb_nullable, .{});
+    defer reader.deinit();
+    try support.expectColumns(&reader, table.columns);
+    var lists = try reader.readColumn(gpa, 0, 2, .{});
+    defer lists.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 105), lists.len);
+    try std.testing.expectEqual(@as(usize, 64), lists.nullCount());
+    try support.expectSameSlots(support.slotsOf(&elements), support.slotsOf(&lists));
+}
+
+test "[integration] - [columns]: dense layout keeps only present values" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const present: Table = try .of(arena.allocator(), .{ &[_]i64{ 10, -30, 40, 1 << 62, std.math.minInt(i64), 0 }, &[_][]const u8{ "a", "", "hello", "zz", "été", comptime support.repeat("x", 40) } });
     var reader = try zparq.openBuffer(gpa, flat_plain, .{});
     defer reader.deinit();
-
-    var batch = try reader.readColumn(gpa, 0, 2, .{ .layout = .dense });
-    defer batch.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 8), batch.len);
-    try std.testing.expectEqual(@as(usize, 2), batch.nullCount());
-    try support.expectValues(i64, &.{ 10, -30, 40, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
-
-    try reader.readColumnInto(gpa, 0, 5, .{ .layout = .dense }, &batch);
-    try std.testing.expectEqual(@as(usize, 6), batch.valueCount());
-    const want = [_][]const u8{ "a", "", "hello", "zz", "été", comptime support.repeat("x", 40) };
-    for (want, 0..) |value, i| try std.testing.expectEqualStrings(value, batch.byteArray(i));
+    for (present.columns, [_]usize{ 2, 5 }) |*expected, column| {
+        var batch = try reader.readColumn(gpa, 0, column, .{ .layout = .dense });
+        defer batch.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 8), batch.len);
+        try std.testing.expectEqual(@as(usize, 2), batch.nullCount());
+        try support.expectSameSlots(support.slotsOf(expected), support.slotsOf(&batch));
+        try std.testing.expectError(error.TypeMismatch, batch.values(i32));
+    }
 }
 
 test "[integration] - [nested columns]: lists get one slot per element and row offsets" {
@@ -232,10 +128,10 @@ test "[integration] - [nested columns]: lists get one slot per element and row o
     try std.testing.expectEqual(@as(usize, 3), batch.nullCount());
     try std.testing.expectEqualSlices(u16, &.{ 3, 3, 0, 1, 3, 2, 3 }, batch.definitionLevels().?);
     try std.testing.expectEqualSlices(u16, &.{ 0, 1, 0, 0, 0, 1, 1 }, batch.repetitionLevels().?);
-    try support.expectValues(i32, &.{ 1, 2, 3, 0, 4 }, try batch.values(i32));
-    for ([_]bool{ false, false, false, true, false }, 0..) |is_null, slot| {
-        try std.testing.expectEqual(is_null, batch.isNull(slot));
-    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const elements = try support.columnOf(arena.allocator(), ?i32, &.{ 1, 2, 3, null, 4 });
+    try support.expectSameSlots(support.slotsOf(&elements), support.slotsOf(&batch));
 
     var lists = try batch.listView(gpa);
     defer lists.deinit(gpa);
@@ -266,17 +162,16 @@ test "[integration] - [nested columns]: struct fields keep definition levels wit
     var reader = try zparq.openBuffer(gpa, nested, .{});
     defer reader.deinit();
 
-    var x = try reader.readColumn(gpa, 0, 1, .{});
-    defer x.deinit(gpa);
-    try expectValidity(&x, &.{ true, false, true, false });
-    try std.testing.expectEqualSlices(u16, &.{ 2, 0, 2, 1 }, x.definitionLevels().?);
-    try support.expectValues(f64, &.{ 1.0, 0, 3.0, 0 }, try x.values(f64));
-    try std.testing.expectEqual(@as(?[]const u16, null), x.repetitionLevels());
-
-    var y = try reader.readColumn(gpa, 0, 2, .{});
-    defer y.deinit(gpa);
-    try std.testing.expectEqualSlices(u16, &.{ 1, 0, 2, 2 }, y.definitionLevels().?);
-    try support.expectValues(f64, &.{ 0, 0, 4.0, 6.0 }, try y.values(f64));
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const points: Table = try .of(arena.allocator(), .{ &[_]?f64{ 1.0, null, 3.0, null }, &[_]?f64{ null, null, 4.0, 6.0 } });
+    for (points.columns, [_][4]u16{ .{ 2, 0, 2, 1 }, .{ 1, 0, 2, 2 } }, 1..) |*expected, levels, column| {
+        var batch = try reader.readColumn(gpa, 0, column, .{});
+        defer batch.deinit(gpa);
+        try support.expectSameSlots(support.slotsOf(expected), support.slotsOf(&batch));
+        try std.testing.expectEqualSlices(u16, &levels, batch.definitionLevels().?);
+        try std.testing.expectEqual(@as(?[]const u16, null), batch.repetitionLevels());
+    }
 }
 
 test "[failure] - [columns]: rejects out-of-range row groups and columns" {
@@ -334,20 +229,12 @@ test "[failure] - [columns]: enforces byte budgets and permits reuse after failu
 }
 
 fn snappyPage(rows: usize, random: std.Random, encoding: zparq.writer.IntegerEncoding, checksums: bool) ![]u8 {
-    var values: zparq.ColumnChunk = .{ .physical_type = .int64, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
-    defer values.deinit(gpa);
-    try values.value_bytes.resize(gpa, rows * 8);
-    random.bytes(values.value_bytes.items);
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
-    const fields = [_]zparq.writer.Field{.{ .name = "value", .physical_type = .int64, .nullable = false }};
-    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{ .compression = .snappy, .encodings = .{ .integer = encoding }, .max_page_rows = rows, .max_page_bytes = 1 << 24, .checksums = checksums });
-    defer writer.deinit();
-    try writer.beginRowGroup(rows);
-    try writer.appendColumn(.{ .batch = &values, .offset = 0, .len = rows });
-    try writer.endColumn();
-    try writer.finish();
-    return output.toOwnedSlice();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const values = try arena.allocator().alloc(i64, rows);
+    random.bytes(std.mem.sliceAsBytes(values));
+    const table: Table = try .of(arena.allocator(), .{values});
+    return table.file(.{ .compression = .snappy, .encodings = .{ .integer = encoding }, .max_page_rows = rows, .max_page_bytes = 1 << 24, .checksums = checksums }, Table.one_group);
 }
 
 test "[property] - [columns]: a large Snappy page reads from a file as from a buffer, damaged or not" {
@@ -400,16 +287,6 @@ test "[property] - [columns]: a large Snappy page reads from a file as from a bu
     }
 }
 
-fn appendRows(list: *std.ArrayList(u8), view: zparq.ColumnView) !void {
-    if (view.batch.physical_type == .int64) return list.appendSlice(gpa, std.mem.sliceAsBytes(try view.values(i64)));
-    for (0..view.len) |i| {
-        const value: []const u8 = if (view.isNull(i)) "" else view.byteArray(i);
-        const length: u32 = if (view.isNull(i)) std.math.maxInt(u32) else @intCast(value.len);
-        try list.appendSlice(gpa, std.mem.asBytes(&length));
-        try list.appendSlice(gpa, value);
-    }
-}
-
 test "[property] - [columns]: a Snappy page too large to hold whole gives its values on every path" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
@@ -422,63 +299,47 @@ test "[property] - [columns]: a Snappy page too large to hold whole gives its va
         .{ .rows = 4_000, .text = true, .dictionary = false },
         .{ .rows = 140_000, .text = false, .dictionary = true },
     }, 0..) |case, k| {
-        var source: zparq.ColumnChunk = .{ .physical_type = if (case.text) .byte_array else .int64, .max_definition_level = @intFromBool(case.text), .len = case.rows, .value_count = case.rows, .row_count = case.rows };
-        defer source.deinit(gpa);
-        if (case.text) {
-            const text = "a text whose parts come again and again, now and then with a number in it: ";
-            try source.validity_bits.appendNTimes(gpa, 0xff, (case.rows + 7) / 8);
-            try source.offsets.append(gpa, 0);
-            for (0..case.rows) |row| {
-                if (row % 5 == 3) {
-                    source.validity_bits.items[row / 8] &= ~(@as(u8, 1) << @intCast(row % 8));
-                    source.null_slots += 1;
-                } else if (row == 2_000) {
-                    for (0..50_000) |_| try source.bytes.appendSlice(gpa, std.mem.asBytes(&random.int(u32)));
-                } else try source.bytes.print(gpa, "{s}{d}", .{ text[0..random.uintLessThan(usize, text.len)], random.int(u16) });
-                try source.offsets.append(gpa, @intCast(source.bytes.items.len));
-            }
-            source.null_entries = source.null_slots;
-        } else for (0..case.rows) |row| {
-            const value: i64 = if (case.dictionary) @intCast(row * 7 % 33_000) else random.int(u20);
-            try source.value_bytes.appendSlice(gpa, std.mem.asBytes(&value));
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const texts = try arena.allocator().alloc(?[]const u8, if (case.text) case.rows else 0);
+        const numbers = try arena.allocator().alloc(i64, if (case.text) 0 else case.rows);
+        const words = "a text whose parts come again and again, now and then with a number in it: ";
+        const long = try arena.allocator().alloc(u8, 200_000);
+        random.bytes(long);
+        for (texts, 0..) |*text, row| {
+            text.* = if (row % 5 == 3) null else if (row == 2_000) long else try std.fmt.allocPrint(arena.allocator(), "{s}{d}", .{ words[0..random.uintLessThan(usize, words.len)], random.int(u16) });
         }
-        var output: std.Io.Writer.Allocating = .init(gpa);
-        defer output.deinit();
-        var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "v", .physical_type = source.physical_type, .nullable = case.text }}, .{ .compression = .snappy, .dictionary = if (case.dictionary) .all else .off, .max_page_rows = case.rows, .max_page_bytes = 1 << 24, .checksums = k == 0 });
-        defer writer.deinit();
-        const whole: zparq.ColumnView = .{ .batch = &source, .offset = 0, .len = case.rows };
-        try writer.writeBatch(&.{whole});
-        try writer.finish();
-        var expected: std.ArrayList(u8) = .empty;
-        defer expected.deinit(gpa);
-        try appendRows(&expected, whole);
+        for (numbers, 0..) |*number, row| number.* = if (case.dictionary) @intCast(row * 7 % 33_000) else random.int(u20);
+        const table: Table = if (case.text) try .of(arena.allocator(), .{texts}) else try .of(arena.allocator(), .{numbers});
+        const bytes = try table.file(.{ .compression = .snappy, .dictionary = if (case.dictionary) .all else .off, .max_page_rows = case.rows, .max_page_bytes = 1 << 24, .checksums = k == 0 }, Table.one_group);
+        defer gpa.free(bytes);
 
-        try tmp.dir.writeFile(io, .{ .sub_path = "page.parquet", .data = output.written() });
+        try tmp.dir.writeFile(io, .{ .sub_path = "page.parquet", .data = bytes });
         const file = try tmp.dir.openFile(io, "page.parquet", .{});
         defer file.close(io);
-        for ([_]bool{ true, false }) |buffered| {
-            var reader = if (buffered) try zparq.openBuffer(gpa, output.written(), .{}) else try zparq.openFile(gpa, io, file, .{});
-            defer reader.deinit();
-            var rows: std.ArrayList(u8) = .empty;
-            defer rows.deinit(gpa);
-            var column = try reader.readColumn(gpa, 0, 0, .{});
-            defer column.deinit(gpa);
-            try appendRows(&rows, .{ .batch = &column, .offset = 0, .len = column.len });
-            try std.testing.expectEqualSlices(u8, expected.items, rows.items);
-            if (buffered) continue;
+        var from_buffer = try zparq.openBuffer(gpa, bytes, .{});
+        defer from_buffer.deinit();
+        try support.expectColumns(&from_buffer, table.columns);
+        var from_file = try zparq.openFile(gpa, io, file, .{});
+        defer from_file.deinit();
+        try support.expectColumns(&from_file, table.columns);
 
-            rows.clearRetainingCapacity();
-            var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{});
-            defer cursor.deinit();
-            while (try cursor.next()) |view| try appendRows(&rows, view);
-            try std.testing.expectEqualSlices(u8, expected.items, rows.items);
-
-            rows.clearRetainingCapacity();
-            var records = try zparq.RecordBatchReader.init(gpa, &reader, .{});
-            defer records.deinit();
-            while (try records.next()) |batch| try appendRows(&rows, batch.columns[0]);
-            try std.testing.expectEqualSlices(u8, expected.items, rows.items);
+        var cursor = try zparq.ColumnCursor.init(&from_file, 0, 0, .{});
+        defer cursor.deinit();
+        var row: usize = 0;
+        while (try cursor.next()) |view| {
+            try support.expectSameSlots(.{ .batch = &table.columns[0], .offset = row, .len = view.len }, view);
+            row += view.len;
         }
+        try std.testing.expectEqual(case.rows, row);
+        var records = try zparq.RecordBatchReader.init(gpa, &from_file, .{});
+        defer records.deinit();
+        row = 0;
+        while (try records.next()) |batch| {
+            try support.expectSameSlots(.{ .batch = &table.columns[0], .offset = row, .len = batch.rows }, batch.columns[0]);
+            row += batch.rows;
+        }
+        try std.testing.expectEqual(case.rows, row);
     }
 }
 
@@ -613,29 +474,19 @@ test "[failure] - [Snappy columns]: honors page and decode limits" {
 test "[integration] - [columns]: dictionary v2 pages preserve nulls across row groups" {
     var reader = try zparq.openBuffer(gpa, dictionary_v2, .{ .max_decode_bytes = 16 * 1024 });
     defer reader.deinit();
-    var batch: zparq.ColumnChunk = .{};
-    defer batch.deinit(gpa);
-    const expected = [_][]const i64{ &.{ 1, 0, 2, 1 }, &.{ 2, 0, 1, 2 }, &.{1} };
-    const dense = [_][]const i64{ &.{ 1, 2, 1 }, &.{ 2, 1, 2 }, &.{1} };
-    const strings = [_][]const ?[]const u8{
-        &.{ comptime support.repeat("a", 100), null, comptime support.repeat("b", 200), comptime support.repeat("a", 100) },
-        &.{ comptime support.repeat("c", 1024), null, comptime support.repeat("d", 2048), comptime support.repeat("c", 1024) },
-        &.{"z"},
-    };
-    try std.testing.expectEqual(expected.len, reader.metadata.row_groups.len);
-    for (expected, dense, 0..) |spaced_values, dense_values, group| {
-        try reader.readColumnInto(gpa, group, 0, .{}, &batch);
-        try support.expectValues(i64, spaced_values, try batch.values(i64));
-        try std.testing.expectEqual(spaced_values.len - dense_values.len, batch.nullCount());
-        if (group < 2) try std.testing.expect(batch.isNull(1));
-        try reader.readColumnInto(gpa, group, 0, .{ .layout = .dense }, &batch);
-        try support.expectValues(i64, dense_values, try batch.values(i64));
-        try reader.readColumnInto(gpa, group, 1, .{}, &batch);
-        for (strings[group], 0..) |value, index| {
-            if (value) |present| {
-                try std.testing.expectEqualStrings(present, batch.byteArray(index));
-            } else try std.testing.expect(batch.isNull(index));
-        }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const table: Table = try .of(arena.allocator(), .{
+        &[_]?i64{ 1, null, 2, 1, 2, null, 1, 2, 1 },
+        &[_]?[]const u8{ comptime support.repeat("a", 100), null, comptime support.repeat("b", 200), comptime support.repeat("a", 100), comptime support.repeat("c", 1024), null, comptime support.repeat("d", 2048), comptime support.repeat("c", 1024), "z" },
+    });
+    try support.expectColumns(&reader, table.columns);
+    const present = [_][]const i64{ &.{ 1, 2, 1 }, &.{ 2, 1, 2 }, &.{1} };
+    try std.testing.expectEqual(present.len, reader.metadata.row_groups.len);
+    for (present, 0..) |values, group| {
+        var batch = try reader.readColumn(gpa, group, 0, .{ .layout = .dense });
+        defer batch.deinit(gpa);
+        try support.expectValues(i64, values, try batch.values(i64));
     }
 }
 
@@ -1247,25 +1098,16 @@ test "[fuzz] - [page reader]: damaged pages read values or a named error without
     });
 }
 
-fn dictionaryChunkFile() !std.Io.Writer.Allocating {
-    var values: zparq.ColumnChunk = .{ .physical_type = .int32, .len = 8, .value_count = 8, .row_count = 8 };
-    defer values.deinit(gpa);
-    try values.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&[_]i32{ 1, 2, 1, 2, 1, 2, 1, 2 }));
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    errdefer out.deinit();
-    var writer = try zparq.writer.Writer.init(gpa, &out.writer, &.{.{ .name = "v", .physical_type = .int32, .nullable = false }}, .{ .compression = .uncompressed, .dictionary = .all, .page_index = false });
-    defer writer.deinit();
-    try writer.beginRowGroup(8);
-    try writer.appendColumn(.{ .batch = &values, .offset = 0, .len = 8 });
-    try writer.endColumn();
-    try writer.finish();
-    return out;
+fn dictionaryChunkFile() ![]u8 {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const table: Table = try .of(arena.allocator(), .{&[_]i32{ 1, 2, 1, 2, 1, 2, 1, 2 }});
+    return table.file(.{ .compression = .uncompressed, .dictionary = .all, .page_index = false }, Table.one_group);
 }
 
 test "[failure] - [dictionary page]: a second dictionary page in a chunk is corrupt" {
-    var out = try dictionaryChunkFile();
-    defer out.deinit();
-    const file = out.written();
+    const file = try dictionaryChunkFile();
+    defer gpa.free(file);
     var original = try zparq.openBuffer(gpa, file, .{});
     defer original.deinit();
     const chunk = original.metadata.row_groups[0].columns[0];
@@ -1291,9 +1133,7 @@ test "[failure] - [dictionary page]: a second dictionary page in a chunk is corr
 }
 
 test "[failure] - [dictionary page]: a dictionary page whose checksum fails is refused, unless checks are off" {
-    var out = try dictionaryChunkFile();
-    defer out.deinit();
-    const file = try gpa.dupe(u8, out.written());
+    const file = try dictionaryChunkFile();
     defer gpa.free(file);
     var original = try zparq.openBuffer(gpa, file, .{});
     const data: usize = @intCast(original.metadata.row_groups[0].columns[0].data_page_offset);

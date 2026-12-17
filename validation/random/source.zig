@@ -9,7 +9,7 @@ const std = @import("std");
 const zparq = @import("zparq");
 const random_arrays = @import("random_arrays");
 
-const cells = @import("../cells.zig");
+const cells = @import("cells");
 const Case = @import("case.zig").Case;
 const Summary = @import("statistics.zig").Summary;
 

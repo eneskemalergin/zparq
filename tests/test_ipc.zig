@@ -7,14 +7,21 @@
 
 const std = @import("std");
 const zparq = @import("zparq");
-const support = @import("../support.zig");
+const cells = @import("cells.zig");
+const support = @import("support.zig");
+
+const FileWriter = zparq.ipc.FileWriter;
+const Options = zparq.RecordBatchReaderOptions;
+const StreamReader = zparq.ipc.StreamReader;
+const StreamWriter = zparq.ipc.StreamWriter;
+const Typed = support.Typed;
 const gpa = std.testing.allocator;
 
-fn fixtureIpc(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.RecordBatchReaderOptions) ![]u8 {
+fn fixtureIpc(allocator: std.mem.Allocator, bytes: []const u8, options: Options) ![]u8 {
     return fixtureIpcWith(allocator, bytes, options, .{});
 }
 
-fn fixtureIpcWith(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.RecordBatchReaderOptions, writer_options: zparq.ipc.WriterOptions) ![]u8 {
+fn fixtureIpcWith(allocator: std.mem.Allocator, bytes: []const u8, options: Options, writer_options: zparq.ipc.WriterOptions) ![]u8 {
     var reader = try zparq.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
     var records = try zparq.RecordBatchReader.init(allocator, &reader, options);
@@ -32,7 +39,7 @@ fn streamIpc(allocator: std.mem.Allocator, stream: *zparq.arrow.Stream, writer_o
     defer schema.release.?(&schema);
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    var writer = try zparq.ipc.StreamWriter.init(allocator, &output.writer, &schema, writer_options);
+    var writer = try StreamWriter.init(allocator, &output.writer, &schema, writer_options);
     defer writer.deinit();
     try writer.writeStream(stream);
     try writer.finish();
@@ -45,14 +52,14 @@ fn streamFile(allocator: std.mem.Allocator, stream: *zparq.arrow.Stream, writer_
     defer schema.release.?(&schema);
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    var writer = try zparq.ipc.FileWriter.init(allocator, &output.writer, &schema, writer_options);
+    var writer = try FileWriter.init(allocator, &output.writer, &schema, writer_options);
     defer writer.deinit();
     try writer.writeStream(stream);
     try writer.finish();
     return allocator.dupe(u8, output.written());
 }
 
-fn fixtureFile(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.RecordBatchReaderOptions, writer_options: zparq.ipc.WriterOptions) ![]u8 {
+fn fixtureFile(allocator: std.mem.Allocator, bytes: []const u8, options: Options, writer_options: zparq.ipc.WriterOptions) ![]u8 {
     var reader = try zparq.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
     var records = try zparq.RecordBatchReader.init(allocator, &reader, options);
@@ -88,7 +95,7 @@ fn readFileRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
 
 fn readRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try zparq.ipc.StreamReader.init(allocator, &source, .{});
+    var reader = try StreamReader.init(allocator, &source, .{});
     var stream = zparq.ipc.exportStream(reader) catch |err| {
         reader.deinit();
         return err;
@@ -107,7 +114,7 @@ fn readRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
 
 fn readArrays(allocator: std.mem.Allocator, bytes: []const u8) !void {
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try zparq.ipc.StreamReader.init(allocator, &source, .{});
+    var reader = try StreamReader.init(allocator, &source, .{});
     defer reader.deinit();
     while (try reader.nextArray()) |array| {
         var owned = array;
@@ -117,7 +124,7 @@ fn readArrays(allocator: std.mem.Allocator, bytes: []const u8) !void {
 
 fn rewriteIpc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try zparq.ipc.StreamReader.init(allocator, &source, .{});
+    var reader = try StreamReader.init(allocator, &source, .{});
     var stream = zparq.ipc.exportStream(reader) catch |err| {
         reader.deinit();
         return err;
@@ -127,7 +134,7 @@ fn rewriteIpc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
 }
 
 test "[property] - [Arrow IPC]: a stream read back writes the same bytes, compressed or not" {
-    const cases = [_]struct { bytes: []const u8, options: zparq.RecordBatchReaderOptions }{
+    const cases = [_]struct { bytes: []const u8, options: Options }{
         .{ .bytes = support.fixtures.flat_plain, .options = .{} },
         .{ .bytes = support.fixtures.nested, .options = .{} },
         .{ .bytes = support.fixtures.logical_types, .options = .{} },
@@ -155,7 +162,7 @@ test "[property] - [Arrow IPC]: a stream read back writes the same bytes, compre
 }
 
 test "[property] - [Arrow IPC file]: a file reads back to the same stream, compressed or not" {
-    const cases = [_]struct { bytes: []const u8, options: zparq.RecordBatchReaderOptions }{
+    const cases = [_]struct { bytes: []const u8, options: Options }{
         .{ .bytes = support.fixtures.flat_plain, .options = .{} },
         .{ .bytes = support.fixtures.nested, .options = .{} },
         .{ .bytes = support.fixtures.dictionary_fallback, .options = .{ .dictionary_fields = &.{0}, .row_groups = &.{0} } },
@@ -237,145 +244,85 @@ test "[failure] - [Arrow IPC]: a compressed body whose decoded size passes the l
     const bytes = try fixtureIpcWith(gpa, support.fixtures.nested, .{}, .{ .compression = .zstd });
     defer gpa.free(bytes);
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{ .max_message_body_bytes = 64 });
+    var reader = try StreamReader.init(gpa, &source, .{ .max_message_body_bytes = 64 });
     defer reader.deinit();
     try std.testing.expectError(error.BodyTooLarge, reader.nextArray());
 }
 
-fn columnsIpc(sliced: bool) ![]u8 {
-    const int_values: []const i32 = if (sliced) &.{ 10, 11, 12, 13, 14, 15 } else &.{ 12, 13, 14 };
-    const int_validity: []const u8 = if (sliced) &.{0x2d} else &.{0x03};
-    const int_offset: i64 = if (sliced) 2 else 0;
-    const int_nulls: i64 = if (sliced) -1 else 1;
-    const text_offsets: []const i32 = if (sliced) &.{ 0, 1, 3, 3, 7, 8 } else &.{ 0, 2, 2, 6 };
-    const text: []const u8 = if (sliced) "abbdddde" else "bbdddd";
-    const text_offset: i64 = if (sliced) 1 else 0;
-    const list_offsets: []const i32 = if (sliced) &.{ 0, 2, 2, 5, 7 } else &.{ 0, 0, 3, 5 };
-    const list_items: []const i32 = if (sliced) &.{ 1, 2, 3, 4, 5, 6, 7 } else &.{ 3, 4, 5, 6, 7 };
-    const list_offset: i64 = if (sliced) 1 else 0;
-    const flag_bits: []const u8 = if (sliced) &.{0x2d} else &.{0x05};
-    const flag_offset: i64 = if (sliced) 3 else 0;
-
-    var int_buffers = [2]?*const anyopaque{ int_validity.ptr, int_values.ptr };
-    var int_array: zparq.arrow.Array = .{ .length = 3, .null_count = int_nulls, .offset = int_offset, .n_buffers = 2, .buffers = &int_buffers };
-    var text_buffers = [3]?*const anyopaque{ null, text_offsets.ptr, text.ptr };
-    var text_array: zparq.arrow.Array = .{ .length = 3, .null_count = 0, .offset = text_offset, .n_buffers = 3, .buffers = &text_buffers };
-    var item_buffers = [2]?*const anyopaque{ null, list_items.ptr };
-    var item_array: zparq.arrow.Array = .{ .length = @intCast(list_items.len), .null_count = 0, .n_buffers = 2, .buffers = &item_buffers };
-    var list_buffers = [2]?*const anyopaque{ null, list_offsets.ptr };
-    var list_children = [1]*zparq.arrow.Array{&item_array};
-    var list_array: zparq.arrow.Array = .{ .length = 3, .null_count = 0, .offset = list_offset, .n_buffers = 2, .buffers = &list_buffers, .n_children = 1, .children = &list_children };
-    var bool_buffers = [2]?*const anyopaque{ null, flag_bits.ptr };
-    var bool_array: zparq.arrow.Array = .{ .length = 3, .null_count = 0, .offset = flag_offset, .n_buffers = 2, .buffers = &bool_buffers };
-
-    var root_buffers = [1]?*const anyopaque{null};
-    var root_children = [4]*zparq.arrow.Array{ &int_array, &text_array, &list_array, &bool_array };
-    const root_array: zparq.arrow.Array = .{ .length = 3, .n_buffers = 1, .buffers = &root_buffers, .n_children = 4, .children = &root_children };
-
-    var item_schema: zparq.arrow.Schema = .{ .format = "i", .name = "item", .flags = 2 };
-    var list_schema_children = [1]*zparq.arrow.Schema{&item_schema};
-    var list_schema: zparq.arrow.Schema = .{ .format = "+l", .name = "c", .flags = 2, .n_children = 1, .children = &list_schema_children };
-    var int_schema: zparq.arrow.Schema = .{ .format = "i", .name = "a", .flags = 2 };
-    var text_schema: zparq.arrow.Schema = .{ .format = "u", .name = "b", .flags = 2 };
-    var bool_schema: zparq.arrow.Schema = .{ .format = "b", .name = "d", .flags = 2 };
-    var schema_children = [4]*zparq.arrow.Schema{ &int_schema, &text_schema, &list_schema, &bool_schema };
-    const root_schema: zparq.arrow.Schema = .{ .format = "+s", .n_children = 4, .children = &schema_children };
-
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
-    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root_schema, .{});
+fn tableIpc(arena: std.mem.Allocator, table: *const Typed) ![]const u8 {
+    var output: std.Io.Writer.Allocating = .init(arena);
+    var writer: StreamWriter = try .init(gpa, &output.writer, &table.schema, .{});
     defer writer.deinit();
-    try writer.writeArray(&root_array);
+    if (table.array.length > 0) try writer.writeArray(&table.array);
     try writer.finish();
-    return gpa.dupe(u8, output.written());
+    return output.written();
 }
 
 test "[property] - [Arrow IPC]: sliced and unaligned inputs write the bytes of their materialized values" {
-    const sliced = try columnsIpc(true);
-    defer gpa.free(sliced);
-    const materialized = try columnsIpc(false);
-    defer gpa.free(materialized);
-    try std.testing.expectEqualSlices(u8, materialized, sliced);
-    try std.testing.expectEqual(@as(usize, 3), try readRows(gpa, sliced));
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const flags = Typed.nullable;
+    const sliced: *Typed = try .table(a, 3, &.{
+        try .make(a, "i", "a", 3, &.{ &[_]u8{0b101101}, &[_]i32{ 10, 11, 12, 13, 14, 15 } }, .{ .flags = flags, .nulls = -1, .offset = 2 }),
+        try .make(a, "u", "b", 3, &.{ null, &[_]i32{ 0, 1, 3, 3, 7, 8 }, "abbdddde" }, .{ .flags = flags, .offset = 1 }),
+        try .make(a, "+l", "c", 3, &.{ null, &[_]i32{ 0, 2, 2, 5, 7 } }, .{ .flags = flags, .offset = 1, .children = &.{try .make(a, "i", "item", 7, &.{ null, &[_]i32{ 1, 2, 3, 4, 5, 6, 7 } }, .{ .flags = flags })} }),
+        try .make(a, "b", "d", 3, &.{ null, &[_]u8{0b101101} }, .{ .flags = flags, .offset = 3 }),
+    });
+    const materialized: *Typed = try .table(a, 3, &.{
+        try .make(a, "i", "a", 3, &.{ &[_]u8{0b011}, &[_]i32{ 12, 13, 14 } }, .{ .flags = flags, .nulls = 1 }),
+        try .make(a, "u", "b", 3, &.{ null, &[_]i32{ 0, 2, 2, 6 }, "bbdddd" }, .{ .flags = flags }),
+        try .make(a, "+l", "c", 3, &.{ null, &[_]i32{ 0, 0, 3, 5 } }, .{ .flags = flags, .children = &.{try .make(a, "i", "item", 5, &.{ null, &[_]i32{ 3, 4, 5, 6, 7 } }, .{ .flags = flags })} }),
+        try .make(a, "b", "d", 3, &.{ null, &[_]u8{0b101} }, .{ .flags = flags }),
+    });
+    const bytes = try tableIpc(a, sliced);
+    try std.testing.expectEqualSlices(u8, try tableIpc(a, materialized), bytes);
+    try std.testing.expectEqual(3, try readRows(gpa, bytes));
 }
 
-test "[unit] - [Arrow IPC]: a map's keys-sorted flag reads back as it was written" {
-    inline for (.{ @as(i64, 0), @as(i64, 4) }) |sorted| {
-        var key: zparq.arrow.Schema = .{ .format = "i", .name = "key" };
-        var value: zparq.arrow.Schema = .{ .format = "i", .name = "value", .flags = 2 };
-        var entry_children = [2]*zparq.arrow.Schema{ &key, &value };
-        var entries: zparq.arrow.Schema = .{ .format = "+s", .name = "entries", .n_children = 2, .children = &entry_children };
-        var map_children = [1]*zparq.arrow.Schema{&entries};
-        var map: zparq.arrow.Schema = .{ .format = "+m", .name = "m", .flags = 2 | sorted, .n_children = 1, .children = &map_children };
-        var root_children = [1]*zparq.arrow.Schema{&map};
-        const root: zparq.arrow.Schema = .{ .format = "+s", .n_children = 1, .children = &root_children };
-
-        var output: std.Io.Writer.Allocating = .init(gpa);
-        defer output.deinit();
-        var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
-        defer writer.deinit();
-        try writer.finish();
-
-        var source = std.Io.Reader.fixed(output.written());
-        var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{});
-        defer reader.deinit();
-        var schema = try reader.arrowSchema();
-        defer schema.release.?(&schema);
-        try std.testing.expectEqual(sorted, schema.children.?[0].flags & 4);
-    }
-}
-
-test "[failure] - [Arrow IPC]: null, duration, interval, union, fixed-size list, run-end, and list view fields are refused by name" {
-    const formats = [_][:0]const u8{ "n", "tDs", "tDn", "tiM", "tiD", "tin", "+ud:0,1", "+us:0,1", "+w:4", "+r", "+vl", "+vL" };
-    for (formats) |format| {
-        var child: zparq.arrow.Schema = .{ .format = format.ptr, .name = "value", .flags = 2 };
-        var children = [_]*zparq.arrow.Schema{&child};
-        const root: zparq.arrow.Schema = .{ .format = "+s", .n_children = 1, .children = &children };
-        var output: std.Io.Writer.Allocating = .init(gpa);
-        defer output.deinit();
-        try std.testing.expectError(error.UnsupportedType, zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{}));
-        try std.testing.expectError(error.UnsupportedType, zparq.ipc.FileWriter.init(gpa, &output.writer, &root, .{}));
-    }
-}
-
-test "[unit] - [Arrow IPC]: decimal256 values read back as they were written" {
-    var values: [4][32]u8 = undefined;
-    for (&values, [_]i256{ 7, 0, -2, (@as(i256, 1) << 200) + 5 }) |*bytes, value| std.mem.writeInt(i256, bytes, value, .little);
-    const validity = [_]u8{0x0d};
-    var buffers = [2]?*const anyopaque{ &validity, &values };
-    var column: zparq.arrow.Array = .{ .length = 4, .null_count = 1, .n_buffers = 2, .buffers = &buffers };
-    var root_buffers = [1]?*const anyopaque{null};
-    var root_children = [1]*zparq.arrow.Array{&column};
-    const root_array: zparq.arrow.Array = .{ .length = 4, .n_buffers = 1, .buffers = &root_buffers, .n_children = 1, .children = &root_children };
-    var child: zparq.arrow.Schema = .{ .format = "d:76,10,256", .name = "amount", .flags = 2 };
-    var schema_children = [1]*zparq.arrow.Schema{&child};
-    const root_schema: zparq.arrow.Schema = .{ .format = "+s", .n_children = 1, .children = &schema_children };
-
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
-    {
-        var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root_schema, .{});
-        defer writer.deinit();
-        try writer.writeArray(&root_array);
-        try writer.finish();
-    }
-    var source = std.Io.Reader.fixed(output.written());
-    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{});
+fn expectReadBack(arena: std.mem.Allocator, table: *const Typed) !void {
+    var source: std.Io.Reader = .fixed(try tableIpc(arena, table));
+    var reader: StreamReader = try .init(gpa, &source, .{});
     defer reader.deinit();
     var schema = try reader.arrowSchema();
     defer schema.release.?(&schema);
-    try std.testing.expectEqualStrings("d:76,10,256", std.mem.span(schema.children.?[0].format.?));
-    var array = (try reader.nextArray()).?;
-    defer array.release.?(&array);
-    const read = array.children.?[0];
-    try std.testing.expectEqual(@as(i64, 4), read.length);
-    try std.testing.expectEqual(@as(i64, 1), read.null_count);
-    const data: [*]const u8 = @ptrCast(read.buffers.?[1].?);
-    for (0..4) |row| {
-        try std.testing.expectEqual(row != 1, support.validAt(read, row));
-        if (row != 1) try std.testing.expectEqualSlices(u8, &values[row], data[row * 32 ..][0..32]);
+    try std.testing.expect(cells.isType(&table.schema, &schema));
+    try std.testing.expectEqual(table.schema.children.?[0].flags, schema.children.?[0].flags);
+    while (try reader.nextArray()) |next| {
+        var array = next;
+        defer array.release.?(&array);
+        try std.testing.expectEqual(table.array.length, array.length);
+        try std.testing.expect(cells.countsNulls(&schema, &array));
+        try std.testing.expectEqual(null, cells.difference(.of(&table.schema, &table.array, 0), .of(&schema, &array, 0), @intCast(array.length), null));
     }
-    try std.testing.expectEqual(@as(?zparq.arrow.Array, null), try reader.nextArray());
+}
+
+test "[unit] - [Arrow IPC]: a map's keys-sorted flag, decimal256, and the greatest fixed width read back as written" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const keys_sorted = 4;
+    for ([_]i64{ 0, keys_sorted }) |sorted| {
+        const key: *Typed = try .make(a, "i", "key", 0, &.{}, .{});
+        const value: *Typed = try .make(a, "i", "value", 0, &.{}, .{ .flags = Typed.nullable });
+        const entries: *Typed = try .make(a, "+s", "entries", 0, &.{}, .{ .children = &.{ key, value } });
+        try expectReadBack(a, try .table(a, 0, &.{try .make(a, "+m", "m", 0, &.{}, .{ .flags = Typed.nullable | sorted, .children = &.{entries} })}));
+    }
+    const amounts = [_]i256{ 7, 0, -2, (@as(i256, 1) << 200) + 5 };
+    try expectReadBack(a, try .table(a, 4, &.{try .make(a, "d:76,10,256", "amount", 4, &.{ &[_]u8{0b1101}, &amounts }, .{ .flags = Typed.nullable, .nulls = 1 })}));
+    try expectReadBack(a, try .table(a, 0, &.{try .make(a, "w:2147483647", "value", 0, &.{}, .{})}));
+}
+
+test "[failure] - [Arrow IPC]: null, duration, interval, union, fixed-size list, run-end, and list view fields are refused by name" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][*:0]const u8{ "n", "tDs", "tDn", "tiM", "tiD", "tin", "+ud:0,1", "+us:0,1", "+w:4", "+r", "+vl", "+vL" }) |format| {
+        const table: *Typed = try .table(a, 0, &.{try .make(a, format, "value", 0, &.{}, .{ .flags = Typed.nullable })});
+        var output: std.Io.Writer.Allocating = .init(a);
+        try std.testing.expectError(error.UnsupportedType, StreamWriter.init(gpa, &output.writer, &table.schema, .{}));
+        try std.testing.expectError(error.UnsupportedType, FileWriter.init(gpa, &output.writer, &table.schema, .{}));
+    }
 }
 
 test "[edge] - [Arrow IPC]: a stream with no batches reads as an empty stream" {
@@ -389,7 +336,7 @@ test "[edge] - [Arrow IPC]: a stream with no batches reads as an empty stream" {
     var schema: zparq.arrow.Schema = .{};
     try std.testing.expectEqual(@as(c_int, 0), stream.get_schema.?(&stream, &schema));
     defer schema.release.?(&schema);
-    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &schema, .{});
+    var writer = try StreamWriter.init(gpa, &output.writer, &schema, .{});
     defer writer.deinit();
     try writer.finish();
     try std.testing.expectEqual(@as(usize, 0), try readRows(gpa, output.written()));
@@ -461,7 +408,7 @@ test "[failure] - [Arrow IPC]: a read that fails inside a message is reported as
     defer gpa.free(bytes);
     var buffer: [64]u8 = undefined;
     var source = FailingReader.init(bytes, firstBatchBody(bytes, 0) + 1, &buffer);
-    var reader = try zparq.ipc.StreamReader.init(gpa, &source.interface, .{});
+    var reader = try StreamReader.init(gpa, &source.interface, .{});
     defer reader.deinit();
     try std.testing.expectError(error.ReadFailed, reader.nextArray());
 }
@@ -470,7 +417,7 @@ test "[failure] - [Arrow IPC]: a stream that ends inside a message is refused as
     const bytes = try fixtureIpc(gpa, support.fixtures.nested, .{});
     defer gpa.free(bytes);
     var source = std.Io.Reader.fixed(bytes[0 .. firstBatchBody(bytes, 0) + 1]);
-    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{});
+    var reader = try StreamReader.init(gpa, &source, .{});
     defer reader.deinit();
     try std.testing.expectError(error.TruncatedStream, reader.nextArray());
 }
@@ -486,7 +433,7 @@ test "[failure] - [Arrow IPC]: a compressed buffer whose declared length is wron
     const declared = std.mem.readInt(i64, bytes[frame - 8 ..][0..8], .little);
     std.mem.writeInt(i64, damaged[frame - 8 ..][0..8], declared + 1, .little);
     var source = std.Io.Reader.fixed(damaged);
-    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{});
+    var reader = try StreamReader.init(gpa, &source, .{});
     defer reader.deinit();
     try std.testing.expectError(error.InvalidBody, reader.nextArray());
 }
@@ -495,7 +442,7 @@ test "[failure] - [Arrow IPC]: a body over the reader's limit is refused before 
     const bytes = try fixtureIpc(gpa, support.fixtures.flat_plain, .{});
     defer gpa.free(bytes);
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{ .max_message_body_bytes = 1 });
+    var reader = try StreamReader.init(gpa, &source, .{ .max_message_body_bytes = 1 });
     defer reader.deinit();
     try std.testing.expectError(error.BodyTooLarge, reader.nextArray());
 }
@@ -505,11 +452,11 @@ test "[failure] - [Arrow IPC]: a stream without the continuation marker is refus
     defer gpa.free(bytes);
     const legacy = bytes[4..];
     var source = std.Io.Reader.fixed(legacy);
-    try std.testing.expectError(error.InvalidStream, zparq.ipc.StreamReader.init(gpa, &source, .{}));
+    try std.testing.expectError(error.InvalidStream, StreamReader.init(gpa, &source, .{}));
 }
 
 test "[failure] - [Arrow IPC]: an allocation failure at any point leaks nothing" {
-    const options: zparq.RecordBatchReaderOptions = .{ .dictionary_fields = &.{1} };
+    const options: Options = .{ .dictionary_fields = &.{1} };
     var counted: std.heap.DebugAllocator(.{}) = .init;
     var counting = std.testing.FailingAllocator.init(counted.allocator(), .{});
     const bytes = try fixtureIpc(counting.allocator(), support.fixtures.dictionary_v2, options);
@@ -529,7 +476,7 @@ test "[failure] - [Arrow IPC]: an allocation failure at any point leaks nothing"
 }
 
 test "[failure] - [Arrow IPC]: an allocation failure while compressing leaks nothing" {
-    const options: zparq.RecordBatchReaderOptions = .{};
+    const options: Options = .{};
     for ([_]zparq.ipc.BodyCodec{ .zstd, .lz4_frame }) |codec| {
         const writer_options: zparq.ipc.WriterOptions = .{ .compression = codec };
         var counted: std.heap.DebugAllocator(.{}) = .init;
@@ -562,7 +509,7 @@ fn repeatedDictionaryFile(allocator: std.mem.Allocator, times: usize) ![]u8 {
     defer array.release.?(&array);
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    var writer = try zparq.ipc.FileWriter.init(allocator, &output.writer, &schema, .{});
+    var writer = try FileWriter.init(allocator, &output.writer, &schema, .{});
     defer writer.deinit();
     for (0..times) |_| try writer.writeArray(&array);
     try writer.finish();
@@ -581,172 +528,73 @@ test "[edge] - [Arrow IPC file]: batches that repeat a dictionary write it once"
 }
 
 test "[failure] - [Arrow IPC file]: a batch whose dictionary differs from an earlier one is refused" {
-    const options: zparq.RecordBatchReaderOptions = .{ .dictionary_fields = &.{0} };
+    const options: Options = .{ .dictionary_fields = &.{0} };
     try std.testing.expectError(error.DictionaryReplacement, fixtureFile(gpa, support.fixtures.dictionary_fallback, options, .{}));
     const stream = try fixtureIpc(gpa, support.fixtures.dictionary_fallback, options);
     defer gpa.free(stream);
     try std.testing.expectEqual(@as(usize, 3000), try readRows(gpa, stream));
 }
 
-test "[edge] - [Arrow IPC]: values of the greatest fixed width have a schema" {
-    var value: zparq.arrow.Schema = .{ .format = "w:2147483647", .name = "value" };
-    var children = [_]*zparq.arrow.Schema{&value};
-    const root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .n_children = 1, .children = &children };
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
-    var writer: zparq.ipc.StreamWriter = try .init(gpa, &output.writer, &root, .{});
-    defer writer.deinit();
-    try writer.finish();
-    var input: std.Io.Reader = .fixed(output.written());
-    var reader: zparq.ipc.StreamReader = try .init(gpa, &input, .{});
-    defer reader.deinit();
-    var read = try reader.arrowSchema();
-    defer read.release.?(&read);
-    try std.testing.expectEqualStrings("w:2147483647", std.mem.span(read.children.?[0].format.?));
-}
-
 test "[failure] - [Arrow IPC]: a schema whose parsed fields pass the metadata limit is refused" {
-    const count = 2000;
-    var names: [count][8:0]u8 = undefined;
-    var children: [count]zparq.arrow.Schema = undefined;
-    var child_pointers: [count]*zparq.arrow.Schema = undefined;
-    for (&children, &child_pointers, 0..) |*child, *pointer, i| {
-        const text = try std.fmt.bufPrint(names[i][0..7], "f{d}", .{i});
-        names[i][text.len] = 0;
-        child.* = .{ .format = "i", .name = &names[i] };
-        pointer.* = child;
-    }
-    var root: zparq.arrow.Schema = .{ .format = "+s", .n_children = count, .children = &child_pointers };
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
-    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
-    defer writer.deinit();
-    try writer.finish();
-    const bytes = output.written();
-
-    var source = std.Io.Reader.fixed(bytes);
-    var reader = try zparq.ipc.StreamReader.init(gpa, &source, .{});
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var columns: [2000]*Typed = undefined;
+    for (&columns, 0..) |*column, i| column.* = try .make(a, "i", (try std.fmt.allocPrintSentinel(a, "f{d}", .{i}, 0)).ptr, 0, &.{}, .{});
+    const bytes = try tableIpc(a, try .table(a, 0, &columns));
+    var source: std.Io.Reader = .fixed(bytes);
+    var reader: StreamReader = try .init(gpa, &source, .{});
     reader.deinit();
-    var refused = std.Io.Reader.fixed(bytes);
-    try std.testing.expectError(error.MetadataTooLarge, zparq.ipc.StreamReader.init(gpa, &refused, .{ .max_message_metadata_bytes = bytes.len }));
+    var refused: std.Io.Reader = .fixed(bytes);
+    try std.testing.expectError(error.MetadataTooLarge, StreamReader.init(gpa, &refused, .{ .max_message_metadata_bytes = bytes.len }));
 }
 
-test "[failure] - [Arrow IPC]: an offsets buffer whose interior leaves the value range is refused" {
-    const offsets = [_]i32{ 1, std.math.minInt(i32), 5 };
-    const data = [_]u8{ 'a', 'b', 'c', 'd', 'e', 'f' };
-    const buffers = [_]?*const anyopaque{ null, &offsets, &data };
-    var text: zparq.arrow.Schema = .{ .format = "u", .name = "text", .flags = 0 };
-    var children = [_]*zparq.arrow.Schema{&text};
-    var root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
-    var text_array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 3, .buffers = &buffers };
-    var child_arrays = [_]*zparq.arrow.Array{&text_array};
-    var root_array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 1, .n_children = 1, .children = &child_arrays };
+fn expectRefused(table: *const Typed) !void {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
+    var writer: StreamWriter = try .init(gpa, &output.writer, &table.schema, .{});
     defer writer.deinit();
-    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
+    try std.testing.expectError(error.InvalidArray, writer.writeArray(&table.array));
 }
 
-test "[failure] - [Arrow IPC]: an offsets buffer that decreases from base zero is refused" {
-    const offsets = [_]i32{ 0, 5, 3 };
-    const data = [_]u8{ 'a', 'b', 'c' };
-    const buffers = [_]?*const anyopaque{ null, &offsets, &data };
-    var text: zparq.arrow.Schema = .{ .format = "u", .name = "text", .flags = 0 };
-    var children = [_]*zparq.arrow.Schema{&text};
-    var root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
-    var text_array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 3, .buffers = &buffers };
-    var child_arrays = [_]*zparq.arrow.Array{&text_array};
-    var root_array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 1, .n_children = 1, .children = &child_arrays };
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
-    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
-    defer writer.deinit();
-    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
-}
-
-test "[failure] - [Arrow IPC]: a children pointer that is null while children are counted is refused" {
-    var text: zparq.arrow.Schema = .{ .format = "u", .name = "text", .flags = 0 };
-    var children = [_]*zparq.arrow.Schema{&text};
-    var root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
-    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
-    defer writer.deinit();
-    var root_array: zparq.arrow.Array = .{ .length = 2, .n_children = 1 };
-    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
-
-    var counted: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1 };
-    var no_children: std.Io.Writer.Allocating = .init(gpa);
-    defer no_children.deinit();
-    try std.testing.expectError(error.InvalidSchema, zparq.ipc.StreamWriter.init(gpa, &no_children.writer, &counted, .{}));
-}
-
-test "[failure] - [Arrow IPC]: a child array shorter than what its parent uses is refused" {
-    const offsets = [_]i32{ 0, 1, 3 };
-    const values = [_]i32{ 7, 8, 9, 10 };
-    const list_buffers = [_]?*const anyopaque{ null, &offsets };
-    const value_buffers = [_]?*const anyopaque{ null, &values };
-    var number: zparq.arrow.Schema = .{ .format = "i", .name = "number", .flags = 0 };
-    var element = [_]*zparq.arrow.Schema{&number};
-    var list: zparq.arrow.Schema = .{ .format = "+l", .name = "list", .flags = 0, .n_children = 1, .children = &element };
-    var children = [_]*zparq.arrow.Schema{ &number, &list };
-    const root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 2, .children = &children };
-    for ([_][2]i64{ .{ 2, 3 }, .{ 1, 3 }, .{ 2, 2 }, .{ -1, 3 } }, 0..) |lengths, case| {
-        var number_array: zparq.arrow.Array = .{ .length = lengths[0], .n_buffers = 2, .buffers = &value_buffers };
-        var element_array: zparq.arrow.Array = .{ .length = lengths[1], .n_buffers = 2, .buffers = &value_buffers };
-        var elements = [_]*zparq.arrow.Array{&element_array};
-        var list_array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 2, .buffers = &list_buffers, .n_children = 1, .children = &elements };
-        var arrays = [_]*zparq.arrow.Array{ &number_array, &list_array };
-        const table: zparq.arrow.Array = .{ .length = 2, .n_buffers = 1, .n_children = 2, .children = &arrays };
-        var output: std.Io.Writer.Allocating = .init(gpa);
-        defer output.deinit();
-        var writer: zparq.ipc.StreamWriter = try .init(gpa, &output.writer, &root, .{});
-        defer writer.deinit();
-        try if (case == 0) writer.writeArray(&table) else std.testing.expectError(error.InvalidArray, writer.writeArray(&table));
+test "[failure] - [Arrow IPC]: arrays whose offsets or views leave their buffers are refused" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][3]i32{ .{ 1, std.math.minInt(i32), 5 }, .{ 0, 5, 3 } }) |offsets| {
+        try expectRefused(try .table(a, 2, &.{try .make(a, "u", "text", 2, &.{ null, &offsets, "abcdef" }, .{})}));
     }
+    const text: *Typed = try .texts(a, "vu", "text", &.{"0123456789abcdefgh"});
+    const table: *Typed = try .table(a, 1, &.{text});
+    try expectReadBack(a, table);
+    const view: *cells.View = @ptrCast(@alignCast(@constCast(text.array.buffers.?[1].?)));
+    view.offset = 4;
+    try expectRefused(table);
+    view.offset = 0;
+    text.array.buffers = &.{ null, view, "0123456789abcdefgh", null };
+    try expectRefused(table);
 }
 
-test "[failure] - [Arrow IPC]: a view array without its sizes buffer is refused" {
-    const validity = [_]u8{0x0f};
-    var views: [16]u8 = @splat(0);
-    std.mem.writeInt(i32, views[0..4], 3, .little);
-    @memcpy(views[4..7], "abc");
-    const data = [_]u8{ 'a', 'b', 'c', 'd', 'e', 'f' };
-    const buffers = [_]?*const anyopaque{ &validity, &views, &data, null };
-    var text: zparq.arrow.Schema = .{ .format = "vu", .name = "text", .flags = 2 };
-    var children = [_]*zparq.arrow.Schema{&text};
-    var root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
-    var text_array: zparq.arrow.Array = .{ .length = 1, .n_buffers = 4, .buffers = &buffers };
-    var child_arrays = [_]*zparq.arrow.Array{&text_array};
-    var root_array: zparq.arrow.Array = .{ .length = 1, .n_buffers = 1, .n_children = 1, .children = &child_arrays };
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
-    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
-    defer writer.deinit();
-    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
-}
-
-test "[failure] - [Arrow IPC]: a view that names bytes past its data buffer is refused" {
-    const validity = [_]u8{0x0f};
-    var views: [16]u8 = @splat(0);
-    std.mem.writeInt(i32, views[0..4], 18, .little);
-    @memcpy(views[4..8], "0123");
-    std.mem.writeInt(i32, views[12..16], 4, .little);
-    const data = "0123456789abcdefgh";
-    const sizes = [_]i64{data.len};
-    const buffers = [_]?*const anyopaque{ &validity, &views, data, &sizes };
-    var text: zparq.arrow.Schema = .{ .format = "vu", .name = "text", .flags = 2 };
-    var children = [_]*zparq.arrow.Schema{&text};
-    var root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
-    var text_array: zparq.arrow.Array = .{ .length = 1, .n_buffers = 4, .buffers = &buffers };
-    var child_arrays = [_]*zparq.arrow.Array{&text_array};
-    var root_array: zparq.arrow.Array = .{ .length = 1, .n_buffers = 1, .n_children = 1, .children = &child_arrays };
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
-    var writer = try zparq.ipc.StreamWriter.init(gpa, &output.writer, &root, .{});
-    defer writer.deinit();
-    try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
+test "[failure] - [Arrow IPC]: child arrays that are missing or shorter than what their parent uses are refused" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const values = [_]i32{ 7, 8, 9, 10 };
+    const element: *Typed = try .make(a, "i", "element", 3, &.{ null, &values }, .{});
+    const number: *Typed = try .make(a, "i", "number", 2, &.{ null, &values }, .{});
+    const list: *Typed = try .make(a, "+l", "list", 2, &.{ null, &[_]i32{ 0, 1, 3 } }, .{ .children = &.{element} });
+    const table: *Typed = try .table(a, 2, &.{ number, list });
+    try expectReadBack(a, table);
+    for ([_][2]i64{ .{ 1, 3 }, .{ 2, 2 }, .{ -1, 3 } }) |lengths| {
+        number.array.length = lengths[0];
+        element.array.length = lengths[1];
+        try expectRefused(table);
+    }
+    table.array.children = null;
+    try expectRefused(table);
+    table.schema.children = null;
+    var output: std.Io.Writer.Allocating = .init(a);
+    try std.testing.expectError(error.InvalidSchema, StreamWriter.init(gpa, &output.writer, &table.schema, .{}));
 }
 
 const IpcSeeds = struct { inputs: []const []const u8 };
@@ -755,7 +603,7 @@ const IpcKind = enum { stream, file };
 
 const string_field = 5;
 
-fn writeFixture(allocator: std.mem.Allocator, kind: IpcKind, bytes: []const u8, options: zparq.RecordBatchReaderOptions) ![]u8 {
+fn writeFixture(allocator: std.mem.Allocator, kind: IpcKind, bytes: []const u8, options: Options) ![]u8 {
     return switch (kind) {
         .stream => fixtureIpcWith(allocator, bytes, options, .{}),
         .file => fixtureFile(allocator, bytes, options, .{}),

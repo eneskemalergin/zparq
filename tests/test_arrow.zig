@@ -7,7 +7,12 @@
 
 const std = @import("std");
 const zparq = @import("zparq");
-const support = @import("../support.zig");
+const cells = @import("cells.zig");
+const support = @import("support.zig");
+
+const Arrow = zparq.arrow;
+const RecordBatchReader = zparq.RecordBatchReader;
+const Typed = support.Typed;
 const gpa = std.testing.allocator;
 
 fn roundtrip(allocator: std.mem.Allocator) !void {
@@ -16,13 +21,13 @@ fn roundtrip(allocator: std.mem.Allocator) !void {
     for (0..reader.metadata.columns.len) |column| {
         var batch = try reader.readColumn(allocator, 0, column, .{});
         defer batch.deinit(allocator);
-        var exported = try zparq.arrow.exportBatch(allocator, &batch, "value");
+        var exported = try Arrow.exportBatch(allocator, &batch, "value");
         defer exported.deinit();
         try std.testing.expectEqual(@as(usize, 0), batch.valueCount());
         exported.array.offset = 1;
         exported.array.length = 5;
         exported.array.null_count = -1;
-        var copied = try zparq.arrow.importArray(allocator, &exported.array, &exported.schema);
+        var copied = try Arrow.importArray(allocator, &exported.array, &exported.schema);
         defer copied.deinit(allocator);
         var expected = try reader.readColumn(allocator, 0, column, .{});
         defer expected.deinit(allocator);
@@ -44,20 +49,20 @@ fn roundtrip(allocator: std.mem.Allocator) !void {
 }
 
 fn recordStreamRows(allocator: std.mem.Allocator, reader: *const zparq.Reader, fields: []const usize, max_rows: usize) !i64 {
-    var records = try zparq.RecordBatchReader.init(allocator, reader, .{ .fields = fields, .max_rows = max_rows });
-    var stream = zparq.arrow.exportRecordStream(records) catch |err| {
+    var records: RecordBatchReader = try .init(allocator, reader, .{ .fields = fields, .max_rows = max_rows });
+    var stream = Arrow.exportRecordStream(records) catch |err| {
         records.deinit();
         return err;
     };
     defer stream.release.?(&stream);
-    var schema: zparq.arrow.Schema = .{};
+    var schema: Arrow.Schema = .{};
     if (stream.get_schema.?(&stream, &schema) != 0) return streamFailure(&stream);
     defer schema.release.?(&schema);
     const field_count = if (fields.len == 0) reader.metadata.schema[0].num_children else fields.len;
     try std.testing.expectEqual(@as(i64, @intCast(field_count)), schema.n_children);
     var rows: i64 = 0;
     while (true) {
-        var array: zparq.arrow.Array = .{};
+        var array: Arrow.Array = .{};
         if (stream.get_next.?(&stream, &array) != 0) return streamFailure(&stream);
         const release = array.release orelse break;
         defer release(&array);
@@ -67,68 +72,65 @@ fn recordStreamRows(allocator: std.mem.Allocator, reader: *const zparq.Reader, f
     return rows;
 }
 
-fn streamFailure(stream: *zparq.arrow.Stream) anyerror {
+fn streamFailure(stream: *Arrow.Stream) anyerror {
     if (std.mem.eql(u8, std.mem.span(stream.get_last_error.?(stream).?), "OutOfMemory")) return error.OutOfMemory;
     return error.TestUnexpectedResult;
 }
 
-fn sameRows(schema: *const zparq.arrow.Schema, expected: *const zparq.arrow.Array, start: usize, streamed: *const zparq.arrow.Array) bool {
-    const format = std.mem.span(schema.format.?);
-    const len: usize = @intCast(streamed.length);
-    for (0..len) |i| if (support.validAt(expected, start + i) != support.validAt(streamed, i)) return false;
-    if (std.mem.eql(u8, format, "+s")) {
-        if (expected.n_children != streamed.n_children) return false;
-        return for (0..@intCast(streamed.n_children)) |i| {
-            if (!sameRows(schema.children.?[i], expected.children.?[i], start, streamed.children.?[i])) break false;
-        } else true;
+fn expectStreamMatchesRecords(reader: *zparq.Reader, group: usize) !void {
+    var whole = try zparq.readRowGroup(gpa, reader, group);
+    defer whole.deinit();
+    var records: RecordBatchReader = try .init(gpa, reader, .{ .row_groups = &.{group}, .max_rows = 1000 });
+    defer records.deinit();
+    var schema = try records.arrowSchema();
+    defer schema.release.?(&schema);
+    try std.testing.expect(cells.isType(&whole.schema, &schema));
+    var row: usize = 0;
+    while (try records.nextArray()) |next| {
+        var array = next;
+        defer array.release.?(&array);
+        try std.testing.expect(cells.countsNulls(&schema, &array));
+        try expectRows(&whole, row, &array);
+        row += @intCast(array.length);
     }
-    const a: [*]const u8 = @ptrCast(expected.buffers.?[1].?);
-    const b: [*]const u8 = @ptrCast(streamed.buffers.?[1].?);
-    if (std.mem.eql(u8, format, "b")) return for (0..len) |i| {
-        const row = start + i;
-        if (a[row / 8] >> @intCast(row % 8) & 1 != b[i / 8] >> @intCast(i % 8) & 1) break false;
-    } else true;
-    const has_offsets = for ([_][]const u8{ "+l", "+m", "z", "u" }) |known| {
-        if (std.mem.eql(u8, format, known)) break true;
-    } else false;
-    if (!has_offsets) {
-        const width = support.fixedWidth(format);
-        return std.mem.eql(u8, a[start * width ..][0 .. len * width], b[0 .. len * width]);
-    }
-    const first = support.offsetAt(a, start, false);
-    for (0..len + 1) |i| if (support.offsetAt(a, start + i, false) - first != support.offsetAt(b, i, false) - support.offsetAt(b, 0, false)) return false;
-    if (schema.n_children > 0) return sameRows(schema.children.?[0], expected.children.?[0], first, streamed.children.?[0]);
-    const size = support.offsetAt(a, start + len, false) - first;
-    return std.mem.eql(u8, @as([*]const u8, @ptrCast(expected.buffers.?[2].?))[first..][0..size], @as([*]const u8, @ptrCast(streamed.buffers.?[2].?))[0..size]);
+    try std.testing.expectEqual(whole.array.length, @as(i64, @intCast(row)));
 }
 
-fn expectStreamMatchesRecords(allocator: std.mem.Allocator, reader: *zparq.Reader, group: usize, fields: []const usize) !void {
-    var expected = try zparq.readRowGroupFields(allocator, reader, group, fields);
-    defer expected.deinit();
-    var records = try zparq.RecordBatchReader.init(allocator, reader, .{ .fields = fields, .row_groups = &.{group}, .max_rows = 1000 });
-    defer records.deinit();
-    var start: usize = 0;
-    while (try records.nextArray()) |value| {
-        var streamed = value;
-        defer streamed.release.?(&streamed);
-        try std.testing.expect(sameRows(&expected.schema, &expected.array, start, &streamed));
-        start += @intCast(streamed.length);
-    }
-    try std.testing.expectEqual(@as(usize, @intCast(expected.array.length)), start);
+fn expectRows(whole: *const Arrow.Export, first: usize, array: *const Arrow.Array) !void {
+    try std.testing.expectEqual(null, cells.difference(.of(&whole.schema, &whole.array, first), .of(&whole.schema, array, 0), @intCast(array.length), null));
 }
 
 test "[regression] - [record stream]: a flat leaf beside a list in one struct streams the record tree's rows" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.struct_list, .{});
     defer reader.deinit();
-    try expectStreamMatchesRecords(gpa, &reader, 0, &.{0});
+    try expectStreamMatchesRecords(&reader, 0);
 }
 
-fn foreignArrayRelease(array: *zparq.arrow.Array) callconv(.c) void {
+fn foreignArrayRelease(array: *Arrow.Array) callconv(.c) void {
     array.release = null;
 }
 
-fn foreignSchemaRelease(schema: *zparq.arrow.Schema) callconv(.c) void {
+fn foreignSchemaRelease(schema: *Arrow.Schema) callconv(.c) void {
     schema.release = null;
+}
+
+fn foreign(typed: *Typed) *Typed {
+    typed.array.release = foreignArrayRelease;
+    typed.schema.release = foreignSchemaRelease;
+    return typed;
+}
+
+fn importOf(typed: *const Typed) !zparq.ColumnChunk {
+    defer std.debug.assert(typed.array.release != null and typed.schema.release != null);
+    return Arrow.importArray(gpa, &typed.array, &typed.schema);
+}
+
+fn expectTexts(expected: []const ?[]const u8, batch: *const zparq.ColumnChunk) !void {
+    try std.testing.expectEqual(expected.len, batch.valueCount());
+    for (expected, 0..) |text, i| {
+        try std.testing.expectEqual(text == null, batch.isNull(i));
+        if (text) |bytes| try std.testing.expectEqualStrings(bytes, batch.byteArray(i));
+    }
 }
 
 fn readRecords(allocator: std.mem.Allocator) !void {
@@ -164,7 +166,7 @@ test "[integration] - [Arrow release]: array and schema survive reader destructi
     defer if (reader_open) reader.deinit();
     var batch = try reader.readColumn(gpa, 0, 1, .{});
     defer batch.deinit(gpa);
-    var exported = try zparq.arrow.exportBatch(gpa, &batch, "integers");
+    var exported = try Arrow.exportBatch(gpa, &batch, "integers");
     reader.deinit();
     reader_open = false;
     var array = exported.array;
@@ -181,7 +183,7 @@ test "[unit] - [Arrow release]: an exported batch owns the values it borrowed" {
     var page = [_]i64{ 4, -5, 6 };
     var batch: zparq.ColumnChunk = .{ .physical_type = .int64, .len = 3, .value_count = 3, .row_count = 3, .borrowed_values = std.mem.sliceAsBytes(&page) };
     defer batch.deinit(gpa);
-    var exported = try zparq.arrow.exportBatch(gpa, &batch, "lent");
+    var exported = try Arrow.exportBatch(gpa, &batch, "lent");
     defer exported.schema.release.?(&exported.schema);
     var array = exported.array;
     defer array.release.?(&array);
@@ -197,16 +199,16 @@ test "[integration] - [Arrow stream]: returned arrays survive stream release and
     var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     var reader_open = true;
     defer if (reader_open) reader.deinit();
-    const records = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_rows = 3 });
-    var stream = try zparq.arrow.exportRecordStream(records);
+    const records: RecordBatchReader = try .init(gpa, &reader, .{ .max_rows = 3 });
+    var stream = try Arrow.exportRecordStream(records);
     defer if (stream.release) |release| release(&stream);
-    var schema: zparq.arrow.Schema = .{};
+    var schema: Arrow.Schema = .{};
     try std.testing.expectEqual(@as(c_int, 0), stream.get_schema.?(&stream, &schema));
     defer schema.release.?(&schema);
-    var first: zparq.arrow.Array = .{};
+    var first: Arrow.Array = .{};
     defer if (first.release) |release| release(&first);
     try std.testing.expectEqual(@as(c_int, 0), stream.get_next.?(&stream, &first));
-    var second: zparq.arrow.Array = .{};
+    var second: Arrow.Array = .{};
     defer if (second.release) |release| release(&second);
     try std.testing.expectEqual(@as(c_int, 0), stream.get_next.?(&stream, &second));
     try std.testing.expect(first.length >= 1 and first.length <= 3);
@@ -222,11 +224,11 @@ test "[integration] - [Arrow stream]: returned arrays survive stream release and
 test "[integration] - [Arrow stream]: array and schema release in either order from the stream" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
-    var records = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{1} });
+    var records: RecordBatchReader = try .init(gpa, &reader, .{ .fields = &.{1} });
     var exported = (try records.nextArrow()) orelse return error.TestUnexpectedResult;
     records.deinit();
     try std.testing.expectEqualStrings("+s", std.mem.span(exported.schema.format.?));
-    var copied = try zparq.arrow.importArray(gpa, exported.array.children.?[0], exported.schema.children.?[0]);
+    var copied = try Arrow.importArray(gpa, exported.array.children.?[0], exported.schema.children.?[0]);
     defer copied.deinit(gpa);
     exported.schema.release.?(&exported.schema);
     try std.testing.expect(exported.array.release != null);
@@ -237,10 +239,10 @@ test "[integration] - [Arrow stream]: array and schema release in either order f
 test "[integration] - [Arrow stream]: projects fields in the requested order and ends with a null release" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer reader.deinit();
-    const records = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 1, 0 }, .max_rows = 2 });
-    var stream = try zparq.arrow.exportRecordStream(records);
+    const records: RecordBatchReader = try .init(gpa, &reader, .{ .fields = &.{ 1, 0 }, .max_rows = 2 });
+    var stream = try Arrow.exportRecordStream(records);
     defer stream.release.?(&stream);
-    var schema: zparq.arrow.Schema = .{};
+    var schema: Arrow.Schema = .{};
     try std.testing.expectEqual(@as(c_int, 0), stream.get_schema.?(&stream, &schema));
     defer schema.release.?(&schema);
     try std.testing.expectEqualStrings("point", std.mem.span(schema.children.?[0].name.?));
@@ -248,7 +250,7 @@ test "[integration] - [Arrow stream]: projects fields in the requested order and
     var rows: i64 = 0;
     var batches: usize = 0;
     while (true) {
-        var array: zparq.arrow.Array = .{};
+        var array: Arrow.Array = .{};
         try std.testing.expectEqual(@as(c_int, 0), stream.get_next.?(&stream, &array));
         const release = array.release orelse break;
         defer release(&array);
@@ -264,12 +266,12 @@ test "[integration] - [Arrow stream]: projects fields in the requested order and
 test "[integration] - [Arrow stream]: a column without nulls exports no validity buffer" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
-    const records = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 3, 0 }, .max_rows = 1000 });
-    var stream = try zparq.arrow.exportRecordStream(records);
+    const records: RecordBatchReader = try .init(gpa, &reader, .{ .fields = &.{ 3, 0 }, .max_rows = 1000 });
+    var stream = try Arrow.exportRecordStream(records);
     defer stream.release.?(&stream);
     var url_nulls: i64 = 0;
     while (true) {
-        var array: zparq.arrow.Array = .{};
+        var array: Arrow.Array = .{};
         try std.testing.expectEqual(@as(c_int, 0), stream.get_next.?(&stream, &array));
         const release = array.release orelse break;
         defer release(&array);
@@ -283,31 +285,22 @@ test "[integration] - [Arrow stream]: a column without nulls exports no validity
     try std.testing.expectEqual(@as(i64, 858), url_nulls);
 }
 
-test "[integration] - [Arrow stream]: every fixture streams the same arrays as readRowGroupFields" {
+test "[integration] - [Arrow stream]: every fixture streams the same arrays as readRowGroup" {
     inline for (comptime support.fixtureNames()) |name| {
         var reader = try zparq.openBuffer(gpa, @field(support.fixtures, name), .{});
         defer reader.deinit();
-        const fields = try gpa.alloc(usize, reader.metadata.schema[0].num_children);
-        defer gpa.free(fields);
-        for (fields, 0..) |*field, i| field.* = i;
-        for (0..reader.metadata.row_groups.len) |group| {
-            try expectStreamMatchesRecords(gpa, &reader, group, fields);
-        }
+        for (0..reader.metadata.row_groups.len) |group| try expectStreamMatchesRecords(&reader, group);
     }
 }
 
 test "[failure] - [Arrow stream]: the row comparison finds rows that start one row late" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
-    const fields = try gpa.alloc(usize, reader.metadata.schema[0].num_children);
-    defer gpa.free(fields);
-    for (fields, 0..) |*field, i| field.* = i;
-    var expected = try zparq.readRowGroupFields(gpa, &reader, 0, fields);
-    defer expected.deinit();
-    var shorter = expected.array;
-    shorter.length -= 1;
-    try std.testing.expect(sameRows(&expected.schema, &expected.array, 0, &shorter));
-    try std.testing.expect(!sameRows(&expected.schema, &expected.array, 1, &shorter));
+    var whole = try zparq.readRowGroup(gpa, &reader, 0);
+    defer whole.deinit();
+    const rows: usize = @intCast(whole.array.length);
+    try std.testing.expectEqual(null, cells.difference(.of(&whole.schema, &whole.array, 0), .of(&whole.schema, &whole.array, 0), rows, null));
+    try std.testing.expectEqual(0, cells.difference(.of(&whole.schema, &whole.array, 1), .of(&whole.schema, &whole.array, 0), rows - 1, null));
 }
 
 test "[unit] - [Arrow arrays]: a null column has no buffer, at the top or in a struct" {
@@ -317,30 +310,26 @@ test "[unit] - [Arrow arrays]: a null column has no buffer, at the top or in a s
         .{ .name = "struct", .repetition = .optional, .num_children = 1 },
         .{ .name = "field", .physical_type = .int32, .repetition = .optional, .logical_type = .unknown },
     };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var leaves: [2]zparq.ColumnChunk = undefined;
+    for (&leaves, [_][3]u16{ .{ 0, 0, 0 }, .{ 1, 0, 1 } }, 1..) |*leaf, levels, deepest| {
+        leaf.* = try support.columnOf(arena.allocator(), ?i32, &.{ null, null, null });
+        leaf.max_definition_level = @intCast(deepest);
+        try leaf.def_levels.appendSlice(arena.allocator(), &levels);
+    }
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
-    defer writer.deinit();
-    try writer.beginRowGroup(3);
-    for ([_][3]u16{ .{ 0, 0, 0 }, .{ 1, 0, 1 } }, 1..) |levels, deepest| {
-        var batch: zparq.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = @intCast(deepest), .len = 3, .value_count = 3, .row_count = 3, .null_slots = 3, .null_entries = 3 };
-        defer batch.deinit(gpa);
-        try batch.def_levels.appendSlice(gpa, &levels);
-        try batch.validity_bits.append(gpa, 0);
-        try batch.value_bytes.appendNTimes(gpa, 0, 12);
-        try writer.appendLeaf(&batch);
-        try writer.endColumn();
-    }
-    try writer.finish();
+    try support.writeLeaves(gpa, &output.writer, &schema, .{}, &leaves);
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
-    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{});
+    var stream: RecordBatchReader = try .init(gpa, &reader, .{});
     defer stream.deinit();
     var array = (try stream.nextArray()).?;
     defer array.release.?(&array);
     const in_struct = array.children.?[1];
     try std.testing.expectEqual(@as(i64, 1), in_struct.null_count);
-    for ([_]*const zparq.arrow.Array{ array.children.?[0], in_struct.children.?[0] }) |nulls| {
+    for ([_]*const Arrow.Array{ array.children.?[0], in_struct.children.?[0] }) |nulls| {
         try std.testing.expectEqual(@as(i64, 0), nulls.n_buffers);
         try std.testing.expectEqual(@as(i64, 3), nulls.null_count);
         try std.testing.expectEqual(@as(i64, 3), nulls.length);
@@ -358,26 +347,27 @@ test "[unit] - [Arrow arrays]: a null column in lists has a null for each elemen
         .{ .name = "element", .repetition = .optional, .num_children = 1 },
         .{ .name = "field", .physical_type = .int32, .repetition = .optional, .logical_type = .unknown },
     };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var leaves: [2]zparq.ColumnChunk = undefined;
+    for (&leaves, [_][5]u16{ .{ 2, 2, 0, 1, 2 }, .{ 3, 2, 0, 1, 3 } }, 3..) |*leaf, levels, deepest| {
+        leaf.* = try support.columnOf(arena.allocator(), ?i32, &.{ null, null, null });
+        leaf.max_definition_level = @intCast(deepest);
+        leaf.max_repetition_level = 1;
+        leaf.element_definition_level = 2;
+        leaf.len = 5;
+        leaf.row_count = 4;
+        leaf.null_entries = 5;
+        try leaf.def_levels.appendSlice(arena.allocator(), &levels);
+        try leaf.rep_levels.appendSlice(arena.allocator(), &.{ 0, 1, 0, 0, 0 });
+    }
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
-    defer writer.deinit();
-    try writer.beginRowGroup(4);
-    for ([_][5]u16{ .{ 2, 2, 0, 1, 2 }, .{ 3, 2, 0, 1, 3 } }, 3..) |levels, deepest| {
-        var batch: zparq.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = @intCast(deepest), .max_repetition_level = 1, .element_definition_level = 2, .len = 5, .value_count = 3, .row_count = 4, .null_slots = 3, .null_entries = 5 };
-        defer batch.deinit(gpa);
-        try batch.def_levels.appendSlice(gpa, &levels);
-        try batch.rep_levels.appendSlice(gpa, &.{ 0, 1, 0, 0, 0 });
-        try batch.validity_bits.append(gpa, 0);
-        try batch.value_bytes.appendNTimes(gpa, 0, 12);
-        try writer.appendLeaf(&batch);
-        try writer.endColumn();
-    }
-    try writer.finish();
+    try support.writeLeaves(gpa, &output.writer, &schema, .{}, &leaves);
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
     for ([_]usize{ 65_536, 1 }) |rows| {
-        var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_rows = rows });
+        var stream: RecordBatchReader = try .init(gpa, &reader, .{ .max_rows = rows });
         defer stream.deinit();
         var elements: i64 = 0;
         while (try stream.nextArray()) |next| {
@@ -386,7 +376,7 @@ test "[unit] - [Arrow arrays]: a null column in lists has a null for each elemen
             const lists = array.children.?[0];
             const structs = array.children.?[1].children.?[0];
             elements += lists.children.?[0].length;
-            for ([_]*const zparq.arrow.Array{ lists.children.?[0], structs.children.?[0] }) |nulls| {
+            for ([_]*const Arrow.Array{ lists.children.?[0], structs.children.?[0] }) |nulls| {
                 try std.testing.expectEqual(@as(i64, 0), nulls.n_buffers);
                 try std.testing.expectEqual(nulls.length, nulls.null_count);
                 try std.testing.expectEqual(structs.length, nulls.length);
@@ -416,7 +406,7 @@ test "[integration] - [Arrow stream]: streams several row groups and an empty fi
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
     try std.testing.expectEqual(@as(i64, 12), try recordStreamRows(gpa, &reader, &.{ 0, 1 }, 3));
-    for (0..3) |group| try expectStreamMatchesRecords(gpa, &reader, group, &.{ 0, 1 });
+    for (0..3) |group| try expectStreamMatchesRecords(&reader, group);
 
     var empty_output: std.Io.Writer.Allocating = .init(gpa);
     defer empty_output.deinit();
@@ -431,9 +421,9 @@ test "[integration] - [Arrow stream]: streams several row groups and an empty fi
 test "[unit] - [Arrow stream]: large offsets export U and +L with the 32-bit values" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.nested_strings, .{});
     defer reader.deinit();
-    var narrow = try zparq.RecordBatchReader.init(gpa, &reader, .{});
+    var narrow: RecordBatchReader = try .init(gpa, &reader, .{});
     defer narrow.deinit();
-    var wide = try zparq.RecordBatchReader.init(gpa, &reader, .{ .large_offsets = true });
+    var wide: RecordBatchReader = try .init(gpa, &reader, .{ .large_offsets = true });
     defer wide.deinit();
     var narrow_schema = try narrow.arrowSchema();
     defer narrow_schema.release.?(&narrow_schema);
@@ -470,13 +460,13 @@ test "[unit] - [Arrow stream]: large offsets export U and +L with the 32-bit val
 test "[edge] - [Arrow stream]: large offsets leave dictionary and view arrays in their layouts" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
-    var dictionary = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .dictionary_fields = &.{0}, .large_offsets = true });
+    var dictionary: RecordBatchReader = try .init(gpa, &reader, .{ .fields = &.{0}, .dictionary_fields = &.{0}, .large_offsets = true });
     defer dictionary.deinit();
     var dictionary_schema = try dictionary.arrowSchema();
     defer dictionary_schema.release.?(&dictionary_schema);
     try std.testing.expectEqualStrings("u", std.mem.span(dictionary_schema.children.?[0].dictionary.?.format.?));
 
-    var views = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .view_fields = &.{0}, .large_offsets = true });
+    var views: RecordBatchReader = try .init(gpa, &reader, .{ .fields = &.{0}, .view_fields = &.{0}, .large_offsets = true });
     defer views.deinit();
     var view_schema = try views.arrowSchema();
     defer view_schema.release.?(&view_schema);
@@ -518,7 +508,7 @@ test "[integration] - [Arrow stream]: a released batch's storage serves the next
     defer reader.deinit();
     for ([_][]const usize{ &.{1}, &.{} }) |fields| {
         var counting: CountingAllocator = .{ .backing = gpa };
-        var records = try zparq.RecordBatchReader.init(counting.allocator(), &reader, .{ .fields = fields, .max_rows = 1 });
+        var records: RecordBatchReader = try .init(counting.allocator(), &reader, .{ .fields = fields, .max_rows = 1 });
         defer records.deinit();
         var batch_index: usize = 0;
         while (true) {
@@ -542,9 +532,9 @@ test "[integration] - [Arrow stream]: held arrays keep their values while later 
     defer reader.deinit();
     var expected = try zparq.readRowGroupFields(gpa, &reader, 0, &.{ 0, 1 });
     defer expected.deinit();
-    var records = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 1 });
+    var records: RecordBatchReader = try .init(gpa, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 1 });
     defer records.deinit();
-    var held: std.ArrayList(zparq.arrow.Array) = .empty;
+    var held: std.ArrayList(Arrow.Array) = .empty;
     defer {
         for (held.items) |*array| array.release.?(array);
         held.deinit(gpa);
@@ -558,7 +548,7 @@ test "[integration] - [Arrow stream]: held arrays keep their values while later 
         start += @intCast(array.length);
     }
     try std.testing.expectEqual(@as(usize, @intCast(expected.array.length)), start);
-    for (held.items, starts.items) |*array, first| try std.testing.expect(sameRows(&expected.schema, &expected.array, first, array));
+    for (held.items, starts.items) |*array, first| try expectRows(&expected, first, array);
 }
 
 test "[integration] - [Arrow stream]: arrays released between next, rewind, and deinit leave no storage" {
@@ -566,15 +556,15 @@ test "[integration] - [Arrow stream]: arrays released between next, rewind, and 
     defer reader.deinit();
     var expected = try zparq.readRowGroupFields(gpa, &reader, 0, &.{ 0, 1 });
     defer expected.deinit();
-    var records = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 2 });
+    var records: RecordBatchReader = try .init(gpa, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 2 });
     var first = (try records.nextArray()) orelse return error.TestUnexpectedResult;
     var second = (try records.nextArray()) orelse return error.TestUnexpectedResult;
     first.release.?(&first);
     records.rewind();
     var third = (try records.nextArray()) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(sameRows(&expected.schema, &expected.array, 0, &third));
+    try expectRows(&expected, 0, &third);
     records.deinit();
-    try std.testing.expect(sameRows(&expected.schema, &expected.array, 2, &second));
+    try expectRows(&expected, 2, &second);
     second.release.?(&second);
     third.release.?(&third);
 }
@@ -592,140 +582,86 @@ test "[failure] - [Arrow stream]: allocation failures leave no leak in any strea
 }
 
 test "[integration] - [Arrow import]: copies unaligned unsigned values and binary offsets" {
-    var raw: [13]u8 align(8) = @splat(0);
-    std.mem.writeInt(u32, raw[1..5], 99, .little);
-    std.mem.writeInt(u32, raw[5..9], 0xffffffff, .little);
-    std.mem.writeInt(u32, raw[9..13], 7, .little);
-    var buffers = [_]?*const anyopaque{ null, &raw[1], null };
-    var array: zparq.arrow.Array = .{ .length = 2, .offset = 1, .n_buffers = 2, .buffers = &buffers, .release = foreignArrayRelease };
-    var schema: zparq.arrow.Schema = .{ .format = "I", .release = foreignSchemaRelease };
-    var batch = try zparq.arrow.importArray(gpa, &array, &schema);
-    defer batch.deinit(gpa);
-    try support.expectValues(u32, &.{ 0xffffffff, 7 }, try batch.values(u32));
-    try std.testing.expect(array.release != null and schema.release != null);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const at_an_odd_address = 1;
+    var raw: [13]u8 align(4) = @splat(0);
+    const slots: *align(1) [3]u32 = @ptrCast(raw[at_an_odd_address..]);
+    slots.* = .{ 99, 0xffffffff, 7 };
+    var numbers = try importOf(foreign(try .make(a, "I", "", 2, &.{ null, slots }, .{ .offset = 1 })));
+    defer numbers.deinit(gpa);
+    try support.expectValues(u32, &.{ 0xffffffff, 7 }, try numbers.values(u32));
 
-    std.mem.writeInt(i32, raw[1..5], 1, .little);
-    std.mem.writeInt(i32, raw[5..9], 3, .little);
-    std.mem.writeInt(i32, raw[9..13], 6, .little);
-    buffers[2] = "_abcde";
-    array.offset = 0;
-    array.n_buffers = 3;
-    schema.format = "z";
-    var binary = try zparq.arrow.importArray(gpa, &array, &schema);
-    defer binary.deinit(gpa);
-    try std.testing.expectEqualStrings("ab", binary.byteArray(0));
-    try std.testing.expectEqualStrings("cde", binary.byteArray(1));
-    std.mem.writeInt(i32, raw[9..13], 2, .little);
-    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
-    std.mem.writeInt(i32, raw[1..5], -1, .little);
-    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
+    const binary = foreign(try .make(a, "z", "", 2, &.{ null, slots, "_abcde" }, .{}));
+    slots.* = .{ 1, 3, 6 };
+    var copied = try importOf(binary);
+    defer copied.deinit(gpa);
+    try expectTexts(&.{ "ab", "cde" }, &copied);
+    for ([_][3]u32{ .{ 1, 3, 2 }, .{ std.math.maxInt(u32), 3, 6 } }) |offsets| {
+        slots.* = offsets;
+        try std.testing.expectError(error.InvalidArray, importOf(binary));
+    }
 }
 
-test "[integration] - [Arrow import]: copies 64-bit offset binary and string arrays, sliced" {
-    var raw: [24]u8 align(8) = @splat(0);
-    std.mem.writeInt(i64, raw[0..8], 1, .little);
-    std.mem.writeInt(i64, raw[8..16], 3, .little);
-    std.mem.writeInt(i64, raw[16..24], 6, .little);
-    const buffers = [_]?*const anyopaque{ null, &raw, "_abcde" };
-    var array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 3, .buffers = &buffers, .release = foreignArrayRelease };
-    var schema: zparq.arrow.Schema = .{ .format = "Z", .release = foreignSchemaRelease };
-    var binary = try zparq.arrow.importArray(gpa, &array, &schema);
+test "[integration] - [Arrow import]: copies 64-bit offsets, sliced, and refuses those that decrease, are negative, or exceed 32 bits" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var offsets = [_]i64{ 1, 3, 6 };
+    var binary = try importOf(foreign(try .make(a, "Z", "", 2, &.{ null, &offsets, "_abcde" }, .{})));
     defer binary.deinit(gpa);
-    try std.testing.expectEqualStrings("ab", binary.byteArray(0));
-    try std.testing.expectEqualStrings("cde", binary.byteArray(1));
-
-    schema.format = "U";
-    array.offset = 1;
-    array.length = 1;
-    var text = try zparq.arrow.importArray(gpa, &array, &schema);
+    try expectTexts(&.{ "ab", "cde" }, &binary);
+    var text = try importOf(foreign(try .make(a, "U", "", 1, &.{ null, &offsets, "_abcde" }, .{ .offset = 1 })));
     defer text.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 1), text.len);
-    try std.testing.expectEqualStrings("cde", text.byteArray(0));
-}
+    try expectTexts(&.{"cde"}, &text);
 
-test "[failure] - [Arrow import]: refuses 64-bit offsets that decrease, are negative, or exceed 32 bits" {
-    var raw: [24]u8 align(8) = @splat(0);
-    std.mem.writeInt(i64, raw[0..8], 0, .little);
-    std.mem.writeInt(i64, raw[8..16], 3, .little);
-    std.mem.writeInt(i64, raw[16..24], 6, .little);
-    const buffers = [_]?*const anyopaque{ null, &raw, "_abcde" };
-    var array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 3, .buffers = &buffers, .release = foreignArrayRelease };
-    var schema: zparq.arrow.Schema = .{ .format = "U", .release = foreignSchemaRelease };
-
-    std.mem.writeInt(i64, raw[0..8], -1, .little);
-    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
-    std.mem.writeInt(i64, raw[0..8], 0, .little);
-    std.mem.writeInt(i64, raw[16..24], 2, .little);
-    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
-    std.mem.writeInt(i64, raw[16..24], 1 << 32, .little);
-    try std.testing.expectError(error.OffsetOverflow, zparq.arrow.importArray(gpa, &array, &schema));
-    try std.testing.expect(array.release != null and schema.release != null);
+    const refused = foreign(try .make(a, "U", "", 2, &.{ null, &offsets, "_abcde" }, .{}));
+    for ([_][3]i64{ .{ -1, 3, 6 }, .{ 0, 3, 2 }, .{ 0, 3, 1 << 32 } }, [_]anyerror{ error.InvalidArray, error.InvalidArray, error.OffsetOverflow }) |wrong, err| {
+        offsets = wrong;
+        try std.testing.expectError(err, importOf(refused));
+    }
 }
 
 test "[integration] - [Arrow import]: reads string and binary views, inline and in data buffers" {
-    const validity = [_]u8{0x0d};
-    var views: [64]u8 = @splat(0);
-    std.mem.writeInt(i32, views[0..4], 3, .little);
-    @memcpy(views[4..7], "abc");
-    std.mem.writeInt(i32, views[32..36], 18, .little);
-    @memcpy(views[36..40], "0123");
-    std.mem.writeInt(i32, views[48..52], 19, .little);
-    @memcpy(views[52..56], "SECO");
-    std.mem.writeInt(i32, views[56..60], 1, .little);
-    std.mem.writeInt(i32, views[60..64], 5, .little);
-    const first = "0123456789abcdefgh";
-    const second = "xxxxxSECOND-buffer-value";
-    const sizes = [_]i64{ first.len, second.len };
-    const buffers = [_]?*const anyopaque{ &validity, &views, first, second, &sizes };
-    var array: zparq.arrow.Array = .{ .length = 4, .null_count = 1, .n_buffers = 5, .buffers = &buffers, .release = foreignArrayRelease };
-    var schema: zparq.arrow.Schema = .{ .format = "vu", .release = foreignSchemaRelease };
-    var batch = try zparq.arrow.importArray(gpa, &array, &schema);
-    defer batch.deinit(gpa);
-    try std.testing.expectEqualStrings("abc", batch.byteArray(0));
-    try std.testing.expect(batch.isNull(1));
-    try std.testing.expectEqualStrings("0123456789abcdefgh", batch.byteArray(2));
-    try std.testing.expectEqualStrings("SECOND-buffer-value", batch.byteArray(3));
-
-    array.offset = 1;
-    array.length = 3;
-    schema.format = "vz";
-    var sliced = try zparq.arrow.importArray(gpa, &array, &schema);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const views = foreign(try .viewsOfTwoBuffers(arena.allocator(), "vu", ""));
+    var whole = try importOf(views);
+    defer whole.deinit(gpa);
+    try expectTexts(&Typed.in_two_buffers, &whole);
+    views.schema.format = "vz";
+    views.array.offset = 1;
+    views.array.length = 3;
+    var sliced = try importOf(views);
     defer sliced.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 3), sliced.valueCount());
-    try std.testing.expect(sliced.isNull(0));
-    try std.testing.expectEqualStrings("0123456789abcdefgh", sliced.byteArray(1));
-    try std.testing.expectEqualStrings("SECOND-buffer-value", sliced.byteArray(2));
+    try expectTexts(Typed.in_two_buffers[1..], &sliced);
 }
 
 test "[failure] - [Arrow import]: refuses views that name data outside their buffers" {
-    const validity = [_]u8{0x0f};
-    var views: [16]u8 = @splat(0);
-    std.mem.writeInt(i32, views[0..4], 18, .little);
-    @memcpy(views[4..8], "0123");
-    const data = "0123456789abcdefgh";
-    const sizes = [_]i64{data.len};
-    var buffers = [_]?*const anyopaque{ &validity, &views, data, &sizes };
-    var array: zparq.arrow.Array = .{ .length = 1, .n_buffers = 4, .buffers = &buffers, .release = foreignArrayRelease };
-    var schema: zparq.arrow.Schema = .{ .format = "vu", .release = foreignSchemaRelease };
-    var batch = try zparq.arrow.importArray(gpa, &array, &schema);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const views = foreign(try .texts(arena.allocator(), "vu", "", &.{"0123456789abcdefgh"}));
+    var batch = try importOf(views);
     batch.deinit(gpa);
-    std.mem.writeInt(i32, views[12..16], 4, .little);
-    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
-    std.mem.writeInt(i32, views[12..16], 0, .little);
-    std.mem.writeInt(i32, views[8..12], 1, .little);
-    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
-    array.n_buffers = 3;
-    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
-    try std.testing.expect(array.release != null and schema.release != null);
+    const view: *cells.View = @ptrCast(@alignCast(@constCast(views.array.buffers.?[1].?)));
+    const right = view.*;
+    view.offset = 4;
+    try std.testing.expectError(error.InvalidArray, importOf(views));
+    view.* = right;
+    view.buffer = 1;
+    try std.testing.expectError(error.InvalidArray, importOf(views));
+    views.array.n_buffers = 3;
+    try std.testing.expectError(error.InvalidArray, importOf(views));
 }
 
 test "[failure] - [Arrow import]: rejects inconsistent descriptors without consuming release" {
     const validity = [_]u8{0};
     const values = [_]i32{ 1, 2 };
     const buffers = [_]?*const anyopaque{ &validity, &values };
-    const original: zparq.arrow.Array = .{ .length = 2, .null_count = 2, .n_buffers = 2, .buffers = &buffers, .release = foreignArrayRelease };
-    const schema: zparq.arrow.Schema = .{ .format = "i", .release = foreignSchemaRelease };
-    var all_null = try zparq.arrow.importArray(gpa, &original, &schema);
+    const original: Arrow.Array = .{ .length = 2, .null_count = 2, .n_buffers = 2, .buffers = &buffers, .release = foreignArrayRelease };
+    const schema: Arrow.Schema = .{ .format = "i", .release = foreignSchemaRelease };
+    var all_null = try Arrow.importArray(gpa, &original, &schema);
     defer all_null.deinit(gpa);
     try support.expectValues(i32, &.{ 0, 0 }, try all_null.values(i32));
     for (0..6) |case| {
@@ -739,13 +675,13 @@ test "[failure] - [Arrow import]: rejects inconsistent descriptors without consu
             5 => array.buffers = null,
             else => unreachable,
         }
-        try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
+        try std.testing.expectError(error.InvalidArray, Arrow.importArray(gpa, &array, &schema));
         try std.testing.expect(array.release != null);
     }
     var empty = original;
     empty.length = 0;
     empty.null_count = 0;
-    var imported = try zparq.arrow.importArray(gpa, &empty, &schema);
+    var imported = try Arrow.importArray(gpa, &empty, &schema);
     defer imported.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), imported.valueCount());
 }
@@ -824,20 +760,20 @@ test "[failure] - [Arrow exchange]: refuses dense batches and unmapped descripto
     defer reader.deinit();
     var dense = try reader.readColumn(gpa, 0, 1, .{ .layout = .dense });
     defer dense.deinit(gpa);
-    try std.testing.expectError(error.DenseLayout, zparq.arrow.exportBatch(gpa, &dense, "value"));
+    try std.testing.expectError(error.DenseLayout, Arrow.exportBatch(gpa, &dense, "value"));
     try support.expectValues(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try dense.values(i32));
 
     const values = [_]i32{ 1, 2 };
     const buffers = [_]?*const anyopaque{ null, &values };
-    var array: zparq.arrow.Array = .{ .length = 2, .n_buffers = 2, .buffers = &buffers, .release = foreignArrayRelease };
-    var schema: zparq.arrow.Schema = .{ .format = "y", .release = foreignSchemaRelease };
-    try std.testing.expectError(error.UnsupportedType, zparq.arrow.importArray(gpa, &array, &schema));
+    var array: Arrow.Array = .{ .length = 2, .n_buffers = 2, .buffers = &buffers, .release = foreignArrayRelease };
+    var schema: Arrow.Schema = .{ .format = "y", .release = foreignSchemaRelease };
+    try std.testing.expectError(error.UnsupportedType, Arrow.importArray(gpa, &array, &schema));
     schema.format = "w:0";
-    try std.testing.expectError(error.UnsupportedType, zparq.arrow.importArray(gpa, &array, &schema));
+    try std.testing.expectError(error.UnsupportedType, Arrow.importArray(gpa, &array, &schema));
     schema.format = "i";
     array.length = std.math.maxInt(i64);
     array.offset = std.math.maxInt(i64);
-    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
+    try std.testing.expectError(error.InvalidArray, Arrow.importArray(gpa, &array, &schema));
     try std.testing.expect(array.release != null and schema.release != null);
 }
 

@@ -1,5 +1,6 @@
-//! Record batches over selected fields: the same rows as whole columns, records that cross pages,
-//! the limits on a batch and on decoding, and the memory that a stream holds.
+//! Record batches: the same rows as whole columns, records that cross pages, the limits on a batch
+//! and on decoding, the memory that a stream holds, single columns in place of whole fields, and
+//! byte arrays as dictionaries and views.
 //!
 //! A column read whole is what batches are compared with, entry by entry. Some files are built by
 //! hand, with pages whose codec asks for a window of 1 MiB, which shows how many windows live at
@@ -7,7 +8,14 @@
 
 const std = @import("std");
 const zparq = @import("zparq");
-const support = @import("../support.zig");
+const cells = @import("cells.zig");
+const support = @import("support.zig");
+
+const Arrow = zparq.arrow;
+const Options = zparq.RecordBatchReaderOptions;
+const RecordBatchReader = zparq.RecordBatchReader;
+const Table = support.Table;
+const Typed = support.Typed;
 const gpa = std.testing.allocator;
 
 const all_fixtures = .{
@@ -77,14 +85,8 @@ fn encodeRange(list: *std.ArrayList(u8), allocator: std.mem.Allocator, batch: *c
                 try list.appendSlice(allocator, value);
             },
             .boolean => try list.append(allocator, @intFromBool(batch.boolean(slot))),
-            else => {
-                const width: usize = switch (batch.physical_type) {
-                    .int32, .float => 4,
-                    .int64, .double => 8,
-                    .int96 => 12,
-                    .fixed_len_byte_array => batch.type_length,
-                    else => return error.TypeMismatch,
-                };
+            else => |physical| {
+                const width = physical.fixedWidth(batch.type_length) orelse return error.TypeMismatch;
                 try list.appendSlice(allocator, batch.value_bytes.items[slot * width ..][0..width]);
             },
         }
@@ -106,12 +108,8 @@ fn batchCost(batch: *const zparq.RecordBatch) usize {
             const has_slot = definition >= source.element_definition_level;
             const width: usize = switch (source.physical_type) {
                 .boolean => 1,
-                .int32, .float => 4,
-                .int64, .double => 8,
-                .int96 => 12,
-                .fixed_len_byte_array => source.type_length,
                 .byte_array => if (has_slot) source.byteArray(slot).len + 4 else 0,
-                else => 0,
+                else => |physical| physical.fixedWidth(source.type_length).?,
             };
             cost += 4 + (if (has_slot) width + 1 else 0);
             if (has_slot) slot += 1;
@@ -198,18 +196,12 @@ fn smallestBudget(allocator: std.mem.Allocator, bytes: []const u8) !usize {
 fn compareRewritten(allocator: std.mem.Allocator, source_bytes: []const u8, max_page_rows: usize, rows: usize, budget: usize) !void {
     var source = try zparq.openBuffer(allocator, source_bytes, .{});
     defer source.deinit();
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const table: Table = try .read(arena.allocator(), source_bytes);
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    var writer = try zparq.writer.Writer.initSchema(allocator, &output.writer, source.metadata.schema, .{ .max_page_rows = max_page_rows });
-    defer writer.deinit();
-    try writer.beginRowGroup(@intCast(source.metadata.row_groups[0].num_rows));
-    for (0..source.metadata.columns.len) |column| {
-        var batch = try source.readColumn(allocator, 0, column, .{});
-        defer batch.deinit(allocator);
-        try writer.appendLeaf(&batch);
-        try writer.endColumn();
-    }
-    try writer.finish();
+    try support.writeLeaves(allocator, &output.writer, source.metadata.schema, .{ .max_page_rows = max_page_rows }, table.columns);
     try compareWithReads(allocator, output.written(), rows, budget);
 }
 
@@ -589,29 +581,22 @@ test "[unit] - [record batch reader]: peak live bytes follow page sizes, not the
 
 test "[integration] - [record batch reader]: a page of many values streams under a budget of one batch" {
     const rows: usize = 1 << 20;
-    var values: zparq.ColumnChunk = .{ .physical_type = .int64, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
-    defer values.deinit(gpa);
-    try values.value_bytes.resize(gpa, rows * 8);
-    for (0..rows) |i| std.mem.writeInt(i64, values.value_bytes.items[i * 8 ..][0..8], @intCast(i), .little);
-
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
-    const fields = [_]zparq.writer.Field{.{ .name = "value", .physical_type = .int64, .nullable = false }};
-    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const values = try arena.allocator().alloc(i64, rows);
+    for (values, 0..) |*value, i| value.* = @intCast(i);
+    const table: Table = try .of(arena.allocator(), .{values});
+    const bytes = try table.file(.{
         .compression = .uncompressed,
         .dictionary = .off,
         .max_page_rows = rows,
         .max_page_bytes = 16 * 1024 * 1024,
         .statistics = false,
         .page_index = false,
-    });
-    defer writer.deinit();
-    try writer.beginRowGroup(rows);
-    try writer.appendColumn(.{ .batch = &values, .offset = 0, .len = rows });
-    try writer.endColumn();
-    try writer.finish();
+    }, Table.one_group);
+    defer gpa.free(bytes);
 
-    var reader = try zparq.openBuffer(gpa, output.written(), .{});
+    var reader = try zparq.openBuffer(gpa, bytes, .{});
     defer reader.deinit();
     var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_rows = 4096, .max_decode_bytes = 2 * 1024 * 1024 });
     defer stream.deinit();
@@ -625,37 +610,17 @@ test "[integration] - [record batch reader]: a page of many values streams under
     try std.testing.expectEqual(rows, seen);
 }
 
-fn groupedFile(allocator: std.mem.Allocator, rows: usize, group_rows: usize) ![]u8 {
-    var ints: zparq.ColumnChunk = .{ .physical_type = .int64, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
-    defer ints.deinit(gpa);
-    var doubles: zparq.ColumnChunk = .{ .physical_type = .double, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
-    defer doubles.deinit(gpa);
-    try ints.value_bytes.resize(gpa, rows * 8);
-    try doubles.value_bytes.resize(gpa, rows * 8);
-    for (0..rows) |i| {
-        std.mem.writeInt(i64, ints.value_bytes.items[i * 8 ..][0..8], @intCast(i *% 2654435761), .little);
-        std.mem.writeInt(u64, doubles.value_bytes.items[i * 8 ..][0..8], @bitCast(@as(f64, @floatFromInt(i)) / 7.0), .little);
+fn groupedFile(rows: usize, group_rows: usize) ![]u8 {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const ids = try arena.allocator().alloc(i64, rows);
+    const xs = try arena.allocator().alloc(f64, rows);
+    for (ids, xs, 0..) |*id, *x, i| {
+        id.* = @intCast(i *% 2654435761);
+        x.* = @as(f64, @floatFromInt(i)) / 7.0;
     }
-
-    var output: std.Io.Writer.Allocating = .init(allocator);
-    errdefer output.deinit();
-    const fields = [_]zparq.writer.Field{
-        .{ .name = "id", .physical_type = .int64, .nullable = false },
-        .{ .name = "x", .physical_type = .double, .nullable = false },
-    };
-    var writer = try zparq.writer.Writer.init(gpa, &output.writer, &fields, .{ .compression = .uncompressed, .max_page_rows = 1024, .statistics = false, .page_index = false });
-    defer writer.deinit();
-    var start: usize = 0;
-    while (start < rows) : (start += group_rows) {
-        const len = @min(group_rows, rows - start);
-        try writer.beginRowGroup(len);
-        try writer.appendColumn(.{ .batch = &ints, .offset = start, .len = len });
-        try writer.endColumn();
-        try writer.appendColumn(.{ .batch = &doubles, .offset = start, .len = len });
-        try writer.endColumn();
-    }
-    try writer.finish();
-    return output.toOwnedSlice();
+    const table: Table = try .of(arena.allocator(), .{ .id = ids, .x = xs });
+    return table.file(.{ .compression = .uncompressed, .max_page_rows = 1024, .statistics = false, .page_index = false }, group_rows);
 }
 
 fn batchedPeak(bytes: []const u8, max_rows: usize) !usize {
@@ -675,7 +640,7 @@ test "[property] - [record batch reader]: peak live bytes follow the batch, not 
     const rows: usize = 48 * 1024;
     var smaller_groups: ?usize = null;
     for ([_]usize{ 1024, 8 * 1024, rows }) |group_rows| {
-        const file = try groupedFile(gpa, rows, group_rows);
+        const file = try groupedFile(rows, group_rows);
         defer gpa.free(file);
         const peak = try batchedPeak(file, 1024);
         if (smaller_groups) |before| try std.testing.expect(peak <= before + before / 8);
@@ -684,7 +649,7 @@ test "[property] - [record batch reader]: peak live bytes follow the batch, not 
 }
 
 test "[property] - [record batch reader]: leaves of small pages read the same from a file as from a buffer" {
-    const bytes = try groupedFile(gpa, 48 * 1024, 8 * 1024);
+    const bytes = try groupedFile(48 * 1024, 8 * 1024);
     defer gpa.free(bytes);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -737,7 +702,7 @@ fn exportedPeak(bytes: []const u8, max_rows: usize) !usize {
 
 test "[property] - [record batch reader]: Arrow batches released in turn keep one window per leaf" {
     const max_rows: usize = 8 * 1024;
-    const file = try groupedFile(gpa, 48 * 1024, 48 * 1024);
+    const file = try groupedFile(48 * 1024, 48 * 1024);
     defer gpa.free(file);
     const descriptors_and_schema = 8 * 1024;
     try std.testing.expect(try exportedPeak(file, max_rows) <= try batchedPeak(file, max_rows) + descriptors_and_schema);
@@ -817,4 +782,316 @@ fn readStringRecords(allocator: std.mem.Allocator) !void {
 test "[integration] - [record batch reader]: retains binary offset sentinels for empty and null lists" {
     try readStringRecords(gpa);
     try std.testing.checkAllAllocationFailures(gpa, readStringRecords, .{});
+}
+
+// --- Chosen columns ---
+
+fn halvesMap(reader: *const zparq.Reader, columns: []const usize) bool {
+    var keys = false;
+    var values = false;
+    for (columns) |column| {
+        const path = reader.metadata.columns[column].path;
+        if (path.len < 3 or !std.mem.eql(u8, path[1], "key_value")) continue;
+        if (std.mem.eql(u8, path[2], "key")) keys = true else values = true;
+    }
+    return keys != values;
+}
+
+test "[property] - [columns]: any columns of nested files hold what a read of all columns holds" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    for ([_][]const u8{ support.fixtures.nested, support.fixtures.struct_list, support.fixtures.case_types }) |bytes| {
+        var reader = try zparq.openBuffer(gpa, bytes, .{});
+        defer reader.deinit();
+        var whole = try zparq.readRowGroup(gpa, &reader, 0);
+        defer whole.deinit();
+        const count = reader.metadata.columns.len;
+        const subsets = @as(usize, 1) << @intCast(count);
+        for (1..@min(subsets, 64)) |k| {
+            const chosen = if (subsets <= 64) k else if (k <= count) @as(usize, 1) << @intCast(k - 1) else random.intRangeLessThan(usize, 1, subsets);
+            var buffer: [16]usize = undefined;
+            var columns: std.ArrayList(usize) = .initBuffer(&buffer);
+            var kept: [16]bool = @splat(false);
+            for (kept[0..count], 0..) |*keeps, column| {
+                keeps.* = chosen >> @intCast(column) & 1 == 1;
+                if (keeps.*) columns.appendAssumeCapacity(column);
+            }
+            var stream: RecordBatchReader = try .init(gpa, &reader, .{ .columns = columns.items });
+            defer stream.deinit();
+            const batch = (try stream.next()).?;
+            try std.testing.expectEqual(columns.items.len, batch.columns.len);
+            for (batch.columns, columns.items) |view, column| {
+                var leaf = try reader.readColumn(gpa, 0, column, .{});
+                defer leaf.deinit(gpa);
+                try std.testing.expectEqual(leaf.len, if (view.batch.max_repetition_level == 0) view.len else view.batch.len);
+                if (leaf.repetitionLevels()) |levels| try std.testing.expectEqualSlices(u16, levels, view.batch.repetitionLevels().?);
+            }
+            stream.rewind();
+            if (halvesMap(&reader, columns.items)) {
+                try std.testing.expectError(error.UnsupportedNesting, stream.nextArrow());
+                continue;
+            }
+            var part = (try stream.nextArrow()).?;
+            defer part.deinit();
+            try std.testing.expectEqual(columns.items.len, cells.leafCount(&part.schema));
+            try std.testing.expect(cells.isRead(&whole.schema, &part.schema, .{}, kept[0..count], 0));
+            try std.testing.expect(cells.countsNulls(&part.schema, &part.array));
+            try std.testing.expectEqual(whole.array.length, part.array.length);
+            try std.testing.expectEqual(null, cells.difference(.of(&whole.schema, &whole.array, 0), .of(&part.schema, &part.array, 0), @intCast(whole.array.length), kept[0..count]));
+        }
+    }
+}
+
+test "[unit] - [columns]: fields come in the order their columns are listed" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
+    defer reader.deinit();
+    const columns = [_]usize{ reader.findColumn("point.y").?, reader.findColumn("list_i32.list.element").? };
+    var stream: RecordBatchReader = try .init(gpa, &reader, .{ .columns = &columns });
+    defer stream.deinit();
+    var schema = try stream.arrowSchema();
+    defer schema.release.?(&schema);
+    try std.testing.expectEqual(2, schema.n_children);
+    const point = schema.children.?[0];
+    try std.testing.expectEqualStrings("point", std.mem.span(point.name.?));
+    try std.testing.expectEqual(1, point.n_children);
+    try std.testing.expectEqualStrings("y", std.mem.span(point.children.?[0].name.?));
+    try std.testing.expectEqualStrings("list_i32", std.mem.span(schema.children.?[1].name.?));
+}
+
+test "[failure] - [columns]: columns that cannot be read are refused" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
+    defer reader.deinit();
+    try std.testing.expectError(error.ColumnOutOfRange, RecordBatchReader.init(gpa, &reader, .{ .columns = &.{3} }));
+    try std.testing.expectError(error.InvalidOptions, RecordBatchReader.init(gpa, &reader, .{ .columns = &.{ 1, 1 } }));
+    try std.testing.expectError(error.InvalidOptions, RecordBatchReader.init(gpa, &reader, .{ .columns = &.{1}, .fields = &.{0} }));
+}
+
+fn streamArrays(allocator: std.mem.Allocator, reader: *const zparq.Reader, options: Options) !void {
+    var stream: RecordBatchReader = try .init(allocator, reader, options);
+    defer stream.deinit();
+    while (try stream.nextArray()) |next| {
+        var array = next;
+        array.release.?(&array);
+    }
+}
+
+test "[failure] - [columns]: an allocation failure at any point leaks nothing" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
+    defer reader.deinit();
+    try std.testing.checkAllAllocationFailures(gpa, streamArrays, .{ &reader, Options{ .columns = &.{ 0, 2 } } });
+}
+
+// --- Dictionaries and views ---
+
+const Form = enum { dictionary, views };
+
+fn inForm(form: ?Form, fields: []const usize, rows: usize, bytes: usize) Options {
+    return .{
+        .fields = fields,
+        .max_rows = rows,
+        .max_output_bytes = bytes,
+        .dictionary_fields = if (form == .dictionary) fields else &.{},
+        .view_fields = if (form == .views) fields else &.{},
+    };
+}
+
+const Values = struct {
+    lists: [3]std.ArrayList(u8) = @splat(.empty),
+
+    fn add(values: *Values, arena: std.mem.Allocator, field: usize, value: ?[]const u8) !void {
+        const list = &values.lists[field];
+        try list.append(arena, @intFromBool(value != null));
+        const bytes = value orelse return;
+        try list.appendSlice(arena, std.mem.asBytes(&bytes.len));
+        try list.appendSlice(arena, bytes);
+    }
+
+    fn addArray(values: *Values, arena: std.mem.Allocator, schema: *const Arrow.Schema, array: *const Arrow.Array) !void {
+        for (0..@intCast(array.n_children)) |field| for (0..@intCast(array.length)) |row| {
+            const cell = cells.Cell.of(schema, array, row).child(field);
+            try values.add(arena, field, if (cell.isNull()) null else cell.bytes());
+        };
+    }
+
+    fn ofArrays(arena: std.mem.Allocator, reader: *const zparq.Reader, options: Options) !Values {
+        var values: Values = .{};
+        var stream: RecordBatchReader = try .init(gpa, reader, options);
+        defer stream.deinit();
+        var schema = try stream.arrowSchema();
+        defer schema.release.?(&schema);
+        while (try stream.nextArray()) |next| {
+            var array = next;
+            defer array.release.?(&array);
+            try std.testing.expect(cells.countsNulls(&schema, &array));
+            try values.addArray(arena, &schema, &array);
+        }
+        return values;
+    }
+
+    fn expectEqual(expected: Values, actual: Values) !void {
+        for (expected.lists, actual.lists) |a, b| try std.testing.expectEqualSlices(u8, a.items, b.items);
+    }
+};
+
+const Source = struct { bytes: []const u8, fields: []const usize };
+
+const sources = [_]Source{
+    .{ .bytes = support.fixtures.dictionary_fallback, .fields = &.{ 0, 1, 2 } },
+    .{ .bytes = support.fixtures.delta_length_byte_array, .fields = &.{5} },
+    .{ .bytes = support.fixtures.delta_byte_array, .fields = &.{5} },
+};
+
+test "[unit] - [dictionary and view output]: arrays in both forms hold the plain values, however batches are cut" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text: *Typed = try .texts(a, "u", "text", &.{ "", null, "abc", "of 12 bytes.", "of 13 bytes, a", "h\u{e9}llo w\u{f6}rld \u{2713} \u{65e5}\u{672c}\u{8a9e}", null, "x", null, null, null, null });
+    const blob: *Typed = try .texts(a, "z", "blob", &.{ "\x00\xff\x01", "", "\xfe\xff thirteen", "1", "2", "3", "4", "5", "6", "7", "8", "\x00" });
+    const table: *Typed = try .table(a, 12, &.{ text, blob });
+    var output: std.Io.Writer.Allocating = .init(a);
+    var writer: zparq.writer.RecordWriter = try .init(gpa, &output.writer, &table.schema, .{ .max_group_rows = 4 });
+    defer writer.deinit();
+    try writer.writeArray(&table.array);
+    try writer.finish();
+
+    for (sources ++ [_]Source{.{ .bytes = output.written(), .fields = &.{ 0, 1 } }}) |source| {
+        var reader = try zparq.openBuffer(gpa, source.bytes, .{});
+        defer reader.deinit();
+        for ([_][2]usize{ .{ 65_536, 8 << 20 }, .{ 37, 8 << 20 }, .{ 3, 8 << 20 }, .{ 65_536, 2048 } }) |limits| {
+            const plain: Values = try .ofArrays(a, &reader, inForm(null, source.fields, limits[0], limits[1]));
+            try std.testing.expect(plain.lists[0].items.len > 0);
+            for ([_]Form{ .dictionary, .views }) |form| try plain.expectEqual(try .ofArrays(a, &reader, inForm(form, source.fields, limits[0], limits[1])));
+        }
+    }
+}
+
+fn chargeOf(view: zparq.ColumnView) usize {
+    var bytes: usize = 4;
+    for (0..view.len) |row| bytes += 13 + if (view.isNull(row)) 0 else view.byteArray(row).len;
+    return bytes;
+}
+
+test "[unit] - [dictionary output]: a batch's dictionary has the entries that its rows name and no others" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (sources) |source| {
+        var reader = try zparq.openBuffer(gpa, source.bytes, .{});
+        defer reader.deinit();
+        const plain: Values = try .ofArrays(a, &reader, inForm(null, source.fields, 65_536, 8 << 20));
+        for ([_][2]usize{ .{ 65_536, 8 << 20 }, .{ 37, 8 << 20 }, .{ 3, 8 << 20 }, .{ 65_536, 2048 } }) |limits| {
+            var values: Values = .{};
+            var stream: RecordBatchReader = try .init(gpa, &reader, inForm(.dictionary, source.fields, limits[0], limits[1]));
+            defer stream.deinit();
+            while (try stream.next()) |batch| {
+                var charge: usize = 0;
+                for (batch.columns, 0..) |view, field| {
+                    const entries = view.dictionary().?.offsets.len - 1;
+                    const seen = try a.alloc(bool, entries);
+                    @memset(seen, false);
+                    for (view.indices().?, 0..) |index, row| {
+                        if (!view.isNull(row)) seen[index] = true;
+                        try values.add(a, field, if (view.isNull(row)) null else view.byteArray(row));
+                    }
+                    if (view.nullCount() < view.len) try std.testing.expect(std.mem.allEqual(bool, seen, true)) else try std.testing.expectEqual(1, entries);
+                    charge += chargeOf(view);
+                }
+                try std.testing.expect(charge <= limits[1]);
+            }
+            try plain.expectEqual(values);
+        }
+    }
+}
+
+test "[failure] - [dictionary and view output]: fields that cannot have a form are refused by name" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    defer reader.deinit();
+    for ([_]Options{
+        .{ .dictionary_fields = &.{ 0, 0 } },
+        .{ .view_fields = &.{ 0, 0 } },
+        .{ .dictionary_fields = &.{0}, .view_fields = &.{0} },
+        .{ .fields = &.{1}, .dictionary_fields = &.{0} },
+        .{ .fields = &.{1}, .view_fields = &.{0} },
+        .{ .dictionary_fields = &.{0}, .max_rows = std.math.maxInt(i32) + 1 },
+    }) |options| try std.testing.expectError(error.InvalidOptions, RecordBatchReader.init(gpa, &reader, options));
+    try std.testing.expectError(error.ColumnOutOfRange, RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{9} }));
+    try std.testing.expectError(error.ColumnOutOfRange, RecordBatchReader.init(gpa, &reader, .{ .view_fields = &.{9} }));
+    try std.testing.expectError(error.DictionaryUnsupported, RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{3} }));
+    try std.testing.expectError(error.ViewUnsupported, RecordBatchReader.init(gpa, &reader, .{ .view_fields = &.{3} }));
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const inner: *Typed = try .texts(a, "u", "text", &.{ "a", "b" });
+    const table: *Typed = try .table(a, 2, &.{try .make(a, "+s", "group", 2, &.{null}, .{ .children = &.{inner} })});
+    var output: std.Io.Writer.Allocating = .init(a);
+    var writer: zparq.writer.RecordWriter = try .init(gpa, &output.writer, &table.schema, .{});
+    defer writer.deinit();
+    try writer.writeArray(&table.array);
+    try writer.finish();
+    for ([_][]const u8{ support.fixtures.nested_strings, output.written() }) |bytes| {
+        var nested = try zparq.openBuffer(gpa, bytes, .{});
+        defer nested.deinit();
+        try std.testing.expectError(error.DictionaryUnsupported, RecordBatchReader.init(gpa, &nested, .{ .dictionary_fields = &.{0} }));
+        try std.testing.expectError(error.ViewUnsupported, RecordBatchReader.init(gpa, &nested, .{ .view_fields = &.{0} }));
+    }
+}
+
+test "[unit] - [dictionary output]: the exported schema is an int32 index over the value type" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    defer reader.deinit();
+    const Type = struct { []const u8, ?[]const u8 };
+    for ([_]Options{ .{ .dictionary_fields = &.{ 0, 2 } }, .{ .view_fields = &.{ 0, 2 } } }, [_][3]Type{
+        .{ .{ "i", "u" }, .{ "u", null }, .{ "i", "z" } },
+        .{ .{ "vu", null }, .{ "u", null }, .{ "vz", null } },
+    }) |options, expected| {
+        var stream: RecordBatchReader = try .init(gpa, &reader, options);
+        defer stream.deinit();
+        var schema = try stream.arrowSchema();
+        defer schema.release.?(&schema);
+        for (expected, schema.children.?[0..3]) |known, child| {
+            try std.testing.expectEqualStrings(known[0], std.mem.span(child.format.?));
+            try std.testing.expectEqual(known[1] == null, child.dictionary == null);
+            if (known[1]) |values| try std.testing.expectEqualStrings(values, std.mem.span(child.dictionary.?.format.?));
+        }
+    }
+}
+
+test "[unit] - [dictionary and view output]: arrays keep their values when the stream moves on, rewinds, and ends" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fields = [_]usize{ 0, 1, 2 };
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    defer reader.deinit();
+    const plain: Values = try .ofArrays(a, &reader, inForm(null, &fields, 500, 8 << 20));
+    for ([_]Form{ .dictionary, .views }) |form| {
+        var held: std.ArrayList(Arrow.Array) = .empty;
+        defer for (held.items) |*array| array.release.?(array);
+        var schema: Arrow.Schema = undefined;
+        {
+            var stream: RecordBatchReader = try .init(gpa, &reader, inForm(form, &fields, 500, 8 << 20));
+            defer stream.deinit();
+            schema = try stream.arrowSchema();
+            for (0..2) |_| {
+                while (try stream.nextArray()) |array| try held.append(a, array);
+                stream.rewind();
+            }
+        }
+        defer schema.release.?(&schema);
+        const batches = held.items.len / 2;
+        try std.testing.expect(batches > 1);
+        for ([_][]Arrow.Array{ held.items[0..batches], held.items[batches..] }) |arrays| {
+            var values: Values = .{};
+            for (arrays) |*array| try values.addArray(a, &schema, array);
+            try plain.expectEqual(values);
+        }
+    }
+}
+
+test "[failure] - [dictionary and view output]: an allocation failure at any point leaks nothing" {
+    var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
+    defer reader.deinit();
+    for ([_]Form{ .dictionary, .views }) |form| try std.testing.checkAllAllocationFailures(gpa, streamArrays, .{ &reader, inForm(form, &.{ 0, 1 }, 700, 8 << 20) });
 }

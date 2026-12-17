@@ -99,7 +99,7 @@ Each run creates a directory under `tmp/validation/` (or `--output DIR`) with on
 
 ## Layout
 
-`validation/build.zig` repeats the test roots and the module setup of the root `build.zig`, because the checks need the timing runner and the LLVM backend, which the root build does not use. A change to a test root or to a system library is made in both places.
+`validation/build.zig` repeats the test roots and the module setup of the root `build.zig`, because the checks need the timing runner and the LLVM backend, which the root build does not use. The random tables and the digests use two files of the unit tests: `tests/random_arrays.zig` makes Arrow arrays, and `tests/cells.zig` reads the values of any array without zparq. A change to a test root or to a system library is made in both places.
 
 ```text
 validation/
@@ -110,7 +110,6 @@ validation/
   validate.zig        in-process checks: leaks, corrupt, sources, allocators, single-stream, stats
   fuzz.zig            damaged files, read in process
   random.zig, random/ random tables, written and read back
-  cells.zig           the values of Arrow arrays, read without zparq, for the random tables and the digests
   ledger.zig          the allocator of the sweeps, which finds leaks and wrong frees
   adapters/           commands for the scripts: dump; stream (the default reader's Arrow stream); prune (filters);
                       rewrite and ingest (columns); record-write and table (records); ipc-write and ipc-rewrite

@@ -8,7 +8,7 @@
 const std = @import("std");
 const zparq = @import("zparq");
 
-const cells = @import("../cells.zig");
+const cells = @import("cells");
 const Case = @import("case.zig").Case;
 
 const Cell = cells.Cell;

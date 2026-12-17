@@ -11,7 +11,7 @@
 const std = @import("std");
 const zparq = @import("zparq");
 
-const cells = @import("../cells.zig");
+const cells = @import("cells");
 const filter = @import("filter.zig");
 const statistics = @import("statistics.zig");
 const support = @import("../support.zig");
