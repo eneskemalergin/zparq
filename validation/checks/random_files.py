@@ -1,36 +1,26 @@
-"""Random tables written by PyArrow, DuckDB, and Polars, read by zparq.
+"""Writes Parquet files of random tables by PyArrow, DuckDB, and Polars, under random options.
 
-A case makes a table of random types and values, writes it with one of the writers under
-random options, and reads it with zparq, some rows at a time. That must give the types and
-values that PyArrow reads, or where PyArrow fails or reads something else, the table that was
-written. The arrays must be valid ones.
+    random_files.py --directory DIR --seed N [--cases N] [--part K/N]
 
-The tables are made and written in processes of their own (--write), since a fault of a writer
-can damage the memory of its process. The seed and the number of a case make it again (--case).
-The directory keeps the files of the cases that failed.
+The seed and the number of a case, which its file names, make it again. The table of each file stands
+beside it as `.arrow`, for files that no other reader gets right. The tables are written in
+processes of their own, since a fault of a writer can damage the memory of its process.
 """
 
 import argparse
-import collections
-import ctypes as c
-import datetime
 import decimal
-import os
 from pathlib import Path
 import random
 import struct
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).parent))  # python -I leaves it out
 from single_thread import connect, duckdb  # before Polars
 import polars as pl
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 import pyarrow.parquet as pq
-
-from equality import bits_type, plain_type
-from interop_check import Stream
 
 LEAVES = [
     pa.bool_(), pa.int8(), pa.int16(), pa.int32(), pa.int64(), pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64(),
@@ -242,8 +232,6 @@ REFUSALS = (pa.ArrowException, duckdb.Error, pl.exceptions.PolarsError, pl.excep
 
 
 def write_cases(directory, seed, numbers):
-    """Writes the file of each case, and then its table beside it. A table without a file was
-    refused by its writer."""
     decimal.getcontext().prec = 40
     for number in numbers:
         draw = random.Random(f"{seed}:{number}")
@@ -255,161 +243,42 @@ def write_cases(directory, seed, numbers):
             fields.append(pa.field(name, kind, draw.random() < 0.7 or pa.types.is_null(kind)))
         table = pa.Table.from_arrays([random_array(draw, field.type, length, field.nullable) for field in fields], schema=pa.schema(fields))
         path = directory / f"{number}-{writer}.parquet"
-        try:
-            options = WRITERS[writer](draw, table, path)
-        except REFUSALS:
-            path.unlink(missing_ok=True)
-            options = {}
-        with ipc.new_file(path.with_suffix(".arrow"), table.schema.with_metadata({"options": repr(options)})) as sink:
+        with ipc.new_file(path.with_suffix(".arrow"), table.schema) as sink:
             sink.write_table(table)
-
-
-def bare_type(kind):
-    """The type that Parquet stores for `kind`, without the names and the nullability of its
-    children, which the writers choose."""
-    kind = plain_type(kind)
-    if pa.types.is_struct(kind):
-        return pa.struct([pa.field(field.name, bare_type(field.type)) for field in kind])
-    if pa.types.is_map(kind):
-        return pa.map_(bare_type(kind.key_type), bare_type(kind.item_type))
-    if pa.types.is_list(kind):
-        return pa.list_(bare_type(kind.value_type))
-    if pa.types.is_date64(kind):
-        return pa.date32()
-    if pa.types.is_time32(kind):
-        return pa.time32("ms")
-    return kind
-
-
-def same_values(left, right, converted=False):
-    """Whether two arrays have the same nulls and values, whatever their layout. The leaves of
-    `left` may have another type if a writer has `converted` them."""
-    types = pa.types
-    if len(left) != len(right) or not left.is_null().equals(right.is_null()):
-        return False
-    if types.is_dictionary(left.type):
-        left = left.dictionary_decode()
-    if types.is_dictionary(right.type):
-        right = right.dictionary_decode()
-    if types.is_nested(right.type) != types.is_nested(left.type):
-        return False
-    if types.is_struct(right.type):
-        return left.type.num_fields == right.type.num_fields and all(same_values(a, b, converted) for a, b in zip(left.flatten(), right.flatten()))
-    if types.is_nested(right.type):
-        left, right = (as_list(side) for side in (left, right))
-        lengths = [pc.list_value_length(side).cast(pa.int64()) for side in (left, right)]
-        return lengths[0].equals(lengths[1]) and same_values(pc.list_flatten(left), pc.list_flatten(right), converted)
-    if types.is_null(right.type) or types.is_null(left.type):
-        return left.null_count == right.null_count == len(right)
-    kind = bare_type(right.type)
-    if not converted and bare_type(left.type) != kind:
-        return False
-    left, right = left.cast(kind), right.cast(kind)
-    bits = bits_type(kind)
-    return left.view(bits).equals(right.view(bits)) if bits != kind else left.equals(right)
-
-
-def as_list(array):
-    """A map as the list of its entries. PyArrow flattens lists only."""
-    if not pa.types.is_map(array.type):
-        return array
-    entries = pa.StructArray.from_arrays([array.keys, array.items], names=["key", "value"])
-    return pa.ListArray.from_arrays(array.offsets, entries, mask=array.is_null() if array.null_count else None)
-
-
-def same_table(left, right, converted=False):
-    if left.num_rows != right.num_rows or left.column_names != right.column_names:
-        return False
-    return all(same_values(a.combine_chunks(), b.combine_chunks(), converted) for a, b in zip(left.columns, right.columns))
-
-
-def read_zparq(library, path, rows):
-    stream = Stream()
-    failure = library.zparq_open_file_rows(os.fsencode(path), rows, c.byref(stream))
-    if failure:
-        raise ValueError(failure.decode())
-    table = pa.RecordBatchReader._import_from_c(c.addressof(stream)).read_all()
-    table.validate(full=True)
-    return table
-
-
-def judge(library, path, rows, written):
-    """What agrees with zparq about the file at `path`, or what is wrong."""
-    try:
-        mine = read_zparq(library, path, rows)
-    except (pa.ArrowException, OSError, ValueError) as error:
-        return None, f"zparq fails: {error}"
-    try:
-        if same_table(pq.read_table(path, use_threads=False), mine):
-            return "as PyArrow reads them", None
-        doubt = "PyArrow reads something else"
-    except (pa.ArrowException, OSError) as error:
-        doubt = f"PyArrow fails ({error})"
-    try:
-        if same_table(written, mine, converted=True):
-            return "as they were written", None
-    except pa.ArrowException as error:
-        doubt += f", {error}"
-    return None, f"{doubt}, and the table that was written differs too"
+        # A writer that crashes leaves a part of its file, which must not count as one.
+        begun = path.with_suffix(".part")
+        try:
+            options = WRITERS[writer](draw, table, begun)
+        except REFUSALS:
+            begun.unlink(missing_ok=True)
+            continue
+        begun.rename(path)
+        print(f"{path.name}\t{options}\t{str(table.schema.remove_metadata())!r}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--seed", required=True)
-    parser.add_argument("--library", type=Path, help="the interop library of the validation build")
-    parser.add_argument("--cases", type=int, default=1000)
+    parser.add_argument("--cases", type=int, default=500)
     parser.add_argument("--part", default="0/1", help="K/N: every Nth case from the Kth on")
-    parser.add_argument("--case", type=int, help="one case alone, whose files are kept")
-    parser.add_argument("--write", help="FROM:TO:STEP: writes these cases and reads nothing")
+    parser.add_argument("--write", action="store_true", help="writes in this process")
     args = parser.parse_args()
-    args.directory.mkdir(parents=True, exist_ok=True)
-    if args.write:
-        write_cases(args.directory, args.seed, range(*map(int, args.write.split(":"))))
-        return 0
-    library = c.CDLL(args.library)
-    library.zparq_open_file_rows.argtypes = [c.c_char_p, c.c_size_t, c.POINTER(Stream)]
-    library.zparq_open_file_rows.restype = c.c_char_p
     part, parts = map(int, args.part.split("/"))
-    numbers = range(args.case, args.case + 1) if args.case is not None else range(part, args.cases, parts)
-    tally, failures = collections.Counter(), 0
-    for start in range(0, len(numbers), 200):
-        block = numbers[start : start + 200]
-        writing = subprocess.run([sys.executable, "-B", __file__, "--directory", args.directory, "--seed", args.seed, "--write", f"{block.start}:{block.stop}:{block.step}"], stderr=subprocess.PIPE, text=True, check=False)
-        if writing.returncode < 0 or writing.returncode > 128:
-            tally["crashes of a writer"] += 1
-        elif writing.returncode:
-            print(writing.stderr)
+    if args.write:
+        write_cases(args.directory, args.seed, range(part, args.cases, parts))
+        return 0
+    args.directory.mkdir(parents=True, exist_ok=True)
+    # As many processes as there are blocks, so a crash loses the rest of its block alone.
+    blocks, crashes = 8, 0
+    for block in range(blocks):
+        done = subprocess.run([sys.executable, "-B", __file__, "--write", *sys.argv[1:], "--part", f"{part + parts * block}/{parts * blocks}"], check=False)
+        if done.returncode == 1:
             return 1
-        for table in sorted(args.directory.glob("*.arrow"), key=lambda path: int(path.stem.split("-")[0])):
-            path, writer = table.with_suffix(".parquet"), table.stem.split("-")[1]
-            number = int(table.stem.split("-")[0])
-            if number not in block:
-                continue
-            try:
-                written = ipc.open_file(table).read_all()
-            except (pa.ArrowException, OSError):
-                continue
-            if not path.exists():
-                tally["refused by their writer"] += 1
-                table.unlink()
-                continue
-            rows = random.Random(number).choice([1 if written.num_rows < 100 else 100, 7, 100, 65_536])
-            print(f"{path.name}\t{rows} rows at a time", flush=True)
-            verdict, fault = judge(library, path, rows, written)
-            if fault:
-                failures += 1
-                print(f"FAIL\tcase {number} of seed {args.seed}, {writer} {written.schema.metadata[b'options'].decode()}, {str(written.schema.remove_metadata())!r}: {fault}", flush=True)
-                continue
-            tally[f"{writer} files {verdict}"] += 1
-            if args.case is None:
-                path.unlink()
-                table.unlink()
-    if args.case is None and any(not any(name.startswith(writer) for name in tally) for writer in WRITERS):
-        failures += 1
-        print("FAIL\ta writer has no file that was compared")
-    print(", ".join(f"{count} {name}" for name, count in sorted(tally.items())) + f", failures={failures}", flush=True)
-    return 1 if failures else 0
+        crashes += done.returncode != 0
+    counts = [len(list(args.directory.glob(f"*-{writer}.parquet"))) for writer in WRITERS]
+    print(f"files={sum(counts)} crashes_of_a_writer={crashes}")
+    return 0 if all(counts) else 1
 
 
 if __name__ == "__main__":

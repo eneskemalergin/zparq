@@ -22,21 +22,22 @@ pub fn build(b: *std.Build) void {
         .imports = imports[0..1],
     }) };
 
+    const timed = optimize == @TypeOf(optimize).ReleaseFast;
     const program = b.addExecutable(.{
         .name = "zparq-validate",
         .root_module = b.createModule(.{
             .root_source_file = b.path("program.zig"),
             .target = target,
             .optimize = optimize,
-            .strip = optimize == @TypeOf(optimize).ReleaseFast,
+            .strip = timed,
             .imports = &imports,
         }),
     });
     b.installArtifact(program);
-    for ([_][]const u8{ "zparq-dump", "zparq-rewrite", "zparq-record-write", "zparq-ingest", "zparq-stream", "zparq-ipc-write", "zparq-ipc-rewrite", "zparq-prune", "zparq-table", "validate" }) |name| {
+    for ([_][]const u8{ "zparq-dump", "zparq-record-write", "zparq-stream", "zparq-table", "validate" }) |name| {
         b.getInstallStep().dependOn(&b.addInstallBinFile(program.getEmittedBin(), name).step);
     }
-    b.installArtifact(b.addLibrary(.{
+    if (!timed) b.installArtifact(b.addLibrary(.{
         .name = "zparq_interop",
         .linkage = .dynamic,
         .root_module = b.createModule(.{

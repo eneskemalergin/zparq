@@ -9,7 +9,7 @@ only nulls, one value throughout, a row group for every few rows, a list longer 
 page, and names and text beyond ASCII. Most are under 64 KiB, so they also serve as the
 files that the fuzzer damages.
 
-The data comes from fixed seeds. oracles.py conformance compares what zparq reads from the
+The data comes from fixed seeds. read_check.py compares what zparq reads from the
 files with parquet-rs, against the outcomes in shapes/expected.tsv. A file's name says its
 writer, its table, and how it was written. A file with columns-only in its name holds what
 zparq reads by column but does not export as Arrow or write: decimal256, intervals, a

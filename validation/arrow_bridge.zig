@@ -1,9 +1,9 @@
-//! A C library around the Arrow C Data interface, by which the Python checks hand arrays to zparq
-//! and take arrays and streams from it.
+//! A C library by which the Python checks take Arrow arrays from zparq and give it theirs, over the
+//! C stream interface: a file as a stream, a stream as a file, and a copy of one array.
 //!
-//! A function returns 0, or a number that says at which of its steps it failed. An open reader
-//! borrows its bytes, and a stream or an array of it must be released before the reader is
-//! closed. A stream of a file owns the file, and its arrays stay valid without it.
+//! A function returns null, or the name of the error that stopped it. The stream of a file owns the
+//! file, and its arrays stay valid without it. A stream or an array that is given stays with the
+//! caller. Every allocation is a mapping of its own, so a use of freed memory ends the process.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -11,152 +11,129 @@ const zparq = @import("zparq");
 const support = @import("support.zig");
 
 const Array = zparq.arrow.Array;
-const RecordOptions = zparq.RecordBatchReaderOptions;
+const Io = std.Io;
 const Schema = zparq.arrow.Schema;
 const Stream = zparq.arrow.Stream;
+const ipc = zparq.ipc;
 
 const gpa = std.heap.page_allocator;
-const batch_rows = 700;
 
-var single_threaded: std.Io.Threaded = .init_single_threaded;
+var single_threaded: Io.Threaded = .init_single_threaded;
+var open_files: std.AutoHashMapUnmanaged(*anyopaque, *OpenFile) = .empty;
 
-export fn zparq_open_reader(bytes: [*]const u8, length: usize) ?*zparq.Reader {
-    const reader = gpa.create(zparq.Reader) catch return null;
-    reader.* = zparq.openBuffer(gpa, bytes[0..length], .{}) catch {
-        gpa.destroy(reader);
-        return null;
-    };
-    return reader;
-}
+const Form = enum(c_int) { plain, dictionary, view, large };
 
-export fn zparq_close_reader(reader: *zparq.Reader) void {
-    reader.deinit();
-    gpa.destroy(reader);
-}
+const OpenFile = struct {
+    file: Io.File,
+    bytes: []const u8 = &.{},
+    input: Io.Reader = undefined,
+    reader: ?zparq.Reader = null,
+    release: *const fn (*Stream) callconv(.c) void = undefined,
 
-export fn zparq_read_group(reader: *zparq.Reader, group: usize, array: *Array, schema: *Schema) c_int {
-    return hand(zparq.readRowGroup(gpa, reader, group), array, schema);
-}
+    fn close(open: *OpenFile) void {
+        if (open.reader) |*reader| reader.deinit();
+        gpa.free(open.bytes);
+        open.file.close(single_threaded.io());
+        gpa.destroy(open);
+    }
 
-export fn zparq_read_columns(reader: *zparq.Reader, group: usize, fields: [*]const usize, count: usize, array: *Array, schema: *Schema) c_int {
-    return hand(zparq.readRowGroupFields(gpa, reader, group, fields[0..count]), array, schema);
-}
-
-export fn zparq_roundtrip(array: *const Array, schema: *const Schema, array_out: *Array, schema_out: *Schema) c_int {
-    var batch = zparq.arrow.importArray(gpa, array, schema) catch return 1;
-    defer batch.deinit(gpa);
-    return hand(zparq.arrow.exportBatch(gpa, &batch, "value"), array_out, schema_out);
-}
-
-fn hand(read: anytype, array: *Array, schema: *Schema) c_int {
-    const both = read catch |err| {
-        std.debug.print("zparq: {t}\n", .{err});
-        return 2;
-    };
-    array.* = both.array;
-    schema.* = both.schema;
-    return 0;
-}
-
-export fn zparq_open_stream(reader: *zparq.Reader, field: usize, stream: *Stream) c_int {
-    return openStream(reader, stream, .{ .fields = &.{field}, .row_groups = &.{0}, .max_rows = 3 });
-}
-
-export fn zparq_open_dictionary_stream(reader: *zparq.Reader, field: usize, stream: *Stream) c_int {
-    return openStream(reader, stream, .{ .fields = &.{field}, .dictionary_fields = &.{field}, .max_rows = batch_rows });
-}
-
-export fn zparq_open_view_stream(reader: *zparq.Reader, field: usize, stream: *Stream) c_int {
-    return openStream(reader, stream, .{ .fields = &.{field}, .view_fields = &.{field}, .max_rows = batch_rows });
-}
-
-export fn zparq_open_large_stream(reader: *zparq.Reader, field: usize, stream: *Stream) c_int {
-    return openStream(reader, stream, .{ .fields = &.{field}, .large_offsets = true, .max_rows = batch_rows });
-}
-
-fn openStream(reader: *zparq.Reader, stream: *Stream, options: RecordOptions) c_int {
-    const records = zparq.RecordBatchReader.init(gpa, reader, options) catch return 1;
-    stream.* = support.streamOf(records) catch return 2;
-    return 0;
-}
-
-export fn zparq_open_file_stream(path: [*:0]const u8, fields: [*]const usize, count: usize, stream: *Stream) c_int {
-    stream.* = FileStream.open(std.mem.span(path), .{ .fields = fields[0..count] }) catch return 1;
-    return 0;
-}
-
-export fn zparq_open_file_rows(path: [*:0]const u8, rows: usize, stream: *Stream) ?[*:0]const u8 {
-    stream.* = FileStream.open(std.mem.span(path), .{ .max_rows = rows }) catch |err| return @errorName(err);
-    return null;
-}
-
-const FileStream = struct {
-    file: std.Io.File,
-    reader: zparq.Reader,
-    records: Stream,
-
-    fn open(path: []const u8, options: RecordOptions) !Stream {
+    fn stream(open: *OpenFile, path: []const u8, form: Form, rows: usize, fields: []const usize) !Stream {
         const io = single_threaded.io();
-        const owner = try gpa.create(FileStream);
-        errdefer gpa.destroy(owner);
-        owner.file = try std.Io.Dir.cwd().openFile(io, path, .{});
-        errdefer owner.file.close(io);
-        owner.reader = try zparq.openFile(gpa, io, owner.file, .{});
-        errdefer owner.reader.deinit();
-        owner.records = try support.streamOf(try zparq.RecordBatchReader.init(gpa, &owner.reader, options));
-        return .{ .get_schema = getSchema, .get_next = getNext, .get_last_error = getLastError, .release = release, .private_data = owner };
-    }
-
-    fn of(stream: *Stream) *FileStream {
-        return @ptrCast(@alignCast(stream.private_data.?));
-    }
-
-    fn getSchema(stream: *Stream, schema: *Schema) callconv(.c) c_int {
-        const records = &of(stream).records;
-        return records.get_schema.?(records, schema);
-    }
-
-    fn getNext(stream: *Stream, array: *Array) callconv(.c) c_int {
-        const records = &of(stream).records;
-        return records.get_next.?(records, array);
-    }
-
-    fn getLastError(stream: *Stream) callconv(.c) ?[*:0]const u8 {
-        const records = &of(stream).records;
-        return records.get_last_error.?(records);
-    }
-
-    fn release(stream: *Stream) callconv(.c) void {
-        const owner = of(stream);
-        owner.records.release.?(&owner.records);
-        owner.reader.deinit();
-        owner.file.close(single_threaded.io());
-        gpa.destroy(owner);
-        stream.release = null;
-        stream.private_data = null;
+        var magic: [6]u8 = undefined;
+        if (try open.file.readPositionalAll(io, &magic, 0) >= 4 and std.mem.startsWith(u8, &magic, "PAR1")) {
+            open.reader = try zparq.openFile(gpa, io, open.file, .{});
+            const reader = &open.reader.?;
+            const strings = try flatByteArrays(reader, fields);
+            defer gpa.free(strings);
+            var options: zparq.RecordBatchReaderOptions = .{ .fields = fields, .large_offsets = form == .large };
+            if (rows > 0) options.max_rows = rows;
+            if (form == .dictionary) options.dictionary_fields = strings;
+            if (form == .view) options.view_fields = strings;
+            return support.streamOf(try zparq.RecordBatchReader.init(gpa, reader, options));
+        }
+        open.bytes = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+        if (std.mem.eql(u8, &magic, "ARROW1")) return support.streamOf(try ipc.FileReader.openBuffer(gpa, open.bytes, .{}));
+        open.input = .fixed(open.bytes);
+        return support.streamOf(try ipc.StreamReader.init(gpa, &open.input, .{}));
     }
 };
 
-export fn zparq_write_records(array: *const Array, schema: *const Schema, destination: [*]u8, capacity: usize, written: *usize) c_int {
-    written.* = 0;
-    var sink: std.Io.Writer = .fixed(destination[0..capacity]);
-    var writer = zparq.writer.RecordWriter.init(gpa, &sink, schema, .{}) catch return 2;
-    defer writer.deinit();
-    writer.writeArray(array) catch return 3;
-    writer.finish() catch return 4;
-    written.* = sink.buffered().len;
-    return 0;
+fn flatByteArrays(reader: *const zparq.Reader, selected: []const usize) ![]const usize {
+    var found: std.ArrayList(usize) = .empty;
+    errdefer found.deinit(gpa);
+    var fields: support.Fields = .{ .columns = reader.metadata.columns };
+    while (fields.next()) |field| {
+        const leaf = field.leaves[0];
+        if (leaf.path.len > 1 or leaf.physical_type != .byte_array or reader.metadata.schema[leaf.node].converted_type == .decimal) continue;
+        if (selected.len == 0 or std.mem.indexOfScalar(usize, selected, field.number) != null) try found.append(gpa, field.number);
+    }
+    return found.toOwnedSlice(gpa);
 }
 
-export fn zparq_write_array(array: *const Array, schema: *const Schema, destination: [*]u8, capacity: usize, written: *usize) c_int {
-    written.* = 0;
-    var batch = zparq.arrow.importArray(gpa, array, schema) catch return 1;
-    defer batch.deinit(gpa);
-    var sink: std.Io.Writer = .fixed(destination[0..capacity]);
-    var writer = zparq.writer.Writer.init(gpa, &sink, &.{.{ .name = "value", .physical_type = batch.physical_type, .type_length = batch.type_length }}, .{}) catch return 2;
+export fn zparq_open(path: [*:0]const u8, form: Form, rows: usize, fields: [*]const usize, count: usize, stream: *Stream) ?[*:0]const u8 {
+    stream.* = openStream(std.mem.span(path), form, rows, fields[0..count]) catch |err| return @errorName(err);
+    return null;
+}
+
+fn openStream(path: []const u8, form: Form, rows: usize, fields: []const usize) !Stream {
+    const open = try gpa.create(OpenFile);
+    open.* = .{ .file = Io.Dir.cwd().openFile(single_threaded.io(), path, .{}) catch |err| {
+        gpa.destroy(open);
+        return err;
+    } };
+    errdefer open.close();
+    try open_files.ensureUnusedCapacity(gpa, 1);
+    var stream = try open.stream(path, form, rows, fields);
+    open.release = stream.release.?;
+    open_files.putAssumeCapacity(stream.private_data.?, open);
+    stream.release = releaseStream;
+    return stream;
+}
+
+fn releaseStream(stream: *Stream) callconv(.c) void {
+    const open = open_files.fetchRemove(stream.private_data.?).?.value;
+    open.release(stream);
+    open.close();
+}
+
+const Kind = enum(c_int) { parquet, stream, file };
+const Codec = enum(c_int) { none, zstd, lz4_frame };
+
+export fn zparq_write(stream: *Stream, path: [*:0]const u8, kind: Kind, codec: Codec) ?[*:0]const u8 {
+    writeStream(stream, std.mem.span(path), kind, codec) catch |err| return @errorName(err);
+    return null;
+}
+
+fn writeStream(stream: *Stream, path: []const u8, kind: Kind, codec: Codec) !void {
+    var schema = try support.schemaOf(stream);
+    defer schema.release.?(&schema);
+    var output: support.Output = .{ .io = single_threaded.io() };
+    const sink = try output.open(path);
+    defer output.close();
+    const body: ?ipc.BodyCodec = switch (codec) {
+        .none => null,
+        .zstd => .zstd,
+        .lz4_frame => .lz4_frame,
+    };
+    switch (kind) {
+        .parquet => try writeAll(try zparq.writer.RecordWriter.init(gpa, sink, &schema, .{}), stream),
+        .stream => try writeAll(try ipc.StreamWriter.init(gpa, sink, &schema, .{ .compression = body }), stream),
+        .file => try writeAll(try ipc.FileWriter.init(gpa, sink, &schema, .{ .compression = body }), stream),
+    }
+}
+
+fn writeAll(new: anytype, stream: *Stream) !void {
+    var writer = new;
     defer writer.deinit();
-    writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = batch.valueCount() }}) catch return 3;
-    writer.finish() catch return 4;
-    written.* = sink.buffered().len;
-    return 0;
+    try writer.writeStream(stream);
+    try writer.finish();
+}
+
+export fn zparq_copy(array: *const Array, schema: *const Schema, array_out: *Array, schema_out: *Schema) ?[*:0]const u8 {
+    var batch = zparq.arrow.importArray(gpa, array, schema) catch |err| return @errorName(err);
+    defer batch.deinit(gpa);
+    const copy = zparq.arrow.exportBatch(gpa, &batch, "value") catch |err| return @errorName(err);
+    array_out.* = copy.array;
+    schema_out.* = copy.schema;
+    return null;
 }

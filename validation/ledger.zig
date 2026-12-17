@@ -1,16 +1,70 @@
-//! An allocator for sweeps that run the same reads thousands of times. It records every live
-//! allocation, so it finds each leak, and each free or resize of memory that is not live or has
-//! another size. A debug allocator maps and unmaps every large block of every case, which takes
-//! most of the time of a sweep.
+//! Two allocators for sweeps that run the same reads thousands of times.
 //!
-//! `settle` ends a case, says whether it was clean, and takes back what it left. Freed blocks serve
-//! the next cases, and live until the process ends. A block has a power of two as its size, and
-//! lies at a multiple of it or of a page. `peak` is the most bytes live at once since the caller
-//! cleared it.
+//! `Places` notes where in the code a run allocates, so that a sweep can fail each such place once
+//! and not thousands of allocations. A place is a call stack, and a second one when it allocates
+//! more than once, as a list does that grows.
+//!
+//! `Ledger` records every live allocation, so it finds each leak, and each free or resize of memory
+//! that is not live or has another size. A debug allocator would map and unmap every large block of
+//! every case. `settle` ends a case, says whether it was clean, and takes back what it left. Freed
+//! blocks serve the next cases. A block has a power of two as its size, and lies at a multiple of
+//! it or of a page. `peak` is the most bytes live at once since the caller cleared it.
 
 const std = @import("std");
 
 const Alignment = std.mem.Alignment;
+
+pub const Places = struct {
+    child: std.mem.Allocator,
+    known: *Known,
+    found: std.AutoArrayHashMapUnmanaged(u64, Occasions) = .empty,
+    count: usize = 0,
+
+    pub const Known = std.AutoHashMapUnmanaged(struct { stack: u64, again: bool }, void);
+    pub const Occasions = struct { first: usize, last: usize };
+    const pages = std.heap.page_allocator;
+    const frames = 12;
+
+    pub fn allocator(places: *Places) std.mem.Allocator {
+        return .{ .ptr = places, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = release } };
+    }
+
+    pub fn deinit(places: *Places) void {
+        places.found.deinit(pages);
+    }
+
+    pub fn takeNew(places: *Places, number: usize) ?Occasions {
+        const occasions = places.found.values()[number];
+        const place = places.known.getOrPut(pages, .{ .stack = places.found.keys()[number], .again = occasions.last > occasions.first }) catch return occasions;
+        return if (place.found_existing) null else occasions;
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: Alignment, address: usize) ?[*]u8 {
+        const places: *Places = @ptrCast(@alignCast(context));
+        var addresses: [frames]usize = undefined;
+        const trace = std.debug.captureCurrentStackTrace(.{ .first_address = address }, &addresses);
+        const stack = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(trace.return_addresses));
+        const place = places.found.getOrPutValue(pages, stack, .{ .first = places.count, .last = 0 }) catch return null;
+        place.value_ptr.last = places.count;
+        places.count += 1;
+        return places.child.rawAlloc(len, alignment, address);
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: Alignment, len: usize, address: usize) bool {
+        const places: *Places = @ptrCast(@alignCast(context));
+        return places.child.rawResize(memory, alignment, len, address);
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: Alignment, len: usize, address: usize) ?[*]u8 {
+        const places: *Places = @ptrCast(@alignCast(context));
+        return places.child.rawRemap(memory, alignment, len, address);
+    }
+
+    fn release(context: *anyopaque, memory: []u8, alignment: Alignment, address: usize) void {
+        const places: *Places = @ptrCast(@alignCast(context));
+        places.child.rawFree(memory, alignment, address);
+    }
+};
 
 pub const Ledger = struct {
     free: [64]?*Block = @splat(null),
@@ -118,6 +172,25 @@ pub const Ledger = struct {
         _ = ledger.live.remove(@intFromPtr(memory.ptr));
     }
 };
+
+test "[unit] - [places]: a call stack is new once alone, and once when it allocates again" {
+    var known: Places.Known = .empty;
+    defer known.deinit(Places.pages);
+    const loop_then_one = [_][2]?Places.Occasions{
+        .{ .{ .first = 0, .last = 0 }, .{ .first = 1, .last = 1 } },
+        .{ .{ .first = 0, .last = 2 }, null },
+        .{ null, null },
+    };
+    for (loop_then_one, [_]usize{ 1, 3, 4 }) |expected, rounds| {
+        var places: Places = .{ .child = std.testing.allocator, .known = &known };
+        defer places.deinit();
+        const gpa = places.allocator();
+        for (0..rounds) |_| gpa.free(try gpa.alloc(u8, 10));
+        gpa.free(try gpa.alloc(u8, 10));
+        try std.testing.expectEqual(rounds + 1, places.count);
+        for (expected, 0..) |occasions, number| try std.testing.expectEqual(occasions, places.takeNew(number));
+    }
+}
 
 test "[failure] - [ledger]: a leak and every wrong free are found, and the next case starts clean" {
     var ledger: Ledger = .{};

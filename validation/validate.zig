@@ -1,5 +1,5 @@
 //! The in-process checks of whole files. Each prints a line for every file, `pass`, `skip`, or
-//! `FAIL`, and what it counted.
+//! `FAIL`, and what it counted, and at last how many files there were.
 //!
 //! `leaks` and `corrupt` read a file on every public path. An error of a read is one of its right
 //! answers, because they are about memory: only a failed allocation ends a run, and no run may
@@ -11,6 +11,7 @@ const zparq = @import("zparq");
 
 const support = @import("support.zig");
 const Ledger = @import("ledger.zig").Ledger;
+const Places = @import("ledger.zig").Places;
 
 const Allocator = std.mem.Allocator;
 const FailingAllocator = std.testing.FailingAllocator;
@@ -18,39 +19,42 @@ const Io = std.Io;
 const RecordBatchReader = zparq.RecordBatchReader;
 const RecordOptions = zparq.RecordBatchReaderOptions;
 const ipc = zparq.ipc;
+const predicate = zparq.predicate;
 const no_limit = std.math.maxInt(usize);
 
 pub const commands = [_]support.Command{
     .{ .name = "leaks", .run = over(leaks), .usage =
-    \\[--max-failures N] [--part K/N] [--forced-leak] FILE...
-    \\  reads each file on every path, and again with each allocation failing in turn, up to N
-    \\  of them. With --forced-leak, each read keeps some memory, which the check must see
+    \\[--part K/N] [--forced-leak] FILE...
+    \\  reads each file on every path, and again for each call stack that allocates and that no
+    \\  earlier file had, with its first allocation failing, and with its last one. With
+    \\  --forced-leak, each read keeps some memory, which the check must see
     },
     .{ .name = "corrupt", .run = over(corrupt), .usage =
-    \\[--max-offsets N] [--part K/N] FILE...
-    \\  reads each file on every path with each of its bytes flipped in turn, up to N of them
+    \\[--max-offsets N] [--seed S] [--part K/N] FILE...
+    \\  reads each file on every path with each of its bytes flipped in turn, or with N of them,
+    \\  which S moves
     },
-    .{ .name = "sources", .run = over(sources), .usage =
+    .{ .name = "paths", .run = over(paths), .usage =
     \\FILE...
-    \\  a file must read the same from memory and by positional reads, or fail the same
+    \\  every path, from memory and from the file, must read what whole columns hold, or fail as
+    \\  they do. The paths are cursors and records, in batches of any size
+    },
+    .{ .name = "filter", .run = filter, .usage =
+    \\FILE FILTER...
+    \\  reads each row group under each filter. The rows must be those of whole columns. Prints where
+    \\  they are, as FILTER GROUP START END. The terms of a filter are joined by commas, and each is
+    \\  FIELD is_null, is_not_null, eq V, lt V, le V, gt V, ge V, or between V V. FIELD is the number
+    \\  of a top-level field, and V is as i-5, u5, f0.5, or, for the bytes of "ab", x6162
     },
     .{ .name = "allocators", .run = runAllocators, .usage =
     \\FILE...
     \\  a file must read and be written again with other allocators as with that of libc
     },
-    .{ .name = "single-stream", .run = over(singleStream), .usage =
-    \\FILE...
-    \\  one stream over every field must read a file that every column reads by itself
-    },
-    .{ .name = "stats", .run = over(stats), .usage =
-    \\FILE...
-    \\  the NaN values of each column chunk must be as many as its statistics say
-    },
 };
 
 const Options = struct {
-    max_failures: usize = 2000,
     max_offsets: usize = 2000,
+    seed: usize = 0,
     part: support.Part = .{},
     forced_leak: bool = false,
 };
@@ -62,6 +66,7 @@ const File = struct {
     io: Io,
     out: *Io.Writer,
     options: Options,
+    places: *Places.Known,
     path: []const u8,
     bytes: []const u8,
     handle: Io.File,
@@ -77,16 +82,19 @@ fn over(comptime check: fn (File) anyerror!Outcome) fn (std.process.Init, *suppo
         fn run(init: std.process.Init, args: *support.Arguments, out: *Io.Writer) anyerror!u8 {
             const options = try args.options(Options);
             if (args.rest.len == 0) try out.writeAll("skip\tno file\n");
-            var seen: std.EnumSet(Outcome) = .empty;
+            var places: Places.Known = .empty;
+            var seen: std.EnumArray(Outcome, usize) = .initFill(0);
             while (args.next()) |path| {
                 const handle = try Io.Dir.cwd().openFile(init.io, path, .{});
                 defer handle.close(init.io);
                 const bytes = try Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .unlimited);
                 defer init.gpa.free(bytes);
-                seen.insert(try check(.{ .gpa = init.gpa, .io = init.io, .out = out, .options = options, .path = path, .bytes = bytes, .handle = handle }));
+                seen.getPtr(try check(.{ .gpa = init.gpa, .io = init.io, .out = out, .options = options, .places = &places, .path = path, .bytes = bytes, .handle = handle })).* += 1;
                 try out.flush();
             }
-            return if (seen.contains(.FAIL)) 1 else if (seen.contains(.skip) or !seen.contains(.pass)) 3 else 0;
+            const failed, const skipped, const passed = .{ seen.get(.FAIL), seen.get(.skip), seen.get(.pass) };
+            try out.print("files={d} skipped={d} failures={d}\n", .{ passed + skipped + failed, skipped, failed });
+            return if (failed > 0) 1 else if (skipped > 0 or passed == 0) 3 else 0;
         }
     }.run;
 }
@@ -231,36 +239,37 @@ const both = [_]Source{ .buffer, .file };
 fn leaks(file: File) !Outcome {
     var ledger: Ledger = .{};
     defer ledger.deinit();
-    var allocations: usize = 0;
-    for (both) |source| {
-        var counting: FailingAllocator = .init(ledger.allocator(), .{});
-        _ = try readEverything(counting.allocator(), file, source, .{});
-        if (!ledger.settle()) return file.say(.FAIL, "leak or wrong free reading from the {t}", .{source});
-        allocations = @max(allocations, counting.allocations);
-    }
     const small_decode_bytes = 1024;
     if (file.options.part.index == 0) for (both) |source| for ([_]zparq.ReaderOptions{ .{}, .{ .max_decode_bytes = small_decode_bytes } }) |options| {
         var unmapping: std.heap.DebugAllocator(.{}) = .init;
         _ = try readEverything(unmapping.allocator(), file, source, options);
         if (unmapping.deinit() == .leak) return file.say(.FAIL, "leak reading from the {t} with a decode limit of {?d}", .{ source, options.max_decode_bytes });
     };
-    const points = @min(allocations, file.options.max_failures);
-    var tried: usize = 0;
-    for (0..points) |point| {
-        if (!file.options.part.has(point)) continue;
-        tried += 1;
-        const failing_at = failurePoint(point, points, allocations);
-        for (both) |source| {
-            var failing: FailingAllocator = .init(ledger.allocator(), .{ .fail_index = failing_at });
-            _ = readEverything(failing.allocator(), file, source, .{}) catch {};
-            if (!ledger.settle()) return file.say(.FAIL, "leak or wrong free after failing allocation {d} reading from the {t}", .{ failing_at, source });
+    var allocations: usize = 0;
+    var failures: usize = 0;
+    for (both) |source| {
+        var places: Places = .{ .child = ledger.allocator(), .known = file.places };
+        defer places.deinit();
+        _ = try readEverything(places.allocator(), file, source, .{});
+        if (!ledger.settle()) return file.say(.FAIL, "leak or wrong free reading from the {t}", .{source});
+        allocations += places.count;
+        for (0..places.found.count()) |number| {
+            const occasions = places.takeNew(number) orelse continue;
+            if (!file.options.part.has(number)) continue;
+            for ([_]usize{ occasions.first, occasions.last }) |failing_at| {
+                var failing: FailingAllocator = .init(ledger.allocator(), .{ .fail_index = failing_at });
+                _ = readEverything(failing.allocator(), file, source, .{}) catch {};
+                if (!ledger.settle()) return file.say(.FAIL, "leak or wrong free after failing allocation {d} reading from the {t}", .{ failing_at, source });
+                failures += 1;
+                if (occasions.first == occasions.last) break;
+            }
         }
     }
-    return file.say(.pass, "allocations={d} failure_points={d}", .{ allocations, tried });
+    return file.say(.pass, "allocations={d} failures={d}", .{ allocations, failures });
 }
 
-fn failurePoint(point: usize, points: usize, allocations: usize) usize {
-    return (point + 1) * allocations / points - 1;
+fn spread(point: usize, points: usize, size: usize, seed: usize) usize {
+    return (point * size + seed % size) / points;
 }
 
 fn corrupt(file: File) !Outcome {
@@ -282,7 +291,7 @@ fn corrupt(file: File) !Outcome {
     for (0..offsets) |i| {
         if (!file.options.part.has(i)) continue;
         flipped += 1;
-        const offset = i * size / offsets;
+        const offset = spread(i, offsets, size, file.options.seed);
         damaged[offset] ^= 0xff;
         defer damaged[offset] ^= 0xff;
         for ([_]zparq.ReaderOptions{ .{}, .{ .verify_checksums = false, .max_decode_bytes = 1 << 20, .max_uncompressed_page_bytes = 1 << 20 } }) |options| {
@@ -296,7 +305,8 @@ fn corrupt(file: File) !Outcome {
 fn runAllocators(init: std.process.Init, args: *support.Arguments, out: *Io.Writer) !u8 {
     const bytes = try growingPages(init.gpa);
     defer init.gpa.free(bytes);
-    const table: File = .{ .gpa = init.gpa, .io = init.io, .out = out, .options = .{}, .path = "(pages that grow)", .bytes = bytes, .handle = undefined };
+    var places: Places.Known = .empty;
+    const table: File = .{ .gpa = init.gpa, .io = init.io, .out = out, .options = .{}, .places = &places, .path = "(pages that grow)", .bytes = bytes, .handle = undefined };
     if (try compareAllocators(table, &.{}) == .FAIL) return 1;
     return over(allocators)(init, args, out);
 }
@@ -389,58 +399,181 @@ fn errorOf(result: anytype) ?anyerror {
     return if (result) |_| null else |err| err;
 }
 
-fn sources(file: File) !Outcome {
+fn paths(file: File) !Outcome {
     var in_memory = zparq.openBuffer(file.gpa, file.bytes, .{});
     defer if (in_memory) |*reader| reader.deinit() else |_| {};
     var on_disk = zparq.openFile(file.gpa, file.io, file.handle, .{});
     defer if (on_disk) |*reader| reader.deinit() else |_| {};
     if (errorOf(in_memory) != errorOf(on_disk)) return file.say(.FAIL, "opened from the buffer: {?t}, from the file: {?t}", .{ errorOf(in_memory), errorOf(on_disk) });
-    const a = if (in_memory) |*reader| reader else |err| return file.say(.pass, "refused by both: {t}", .{err});
-    const b = if (on_disk) |*reader| reader else |_| unreachable;
-
-    var from_a: zparq.ColumnChunk = .{};
-    defer from_a.deinit(file.gpa);
-    var from_b: zparq.ColumnChunk = .{};
-    defer from_b.deinit(file.gpa);
-    var chunks: usize = 0;
-    for (0..a.metadata.row_groups.len) |group| for (0..a.metadata.columns.len) |column| for ([_]zparq.Layout{ .dense, .spaced }) |layout| {
-        const first = errorOf(a.readColumnInto(file.gpa, group, column, .{ .layout = layout }, &from_a));
-        const second = errorOf(b.readColumnInto(file.gpa, group, column, .{ .layout = layout }, &from_b));
-        if (first != second or (first == null and !sameBatch(&from_a, &from_b)))
-            return file.say(.FAIL, "column {d} of group {d}, {t}, differs: {?t} from the buffer, {?t} from the file", .{ column, group, layout, first, second });
-        chunks += 1;
+    const readers = [_]*zparq.Reader{
+        if (in_memory) |*reader| reader else |err| return file.say(.pass, "refused by both: {t}", .{err}),
+        if (on_disk) |*reader| reader else |_| unreachable,
     };
-    var batches: usize = 0;
-    for ([_]RecordOptions{ .{}, .{ .max_rows = 1 } }) |options| {
-        batches += try sameRecords(file.gpa, a, b, options) orelse return file.say(.FAIL, "records differ in batches of up to {d} rows", .{options.max_rows});
+    const wholes = try file.gpa.alloc(Whole, readers[0].metadata.columns.len);
+    defer file.gpa.free(wholes);
+    @memset(wholes, .{});
+    defer for (wholes) |*whole| whole.batch.deinit(file.gpa);
+    var chunks: usize = 0;
+    var refused: usize = 0;
+    for (0..readers[0].metadata.row_groups.len) |group| {
+        for (wholes, 0..) |*whole, column| {
+            whole.refusal = errorOf(readers[0].readColumnInto(file.gpa, group, column, .{}, &whole.batch));
+            refused += @intFromBool(whole.refusal != null);
+            chunks += 1;
+        }
+        for (readers, both) |reader, source| {
+            for (wholes, 0..) |*whole, column| for (std.enums.values(ColumnPath)) |path| {
+                const found = whole.compare(file.gpa, reader, group, column, path);
+                if (!whole.expects(found)) return file.say(.FAIL, "column {d} of group {d} by {t} from the {t}: {?t}, and whole: {?t}", .{ column, group, path, source, errorOf(found), whole.refusal });
+            };
+            for ([_]usize{ 65_536, 7, 1 }) |rows| {
+                var fields: support.Fields = .{ .columns = reader.metadata.columns };
+                while (fields.next()) |field| {
+                    const found = compareRecords(file.gpa, reader, .{ .row_groups = &.{group}, .fields = &.{field.number}, .max_rows = rows }, wholes[field.first..][0..field.leaves.len]);
+                    if (!expectsAll(wholes[field.first..][0..field.leaves.len], found)) return file.say(.FAIL, "field {d} of group {d} as records of up to {d} rows from the {t}: {?t}", .{ field.number, group, rows, source, errorOf(found) });
+                }
+            }
+            for ([_]RecordOptions{ .{}, .{ .max_output_bytes = 3000 } }) |options| {
+                var all = options;
+                all.row_groups = &.{group};
+                const found = compareRecords(file.gpa, reader, all, wholes);
+                const one_record_is_larger = options.max_output_bytes == 3000 and failsWith(found, error.OutputTooLarge);
+                if (!expectsAll(wholes, found) and !one_record_is_larger) return file.say(.FAIL, "every field of group {d} as records of up to {d} bytes from the {t}: {?t}", .{ group, all.max_output_bytes, source, errorOf(found) });
+            }
+        }
     }
-    return file.say(.pass, "batches={d} record_batches={d}", .{ chunks, batches });
+    if (refused == 0) try readRecords(file.gpa, readers[0], .{}, no_limit);
+    return file.say(.pass, "chunks={d} refused={d}", .{ chunks, refused });
 }
 
-fn sameRecords(gpa: Allocator, a: *const zparq.Reader, b: *const zparq.Reader, options: RecordOptions) !?usize {
-    var from_a = RecordBatchReader.init(gpa, a, options);
-    defer if (from_a) |*stream| stream.deinit() else |_| {};
-    var from_b = RecordBatchReader.init(gpa, b, options);
-    defer if (from_b) |*stream| stream.deinit() else |_| {};
-    if (errorOf(from_a) != errorOf(from_b)) return null;
-    const stream_a = if (from_a) |*stream| stream else |_| return 0;
-    const stream_b = if (from_b) |*stream| stream else |_| return 0;
-    var batches: usize = 0;
-    while (true) : (batches += 1) {
-        const next_a = stream_a.next();
-        const next_b = stream_b.next();
-        if (errorOf(next_a) != errorOf(next_b)) return null;
-        const x = next_a catch return batches;
-        const y = next_b catch return batches;
-        if (x == null and y == null) return batches;
-        if (x == null or y == null or x.?.rows != y.?.rows or x.?.columns.len != y.?.columns.len) return null;
-        for (x.?.columns, y.?.columns) |view, other| if (!sameView(view, other)) return null;
+const ColumnPath = enum { spaced, dense, cursor, short_cursor };
+
+const Whole = struct {
+    batch: zparq.ColumnChunk = .{},
+    refusal: ?anyerror = null,
+    rows: usize = 0,
+    entries: usize = 0,
+    slots: usize = 0,
+
+    fn expects(whole: Whole, found: anyerror!void) bool {
+        if (failsWith(found, error.Differs)) return false;
+        return (whole.refusal == null) == (errorOf(found) == null);
     }
+
+    fn compare(whole: *Whole, gpa: Allocator, reader: *zparq.Reader, group: usize, column: usize, path: ColumnPath) !void {
+        whole.restart();
+        if (path == .spaced or path == .dense) {
+            var batch = try reader.readColumn(gpa, group, column, .{ .layout = if (path == .dense) .dense else .spaced });
+            defer batch.deinit(gpa);
+            if (whole.refusal == null and !(if (path == .dense) whole.holdsDense(&batch) else sameBatch(&whole.batch, &batch))) return error.Differs;
+            return;
+        }
+        if (reader.metadata.columns[column].max_repetition_level > 0) return if (whole.refusal) |refusal| refusal;
+        var cursor: zparq.ColumnCursor = try .init(reader, group, column, if (path == .cursor) .{} else .{ .max_rows = 3 });
+        defer cursor.deinit();
+        while (try cursor.next()) |view| if (whole.refusal == null and !whole.goesOn(view)) return error.Differs;
+        if (whole.refusal == null and !whole.isDone()) return error.Differs;
+    }
+
+    fn restart(whole: *Whole) void {
+        whole.rows = 0;
+        whole.entries = 0;
+        whole.slots = 0;
+    }
+
+    fn skipTo(whole: *Whole, row: usize) void {
+        const batch = &whole.batch;
+        const repetitions = batch.repetitionLevels() orelse {
+            whole.rows = row;
+            whole.entries = row;
+            whole.slots = row;
+            return;
+        };
+        while (whole.entries < batch.len) : (whole.entries += 1) {
+            if (repetitions[whole.entries] == 0) {
+                if (whole.rows == row) return;
+                whole.rows += 1;
+            }
+            whole.slots += @intFromBool(batch.definitionLevels().?[whole.entries] >= batch.element_definition_level);
+        }
+    }
+
+    fn holdsRows(whole: *Whole, range: zparq.RowRange, view: zparq.ColumnView) bool {
+        whole.skipTo(@intCast(range.start));
+        var end = whole.*;
+        end.skipTo(@intCast(range.end));
+        return whole.goesOn(view) and whole.rows == end.rows and whole.entries == end.entries and whole.slots == end.slots;
+    }
+
+    fn isDone(whole: Whole) bool {
+        return whole.rows == whole.batch.rowCount() and whole.entries == whole.batch.len and whole.slots == whole.batch.valueCount();
+    }
+
+    fn goesOn(whole: *Whole, view: zparq.ColumnView) bool {
+        const batch = view.batch;
+        const slot_for_each_entry = batch.max_repetition_level == 0 and batch.valueCount() == batch.len;
+        const first = if (slot_for_each_entry) view.offset else 0;
+        const entries = if (slot_for_each_entry) view.len else batch.len;
+        const slots = if (slot_for_each_entry) view.len else batch.valueCount();
+        defer {
+            whole.rows += view.len;
+            whole.entries += entries;
+            whole.slots += slots;
+        }
+        return whole.entries + entries <= whole.batch.len and whole.slots + slots <= whole.batch.valueCount() and
+            whole.nullsIn(entries) == (if (slot_for_each_entry) view.nullCount() else batch.nullCount()) and
+            goOn(whole.batch.definitionLevels(), whole.entries, batch.definitionLevels(), first, entries) and
+            goOn(whole.batch.repetitionLevels(), whole.entries, batch.repetitionLevels(), first, entries) and
+            sameValues(&whole.batch, whole.slots, batch, first, slots);
+    }
+
+    fn nullsIn(whole: Whole, entries: usize) usize {
+        var nulls: usize = 0;
+        if (whole.batch.definitionLevels()) |levels| {
+            for (levels[whole.entries..][0..entries]) |level| nulls += @intFromBool(level < whole.batch.max_definition_level);
+        } else for (whole.slots..whole.slots + entries) |slot| nulls += @intFromBool(whole.batch.isNull(slot));
+        return nulls;
+    }
+
+    fn holdsDense(whole: Whole, dense: *const zparq.ColumnChunk) bool {
+        if (whole.batch.rowCount() != dense.rowCount() or whole.batch.nullCount() != dense.nullCount()) return false;
+        var next: usize = 0;
+        for (0..whole.batch.valueCount()) |slot| {
+            if (whole.batch.isNull(slot)) continue;
+            if (next == dense.valueCount() or !sameValues(&whole.batch, slot, dense, next, 1)) return false;
+            next += 1;
+        }
+        return next == dense.valueCount();
+    }
+};
+
+fn goOn(whole: ?[]const u16, at: usize, part: ?[]const u16, first: usize, count: usize) bool {
+    const levels = whole orelse return part == null;
+    return std.mem.eql(u16, levels[at..][0..count], (part orelse return false)[first..][0..count]);
 }
 
-fn sameView(a: zparq.ColumnView, b: zparq.ColumnView) bool {
-    if (a.batch.max_repetition_level > 0) return sameBatch(a.batch, b.batch);
-    return a.len == b.len and a.batch.physical_type == b.batch.physical_type and sameValues(a.batch, a.offset, b.batch, b.offset, a.len);
+fn failsWith(found: anyerror!void, expected: anyerror) bool {
+    return if (found) |_| false else |err| err == expected;
+}
+
+fn expectsAll(wholes: []const Whole, found: anyerror!void) bool {
+    if (failsWith(found, error.Differs)) return false;
+    return for (wholes) |whole| {
+        if (whole.refusal != null) break errorOf(found) != null;
+    } else errorOf(found) == null;
+}
+
+fn compareRecords(gpa: Allocator, reader: *const zparq.Reader, options: RecordOptions, wholes: []Whole) !void {
+    for (wholes) |*whole| whole.restart();
+    const whole_group = for (wholes) |whole| {
+        if (whole.refusal != null) break false;
+    } else true;
+    var stream: RecordBatchReader = try .init(gpa, reader, options);
+    defer stream.deinit();
+    while (try stream.next()) |batch| for (batch.columns, wholes) |view, *whole| {
+        if (whole_group and !whole.goesOn(view)) return error.Differs;
+    };
+    if (whole_group) for (wholes) |whole| if (!whole.isDone()) return error.Differs;
 }
 
 fn sameBatch(a: *const zparq.ColumnChunk, b: *const zparq.ColumnChunk) bool {
@@ -457,54 +590,66 @@ fn sameValues(a: *const zparq.ColumnChunk, first_a: usize, b: *const zparq.Colum
     } else true;
 }
 
-fn singleStream(file: File) !Outcome {
-    var reader = zparq.openBuffer(file.gpa, file.bytes, .{}) catch |err| return file.say(.pass, "not opened: {t}", .{err});
-    defer reader.deinit();
-    readRecords(file.gpa, &reader, .{}, no_limit) catch |err| {
-        var batch: zparq.ColumnChunk = .{};
-        defer batch.deinit(file.gpa);
-        for (0..reader.metadata.row_groups.len) |group| for (0..reader.metadata.columns.len) |column| {
-            reader.readColumnInto(file.gpa, group, column, .{}, &batch) catch return file.say(.pass, "one stream over every field fails ({t}), and so does a column", .{err});
-        };
-        return file.say(.FAIL, "one stream over every field fails ({t}), but every column reads by itself", .{err});
-    };
-    return file.say(.pass, "one stream reads every field", .{});
-}
-
-fn stats(file: File) !Outcome {
-    var reader = zparq.openBuffer(file.gpa, file.bytes, .{}) catch return file.say(.skip, "not opened", .{});
-    defer reader.deinit();
-    var batch: zparq.ColumnChunk = .{};
-    defer batch.deinit(file.gpa);
-    var chunks: usize = 0;
-    var nans: usize = 0;
-    for (reader.metadata.row_groups, 0..) |group, g| for (group.columns, 0..) |chunk, column| {
-        const statistics = chunk.statistics orelse continue;
-        const stated = statistics.nan_count orelse continue;
-        try reader.readColumnInto(file.gpa, g, column, .{ .layout = .dense }, &batch);
-        const found = countNans(&batch);
-        if (found != stated) return file.say(.FAIL, "column {d} of group {d} has {d} NaN values, and states {d}", .{ column, g, found, stated });
-        chunks += 1;
-        nans += found;
-    };
-    if (chunks == 0) return file.say(.skip, "no column chunk states its NaN values", .{});
-    return file.say(.pass, "chunks={d} nans={d}", .{ chunks, nans });
-}
-
-fn countNans(batch: *const zparq.ColumnChunk) usize {
-    var count: usize = 0;
-    switch (batch.physical_type) {
-        inline .float, .double, .fixed_len_byte_array => |physical| {
-            const Float = switch (physical) {
-                .float => f32,
-                .double => f64,
-                else => f16,
-            };
-            for (std.mem.bytesAsSlice(Float, batch.valueBytes()[0 .. batch.valueCount() * @sizeOf(Float)])) |value| count += @intFromBool(std.math.isNan(value));
-        },
-        else => unreachable,
+fn filter(init: std.process.Init, args: *support.Arguments, out: *Io.Writer) !u8 {
+    const arena = init.arena.allocator();
+    var input: support.Input = try .open(init, try args.take([]const u8));
+    defer input.close();
+    const metadata = input.reader.metadata;
+    const filters = try arena.alloc([]const predicate.Term, args.rest.len);
+    for (filters, args.rest) |*terms, text| terms.* = try parseFilter(arena, text);
+    const wholes = try arena.alloc(Whole, metadata.columns.len);
+    @memset(wholes, .{});
+    defer for (wholes) |*whole| whole.batch.deinit(init.gpa);
+    for (0..metadata.row_groups.len) |group| {
+        for (wholes, 0..) |*whole, column| try input.reader.readColumnInto(init.gpa, group, column, .{}, &whole.batch);
+        for (filters, 0..) |terms, number| {
+            for (wholes) |*whole| whole.restart();
+            var stream: RecordBatchReader = try .init(init.gpa, &input.reader, .{ .row_groups = &.{group}, .filter = terms });
+            defer stream.deinit();
+            while (try stream.next()) |batch| {
+                const range = stream.batchRange();
+                try out.print("{d}\t{d}\t{d}\t{d}\n", .{ number, range.group, range.start, range.end });
+                for (batch.columns, wholes, 0..) |view, *whole, column| if (range.group != group or !whole.holdsRows(range, view)) {
+                    try out.print("FAIL\tcolumn {d} has other rows\n", .{column});
+                    return 1;
+                };
+            }
+        }
     }
-    return count;
+    return 0;
+}
+
+fn parseFilter(arena: Allocator, text: []const u8) ![]const predicate.Term {
+    var terms: std.ArrayList(predicate.Term) = .empty;
+    var parts = std.mem.splitScalar(u8, text, ',');
+    while (parts.next()) |part| {
+        var words: std.ArrayList([]const u8) = .empty;
+        var split = std.mem.tokenizeScalar(u8, part, ' ');
+        while (split.next()) |word| try words.append(arena, word);
+        var args: support.Arguments = .{ .arena = arena, .rest = words.items };
+        const field = try args.take(usize);
+        const op: predicate.Op = switch (try args.take(std.meta.Tag(predicate.Op))) {
+            .is_null => .is_null,
+            .is_not_null => .is_not_null,
+            .between => .{ .between = .{ .lo = try takeLiteral(&args), .hi = try takeLiteral(&args) } },
+            inline else => |tag| @unionInit(predicate.Op, @tagName(tag), try takeLiteral(&args)),
+        };
+        if (args.rest.len > 0) return error.Usage;
+        try terms.append(arena, .{ .field = field, .op = op });
+    }
+    return terms.items;
+}
+
+fn takeLiteral(args: *support.Arguments) !predicate.Literal {
+    const word = try args.take([]const u8);
+    const value = word[1..];
+    return switch (word[0]) {
+        'i' => .{ .signed = try std.fmt.parseInt(i64, value, 10) },
+        'u' => .{ .unsigned = try std.fmt.parseInt(u64, value, 10) },
+        'f' => .{ .float = try std.fmt.parseFloat(f64, value) },
+        'x' => .{ .bytes = try std.fmt.hexToBytes(try args.arena.alloc(u8, value.len / 2), value) },
+        else => error.Usage,
+    };
 }
 
 // --- Tests ---
@@ -526,37 +671,63 @@ test "[unit] - [part]: a sweep's parts have each case once" {
     }
 }
 
-test "[unit] - [leaks]: the failure points rise, and the last is the last allocation" {
-    for (1..200) |allocations| for (1..allocations + 1) |points| {
-        var previous: ?usize = null;
-        for (0..points) |point| {
-            const at = failurePoint(point, points, allocations);
-            if (previous) |before| try std.testing.expect(at > before);
-            previous = at;
+test "[unit] - [sweeps]: the points of a sweep rise, and the seeds reach all of them" {
+    for (1..50) |size| for (1..size + 1) |points| {
+        var reached: std.StaticBitSet(50) = .initEmpty();
+        for (0..size) |seed| {
+            var previous: ?usize = null;
+            for (0..points) |point| {
+                const at = spread(point, points, size, seed);
+                if (previous) |before| try std.testing.expect(at > before);
+                previous = at;
+                reached.set(at);
+            }
         }
-        try std.testing.expectEqual(allocations - 1, previous.?);
+        try std.testing.expectEqual(size, reached.count());
     };
 }
 
-test "[unit] - [sources]: another value in a view is a difference" {
-    var first: zparq.ColumnChunk = .{ .physical_type = .int32, .len = 2, .value_count = 2, .row_count = 2 };
-    defer first.deinit(std.testing.allocator);
-    try first.value_bytes.appendSlice(std.testing.allocator, std.mem.sliceAsBytes(&[_]i32{ 1, 2 }));
-    var second: zparq.ColumnChunk = .{ .physical_type = .int32, .len = 2, .value_count = 2, .row_count = 2 };
-    defer second.deinit(std.testing.allocator);
-    try second.value_bytes.appendSlice(std.testing.allocator, std.mem.sliceAsBytes(&[_]i32{ 1, 3 }));
-    const whole: zparq.ColumnView = .{ .batch = &first, .offset = 0, .len = 2 };
-    try std.testing.expect(sameView(whole, whole));
-    try std.testing.expect(!sameView(whole, .{ .batch = &second, .offset = 0, .len = 2 }));
-    try std.testing.expect(sameView(.{ .batch = &first, .offset = 0, .len = 1 }, .{ .batch = &second, .offset = 0, .len = 1 }));
+test "[unit] - [paths]: parts have to go on where the last one ended, with the same values" {
+    const gpa = std.testing.allocator;
+    var whole: Whole = .{ .batch = .{ .physical_type = .int32, .len = 3, .value_count = 3, .row_count = 3 } };
+    defer whole.batch.deinit(gpa);
+    try whole.batch.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&[_]i32{ 1, 2, 3 }));
+    const part: zparq.ColumnView = .{ .batch = &whole.batch, .offset = 0, .len = 2 };
+    const rest: zparq.ColumnView = .{ .batch = &whole.batch, .offset = 2, .len = 1 };
+    try std.testing.expect(whole.goesOn(part) and !whole.isDone());
+    try std.testing.expect(whole.goesOn(rest) and whole.isDone());
+    try std.testing.expect(!whole.goesOn(rest));
+    whole.restart();
+    try std.testing.expect(!whole.goesOn(rest));
 }
 
-test "[unit] - [stats]: infinities are no NaN values, in any width" {
-    inline for (.{ f16, f32, f64 }, .{ .fixed_len_byte_array, .float, .double }) |Float, physical| {
-        const values = [_]Float{ std.math.nan(Float), std.math.inf(Float), -std.math.nan(Float), -std.math.inf(Float), 1.5 };
-        var batch: zparq.ColumnChunk = .{ .physical_type = physical, .value_count = values.len };
-        defer batch.deinit(std.testing.allocator);
-        try batch.value_bytes.appendSlice(std.testing.allocator, std.mem.sliceAsBytes(&values));
-        try std.testing.expectEqual(2, countNans(&batch));
+test "[unit] - [filter]: a view holds the rows of a list that its range names, and no others" {
+    const gpa = std.testing.allocator;
+    var whole: Whole = .{ .batch = .{ .physical_type = .int32, .max_definition_level = 1, .max_repetition_level = 1, .element_definition_level = 1, .len = 5, .value_count = 4, .row_count = 3 } };
+    defer whole.batch.deinit(gpa);
+    try whole.batch.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&[_]i32{ 1, 2, 3, 4 }));
+    try whole.batch.def_levels.appendSlice(gpa, &.{ 1, 1, 0, 1, 1 });
+    try whole.batch.rep_levels.appendSlice(gpa, &.{ 0, 1, 0, 0, 1 });
+    var last_row: zparq.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = 1, .max_repetition_level = 1, .element_definition_level = 1, .len = 2, .value_count = 2, .row_count = 1 };
+    defer last_row.deinit(gpa);
+    try last_row.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&[_]i32{ 3, 4 }));
+    try last_row.def_levels.appendSlice(gpa, &.{ 1, 1 });
+    try last_row.rep_levels.appendSlice(gpa, &.{ 0, 1 });
+    const view: zparq.ColumnView = .{ .batch = &last_row, .offset = 0, .len = 1 };
+    for ([_]zparq.RowRange{ .{ .group = 0, .start = 2, .end = 3 }, .{ .group = 0, .start = 0, .end = 1 }, .{ .group = 0, .start = 1, .end = 3 } }, [_]bool{ true, false, false }) |range, holds| {
+        whole.restart();
+        try std.testing.expectEqual(holds, whole.holdsRows(range, view));
     }
+}
+
+test "[unit] - [filter]: the terms of a filter are read as the library has them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualDeep(@as([]const predicate.Term, &.{
+        .{ .field = 0, .op = .{ .between = .{ .lo = .{ .signed = -5 }, .hi = .{ .unsigned = 7 } } } },
+        .{ .field = 3, .op = .is_null },
+        .{ .field = 1, .op = .{ .lt = .{ .float = 0.5 } } },
+        .{ .field = 2, .op = .{ .eq = .{ .bytes = "ab" } } },
+    }), try parseFilter(arena.allocator(), "0 between i-5 u7,3 is_null,1 lt f0.5,2 eq x6162"));
+    for ([_][]const u8{ "", "0", "0 eq", "0 eq 5", "0 is_null i5", "0 like x61" }) |text| try std.testing.expectError(error.Usage, parseFilter(arena.allocator(), text));
 }

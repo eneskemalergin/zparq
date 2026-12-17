@@ -1,4 +1,4 @@
-"""The work zparq does on the real-world files, against the work recorded for it.
+"""The work and the memory of zparq on the real-world files, against those recorded for it.
 
     peer-python -I -B work.py --bin DIR --real DIR --table TSV [--record]
 
@@ -9,7 +9,8 @@ takes one run per row, and sees a change of a few percent that a timing would no
 not see what a cache miss costs: bench/compare.py times two versions for that.
 
 A row fails when it takes over 2% more instructions than recorded, or over 5% and 1 MiB
-more memory. --record writes the table anew, which a change that is meant to cost or save
+more memory. The peak of a read must also be under the bound that wiki/Memory-and-Limits.md
+gives for the file's layout and the default limits. --record writes the table anew, which a change that is meant to cost or save
 work does. The counts belong to one compiler and one processor, which the table names; on
 another, nothing is compared.
 
@@ -21,20 +22,25 @@ without a codec (write-uncompressed), and with Snappy and a dictionary on every 
 """
 
 import argparse
+import collections
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import mmap
 import os
 from pathlib import Path
 import subprocess
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pyarrow as pa
+import pyarrow.parquet as pq
 
-from real_data import byte_array_fields  # noqa: E402
+sys.path.insert(0, str(Path(__file__).parent))  # python -I leaves it out
+from equality import plain_schema
+from thrift import footer, pages
 
 READ = ["yellow_tripdata_2024-01", "green_tripdata_2024-01", "hits_1", "imdb_train", "events-nested-1m", "timeseries-1m", "columns-100", "columns-1000",
         "matrix-none-v1", "matrix-snappy-v1", "matrix-gzip-v1", "matrix-zstd-v2", "matrix-lz4-raw-v2", "matrix-brotli-v1", "matrix-zstd-nodict-v2",
-        "lineitem_sf0_1_duckdb", "orders_sf1_duckdb"]
+        "lineitem_sf0_1_duckdb", "orders_sf1_duckdb", "hits_1x6"]
 STRINGS = ["yellow_tripdata_2024-01", "hits_1", "imdb_train", "matrix-snappy-v1"]
 WRITE = ["hits_1", "events-nested-1m", "timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb"]
 ENCODINGS = ["timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb"]
@@ -44,6 +50,10 @@ WRITER_OPTIONS = {"write": [], "write-encodings": ["--auto-encodings"], "write-u
 CASES = [("read", name) for name in READ] + [(mode, name) for mode in ("dictionary", "views") for name in STRINGS] + [("write", name) for name in WRITE] + [("write-encodings", name) for name in ENCODINGS] + [("write-uncompressed", name) for name in UNCOMPRESSED] + [("write-snappy", name) for name in SNAPPY]
 MORE_WORK = 1.02
 MORE_MEMORY = 1.05
+# In bytes: the default limits on decoded pages and on the output of a batch, the longest page header
+# of these files, what a stream holds for each leaf, and the process with its libraries.
+MIB = 1 << 20
+DECODED, OUTPUT, HEADER, LEAF, PROCESS = 64 * MIB, 8 * MIB, 64 * 1024, 1744, 32 * MIB
 
 
 def command(args, mode, name):
@@ -52,7 +62,20 @@ def command(args, mode, name):
         return [args.bin / "zparq-record-write", path, "--discard", *WRITER_OPTIONS[mode]]
     if mode == "read":
         return [args.bin / "zparq-stream", path]
-    return [args.bin / "zparq-stream", f"--{mode}", ",".join(map(str, byte_array_fields(path))), path]
+    strings = [str(number) for number, kind in enumerate(plain_schema(pq.read_schema(path)).types) if kind in (pa.string(), pa.binary())]
+    return [args.bin / "zparq-stream", f"--{mode}", ",".join(strings), path]
+
+
+def bound(args, name):
+    """The bound on the peak of a read, in MiB: the open footer, the largest stored page of each leaf, and the limits."""
+    path = args.real / f"{name}.parquet"
+    largest = collections.Counter()
+    with open(path, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        for group in footer(data)[4]:
+            for leaf, chunk in enumerate(group[1]):
+                largest[leaf] = max(largest[leaf], *(header[3] for _, _, header in pages(data, chunk[3])))
+    said = subprocess.run([args.bin / "zparq-stream", "--footer", path], capture_output=True, text=True, check=True).stdout
+    return (int(said.split("held_bytes=")[1]) + largest.total() + len(largest) * (HEADER + LEAF) + DECODED + OUTPUT + PROCESS) / MIB
 
 
 def measure(args, case):
@@ -100,6 +123,10 @@ def main():
                               f"# machine: {here}\n# mode\tfile\tinstructions\tpeak\n"
                               + "".join(f"{mode}\t{name}\t{work:.1f}\t{peak:.1f}\n" for (mode, name), (work, peak) in found.items()))
     problems = better = 0
+    for (mode, name), (work, peak) in found.items():
+        if mode == "read" and peak > (most := bound(args, name)):
+            problems += 1
+            print(f"FAIL {name}: peak {peak:.1f} MiB, over the bound of {most:.1f}")
     for case, (work, peak) in found.items():
         if case not in recorded:
             if not args.record:

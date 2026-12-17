@@ -1,5 +1,5 @@
-# Recorded outcome of every file that checks/write_shapes.py writes, as checks/oracles.py
-# classifies it against parquet-rs. The rules are those of conformance/expected.tsv.
+# Recorded outcome of every file that checks/write_shapes.py writes, zparq against parquet-rs. The
+# rules are those of conformance/expected.tsv.
 # file	outcome	reason
 clickhouse-flat-brotli.parquet	pass	
 clickhouse-flat-format-1.parquet	pass	

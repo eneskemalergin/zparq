@@ -1,9 +1,7 @@
-# Recorded outcome of every file in the pinned parquet-testing corpus
-# (tools/versions.sh), as validation/checks/oracles.py classifies it against
-# parquet-rs. A run fails when an outcome changes, a file has no row, or zparq
-# crashes. `run.sh conformance --bless` adds rows only for new files, and never
-# for a crash or a value difference: such a row is written by hand, with its
-# evidence in the reason column.
+# Recorded outcome of every file in the pinned parquet-testing corpus (tools/versions.sh), zparq
+# against parquet-rs. checks/dumps.py has the outcomes. A run fails when one changes, or when a file
+# has no row (checks/read_check.py). `run.sh read-corpus --bless` adds rows for new files only, and
+# never for a crash or a difference: such a row is written by hand, with its evidence as the reason.
 # file	outcome	reason
 bad_data/ARROW-GH-41317.parquet	unsupported:InvalidMetadata,unsupported:Truncated	column 18 path_in_schema timestampWus_no_tz differs from the schema leaf timestamp_us_no_tz in row group 1; in row group 0 the first page of column 18 starts past the chunk's declared end; zparq refuses both columns with named errors where parquet-rs reads values
 bad_data/ARROW-GH-41321.parquet	both-column-error	malformed by design (bad_data); both readers refuse the column

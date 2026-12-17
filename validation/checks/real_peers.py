@@ -11,21 +11,20 @@ the same readers.
 """
 
 import argparse
-import os
 from pathlib import Path
 import subprocess
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-from real_data import Failure  # noqa: E402
-
-import pyarrow as pa  # noqa: E402
-import pyarrow.parquet as pq  # noqa: E402
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "tools/peers/py"
 TIERS = ["quick", "standard", "full"]
 TIMEOUT = 1800
+
+
+class Failure(Exception):
+    pass
 
 
 def peer_commands(bin_dir):

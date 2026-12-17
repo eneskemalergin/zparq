@@ -1,18 +1,13 @@
-# Disagreements between zparq and parquet-rs on damaged files that a known
-# cause explains (validation/checks/oracles.py mutate). A row matches one part
-# of a case's outcome, exactly or by prefix when the pattern ends in *, and,
-# unless the detail is "-", only when that text occurs in the case's details.
-# A row excuses one part of an outcome: a parquet-rs refusal or crash, or a named
-# zparq refusal of a column. It never excuses a difference or a crash of zparq.
-# A row applies only when every column zparq reads equals the undamaged file
-# or agrees with PyArrow (value, null position, and level), and a column that
-# PyArrow refuses equals the undamaged file. A column that PyArrow reads
-# differently or refuses also passes when parquet-rs reads it exactly as zparq
-# does and the record layout refuses its top-level field (oracles.py explained):
-# zparq's spaced reading is then the one both decoders give, and no record holds
-# a value of the field. PyArrow agreement alone explains a peer part or a differ
-# with no row: parquet-rs disagrees with both zparq and PyArrow. Columns both
-# readers refuse are agreement.
+# Disagreements between zparq and parquet-rs on damaged files that a known cause explains
+# (checks/fuzz_check.py). A row matches one part of a case's outcome, or the start of one before
+# a *, and, unless its detail is "-", only when that text occurs in the case's details.
+#
+# A row excuses a refusal or a crash of parquet-rs, or a named refusal of a column by zparq. It never
+# excuses a difference or a crash of zparq. It applies only when every column that zparq reads is as
+# in the undamaged file, or as PyArrow reads it. A column that PyArrow does not read alike also
+# passes when parquet-rs does and the default reader refuses its field, so that no record holds a
+# value of it. Without a row, PyArrow alone explains a difference or a failure of parquet-rs, when
+# it reads every column as zparq does.
 #
 # Deprecated BIT_PACKED levels: the format packs them from the most significant
 # bit (parquet-format Encodings, BIT_PACKED: values 1 to 7 at width 3 are

@@ -16,7 +16,7 @@ write it to a counting sink: with Zstd, and with Snappy and a dictionary on ever
 All run with the allocator's default settings. A BASE whose writer adapter does not know
 one of these codecs is compared without its rows.
 
-The comparison holds the lock that the timed stages of validation hold.
+The comparison holds the lock that every timed run of the bench holds.
 """
 
 import argparse

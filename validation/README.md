@@ -1,124 +1,96 @@
 # Validation
 
-Checks of zparq beyond its unit tests: whole files, independent readers, damaged input, memory, coverage, and the package as a dependency. Unit tests live in `tests/` and beside the code; the comparison readers are installed by [tools](../tools/README.md). Validation is a developer tool: the root `build.zig` knows nothing of it and the package does not contain it.
+Checks of zparq beyond its unit tests: whole files against independent readers and writers, damaged input, failed allocations, real files, and the package as a dependency. The unit tests are in `tests/` and beside the code. Validation is a developer tool: the root `build.zig` knows nothing of it, and the package does not contain it.
 
 ```bash
-bash tools/install.sh build python parquet-rs arrow-cpp parquet-testing kcov
-bash validation/run.sh dev                   # development: quick real-world files and conformance outcomes
-bash validation/run.sh                       # integration
-bash validation/run.sh conformance mutate    # several modes in one run
-bash validation/run.sh real                  # real-world files (needs the real-data peer)
-bash validation/run.sh peers                 # the values of seven other readers (needs them installed)
-bash validation/run.sh release               # everything but the peers
-bash validation/run.sh release --deep        # the exhaustive form of every check
-bash validation/run.sh -- extra.parquet      # add files to the value, leak, and source checks
+bash tools/install.sh build python parquet-rs clickhouse parquet-testing real-data kcov
+bash validation/run.sh                      # every stage but coverage, tools, and peers
+bash validation/run.sh read paths           # the stages whose names start with these words
+bash validation/run.sh release              # with coverage and tools, and more of the real files
+bash validation/run.sh -- extra.parquet     # with more files beside the fixtures
 ```
 
 ## Which check to run
 
-- **During an edit:** the unit tests it touches, `zig build test -Dtest-filter=TEXT` (`-Dtest-suite=public|internal|all`), then `bash validation/run.sh dev`.
-- **When a change is complete:** `bash validation/run.sh release`. A stage whose inputs did not change since it passed is not run again, so the run costs what the change touches.
-- **Before a release:** `bash validation/release.sh`, which adds the format check and the unit tests on every compiler in `ZPARQ_RELEASE_ZIGS` (for example `"zig016 zig017"`), the `consumer` mode on every compiler but the first, and the full tier's long files; `--dry-run` lists the steps.
-- **After a change to bounds checks or to a parser:** `--deep`, once.
-- **After a change to `tools/` or the corpus:** `peers`. It compares other readers with zparq, so it says nothing new about a change to zparq. Their times are in [bench](../bench/README.md), and `bench/compare.py` compares two versions of zparq.
+- **During an edit:** the unit tests that it touches, `zig build test -Dtest-filter=TEXT`, and the stages that read or write what changed.
+- **When a change is complete:** `bash validation/run.sh release`. A stage is not run again while nothing that it reads has changed, so the run costs what the change touches.
+- **For another compiler:** `ZPARQ_ZIG=zig017 bash validation/run.sh release`. `ZPARQ_ZIG` names the command that builds everything.
+- **After a change to `tools/` or to the corpus:** `peers`, too. It compares other readers with zparq, so it says nothing new about a change to zparq.
 
-## Stages and jobs
+Speed is not checked here but in [bench](../bench/README.md), where `bench/compare.py` compares two versions of zparq.
 
-Each stage writes its own log. Stages that only read zparq's built binaries and files run side by side, up to `--jobs N` at a time (default 2). Each runs in a systemd scope with one core and an equal share of `--memory GIB` (default 6), so the stages together stay within the memory budget. A build, a stage that times something, and the stages of a mode that must not share the machine run one at a time, after the stages declared before them finish. So do the `peers` stages, and with `--deep` the `real` ones, that read long files with another reader: PyArrow and ClickHouse can need gigabytes for them, and a stage that runs alone has the whole budget. Timing stages also take the machine-wide lock `/var/tmp/zparq-real-time.lock`. Stage lines, `stages.tsv`, and `report.json` keep the order in which the stages are declared, and a declared stage without a result fails the run.
+## Files
 
-A stage that passed is remembered with a key of everything it reads (`checks/stage_key.py`): its command, the programs, checks, and tables in it, the installed peers and corpora, and for a stage that builds, the sources. While the key stays the same, the stage shows as passed with the date of that run, and its log is copied. `--fresh` runs every stage. The last six passes of each stage are kept in `validation/zig-out/passed/`.
+Each kind of file goes through the same few checks.
 
-Some checks feed damaged files to other readers that abort on them. The runs set a core limit of one byte, so the kernel starts no crash reporter for such an abort; the check still sees the signal.
+- **Fixtures:** `tests/data/`, and the files given after `--`.
+- **Shapes:** about 130 small files by PyArrow, DuckDB, Polars, and ClickHouse (`checks/write_shapes.py`), with every type, nesting, codec, encoding, and page version of each writer, and with edges, such as no rows or a list longer than a page. They are written once, to `zig-out/shapes/`.
+- **Corpus:** the pinned Apache parquet-testing files.
+- **Random files:** random tables that PyArrow, DuckDB, and Polars write under random options (`checks/random_files.py`), with other seeds for each version of the library.
+- **Real files:** taxi trips, web logs, texts, orders, events, and time series, in three tiers (`tools/peers/real-data/corpus.tsv`).
 
-## Modes
+## Stages that read
 
-- **dev**: the ReleaseSafe and ReleaseFast builds, then `real-selftest`, `real-values`, `real-memory`, `conformance`, and `conformance-record` side by side, with `bench-report` (the tables in `README.md`, [bench](../bench/README.md), and the wiki against the stored results), `stats` (the `nan_count` statistics of the parquet-testing file `floating_orders_nan_count.parquet`), `record-writer-1` to `record-writer-N` (the quick round trip, its files split between the jobs), `ipc` (Arrow IPC streams and files), and `prune` (the pruning check on the pruning fixture; the `integration` mode runs it on the quick tier), and `real-work`, all at the quick tier. The corpus sweeps (`corpus-single-stream`, `corpus-leaks`, `corpus-corrupt`, `corpus-sources`) and the robustness modes are not in `dev`.
-- **integration** (default):
-  - `selftest`: the comparators' negative controls (a changed value, a moved null, changed levels, a crash, a float's sign of zero, and a changed or dropped line of a record dump must each fail), the features table, and the validator's own tests (`zig build validate-test`).
-  - `unit-baseline`: the unit tests built for the oldest processor of the architecture (`-Dcpu=baseline`), for which the vector code compiles to other instructions.
-  - `unit-budget`: every unit test under 250 ms of processor time and every suite under 10 s in Debug, with no failure, leak, or logged error. While a test is over its limit, all run again, up to three times, and the shortest time of each counts, since other work on the machine can double it. The timing binaries run with seed 0 unless given `--seed=N`. Times go to `timing-*.tsv`.
-  - `unit-seeds`: the property tests of both suites with a hundred seeds, drawn from the built programs. A failure names its seed, which `zig build test --seed N` repeats.
-  - `values`: physical values against PyArrow, in both the spaced and the dense layout, with null positions and levels.
-  - `record-values`, `record-tiny`: the same values read through `RecordBatchReader`, the default reader, against PyArrow, at its default batch size and at one record per batch.
-  - `single-stream`: one `RecordBatchReader` over every field, at the default limits, must read every fixture that every column reads.
-  - `record-identity`: the default reader's objects equal the spaced whole-column objects byte for byte, at both batch sizes. This is the mapping from batches to one object per leaf and row group.
-  - `stream`, `rows`: bounded batches, and complete repeated records read one record per batch, against PyArrow.
-  - `oracles`: the same values against parquet-rs, a decoder that shares no code with PyArrow. `record-oracles` and `record-oracles-tiny` run the default reader through the same comparison.
-  - `leak-control`: `validate leaks --forced-leak` must fail on a fixture, so the leak check is shown to see a leak.
-  - `interop`, `records`: Arrow C Data exchange, record trees, and their lifetimes, read back by PyArrow and DuckDB.
-  - `writer`, `writer-2049`, `ingestion`: files zparq writes at 16,385 (65,537 with `--deep`) and at 2,049 rows, read back by PyArrow, DuckDB, and parquet-rs; buffered ingestion and projection against Arrow C++.
-  - `layout`: a table of flat and nested columns written with pages of five sizes in both versions, with key-value metadata, a declared order, an encoding of its own for four columns, and a codec of its own for three. PyArrow must read the same values and settings, and DataFusion, which finds the rows of a range by the page index, the same rows (`checks/check_layout.py`).
-  - `ipc`: Arrow IPC streams and files. zparq writes each input as a stream and as a file, with no codec, zstd, and LZ4 frames, plus dictionary and view arrays; PyArrow reads them. PyArrow writes the same kinds and codecs, and zparq reads and rewrites them. Values and schemas must equal the Parquet input's (`checks/ipc_check.py`).
-  - `record-writer`: the quick real-world tier and the nested fixtures, read through the reader's Arrow stream and written by the record writer; PyArrow, DuckDB, and parquet-rs must read each output with the input's values. With `--deep`, `record-writer-uncompressed` writes them again without a codec, and `record-writer-encodings` with the smallest encoding for each column chunk.
-  - `shapes-values`, `shapes-ipc`, `shapes-written`: the small files of `checks/write_shapes.py` (see `conformance`) through the default reader against PyArrow, through Arrow IPC, and through the record writer, as in `record-values`, `ipc`, and `record-writer`. They are also inputs of `sources`, `single-stream`, `prune`, and `mutate`. The files with `columns-only` in their name are left out: they hold what zparq reads by column and does not export or write.
-  - `prune-1` to `prune-N`: the prune check run as one stage per job (`--jobs N`), side by side, the stages taking input files from one shared list, largest first, so each file is checked once and the work evens out; each file draws its cases from its own seed, so every file gets the same cases however the files are split. Random filters on flat fields, each file as written (the `real` mode also checks its copies, below). The filtered stream (`zparq-prune`) must return every row PyArrow keeps, and only rows of the file, in file order. Rows are compared by a 64-bit hash of their values, batch by batch, so the check holds 8 bytes per row of a file. A field that zparq refuses on an unfiltered read is reported as skipped, not counted. A file with no field of an integer, float, string, or binary type has nothing to filter: it is reported and counted as `unfilterable`, not checked; a file with such a field but no checked case fails. `prune_check.py --selftest` runs its negative controls.
-  - `leaks-1` to `leaks-N` (one per job, each running its part of every file's failure points, `--part K/N`): every read path, the default reader included, over every file with no leaked byte, then each allocation failed in turn, up to 2,000 per file spread evenly over them (all with `--deep`), with no leak and no crash.
-  - `corrupt-1` to `corrupt-N` (each flipping its part of every file's offsets): every byte of each file (the magic, the pages, the footer, its length, and the trailing magic) flipped in turn, up to 1,500 per file spread evenly over it (all with `--deep`). Each read through every public read path, the default reader included, ends in a value or an error, with no leak and no crash. A file with no page region, or whose footer length does not fit the file, is skipped, and a skip makes the stage unavailable.
-  - `random-1` to `random-N`: 6,000 random tables (200,000 with `--deep`), split between the jobs. `validate random` makes Arrow arrays of random types and values (`tests/random_arrays.zig`, which the unit tests use too), writes them under random options with every writer, and reads them back on every path: whole, by fields, leaves, rows, and filters, by column, from a buffer and from a file, and through Arrow IPC. Values, types, statistics, and page indexes must be those of the source, which the check reads from the Arrow buffers by itself. The seed is drawn from the built program, as in `mutate`. A failure names its case, which `validate random --seed S --case I` repeats.
-  - `random-peers`: 300 such tables read by PyArrow, whose values, schema, and statistics must be those of the source, and by parquet-rs, whose levels and values must be zparq's (`checks/random_check.py`).
-  - `foreign-1` to `foreign-N`: 3,000 random tables (100,000 with `--deep`) that PyArrow, DuckDB, and Polars write under random options. zparq must read the types and values that PyArrow reads, or where PyArrow fails or reads something else, those of the table that was written (`checks/foreign_check.py`). The writers run in processes of their own. One that crashes loses the rest of its 200 cases, and the stage counts it.
-  - `sources`: buffer input and positional file input give identical batches, and identical record batches from the default reader. A file the buffer input refuses must be refused by the file input with the same error.
-  - `allocators`: with pages from the kernel, the multi-threaded allocator, and an arena in place of libc's allocator, each file reads as many columns through every public read path, and its records are written again as the same bytes. A table made for the check, whose pages grow to 12 MB, goes first.
-  - `consumer`: the package, fetched from an archive of the repository's files as a user's project would fetch it, holds exactly the files `.paths` names in `build.zig.zon` and builds and reads in Debug. With `--deep`, it is also built in ReleaseFast.
-- **conformance**: every file of the pinned parquet-testing corpus, compared with parquet-rs, must give its outcome in `conformance/expected.tsv`; a recorded `differ` also needs zparq's output in `conformance/differ.tsv`. `conformance-record` checks the same outcomes through the default reader. A difference there fails the stage and leaves `expected.tsv` as recorded. The files whose default-reader outcome differs for a documented reason are in `conformance/expected-record.tsv`, which replaces their recorded outcome for that stage only; a stale row fails it. `shapes` and `shapes-record` do the same for about 130 small files that PyArrow, DuckDB, Polars, and ClickHouse write (`checks/write_shapes.py`), against `shapes/expected.tsv`: every type, nesting, codec, encoding, and page version of each writer, page indexes, page checksums, and bloom filters, and the edges, such as no rows, only nulls, or a list longer than a page. They are written once, to `validation/zig-out/shapes/`, and again when the script or a writer changes. `single-stream` (and `corpus-single-stream`) reads each file through one stream over every field, at the default limits; it fails when that stream refuses a file that every column reads on its own. Then, over the corpus: `leaks` with up to 40 allocation failures per file, `corrupt` with 40 offsets per file (400 each with `--deep`) on the files recorded `pass` (spread evenly over the file), and `sources`.
-- **mutate**: fuzzing. `validate fuzz` damages the fixtures, the small files of `write_shapes.py`, and the corpus files recorded as passing, up to 64 KiB each, and reads each damaged copy in process: every column whole, every field as records, and its Arrow arrays, half of the cases with page checksums ignored. Ten seconds (`--duration`) on two cores are over fifty thousand files. Small Arrow IPC files and streams are damaged alike. A read must not crash, leak, free what it does not hold, take more than 512 MiB, last over five seconds, or hand out an Arrow array whose offsets, indices, views, or lengths point outside it. A column that is refused, or reads as in the undamaged file, is right. One that reads otherwise may be right as well, so a few cases of each kind go to parquet-rs and PyArrow (`oracles.py judge`); of an IPC file, PyArrow must read what zparq read. Without `--seed`, the seed is drawn from the built program, so each version of the reader meets other cases. It needs the corpus.
-- **coverage**: line coverage of `src/` by the unit tests, with kcov; `coverage.tsv` per file. The per-suite kcov data lives in `validation/zig-out/kcov`, reset by each run; the run record keeps the merged report.
-- **tools**: `tools/install.sh check all`, and `checks/tools_test.sh`, which exercises the installer against a throwaway root.
-- **real**: the real-world corpus of the `real-data` peer (`tools/peers/real-data/corpus.tsv` lists each file with its source, tier, use case, writer, codec, and row and field counts), each streamed with the default options through the default reader, as a consumer reads it (`zparq-stream`, one stream over every top-level field). `--tier quick` (the default) checks the small files, `standard` adds the millions-of-rows files, and `full` adds the two multi-GB files, and with `--deep` the `real-cold` stage. `release` runs `standard` unless `--tier` names another, and `release.sh` runs `full`. Six files that repeat the schema and the writer of a smaller one (`hits_2`, `hits_3`, `hits_1x6`, `lineitem_sf1_duckdb`, and the two of the full tier) are read by `real-memory` alone, against its bound; the other stages read them with `--deep`. The `prune-real-1` to `prune-real-N` stages check the fixtures and the corpus files of the tier with each file's page-indexed copies too: PyArrow (data pages v1 and v2), DuckDB (uncompressed), and zparq. Each file gets 8 random filters per variant (24 with `--deep`). A file over 64 MiB uncompressed (1 GiB with `--deep`) is checked as written only, since its copies would repeat the schemas and writers of smaller files. `expected.tsv` records each file's outcome and its bounds; a row whose values are `pass-rows` checks the row count only, because the digests cover flat fields and nested values are not yet digested:
-  - `real-selftest`: the digest comparison on small fixtures, with negative controls that a changed value, a changed null count, and a changed digest each fail.
-  - `real-values`: each field's validity, lengths, and values digests equal PyArrow's. The digests do not depend on batch boundaries, so the two streams need not be cut alike.
-  - `real-memory`: the peak RSS must stay under the bound of the memory formula in `wiki/Memory-and-Limits.md` for the file's layout (the parsed footer, the stored pages, headers, and stream state of every leaf, the default decode and output budgets, and 32 MiB of slack for the process and libzstd). The footer's parsed size comes from `zparq-stream --footer`. The corpus is the installation named by `ZPARQ_REAL_DATA`, or else the one `tools/.local/installs/real-data/current` points to when the run starts; a run never follows the link again after that. With `--deep`, the peak must also be under the recorded multiple of PyArrow's peak. zparq runs with glibc's default settings here, as a program that links it would. Files of at least eight row groups must not grow by more than the slack between the first and last quarter of the run.
-  - `real-work`: the instructions zparq executes and the peak it reaches on a set of the files, read as arrays, as dictionaries, and as views, and written by the record writer with its defaults, with the smallest encoding of every column chunk, without a codec, and with Snappy and a dictionary on every column, against `real/work.tsv` (`checks/work.py`). A row fails over 2% more instructions than recorded, or over 5% and 1 MiB more memory. Unlike a time, the instructions repeat however busy the machine is, so the stage runs beside others and takes one run per row. They do not show what a cache miss costs: `bench/compare.py` times two versions for that. The counts belong to one compiler and one processor, which the table names; on another, the stage compares nothing and says so. `work.py --record` writes the table anew, for a change that is meant to cost or save work.
-  - `real-time` (only with `--deep`): each file with a recorded time bound, in rounds alternating with PyArrow's `iter_batches` (one thread; three rounds, and up to four more for a file that is over its bound). A sample streams the file as many times as make the faster reader's sample about half a second (`zparq-stream --repeat N` and `pyarrow-stream --repeat N`, the same N for both readers), and each stream's time is the sample's time less the reader's startup on a small fixture, divided by N. The median ratio must be under the recorded bound. A file with no time bound is not timed. It holds the lock `/var/tmp/zparq-real-time.lock`, as each timed batch of the bench does, so timing runs from different checkouts on one machine wait for each other instead of overlapping; a stage waits at most 20 minutes for it and then fails, naming the lock. Never start `run.sh` itself under that lock: its timing stages would wait on their own parent.
+- **`read-fixtures`, `read-shapes`, `read-corpus`:** zparq reads each column whole, and parquet-rs and PyArrow must read the same values, nulls, and levels (`checks/read_check.py`). A shape or a file of the corpus must keep the outcome that `shapes/expected.tsv` or `conformance/expected.tsv` records.
+- **`paths`:** every other way to read a file gives what the whole columns hold, or fails as they do: from memory and from the file, dense, by cursors, and as records of any size (`validate paths`).
+- **`arrow`, `arrow-shapes`:** zparq's Arrow streams hold what PyArrow reads, in each layout of byte arrays, and so do its IPC streams and files, in both directions. DuckDB and Polars read the streams of the fixtures as well (`checks/arrow_check.py`).
+- **`filter`:** a filtered read leaves out no row that PyArrow keeps, and the others are those of the file (`checks/filter_check.py`).
+- **`foreign`:** 800 random files through all of the above. Where PyArrow and parquet-rs fail, the table that was written decides.
 
-  A file whose recorded outcome is a refusal (`refused:NAME`) passes when it still refuses with that error; its memory and time are then not measured. A file recorded as `pass` is measured and must meet its bounds. Any other outcome fails the stage and names the table row to update.
-- **peers**: the peers of `tools/peers` on the real-world files of the tier, each streaming every column, with `zparq-stream` as the reference. The peers must be installed. `release` does not run this mode: its outcomes change with the peers and the corpus, not with zparq:
-  - `real-peers-values`: over the files of the tier, every peer of `tools/peers` (Arrow C++, parquet-rs, PyArrow, DuckDB, Polars, DataFusion, ClickHouse) streams every column to Arrow batches; its digests must equal `zparq-stream`'s, and each peer's outcome must be the one recorded in `real/peers.tsv`. A file with nested fields has no digest, so its peers are recorded as `unsupported:nested`.
-  - `real-dictionary-values`: each byte-array field, exported as a dictionary (`--dictionary`), has the digests of PyArrow's `read_dictionary` values, decoded. The other fields have the plain digests.
-  - `real-dictionary-cost` (only with `--deep`): the dictionary export's peak against PyArrow's `read_dictionary` peak, under the same bound and growth check as `real-memory`, and its time against PyArrow's dictionary read in alternating rounds, under the same lock as `real-time`. Its bounds are in `real/dictionary.tsv`.
-  - `real-view-values`: each byte-array field, exported as a view array (`--views`), has the digests of PyArrow's plain values. The other fields have the plain digests. The interop check (integration mode) reads a view stream through PyArrow and DuckDB.
+## Stages that write
 
-The adapters and the validator are built ReleaseSafe, so undefined behavior in zparq becomes a crash a check sees. The stages that measure a reader (`real-work`, `real-memory`, `real-time`, `real-dictionary-cost`, `real-cold`, and `real-peers-values`) use a ReleaseFast build of the stream adapter (`real-build`), so they measure the build users run. Builds go to `validation/zig-out/`.
+- **`random`:** 4,000 random tables, written under random options with every writer, and read back on every path of zparq. Values, types, statistics, and page indexes must be those of the source (`validate random`).
+- **`write-random`:** 500 such tables, read by PyArrow, DuckDB, and parquet-rs. `checks/audit.py` holds what each file states of its groups, chunks, pages, bounds, and orders against its rows and its options.
+- **`write-tables`:** the records of the fixtures, the shapes, and small real files, written again and read by the same three.
+- **`write-layout`:** a table with metadata, a declared order, and settings of single columns, in pages of five sizes. DataFusion finds ranges of its rows by the page index.
 
-`ZPARQ_ZIG` names the Zig command that builds them (default `zig`, for example `ZPARQ_ZIG=zig017`). The run passes the optimize mode in the spelling of that compiler: Zig 0.17 names them `safe` and `fast`, Zig 0.16 `ReleaseSafe` and `ReleaseFast`.
+## Stages for damage and memory
 
-Every reader of the real-world checks runs with the allocator that it ships with, under its default settings, in the environment of the caller. zparq is built for the processor of the machine, which is Zig's default. The other readers are built to run on many processors: with Cargo's default, or as their projects publish them.
+- **`fuzz`:** `validate fuzz` reads some fifty thousand damaged files in ten seconds. A read must not crash, leak, free what it does not hold, take more than 512 MiB, last over five seconds, or hand out an Arrow array that points outside its buffers. parquet-rs and PyArrow judge some of the files that read otherwise than undamaged (`checks/fuzz_check.py`), and `mutate/rules.tsv` names the known reasons why one of them does not agree.
+- **`corrupt`:** the fixtures and the corpus are read on every path with single bytes flipped. The seed moves the bytes, so that each version of the library meets others. No read may leak or crash.
+- **`leaks`:** the same files are read with an allocation failing, once for every place in the code that allocates, which is a call stack.
+- **`leak-control`:** a leak made on purpose must be seen.
+- **`allocators`:** files read and are written the same with other allocators than that of libc.
 
-## Outcomes against parquet-rs
+## Stages for real files
 
-`checks/oracles.py` classifies each file, from worst to best: `crash` (zparq died or hung), `differ` (both decoded a column to different values), `peer-crash` (parquet-rs died or hung; never agreement), `peer-reject` or `peer-column-error` (parquet-rs failed where zparq read), `zparq-reject` or `unsupported:NAME` (zparq returned a named error where parquet-rs read), `both-reject`, `both-column-error`, and `pass`. Both readers run under a 1 GiB address-space limit with no core files.
+- **`real-streams`:** the streams of the tier's files hold what PyArrow reads, with byte arrays as plain values, dictionaries, and views.
+- **`real-filter`:** filters on the same files.
+- **`real-work`:** the instructions and the peak memory of 49 reads and writes against `real/work.tsv` (`checks/work.py`), and each read's peak against the bound of the wiki's memory formula. The counts repeat however busy the machine is. They belong to one compiler and one processor, and on another nothing is compared. After a change that is meant to cost or save work, `work.py --record` writes the table anew.
+- **`peers`:** seven other readers stream the tier's files, and the digests of every column are compared with zparq's (`real/peers.tsv`).
 
-- **Conformance** fails when an outcome changes, a file has no recorded outcome, or zparq crashes. `--bless` records outcomes for new files only, never a crash or a difference. A recorded `differ` or `peer-*` row is written by hand, with its evidence in the reason column. A recorded `differ` also fails when zparq's output on the file differs from its line in `conformance/differ.tsv`; a failure prints the current line to copy in once the change is intended. A recorded `peer-reject` file that zparq reads is also checked against PyArrow, and against DuckDB for a column PyArrow refuses (spaced layout only). `data/flba12_timestamp.parquet` has no independent reader: PyArrow refuses its annotation and DuckDB cannot read its statistics, so its values are not checked.
-- **Fuzzing** fails on any crash or difference, and on any disagreement that neither `mutate/rules.tsv` nor PyArrow explains. A failing campaign keeps its cases in `mutate/`, with the list in `cases-K.tsv`, and prints the command that repeats a crash.
+## Other stages
 
-`conformance/features.tsv` lists every feature zparq claims with the checks behind it; `checks/features.py` fails when a feature has no check or a reference does not resolve.
+- **`unit-budget`:** the unit tests in Debug, each under 250 ms of processor time.
+- **`unit-fast`, `unit-baseline`, `unit-seeds`:** the unit tests in the fast mode and for a processor without AVX2, whose vector code is other code, and the property tests with 30 more seeds.
+- **`selftest`:** the checks must notice what they are there for (`checks/checks_test.py`).
+- **`format`, `bench-report`:** the format of the sources, and the benchmark tables in the documents against the stored results.
+- **`consumer`:** a project fetches the package, which holds exactly the files that `build.zig.zon` names, and builds and reads.
+- **`coverage`:** the lines of `src/` that the unit tests reach, by kcov.
+- **`tools-check`, `tools-test`:** the installed peers, and the installer itself.
 
-## Run records
+## A run
 
-Each run creates a directory under `tmp/validation/` (or `--output DIR`) with one log per stage, `stages.tsv`, and `report.json`: the state (`pass`, `incomplete`, or `fail`), the modes, the options of the run (seed, duration, jobs, memory, tier, input files), the Git revision and changed paths, the Zig version, every installed peer's version and identity, each stage's state, time, first failure line (or last line), and the counts on its last line, and each mutation campaign's summary. A passing run keeps its logs, `stages.tsv`, and `report.json`; it removes the Parquet files that the writer, ingestion, and record checks wrote, and the consumer's archive. A stage whose peer is not installed is `unavailable` and makes the run `incomplete`; `--strict`, which `release` sets, makes that a failure. After a failed build, every stage that runs zparq's binaries is `skipped`, and the run fails.
+Stages run side by side, `--jobs` at a time, each with one core and its share of `--memory`. A run leaves a folder in `tmp/validation/` with `stages.tsv` and a log for each stage, and what a failed stage wrote. The programs are built ReleaseSafe, so undefined behavior ends a program instead of passing unseen. Only `real-work` and `peers` use the fast mode. `bash validation/run.sh --help` lists the options.
+
+A stage that passed is known by a key of everything that it reads (`checks/stage_key.py`), and shows as passed, with the date, while the key stays the same.
 
 ## Layout
 
-`validation/build.zig` repeats the test roots and the module setup of the root `build.zig`, because the checks need the timing runner and the LLVM backend, which the root build does not use. The random tables and the digests use two files of the unit tests: `tests/random_arrays.zig` makes Arrow arrays, and `tests/cells.zig` reads the values of any array without zparq. A change to a test root or to a system library is made in both places.
+`validation/build.zig` repeats the test roots and the module setup of the root `build.zig`, because the checks need a test runner and a backend that the root build does not use. A change to a test root or to a system library is made in both places.
 
 ```text
-validation/
-  run.sh, build.zig, build.zig.zon
-  program.zig         one program, compiled once and installed under the name of each command: zparq-dump, zparq-stream,
-                      and so on, and validate. Without a command, it prints the usage of all
-  support.zig         what the commands share: options, the file they read, the file they write
-  validate.zig        in-process checks: leaks, corrupt, sources, allocators, single-stream, stats
-  fuzz.zig            damaged files, read in process
-  random.zig, random/ random tables, written and read back
-  ledger.zig          the allocator of the sweeps, which finds leaks and wrong frees
-  adapters/           commands for the scripts: dump; stream (the default reader's Arrow stream); prune (filters);
-                      rewrite and ingest (columns); record-write and table (records); ipc-write and ipc-rewrite
-  arrow_bridge.zig    the C Data library that the Python checks load
-  checks/             comparators and their self-tests, the record identity check, the Arrow equality helper and the DuckDB row difference (equality.py), the dump runners (dumps.py), the random tables of zparq and of other writers (random_check.py, foreign_check.py), the limit of one thread for their libraries (single_thread.py), the installer test, the features check, the real-file checks (real_data.py), and the peers on the real files (real_peers.py)
-  conformance/        expected.tsv (corpus outcomes), expected-record.tsv (default-reader overrides), differ.tsv (zparq's output for recorded differs), features.tsv (feature to checks)
-  mutate/rules.tsv    explained disagreements on damaged files
-  real/expected.tsv   the real-world files: recorded outcome and bounds
-  real/peers.tsv      each peer's recorded outcome, per real-world file
-  consumer/           the project that depends on zparq as a user's would, and expected.txt, its whole output on nested.parquet
-  unit/               the timing test runner
+run.sh            the stages
+program.zig       one program for all commands: zparq-dump, zparq-stream, zparq-record-write,
+                  zparq-table, and validate
+validate.zig      whole files: paths, filter, leaks, corrupt, allocators
+fuzz.zig          damaged files
+random.zig        random tables, with random/
+adapters/         the commands that print or write a file
+arrow_bridge.zig  the C library between zparq and the Python checks
+checks/           the Python checks
+conformance/, shapes/, mutate/, real/
+                  recorded outcomes, rules, and counts
+consumer/         a project that depends on zparq
+unit/             the timing test runner
 ```

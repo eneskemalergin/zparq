@@ -1,10 +1,11 @@
-//! Test runner that times each unit test in processor time, which other programs on the machine do
-//! not stretch as they do elapsed time. A test gets a fresh testing allocator, and fails when it
-//! leaks or logs an error. Each has a line with its result, its microseconds, and its name.
+//! Test runner that times each unit test in processor time, which other programs on the machine
+//! stretch less than elapsed time. A test gets a fresh testing allocator, and fails when it leaks
+//! or logs an error. Each has a line with its result, its microseconds, and its name.
 //!
 //! `--seed=N` is the seed of the property tests, 0 by default, and `--only=TEXT` runs the tests
-//! that have the text in their names. `std.testing.fuzz` calls `fuzz`, which runs a target once for
-//! each input of its corpus.
+//! that have the text in their names. With `--limits`, a test fails that takes over 250 ms three
+//! times, and so does a suite over 10 s. `std.testing.fuzz` calls `fuzz`, which runs a target once
+//! for each input of its corpus.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -20,41 +21,75 @@ pub fn main(init: std.process.Init.Minimal) void {
     var args = init.args.iterate();
     _ = args.next();
     var only: []const u8 = "";
+    var most: u64 = std.math.maxInt(u64);
     while (args.next()) |arg| {
-        if (std.mem.cutPrefix(u8, arg, "--seed=")) |seed| {
+        if (std.mem.eql(u8, arg, "--limits")) {
+            most = 250_000;
+        } else if (std.mem.cutPrefix(u8, arg, "--seed=")) |seed| {
             testing.random_seed = std.fmt.parseUnsigned(u32, seed, 0) catch @panic("--seed takes a number");
-        } else only = std.mem.cutPrefix(u8, arg, "--only=") orelse @panic("the options are --seed=N and --only=TEXT");
+        } else only = std.mem.cutPrefix(u8, arg, "--only=") orelse @panic("the options are --seed=N, --only=TEXT, and --limits");
     }
     var failed: usize = 0;
-    var line: [1024]u8 = undefined;
-    const stdout = Io.File.stdout();
+    var tests: usize = 0;
+    var total: u64 = 0;
     for (builtin.test_functions) |test_fn| {
         if (std.mem.indexOf(u8, test_fn.name, only) == null) continue;
-        if (comptime builtin.zig_version.minor >= 17) {
-            testing.allocator_instance = .init(std.heap.page_allocator, .{});
-        } else {
-            testing.allocator_instance = .{};
-        }
-        testing.io_instance = .init(testing.allocator, .{ .argv0 = .init(init.args), .environ = init.environ });
-        testing.environ = init.environ;
-        const errors_before = log_errors;
-        const started = Io.Timestamp.now(runner_io, .cpu_process);
-        const outcome: []const u8 = if (test_fn.func()) |_| "pass" else |err| switch (err) {
-            error.SkipZigTest => "skip",
-            else => "fail",
+        var outcome = run(test_fn, init);
+        for (0..2) |_| if (outcome.passed() and outcome.microseconds > most) {
+            outcome = run(test_fn, init);
         };
-        const elapsed = started.untilNow(runner_io, .cpu_process).toMicroseconds();
-        testing.io_instance.deinit();
-        const leaked = if (comptime builtin.zig_version.minor >= 17)
-            testing.allocator_instance.deinit() != 0
-        else
-            testing.allocator_instance.deinit() == .leak;
-        const result = if (leaked) "leak" else if (log_errors != errors_before and std.mem.eql(u8, outcome, "pass")) "logged-error" else outcome;
-        if (!std.mem.eql(u8, result, "pass") and !std.mem.eql(u8, result, "skip")) failed += 1;
-        const text = std.fmt.bufPrint(&line, "{s}\t{d}\t{s}\n", .{ result, elapsed, test_fn.name }) catch continue;
-        stdout.writeStreamingAll(runner_io, text) catch {};
+        if (outcome.passed() and outcome.microseconds > most) outcome.result = "over 250 ms";
+        if (!outcome.passed()) failed += 1;
+        tests += 1;
+        total += outcome.microseconds;
+        say("{s}\t{d}\t{s}\n", .{ outcome.result, outcome.microseconds, test_fn.name });
     }
-    if (failed != 0) std.process.exit(1);
+    if (total > 40 *| most) {
+        failed += 1;
+        say("over 10 s\t{d}\tthe suite\n", .{total});
+    }
+    say("tests={d} failures={d} milliseconds={d}\n", .{ tests, failed, total / 1000 });
+    if (failed != 0 or tests == 0) std.process.exit(1);
+}
+
+fn say(comptime format: []const u8, args: anytype) void {
+    var line: [1024]u8 = undefined;
+    Io.File.stdout().writeStreamingAll(runner_io, std.fmt.bufPrint(&line, format, args) catch return) catch {};
+}
+
+const Outcome = struct {
+    result: []const u8,
+    microseconds: u64,
+
+    fn passed(outcome: Outcome) bool {
+        return std.mem.eql(u8, outcome.result, "pass") or std.mem.eql(u8, outcome.result, "skip");
+    }
+};
+
+fn run(test_fn: std.builtin.TestFn, init: std.process.Init.Minimal) Outcome {
+    if (comptime builtin.zig_version.minor >= 17) {
+        testing.allocator_instance = .init(std.heap.page_allocator, .{});
+    } else {
+        testing.allocator_instance = .{};
+    }
+    testing.io_instance = .init(testing.allocator, .{ .argv0 = .init(init.args), .environ = init.environ });
+    testing.environ = init.environ;
+    const errors_before = log_errors;
+    const started = Io.Timestamp.now(runner_io, .cpu_process);
+    const result: []const u8 = if (test_fn.func()) |_| "pass" else |err| switch (err) {
+        error.SkipZigTest => "skip",
+        else => "fail",
+    };
+    const elapsed = started.untilNow(runner_io, .cpu_process).toMicroseconds();
+    testing.io_instance.deinit();
+    const leaked = if (comptime builtin.zig_version.minor >= 17)
+        testing.allocator_instance.deinit() != 0
+    else
+        testing.allocator_instance.deinit() == .leak;
+    return .{
+        .result = if (leaked) "leak" else if (log_errors != errors_before and std.mem.eql(u8, result, "pass")) "logged-error" else result,
+        .microseconds = @intCast(elapsed),
+    };
 }
 
 pub fn fuzz(

@@ -5,7 +5,7 @@
 //! The digests of a field do not depend on where its batches end, nor on the layout of its byte
 //! arrays: a byte for each row that says whether it has a value, then for each value its length,
 //! if it is a byte array, and its bytes. A nested value is hashed as a text. The stream programs
-//! of the other readers print the same digests, and `checks/real_data.py` defines them.
+//! of the other readers print the same digests, and `checks/real_peers.py` compares them.
 
 const std = @import("std");
 const zparq = @import("zparq");

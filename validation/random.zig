@@ -25,8 +25,8 @@ const Output = Io.Writer.Allocating;
 
 pub const commands = [_]support.Command{.{ .name = "random", .run = run, .usage =
     \\--seed N [--cases N] [--part K/N] [--keep DIR] [--case I]
-    \\  writes random tables and reads them back. DIR gets each file, and its source beside it as
-    \\  an Arrow IPC file, for other readers
+    \\  writes random tables and reads them back. DIR gets both files of each sound case, the source
+    \\  as an Arrow IPC file, and the options of the files as JSON, for other readers
 }};
 
 const Options = struct {
@@ -102,7 +102,6 @@ fn check(case: *Case, keep: ?[]const u8, number: u64) !void {
     case.totals.files += 1;
     case.totals.rows += case.source.rows.len;
     try read.compare(case, first.written(), written, options.writer);
-    if (keep) |directory| if (sound) try keepFiles(case, directory, number, first.written());
 
     var second: Output = .init(case.gpa);
     defer second.deinit();
@@ -115,7 +114,7 @@ fn check(case: *Case, keep: ?[]const u8, number: u64) !void {
     defer reader.deinit();
     if (sound and random.boolean()) try ipc.compare(case, &reader, written);
 
-    const again = write.chooseOptions(case, long);
+    var again = write.chooseOptions(case, long);
     const Way = enum { records, ipc_stream, buffered, columns };
     const way: Way = switch (random.uintLessThan(u8, 6)) {
         0 => .records,
@@ -123,27 +122,30 @@ fn check(case: *Case, keep: ?[]const u8, number: u64) !void {
         2, 3 => if (nested) .columns else .buffered,
         else => .columns,
     };
+    if (way == .ipc_stream and !sound) return;
+    if (way == .columns) again.columns = try write.chooseColumns(case, &reader);
     case.totals.files += 1;
     try case.at("{s}written again as {t} ({s})", .{ written, way, try write.describe(case, again) });
     switch (way) {
         .records => try write.records(case, &reader, &second.writer, again),
-        .ipc_stream => if (sound) try write.ipcStream(case, &second.writer, again) else return,
-        .buffered => {
-            try write.buffered(case, &reader, &second.writer, again);
-            return read.compareColumns(case, &reader, second.written());
-        },
+        .ipc_stream => try write.ipcStream(case, &second.writer, again),
+        .buffered => try write.buffered(case, &reader, &second.writer, again),
         .columns => try write.columns(case, &reader, &second.writer, again),
     }
-    try read.compare(case, second.written(), case.step, again);
+    if (way == .buffered) try read.compareColumns(case, &reader, second.written()) else try read.compare(case, second.written(), case.step, again);
+    if (keep) |directory| if (sound) try keepFiles(case, directory, number, .{ first.written(), second.written() }, .{ .{ .way = "records", .options = options.writer }, .{ .way = @tagName(way), .options = again } });
 }
 
-fn keepFiles(case: *Case, path: []const u8, number: u64, bytes: []const u8) !void {
+fn keepFiles(case: *Case, path: []const u8, number: u64, files: [2][]const u8, told: anytype) !void {
     try case.at("keeping the case", .{});
     var directory = try Io.Dir.cwd().openDir(case.io, path, .{});
     defer directory.close(case.io);
-    try directory.writeFile(case.io, .{ .sub_path = try std.fmt.allocPrint(case.arena, "{d}.parquet", .{number}), .data = bytes });
     var source: Output = .init(case.gpa);
     defer source.deinit();
     try ipc.writeSource(case, zparq.ipc.FileWriter, &source.writer);
-    try directory.writeFile(case.io, .{ .sub_path = try std.fmt.allocPrint(case.arena, "{d}.arrow", .{number}), .data = source.written() });
+    const names = [_][]const u8{ "first.parquet", "second.parquet", "arrow", "json" };
+    const json = try std.json.Stringify.valueAlloc(case.arena, told, .{});
+    for (names, [_][]const u8{ files[0], files[1], source.written(), json }) |name, bytes| {
+        try directory.writeFile(case.io, .{ .sub_path = try std.fmt.allocPrint(case.arena, "{d}.{s}", .{ number, name }), .data = bytes });
+    }
 }

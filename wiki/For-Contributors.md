@@ -34,12 +34,13 @@ The comparisons need the other readers and the real files, about 8 GB in all. `t
 bash tools/install.sh build all
 ```
 
-There are four commands. A stage that passed is not run again until one of its inputs changes, so a small change costs its own stages:
+There are three commands. A stage that passed is not run again until one of its inputs changes, so a small change costs its own stages:
 
-- **`bash validation/run.sh dev`**, about a minute, while you work: the test corpus against parquet-rs, the small real files against PyArrow, and the instructions that 48 recorded runs take.
-- **`bash validation/run.sh release`**, ten to fifteen minutes, before a change is merged: also random tables, damaged files, failed allocations, leaks, and the files that zparq writes, read back by three readers.
+- **`bash validation/run.sh`**, or with the names of stages, such as `run.sh read write`, while you work, four to six minutes for all of them: whole files read and written beside other tools, random tables, damaged files, failed allocations, and real files.
+- **`bash validation/run.sh release`**, before a change is merged, six to eight minutes: also larger real files, the coverage, and the installer of the other readers.
 - **`bash validation/run.sh peers`**, after a change to `tools/`: the values of seven other readers on the real files.
-- **`--deep`** runs every check in its longest form, after a change to a parser or to a bounds check.
+
+After a change to a parser or to a bounds check, `--times 10` makes ten times as many random tables and damaged files.
 
 `validation/README.md` describes each stage. A run leaves its logs in `tmp/validation/`.
 

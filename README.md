@@ -175,7 +175,7 @@ Not supported:
 
 - `zig build test --summary all`: the unit tests in Debug; `-Doptimize=ReleaseFast` on Zig 0.16 or `-Doptimize=fast` on Zig 0.17 runs them in a release build.
 - `zig build examples`: the wiki's example programs.
-- `bash validation/run.sh dev`: the quick real-world tier against PyArrow, the Apache parquet-testing corpus against parquet-rs, and the record writer's round trip; `integration`, `conformance`, `real`, and `peers` go further ([validation/README.md](validation/README.md)).
+- `bash validation/run.sh`: whole files against other readers and writers, damaged files, failed allocations, and real files ([validation/README.md](validation/README.md)).
 - `python3 bench/bench.py run`: the benchmarks ([bench/README.md](bench/README.md)).
 - `tools/install.sh`: installs the comparison readers and the real-world corpus ([tools/README.md](tools/README.md)).
 

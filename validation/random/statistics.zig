@@ -1,9 +1,8 @@
 //! What a file states of its column chunks and pages, compared with the source. A `Summary` has the
 //! least and the greatest value of some rows, of the NaN values only when there are no others.
 //!
-//! A file states both bounds, or neither when there are no values or one bound is too long. A
-//! stated bound is the value itself, or a shorter byte array that bounds it as well, and is a text
-//! if the value is one.
+//! A file states each bound that is not too long, when there are values. A stated bound is the
+//! value itself, or a shorter byte array that bounds it as well, and is a text if the value is one.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -83,8 +82,14 @@ const Bounds = struct {
     options: zparq.writer.WriterOptions,
 
     fn states(bounds: Bounds, summary: Summary, min: ?[]const u8, max: ?[]const u8, min_exact: ?bool, max_exact: ?bool) bool {
-        if (min == null or max == null) return summary.values == 0 or !bounds.fit(summary);
-        return summary.values > 0 and bounds.isBound(summary.least.?, min.?, false, min_exact) and bounds.isBound(summary.greatest.?, max.?, true, max_exact);
+        return bounds.isStated(summary.least, min, false, min_exact) and bounds.isStated(summary.greatest, max, true, max_exact);
+    }
+
+    fn isStated(bounds: Bounds, value: ?Cell, stated: ?[]const u8, is_max: bool, exact: ?bool) bool {
+        const present = value orelse return stated == null;
+        var buffer: [16]u8 = undefined;
+        const bound = stated orelse return bounds.plain(present, &buffer).len > bounds.options.max_bound_bytes;
+        return bounds.isBound(present, bound, is_max, exact);
     }
 
     fn fit(bounds: Bounds, summary: Summary) bool {

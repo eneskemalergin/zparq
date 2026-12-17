@@ -63,7 +63,7 @@ pub fn describe(case: *Case, o: writers.WriterOptions) ![]const u8 {
     return std.fmt.allocPrint(case.arena, "{t} {t}, dictionary {t} to {d}, {t}/{t}/{t}/{t}/{t}, pages of {d} rows or {d} bytes{s}{s}{s}{s}, bounds {?d}/{d}", .{ o.compression, o.page_version, o.dictionary, o.max_dictionary_page_bytes, o.encodings.integer, o.encodings.byte_array, o.encodings.float, o.encodings.fixed_len_byte_array, o.encodings.boolean, o.max_page_rows, o.max_page_bytes, if (o.coalesce_pages) " together" else "", if (o.checksums) ", checksums" else "", if (o.statistics) ", statistics" else "", if (o.page_index) ", page index" else "", o.truncate_bounds, o.max_bound_bytes });
 }
 
-fn chooseColumns(case: *Case, reader: *const zparq.Reader) ![]const writers.ColumnOptions {
+pub fn chooseColumns(case: *Case, reader: *const zparq.Reader) ![]const writers.ColumnOptions {
     const random = case.random;
     var list: std.ArrayList(writers.ColumnOptions) = .empty;
     for (reader.metadata.columns) |column| {
@@ -94,11 +94,9 @@ pub fn source(case: *Case, sink: *Sink, options: writers.RecordWriterOptions, en
     try case.source.write(case, &writer, ends_group);
 }
 
-pub fn columns(case: *Case, reader: *zparq.Reader, sink: *Sink, given: writers.WriterOptions) !void {
+pub fn columns(case: *Case, reader: *zparq.Reader, sink: *Sink, options: writers.WriterOptions) !void {
     const random = case.random;
     const gpa = case.gpa;
-    var options = given;
-    options.columns = try chooseColumns(case, reader);
     var writer = try writers.Writer.initSchema(gpa, sink, reader.metadata.schema, options);
     defer writer.deinit();
     for (reader.metadata.row_groups, 0..) |group, g| {

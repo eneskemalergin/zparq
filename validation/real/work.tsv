@@ -19,6 +19,7 @@ read	matrix-brotli-v1	779.8	15.8
 read	matrix-zstd-nodict-v2	353.5	13.0
 read	lineitem_sf0_1_duckdb	335.0	13.8
 read	orders_sf1_duckdb	745.5	12.9
+read	hits_1x6	17177.1	32.2
 dictionary	yellow_tripdata_2024-01	1585.8	22.9
 dictionary	hits_1	3150.1	41.2
 dictionary	imdb_train	219.8	7.0
