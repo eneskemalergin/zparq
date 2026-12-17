@@ -1,5 +1,9 @@
-//! Record batches over selected fields: agreement with whole-column and row
-//! reads, nested records across pages, batch and decode limits, and rejections.
+//! Record batches over selected fields: the same rows as whole columns, records that cross pages,
+//! the limits on a batch and on decoding, and the memory that a stream holds.
+//!
+//! A column read whole is what batches are compared with, entry by entry. Some files are built by
+//! hand, with pages whose codec asks for a window of 1 MiB, which shows how many windows live at
+//! once.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -28,7 +32,6 @@ const all_fixtures = .{
     support.fixtures.null_parents,
 };
 
-/// The offsets of a list array's `length` rows.
 fn listOffsets(array: *const zparq.arrow.Array) []const i32 {
     return @as([*]const i32, @ptrCast(@alignCast(array.buffers.?[1].?)))[0 .. @as(usize, @intCast(array.length)) + 1];
 }
@@ -40,7 +43,6 @@ test "[regression] - [records]: required children of a null struct are absent wi
     defer records.deinit();
     var root = (try records.nextArray()).?;
     defer root.release.?(&root);
-    // Rows 1 and 3 of `s` are null, and items 1, 2, 3, and 4 of the six in `items`.
     const s = root.children.?[0];
     const items = root.children.?[1].children.?[0];
     try std.testing.expectEqualSlices(i32, &.{ 0, 2, 2, 2, 4, 6 }, listOffsets(root.children.?[1]));
@@ -57,9 +59,6 @@ test "[regression] - [records]: required children of a null struct are absent wi
     }
 }
 
-/// Appends a canonical encoding of entries `[entry_from, entry_to)` of `batch`,
-/// whose first slot is `slot_from`. Two batches with equal encodings hold the
-/// same levels, null positions, and value bytes.
 fn encodeRange(list: *std.ArrayList(u8), allocator: std.mem.Allocator, batch: *const zparq.ColumnChunk, entry_from: usize, entry_to: usize, slot_from: usize) !void {
     var slot = slot_from;
     for (entry_from..entry_to) |entry| {
@@ -93,8 +92,6 @@ fn encodeRange(list: *std.ArrayList(u8), allocator: std.mem.Allocator, batch: *c
     }
 }
 
-/// Logical output of a batch under the per-entry accounting that
-/// `max_output_bytes` documents, plus the first offset of each byte-array leaf.
 fn batchCost(batch: *const zparq.RecordBatch) usize {
     var cost: usize = 0;
     for (batch.columns) |view| {
@@ -123,8 +120,6 @@ fn batchCost(batch: *const zparq.RecordBatch) usize {
     return cost;
 }
 
-/// Compares every leaf of every row group, read as one stream with `rows` records
-/// per batch and `budget` output bytes per batch, against `readColumn`.
 fn compareWithReads(allocator: std.mem.Allocator, bytes: []const u8, rows: usize, budget: usize) !void {
     var reader = try zparq.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
@@ -137,8 +132,6 @@ fn compareWithReads(allocator: std.mem.Allocator, bytes: []const u8, rows: usize
     for (expected) |*list| list.* = .empty;
     for (0..reader.metadata.row_groups.len) |group| {
         for (0..leaves) |column| {
-            // The whole chunk's entries and slots encode the same as its records
-            // one after another, so a whole-column read is the oracle for both kinds.
             var batch = try reader.readColumn(allocator, group, column, .{});
             defer batch.deinit(allocator);
             try encodeRange(&expected[column], allocator, &batch, 0, batch.len, 0);
@@ -176,8 +169,6 @@ fn compareWithReads(allocator: std.mem.Allocator, bytes: []const u8, rows: usize
 
 const default_budget = 8 * 1024 * 1024;
 
-/// Whether the whole fixture streams with `budget` output bytes per batch. Only
-/// OutputTooLarge answers no; every other error is a failure.
 fn streamsWithin(allocator: std.mem.Allocator, bytes: []const u8, budget: usize) !bool {
     var reader = try zparq.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
@@ -190,9 +181,6 @@ fn streamsWithin(allocator: std.mem.Allocator, bytes: []const u8, budget: usize)
     return true;
 }
 
-/// The smallest output budget under which the fixture streams: the cost of its
-/// largest single record. Batches at this budget hold one record each, and
-/// records that would share a batch are carried to the next one.
 fn smallestBudget(allocator: std.mem.Allocator, bytes: []const u8) !usize {
     var high: usize = 1;
     while (!try streamsWithin(allocator, bytes, high)) {
@@ -207,8 +195,6 @@ fn smallestBudget(allocator: std.mem.Allocator, bytes: []const u8) !usize {
     return low;
 }
 
-/// Rewrites a fixture's columns with pages of `max_page_rows` entries, so that
-/// repeated records cross page boundaries, and compares the result.
 fn compareRewritten(allocator: std.mem.Allocator, source_bytes: []const u8, max_page_rows: usize, rows: usize, budget: usize) !void {
     var source = try zparq.openBuffer(allocator, source_bytes, .{});
     defer source.deinit();
@@ -254,7 +240,6 @@ test "[edge] - [record batch reader]: batches split by output budget carry recor
 test "[unit] - [record batch reader]: selected fields come out in the requested order" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
-    // Column 5 is the string field and column 0 the boolean field of flat_plain.
     const fields = [_]usize{ 5, 0 };
     var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &fields, .max_rows = 5 });
     defer stream.deinit();
@@ -299,11 +284,10 @@ test "[edge] - [record batch reader]: an empty row group selection yields no bat
 }
 
 test "[failure] - [record batch reader]: refuses a row group of zero rows whose chunks hold values" {
-    // Byte 1257 of flat_plain.parquet is the row group's num_rows (8). Zeroed, the
-    // chunks still declare 8 values, so a whole-column read refuses the group.
     var bytes: [support.fixtures.flat_plain.len]u8 = support.fixtures.flat_plain.*;
-    try std.testing.expectEqual(@as(u8, 0x10), bytes[1257]);
-    bytes[1257] = 0;
+    const rows_of_the_group = 1257;
+    try std.testing.expectEqual(@as(u8, 2 * 8), bytes[rows_of_the_group]);
+    bytes[rows_of_the_group] = 0;
     var reader = try zparq.openBuffer(gpa, &bytes, .{});
     defer reader.deinit();
     try std.testing.expectError(error.InvalidMetadata, reader.readColumn(gpa, 0, 0, .{}));
@@ -311,8 +295,6 @@ test "[failure] - [record batch reader]: refuses a row group of zero rows whose 
 }
 
 test "[failure] - [record batch reader]: refuses a chunk whose declared size holds another page" {
-    // The chunk of column b in flat_plain.parquet, declared up to the end of the
-    // next chunk, holds a page of values after b's page (see test_columns).
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
     reader.metadata.row_groups[0].columns[0].total_compressed_size = 127;
@@ -389,221 +371,135 @@ test "[failure] - [record batch reader]: releases partial state on allocation fa
     try std.testing.checkAllAllocationFailures(gpa, streamAll, .{@as([]const u8, support.fixtures.flat_plain)});
 }
 
-/// Thrift compact-protocol writer for the fields of the hand-built file below.
 const Thrift = struct {
-    gpa: std.mem.Allocator,
     out: std.ArrayList(u8) = .empty,
-
-    const Kind = enum(u8) { i32 = 5, i64 = 6, binary = 8, list = 9, @"struct" = 12 };
-
-    fn deinit(t: *Thrift) void {
-        t.out.deinit(t.gpa);
-    }
-
-    fn byte(t: *Thrift, value: u8) !void {
-        try t.out.append(t.gpa, value);
-    }
 
     fn varint(t: *Thrift, value: u64) !void {
         var rest = value;
-        while (rest >= 0x80) : (rest >>= 7) try t.byte(@as(u8, @truncate(rest)) | 0x80);
-        try t.byte(@truncate(rest));
+        while (rest >= 0x80) : (rest >>= 7) try t.out.append(gpa, @as(u8, @truncate(rest)) | 0x80);
+        try t.out.append(gpa, @truncate(rest));
     }
 
-    fn zigzag(t: *Thrift, value: i64) !void {
-        try t.varint(@bitCast((value << 1) ^ (value >> 63)));
+    fn put(t: *Thrift, id: u8, value: anytype) !void {
+        const kind: u8 = switch (@TypeOf(value)) {
+            i32 => 5,
+            i64 => 6,
+            else => 8,
+        };
+        try t.out.appendSlice(gpa, &.{ kind, 2 * id });
+        if (kind == 8) return t.text(value);
+        try t.varint(2 * @as(u64, @intCast(value)));
     }
 
-    /// Writes a field header whose id is `id`, as a delta from `last`.
-    fn field(t: *Thrift, last: *i16, id: i16, kind: Kind) !void {
-        const delta = id - last.*;
-        if (delta > 0 and delta <= 15) {
-            try t.byte(@as(u8, @intCast(delta)) << 4 | support.enumToInt(kind));
-        } else {
-            try t.byte(support.enumToInt(kind));
-            try t.zigzag(id);
-        }
-        last.* = id;
-    }
-
-    fn i32Field(t: *Thrift, last: *i16, id: i16, value: i32) !void {
-        try t.field(last, id, .i32);
-        try t.zigzag(value);
-    }
-
-    fn i64Field(t: *Thrift, last: *i16, id: i16, value: i64) !void {
-        try t.field(last, id, .i64);
-        try t.zigzag(value);
-    }
-
-    fn binaryField(t: *Thrift, last: *i16, id: i16, value: []const u8) !void {
-        try t.field(last, id, .binary);
-        try t.binary(value);
-    }
-
-    fn binary(t: *Thrift, value: []const u8) !void {
+    fn text(t: *Thrift, value: []const u8) !void {
         try t.varint(value.len);
-        try t.out.appendSlice(t.gpa, value);
+        try t.out.appendSlice(gpa, value);
     }
 
-    fn listHeader(t: *Thrift, len: usize, kind: Kind) !void {
-        if (len < 15) {
-            try t.byte(@as(u8, @intCast(len)) << 4 | support.enumToInt(kind));
-        } else {
-            try t.byte(0xf0 | support.enumToInt(kind));
-            try t.varint(len);
-        }
+    fn list(t: *Thrift, id: u8, kind: enum(u8) { i32 = 5, text = 8, @"struct" = 12 }, len: usize) !void {
+        try t.out.appendSlice(gpa, &.{ 9, 2 * id, 0xf0 | support.enumToInt(kind) });
+        try t.varint(len);
     }
 
-    fn end(t: *Thrift) !void {
-        try t.byte(0);
+    fn open(t: *Thrift, id: u8) !void {
+        try t.out.appendSlice(gpa, &.{ 12, 2 * id });
+    }
+
+    fn close(t: *Thrift, structs: usize) !void {
+        try t.out.appendNTimes(gpa, 0, structs);
     }
 };
 
-/// Bytes of each hand-built page's value: one INT64.
-const wide_value_len = 8;
-/// Window descriptor of each hand-built frame: exponent 10 declares 2^20 bytes.
-const wide_window_descriptor = 0x50;
 const wide_leaves = 80;
 
-/// Codec of the hand-built pages. Zstd pages declare a 1 MiB window; Brotli
-/// pages are uncompressed meta-blocks, which need no prefix tables.
-const WideCodec = enum { zstd, brotli };
+const WideCodec = enum { brotli, zstd };
 
-/// Appends one page payload that decodes to `value`, the 8 bytes of one INT64.
-fn appendPayload(allocator: std.mem.Allocator, out: *std.ArrayList(u8), codec: WideCodec, value: [wide_value_len]u8) !void {
+fn appendPayload(out: *std.ArrayList(u8), codec: WideCodec, value: [8]u8) !void {
+    const zstd_magic = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd };
+    const window_of_1_mib = [_]u8{ 0x00, 0x50 };
+    const last_raw_block_of_8 = [_]u8{ 0x41, 0x00, 0x00 };
+    const brotli_plain_block_of_8 = [_]u8{ 0x70, 0x00, 0x10 };
+    const brotli_end = [_]u8{0x03};
     switch (codec) {
-        .zstd => {
-            // Frame header without content size, a window descriptor, one raw block.
-            try out.appendSlice(allocator, &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x00, wide_window_descriptor, 0x41, 0x00, 0x00 });
-            try out.appendSlice(allocator, &value);
-        },
-        .brotli => {
-            // WBITS 16, one uncompressed meta-block of 8 bytes, then the empty last meta-block.
-            try out.appendSlice(allocator, &.{ 0x70, 0x00, 0x10 });
-            try out.appendSlice(allocator, &value);
-            try out.append(allocator, 0x03);
-        },
+        .zstd => try out.appendSlice(gpa, &(zstd_magic ++ window_of_1_mib ++ last_raw_block_of_8 ++ value)),
+        .brotli => try out.appendSlice(gpa, &(brotli_plain_block_of_8 ++ value ++ brotli_end)),
     }
 }
 
-/// Builds a PAR1 file of `leaves` required INT64 columns with one row each, one
-/// page per leaf, compressed with `codec`. Leaf `i` holds `1000 * i + 7`.
-fn wideFile(allocator: std.mem.Allocator, leaves: usize, codec: WideCodec) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "PAR1");
-    const offsets = try allocator.alloc(i64, leaves);
-    defer allocator.free(offsets);
-    const chunk_lens = try allocator.alloc(i64, leaves);
-    defer allocator.free(chunk_lens);
-
+fn wideFile(leaves: usize, codec: WideCodec) ![]u8 {
+    const int64 = support.enumToInt(zparq.PhysicalType.int64);
+    const plain = support.enumToInt(zparq.Encoding.plain);
+    const rle = support.enumToInt(zparq.Encoding.rle);
+    var file: Thrift = .{};
+    errdefer file.out.deinit(gpa);
+    try file.out.appendSlice(gpa, "PAR1");
+    var starts: [wide_leaves + 1]i64 = undefined;
     for (0..leaves) |leaf| {
-        const value = std.mem.toBytes(std.mem.nativeToLittle(i64, @as(i64, @intCast(1000 * leaf + 7))));
+        starts[leaf] = @intCast(file.out.items.len);
         var payload: std.ArrayList(u8) = .empty;
-        defer payload.deinit(allocator);
-        try appendPayload(allocator, &payload, codec, value);
-
-        var page: Thrift = .{ .gpa = allocator };
-        defer page.deinit();
-        var last: i16 = 0;
-        try page.i32Field(&last, 1, 0);
-        try page.i32Field(&last, 2, wide_value_len);
-        try page.i32Field(&last, 3, @intCast(payload.items.len));
-        try page.field(&last, 5, .@"struct");
-        var data_last: i16 = 0;
-        try page.i32Field(&data_last, 1, 1);
-        try page.i32Field(&data_last, 2, 0);
-        try page.i32Field(&data_last, 3, 3);
-        try page.i32Field(&data_last, 4, 3);
-        try page.end();
-        try page.end();
-        try page.out.appendSlice(allocator, payload.items);
-
-        offsets[leaf] = @intCast(out.items.len);
-        chunk_lens[leaf] = @intCast(page.out.items.len);
-        try out.appendSlice(allocator, page.out.items);
+        defer payload.deinit(gpa);
+        try appendPayload(&payload, codec, std.mem.toBytes(std.mem.nativeToLittle(i64, @as(i64, @intCast(1000 * leaf + 7)))));
+        for ([_]i32{ 0, 8, @intCast(payload.items.len) }, 1..) |value, id| try file.put(@intCast(id), value);
+        try file.open(5);
+        for ([_]i32{ 1, plain, rle, rle }, 1..) |value, id| try file.put(@intCast(id), value);
+        try file.close(2);
+        try file.out.appendSlice(gpa, payload.items);
     }
+    starts[leaves] = @intCast(file.out.items.len);
 
-    var footer: Thrift = .{ .gpa = allocator };
-    defer footer.deinit();
-    var meta_last: i16 = 0;
-    try footer.i32Field(&meta_last, 1, 1);
-    try footer.field(&meta_last, 2, .list);
-    try footer.listHeader(leaves + 1, .@"struct");
-    var root_last: i16 = 0;
-    try footer.binaryField(&root_last, 4, "schema");
-    try footer.i32Field(&root_last, 5, @intCast(leaves));
-    try footer.end();
+    try file.put(1, @as(i32, 1));
+    try file.list(2, .@"struct", leaves + 1);
+    try file.put(4, "schema");
+    try file.put(5, @as(i32, @intCast(leaves)));
+    try file.close(1);
     for (0..leaves) |leaf| {
-        var name_buf: [16]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "c{d}", .{leaf});
-        var elem_last: i16 = 0;
-        try footer.i32Field(&elem_last, 1, 2);
-        try footer.i32Field(&elem_last, 3, 0);
-        try footer.binaryField(&elem_last, 4, name);
-        try footer.end();
+        var name: [16]u8 = undefined;
+        try file.put(1, int64);
+        try file.put(3, @as(i32, 0));
+        try file.put(4, try std.fmt.bufPrint(&name, "c{d}", .{leaf}));
+        try file.close(1);
     }
-    try footer.i64Field(&meta_last, 3, 1);
-    try footer.field(&meta_last, 4, .list);
-    try footer.listHeader(1, .@"struct");
-    var group_last: i16 = 0;
-    try footer.field(&group_last, 1, .list);
-    try footer.listHeader(leaves, .@"struct");
-    var total: i64 = 0;
+    try file.put(3, @as(i64, 1));
+    try file.list(4, .@"struct", 1);
+    try file.list(1, .@"struct", leaves);
     for (0..leaves) |leaf| {
-        var name_buf: [16]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "c{d}", .{leaf});
-        var chunk_last: i16 = 0;
-        try footer.i64Field(&chunk_last, 2, offsets[leaf]);
-        try footer.field(&chunk_last, 3, .@"struct");
-        var column_last: i16 = 0;
-        try footer.i32Field(&column_last, 1, 2);
-        try footer.field(&column_last, 2, .list);
-        try footer.listHeader(1, .i32);
-        try footer.zigzag(0);
-        try footer.field(&column_last, 3, .list);
-        try footer.listHeader(1, .binary);
-        try footer.binary(name);
-        try footer.i32Field(&column_last, 4, switch (codec) {
-            .zstd => 6,
-            .brotli => 4,
-        });
-        try footer.i64Field(&column_last, 5, 1);
-        try footer.i64Field(&column_last, 6, chunk_lens[leaf]);
-        try footer.i64Field(&column_last, 7, chunk_lens[leaf]);
-        try footer.i64Field(&column_last, 9, offsets[leaf]);
-        try footer.end();
-        try footer.end();
-        total += chunk_lens[leaf];
+        var name: [16]u8 = undefined;
+        const size = starts[leaf + 1] - starts[leaf];
+        try file.put(2, starts[leaf]);
+        try file.open(3);
+        try file.put(1, int64);
+        try file.list(2, .i32, 1);
+        try file.varint(0);
+        try file.list(3, .text, 1);
+        try file.text(try std.fmt.bufPrint(&name, "c{d}", .{leaf}));
+        try file.put(4, support.enumToInt(if (codec == .zstd) zparq.Codec.zstd else zparq.Codec.brotli));
+        for ([_]i64{ 1, size, size }, 5..) |value, id| try file.put(@intCast(id), value);
+        try file.put(9, starts[leaf]);
+        try file.close(2);
     }
-    try footer.i64Field(&group_last, 2, total);
-    try footer.i64Field(&group_last, 3, 1);
-    try footer.end();
-    try footer.end();
-
-    try out.appendSlice(allocator, footer.out.items);
-    var footer_len: [4]u8 = undefined;
-    std.mem.writeInt(u32, &footer_len, @intCast(footer.out.items.len), .little);
-    try out.appendSlice(allocator, &footer_len);
-    try out.appendSlice(allocator, "PAR1");
-    return out.toOwnedSlice(allocator);
+    try file.put(2, starts[leaves] - starts[0]);
+    try file.put(3, @as(i64, 1));
+    try file.close(2);
+    const footer_len: u32 = @intCast(file.out.items.len - @as(usize, @intCast(starts[leaves])));
+    try file.out.appendSlice(gpa, &std.mem.toBytes(std.mem.nativeToLittle(u32, footer_len)));
+    try file.out.appendSlice(gpa, "PAR1");
+    return file.out.toOwnedSlice(gpa);
 }
 
 test "[integration] - [record batch reader]: a wide zstd file whose frames declare windows reads under default limits" {
-    const bytes = try wideFile(gpa, wide_leaves, .zstd);
+    const bytes = try wideFile(wide_leaves, .zstd);
     defer gpa.free(bytes);
     try compareWithReads(gpa, bytes, 65_536, default_budget);
 }
 
 test "[integration] - [record batch reader]: a wide brotli file shares one codec state across its leaves" {
-    const bytes = try wideFile(gpa, wide_leaves, .brotli);
+    const bytes = try wideFile(wide_leaves, .brotli);
     defer gpa.free(bytes);
     try compareWithReads(gpa, bytes, 65_536, default_budget);
 }
 
 test "[failure] - [record batch reader]: leaves never alias each other's value buffers" {
-    const bytes = try wideFile(gpa, 8, .zstd);
+    const bytes = try wideFile(8, .zstd);
     defer gpa.free(bytes);
     var reader = try zparq.openBuffer(gpa, bytes, .{});
     defer reader.deinit();
@@ -622,7 +518,6 @@ test "[failure] - [record batch reader]: leaves never alias each other's value b
     }
 }
 
-/// Counts the live bytes of everything allocated through it, and their peak.
 const Counting = struct {
     backing: std.mem.Allocator,
     live: usize = 0,
@@ -667,7 +562,6 @@ const Counting = struct {
     }
 };
 
-/// Peak live bytes of reading every batch of `bytes` under the default limits.
 fn streamPeak(bytes: []const u8) !usize {
     var counting: Counting = .{ .backing = gpa };
     const allocator = counting.allocator();
@@ -680,23 +574,20 @@ fn streamPeak(bytes: []const u8) !usize {
 }
 
 test "[unit] - [record batch reader]: peak live bytes follow page sizes, not the leaf count" {
-    const few = try wideFile(gpa, 4, .zstd);
+    const few = try wideFile(4, .zstd);
     defer gpa.free(few);
-    const many = try wideFile(gpa, wide_leaves, .zstd);
+    const many = try wideFile(wide_leaves, .zstd);
     defer gpa.free(many);
     const few_peak = try streamPeak(few);
     const many_peak = try streamPeak(many);
-    // Frames decode one at a time, so one window is live at most. ArrayList grows
-    // the window to 1.5 times its size, so one window peaks at twice the declared
-    // size. Each further leaf adds footer and reader bookkeeping, a few KiB, and no window.
     const window = @as(usize, 1 << 20) + std.compress.zstd.block_size_max;
-    try std.testing.expect(many_peak <= 2 * window + wide_leaves * 4 * 1024);
-    try std.testing.expect(many_peak <= few_peak + (wide_leaves - 4) * 4 * 1024);
+    const growing_window = 2 * window;
+    const each_leaf = 4 * 1024;
+    try std.testing.expect(many_peak <= growing_window + wide_leaves * each_leaf);
+    try std.testing.expect(many_peak <= few_peak + (wide_leaves - 4) * each_leaf);
 }
 
 test "[integration] - [record batch reader]: a page of many values streams under a budget of one batch" {
-    // One uncompressed PLAIN page of eight mebibytes, read in 4,096-row batches
-    // under a two-mebibyte decode budget: the window holds one batch, not the page.
     const rows: usize = 1 << 20;
     var values: zparq.ColumnChunk = .{ .physical_type = .int64, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
     defer values.deinit(gpa);
@@ -734,8 +625,6 @@ test "[integration] - [record batch reader]: a page of many values streams under
     try std.testing.expectEqual(rows, seen);
 }
 
-/// The same `rows` rows of an int64 and a double column, written in row groups
-/// of `group_rows` rows and pages of 1,024 rows. Caller frees.
 fn groupedFile(allocator: std.mem.Allocator, rows: usize, group_rows: usize) ![]u8 {
     var ints: zparq.ColumnChunk = .{ .physical_type = .int64, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
     defer ints.deinit(gpa);
@@ -769,7 +658,6 @@ fn groupedFile(allocator: std.mem.Allocator, rows: usize, group_rows: usize) ![]
     return output.toOwnedSlice();
 }
 
-/// Peak live bytes of reading every batch of `bytes` in batches of `max_rows` rows.
 fn batchedPeak(bytes: []const u8, max_rows: usize) !usize {
     var counting: Counting = .{ .backing = gpa };
     const allocator = counting.allocator();
@@ -785,24 +673,17 @@ fn batchedPeak(bytes: []const u8, max_rows: usize) !usize {
 
 test "[property] - [record batch reader]: peak live bytes follow the batch, not the row-group size" {
     const rows: usize = 48 * 1024;
-    var peaks: [3]usize = undefined;
-    for ([_]usize{ 1024, 8 * 1024, rows }, &peaks) |group_rows, *peak| {
+    var smaller_groups: ?usize = null;
+    for ([_]usize{ 1024, 8 * 1024, rows }) |group_rows| {
         const file = try groupedFile(gpa, rows, group_rows);
         defer gpa.free(file);
-        peak.* = try batchedPeak(file, 1024);
+        const peak = try batchedPeak(file, 1024);
+        if (smaller_groups) |before| try std.testing.expect(peak <= before + before / 8);
+        smaller_groups = peak;
     }
-    // Every file has the same pages, so a stream whose memory follows the batch
-    // holds the same windows for each, and fewer groups leave less footer
-    // metadata. A stream that held a row group would grow with it: read in
-    // batches of the whole file, these files peak at about 67, 163, and 800 KiB.
-    // Each larger group size may not exceed the one before by more than 1/8.
-    try std.testing.expect(peaks[1] <= peaks[0] + peaks[0] / 8);
-    try std.testing.expect(peaks[2] <= peaks[1] + peaks[1] / 8);
 }
 
 test "[property] - [record batch reader]: leaves of small pages read the same from a file as from a buffer" {
-    // Pages of 8 KiB, so a read of the file serves more than one of them, and the two
-    // leaves take turns. A second stream starts over on the same reader.
     const bytes = try groupedFile(gpa, 48 * 1024, 8 * 1024);
     defer gpa.free(bytes);
     var tmp = std.testing.tmpDir(.{});
@@ -837,8 +718,6 @@ test "[property] - [record batch reader]: leaves of small pages read the same fr
     }
 }
 
-/// Peak live bytes of exporting every batch of `bytes` as an Arrow array of `max_rows`
-/// rows, each released before the next one is asked for.
 fn exportedPeak(bytes: []const u8, max_rows: usize) !usize {
     var counting: Counting = .{ .backing = gpa };
     const allocator = counting.allocator();
@@ -860,14 +739,10 @@ test "[property] - [record batch reader]: Arrow batches released in turn keep on
     const max_rows: usize = 8 * 1024;
     const file = try groupedFile(gpa, 48 * 1024, 48 * 1024);
     defer gpa.free(file);
-    // The two columns hold 8 bytes per row, so a second window per leaf would add
-    // 128 KiB. The descriptors and the schema plan of an export take a few KiB.
-    try std.testing.expect(try exportedPeak(file, max_rows) <= try batchedPeak(file, max_rows) + 8 * 1024);
+    const descriptors_and_schema = 8 * 1024;
+    try std.testing.expect(try exportedPeak(file, max_rows) <= try batchedPeak(file, max_rows) + descriptors_and_schema);
 }
 
-/// Reads the nested fixture's first field one record per batch with a budget of
-/// `max_output_bytes`. The first record alone exceeds 16 bytes, so the first
-/// batch fails and nothing else is returned.
 fn readRecordsWithin(allocator: std.mem.Allocator) !void {
     var reader = try zparq.openBuffer(allocator, support.fixtures.nested, .{});
     defer reader.deinit();

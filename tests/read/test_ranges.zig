@@ -1,4 +1,7 @@
 //! Rows read by range: any rows of any row groups, in any order, from one open stream.
+//!
+//! What a row holds follows from its number in the file, so a batch is checked without another
+//! read. Pages that a read has no need of are overwritten, so that a read of them fails.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -9,8 +12,6 @@ const RowRange = zparq.RowRange;
 const group_rows = 300;
 const groups = 2;
 
-/// `id`, a required INT64; `name`, an optional string; `list`, an optional list of optional
-/// INT32; and `point.x`, an optional DOUBLE in an optional struct.
 const schema = [_]zparq.metadata.SchemaNode{
     .{ .name = "schema", .num_children = 4 },
     .{ .name = "id", .repetition = .required, .physical_type = .int64 },
@@ -22,15 +23,12 @@ const schema = [_]zparq.metadata.SchemaNode{
     .{ .name = "x", .repetition = .optional, .physical_type = .double },
 };
 
-/// The type and the levels of each leaf of `schema`.
 const leaves = [_]zparq.ColumnChunk{
     .{ .physical_type = .int64 },
     .{ .physical_type = .byte_array, .max_definition_level = 1 },
     .{ .physical_type = .int32, .max_definition_level = 3, .max_repetition_level = 1, .element_definition_level = 2 },
     .{ .physical_type = .double, .max_definition_level = 2 },
 };
-
-// What each row holds, by its number in the file.
 
 fn nameOf(row: usize) ?[]const u8 {
     return if (row % 7 == 3) null else ([_][]const u8{ "a", "", "ccc", "é", "zinc" })[row % 5];
@@ -48,7 +46,6 @@ fn xOf(row: usize) ?f64 {
     return if (row % 13 == 2 or row % 13 == 4) null else @as(f64, @floatFromInt(row)) / 4;
 }
 
-/// Adds one entry to `batch`: its levels, and a value slot when `value` is given.
 fn append(batch: *zparq.ColumnChunk, definition: u16, repetition: u16, value: ?[]const u8) !void {
     if (batch.max_definition_level > 0) try batch.def_levels.append(gpa, definition);
     if (batch.max_repetition_level > 0) try batch.rep_levels.append(gpa, repetition);
@@ -70,7 +67,6 @@ fn append(batch: *zparq.ColumnChunk, definition: u16, repetition: u16, value: ?[
     batch.value_count += 1;
 }
 
-/// The file of `groups` row groups of `group_rows` rows each. The caller frees it.
 fn writeFile(options: zparq.writer.WriterOptions) ![]u8 {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
@@ -102,14 +98,12 @@ fn writeFile(options: zparq.writer.WriterOptions) ![]u8 {
     return output.toOwnedSlice();
 }
 
-/// Checks that `batch` holds the rows from `first` on.
 fn expectRows(batch: *const zparq.RecordBatch, first: usize) !void {
     var rows: [groups * group_rows]usize = undefined;
     for (rows[0..batch.rows], first..) |*row, number| row.* = number;
     try expectListed(batch, rows[0..batch.rows]);
 }
 
-/// Checks that `batch` holds the rows `numbers`.
 fn expectListed(batch: *const zparq.RecordBatch, numbers: []const usize) !void {
     try std.testing.expectEqual(numbers.len, batch.rows);
     const ids = try batch.columns[0].values(i64);
@@ -134,7 +128,6 @@ fn expectListed(batch: *const zparq.RecordBatch, numbers: []const usize) !void {
     }
 }
 
-/// The string at `index` of a string array, or of a dictionary array of strings.
 fn stringAt(array: *const zparq.arrow.Array, index: usize) []const u8 {
     var values = array;
     var at = @as(usize, @intCast(array.offset)) + index;
@@ -148,8 +141,6 @@ fn stringAt(array: *const zparq.arrow.Array, index: usize) []const u8 {
     return bytes[@intCast(offsets[at])..@intCast(offsets[at + 1])];
 }
 
-/// Checks the `id`, `name`, and `point.x` children of an Arrow batch of the rows
-/// `numbers`, and the elements of `list`.
 fn expectArray(array: *const zparq.arrow.Array, numbers: []const usize) !void {
     try std.testing.expectEqual(numbers.len, @as(usize, @intCast(array.length)));
     const id = array.children.?[0];
@@ -181,19 +172,16 @@ fn expectArray(array: *const zparq.arrow.Array, numbers: []const usize) !void {
     }
 }
 
-/// Checks that the last batch of `stream` names the `rows` rows from `first` on.
 fn expectRange(stream: *const zparq.RecordBatchReader, first: usize, rows: usize) !void {
     const start = first % group_rows;
     try std.testing.expectEqual(RowRange{ .group = first / group_rows, .start = start, .end = start + rows }, stream.batchRange());
 }
 
-/// The page and encoding settings that ranges are read under.
 const layouts = [_]zparq.writer.WriterOptions{
     .{ .max_page_rows = 20, .compression = .uncompressed },
     .{ .max_page_rows = 64, .page_version = .v2, .compression = .zstd, .dictionary = .all },
     .{ .max_page_rows = 1000, .dictionary = .all, .compression = .snappy },
     .{ .max_page_rows = 33, .compression = .uncompressed, .dictionary = .all, .max_dictionary_page_bytes = 200, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_byte_array, .float = .byte_stream_split } },
-    // Without a page index every range is found by reading the chunk from its start.
     .{ .max_page_rows = 20, .page_index = false },
 };
 
@@ -225,7 +213,6 @@ test "[property] - [row ranges]: any ranges in any order give their rows, from o
                 for (ranges) |*range| {
                     const start = random.uintAtMost(u64, group_rows);
                     range.* = .{ .group = random.uintLessThan(usize, groups), .start = start, .end = start + random.uintAtMost(u64, @min(group_rows - start, 40)) };
-                    // Most ranges follow the one before closely, as a caller that walks a file asks.
                     if (random.uintLessThan(u8, 4) != 0) {
                         range.* = .{ .group = last.group, .start = @min(group_rows, last.end + random.uintAtMost(u64, 30)), .end = 0 };
                         range.end = @min(group_rows, range.start + random.uintAtMost(u64, 12));
@@ -239,9 +226,6 @@ test "[property] - [row ranges]: any ranges in any order give their rows, from o
     }
 }
 
-/// Reads what is left of `stream`, which must be the rows of `ranges`. A batch lies in one
-/// range or, with `gather`, in ranges of a group that follow each other, and has `max_rows`
-/// rows unless they end before. Now and then the reads stop early.
 fn expectSelected(stream: *zparq.RecordBatchReader, ranges: []const RowRange, gather: bool, max_rows: ?usize, random: std.Random) !void {
     var numbers: std.ArrayList(usize) = .empty;
     defer numbers.deinit(gpa);
@@ -249,14 +233,12 @@ fn expectSelected(stream: *zparq.RecordBatchReader, ranges: []const RowRange, ga
     const leaves_early = random.uintLessThan(u8, 5) == 0;
     var next: usize = 0;
     while (next < ranges.len) {
-        // The rows that batches may hold together.
         numbers.clearRetainingCapacity();
         while (next < ranges.len) : (next += 1) {
             const range = ranges[next];
             const base = range.group * group_rows;
             const last = numbers.getLastOrNull();
             if (last != null and range.group != last.? / group_rows) break;
-            // An empty range holds no row to end a batch at.
             if (range.start == range.end) continue;
             if (last != null and (!gather or base + range.start <= last.?)) break;
             for (range.start..range.end) |row| try numbers.append(gpa, base + @as(usize, @intCast(row)));
@@ -296,7 +278,6 @@ test "[integration] - [row ranges]: a filter narrows the ranges, and rewind star
     var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &filter, .rows = &.{ .{ .group = 0, .start = 0, .end = 97 }, .{ .group = 0, .start = 102, .end = 300 }, .{ .group = 1, .start = 0, .end = 300 } } });
     defer stream.deinit();
     for (0..2) |_| {
-        // The pages of rows 90 to 109 may match, and the ranges leave out rows 97 to 101.
         const first = (try stream.next()).?;
         try std.testing.expectEqual(@as(usize, 7), first.rows);
         try expectRows(first, 90);
@@ -308,7 +289,6 @@ test "[integration] - [row ranges]: a filter narrows the ranges, and rewind star
         try std.testing.expectEqual(null, try stream.next());
         stream.rewind();
     }
-    // Ranges that touch stay apart, unless they are gathered.
     for ([_]bool{ false, true }) |gather| {
         var touching = try zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &filter, .gather = gather, .rows = &.{ .{ .group = 0, .start = 92, .end = 95 }, .{ .group = 0, .start = 95, .end = 99 } } });
         defer touching.deinit();
@@ -342,8 +322,6 @@ test "[failure] - [row ranges]: a range outside its row group is refused and cha
     try expectRows(batch, group_rows + 5);
 }
 
-/// Overwrites the pages of every chunk of row group 0 that start at a row in `from..to`,
-/// and the dictionary pages when `dictionaries` is set.
 fn destroyPages(reader: *zparq.Reader, bytes: []u8, from: i64, to: i64, dictionaries: bool) !void {
     var buffer: std.ArrayList(u8) = .empty;
     defer buffer.deinit(gpa);
@@ -367,21 +345,16 @@ test "[unit] - [row ranges]: rows further on in a page are read without reading 
     var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .rows = &.{.{ .group = 0, .start = 2, .end = 4 }} });
     defer stream.deinit();
     try expectRows((try stream.next()).?, 2);
-    // The first page of the flat columns, rows 0 to 49, is gone, and so is every
-    // dictionary. The list's pages end earlier, so its later pages are kept.
     try destroyPages(&reader, bytes, 0, 1, true);
     for ([_][2]u64{ .{ 4, 5 }, .{ 6, 9 }, .{ 9, 9 }, .{ 9, 12 } }) |rows| {
         try stream.selectRows(&.{.{ .group = 0, .start = rows[0], .end = rows[1] }});
         if (rows[0] < rows[1]) try expectRows((try stream.next()).?, @intCast(rows[0]));
         try std.testing.expectEqual(null, try stream.next());
     }
-    // Another page needs the dictionary, which the stream still holds.
     try stream.selectRows(&.{.{ .group = 0, .start = 120, .end = 130 }});
     try expectRows((try stream.next()).?, 120);
-    // Rows before the last ones read need their page again, which is gone.
     try stream.selectRows(&.{.{ .group = 0, .start = 0, .end = 3 }});
     try std.testing.expect(std.meta.isError(stream.next()));
-    // The stream works again elsewhere after the failure.
     try stream.selectRows(&.{.{ .group = 1, .start = 7, .end = 8 }});
     try expectRows((try stream.next()).?, group_rows + 7);
 }
@@ -398,7 +371,6 @@ test "[unit] - [row ranges]: gathered rows share a batch, and pages without them
     try std.testing.expectEqual(RowRange{ .group = 0, .start = 3, .end = 262 }, stream.batchRange());
     try expectListed((try stream.next()).?, &.{group_rows + 9});
     try std.testing.expectEqual(null, try stream.next());
-    // The pages between the ranges are gone.
     try stream.selectRows(&.{.{ .group = 0, .start = 60, .end = 61 }});
     try std.testing.expect(std.meta.isError(stream.next()));
 }
@@ -428,7 +400,6 @@ test "[integration] - [record batch]: a filter reads the pages of a column insid
     var reader = try zparq.openBuffer(gpa, bytes, .{});
     defer reader.deinit();
     const x = reader.findColumn("point.x").?;
-    // `x` is a quarter of the row, so 100.0 to 101.0 is in rows 400 to 404: pages 40 of 60.
     const filter = [_]zparq.predicate.Term{.{ .column = x, .op = .{ .between = .{ .lo = .{ .float = 100 }, .hi = .{ .float = 101 } } } }};
     var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .filter = &filter });
     defer stream.deinit();
@@ -519,7 +490,6 @@ test "[unit] - [record batch reader]: an array takes a list's elements from its 
             }
             try std.testing.expectEqual(@as(i64, @intCast(at)), elements.length);
             try std.testing.expectEqual(nulls, elements.null_count);
-            // The stream keeps the level buffers for the entries that come next.
             try std.testing.expect(stream.leaves[2].pages.batch.def_levels.capacity >= at);
             row += @intCast(array.length);
         }

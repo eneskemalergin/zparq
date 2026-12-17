@@ -1,17 +1,19 @@
-//! Arrow IPC streams: writing record batches, reading them back, and refusing
-//! damaged input through the public API.
+//! Arrow IPC streams and files through the public API: written from record streams, read back,
+//! written again, and damaged.
+//!
+//! A message is a marker of 4 bytes, the length of its metadata in 4 bytes, the metadata, and its
+//! body. A file ends with its footer, the length of that in 4 bytes, and 6 bytes of magic. The
+//! tests find the places that they damage by this.
 
 const std = @import("std");
 const zparq = @import("zparq");
 const support = @import("../support.zig");
 const gpa = std.testing.allocator;
 
-/// Writes every batch of a fixture's record stream as an uncompressed IPC stream.
 fn fixtureIpc(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.RecordBatchReaderOptions) ![]u8 {
     return fixtureIpcWith(allocator, bytes, options, .{});
 }
 
-/// Writes every batch of a fixture's record stream as an IPC stream with `writer_options`.
 fn fixtureIpcWith(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.RecordBatchReaderOptions, writer_options: zparq.ipc.WriterOptions) ![]u8 {
     var reader = try zparq.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
@@ -24,7 +26,6 @@ fn fixtureIpcWith(allocator: std.mem.Allocator, bytes: []const u8, options: zpar
     return streamIpc(allocator, &stream, writer_options);
 }
 
-/// Writes an Arrow C stream as an IPC stream and returns its bytes, owned by the caller.
 fn streamIpc(allocator: std.mem.Allocator, stream: *zparq.arrow.Stream, writer_options: zparq.ipc.WriterOptions) ![]u8 {
     var schema: zparq.arrow.Schema = .{};
     if (stream.get_schema.?(stream, &schema) != 0) return error.OutOfMemory;
@@ -38,7 +39,6 @@ fn streamIpc(allocator: std.mem.Allocator, stream: *zparq.arrow.Stream, writer_o
     return allocator.dupe(u8, output.written());
 }
 
-/// Writes an Arrow C stream as an IPC file and returns its bytes, owned by the caller.
 fn streamFile(allocator: std.mem.Allocator, stream: *zparq.arrow.Stream, writer_options: zparq.ipc.WriterOptions) ![]u8 {
     var schema: zparq.arrow.Schema = .{};
     if (stream.get_schema.?(stream, &schema) != 0) return error.OutOfMemory;
@@ -52,7 +52,6 @@ fn streamFile(allocator: std.mem.Allocator, stream: *zparq.arrow.Stream, writer_
     return allocator.dupe(u8, output.written());
 }
 
-/// Writes every batch of a fixture's record stream as an IPC file with `writer_options`.
 fn fixtureFile(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.RecordBatchReaderOptions, writer_options: zparq.ipc.WriterOptions) ![]u8 {
     var reader = try zparq.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
@@ -65,7 +64,6 @@ fn fixtureFile(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.R
     return streamFile(allocator, &stream, writer_options);
 }
 
-/// Reads an IPC file held in `bytes` and writes its batches as an uncompressed IPC stream.
 fn rewriteFile(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     var reader = try zparq.ipc.FileReader.openBuffer(allocator, bytes, .{});
     var stream = zparq.ipc.exportFileStream(reader) catch |err| {
@@ -76,7 +74,6 @@ fn rewriteFile(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     return streamIpc(allocator, &stream, .{});
 }
 
-/// Reads every array of an IPC file and returns the rows it holds.
 fn readFileRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
     var reader = try zparq.ipc.FileReader.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
@@ -89,7 +86,6 @@ fn readFileRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
     return rows;
 }
 
-/// Reads every array of an IPC stream and returns the rows it holds.
 fn readRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
     var source = std.Io.Reader.fixed(bytes);
     var reader = try zparq.ipc.StreamReader.init(allocator, &source, .{});
@@ -109,7 +105,6 @@ fn readRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
     return rows;
 }
 
-/// Reads and releases every array of an IPC stream through the reader alone.
 fn readArrays(allocator: std.mem.Allocator, bytes: []const u8) !void {
     var source = std.Io.Reader.fixed(bytes);
     var reader = try zparq.ipc.StreamReader.init(allocator, &source, .{});
@@ -120,8 +115,6 @@ fn readArrays(allocator: std.mem.Allocator, bytes: []const u8) !void {
     }
 }
 
-/// Reads an IPC stream and writes it again, uncompressed, with the reader's
-/// arrays. The result is the stream's logical content in the writer's layout.
 fn rewriteIpc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     var source = std.Io.Reader.fixed(bytes);
     var reader = try zparq.ipc.StreamReader.init(allocator, &source, .{});
@@ -162,8 +155,6 @@ test "[property] - [Arrow IPC]: a stream read back writes the same bytes, compre
 }
 
 test "[property] - [Arrow IPC file]: a file reads back to the same stream, compressed or not" {
-    // A file holds one dictionary per field, so the dictionary case reads one
-    // row group: one batch and one dictionary.
     const cases = [_]struct { bytes: []const u8, options: zparq.RecordBatchReaderOptions }{
         .{ .bytes = support.fixtures.flat_plain, .options = .{} },
         .{ .bytes = support.fixtures.nested, .options = .{} },
@@ -183,15 +174,12 @@ test "[property] - [Arrow IPC file]: a file reads back to the same stream, compr
     }
 }
 
-/// The nested fixture as an IPC file, and where its footer begins: the file
-/// ends with the footer, its 4-byte length, and the 6-byte magic.
 fn nestedFileFooter() !struct { file: []u8, footer: usize } {
     const file = try fixtureFile(gpa, support.fixtures.nested, .{}, .{});
     const footer_len = std.mem.readInt(u32, file[file.len - 10 ..][0..4], .little);
     return .{ .file = file, .footer = file.len - 10 - footer_len };
 }
 
-/// Flips each byte of `file[start..end]` in turn and reads the file.
 fn damageFile(file: []const u8, start: usize, end: usize) !void {
     const damaged = try gpa.dupe(u8, file);
     defer gpa.free(damaged);
@@ -220,9 +208,6 @@ test "[failure] - [Arrow IPC file]: every damaged byte of its footer is read or 
     try damageFile(nested.file, nested.footer, nested.file.len);
 }
 
-/// The offset of the first record batch's body in an IPC stream or file whose
-/// schema message starts at `schema`. Each message is a 4-byte marker, a 4-byte
-/// metadata length, and the metadata; the batch's body follows it.
 fn firstBatchBody(bytes: []const u8, schema: usize) usize {
     const batch = schema + 8 + std.mem.readInt(u32, bytes[schema + 4 ..][0..4], .little);
     return batch + 8 + std.mem.readInt(u32, bytes[batch + 4 ..][0..4], .little);
@@ -231,7 +216,6 @@ fn firstBatchBody(bytes: []const u8, schema: usize) usize {
 test "[failure] - [Arrow IPC file]: every proper prefix is refused" {
     const file = try fixtureFile(gpa, support.fixtures.nested, .{}, .{});
     defer gpa.free(file);
-    // Every proper prefix lacks the trailing magic and the footer.
     for (0..file.len) |length| {
         _ = readFileRows(gpa, file[0..length]) catch continue;
         std.debug.print("a file prefix of {d} of {d} bytes was read without an error\n", .{ length, file.len });
@@ -258,11 +242,6 @@ test "[failure] - [Arrow IPC]: a compressed body whose decoded size passes the l
     try std.testing.expectError(error.BodyTooLarge, reader.nextArray());
 }
 
-/// Writes one struct array of four columns (int32, utf8, list of int32, bool) as
-/// a one-batch IPC stream. With `sliced`, each column is a view into longer
-/// buffers at a nonzero offset: an unaligned validity and bit offset, a rebased
-/// offsets buffer, and a list whose child starts past zero. Otherwise the same
-/// logical values are stored unsliced at offset zero.
 fn columnsIpc(sliced: bool) ![]u8 {
     const int_values: []const i32 = if (sliced) &.{ 10, 11, 12, 13, 14, 15 } else &.{ 12, 13, 14 };
     const int_validity: []const u8 = if (sliced) &.{0x2d} else &.{0x03};
@@ -360,7 +339,6 @@ test "[failure] - [Arrow IPC]: null, duration, interval, union, fixed-size list,
 }
 
 test "[unit] - [Arrow IPC]: decimal256 values read back as they were written" {
-    // Rows 7, null, -2, and 2^200 + 5, each 32 bytes little-endian.
     var values: [4][32]u8 = undefined;
     for (&values, [_]i256{ 7, 0, -2, (@as(i256, 1) << 200) + 5 }) |*bytes, value| std.mem.writeInt(i256, bytes, value, .little);
     const validity = [_]u8{0x0d};
@@ -417,7 +395,6 @@ test "[edge] - [Arrow IPC]: a stream with no batches reads as an empty stream" {
     try std.testing.expectEqual(@as(usize, 0), try readRows(gpa, output.written()));
 }
 
-/// Flips each byte of `stream[start..end]` in turn and reads the stream.
 fn damageStream(stream: []const u8, start: usize, end: usize) !void {
     const damaged = try gpa.dupe(u8, stream);
     defer gpa.free(damaged);
@@ -443,16 +420,11 @@ test "[failure] - [Arrow IPC]: every damaged byte of the second half is read or 
 test "[failure] - [Arrow IPC]: every truncation reads a prefix of the stream or is refused" {
     const bytes = try fixtureIpc(gpa, support.fixtures.nested, .{});
     defer gpa.free(bytes);
-    // A stream may end at a message boundary, so a prefix can read cleanly. What
-    // it reads must be the first batches of the whole stream, written the same way.
     const whole = try rewriteIpc(gpa, bytes);
     defer gpa.free(whole);
-    // A continuation marker and a zero metadata length end the stream.
     const end_marker = 8;
     const whole_messages = whole[0 .. whole.len - end_marker];
     for (0..bytes.len) |length| {
-        // Most cuts fall inside a message, and the reader alone refuses them; only
-        // a prefix it reads to the end is rewritten and compared.
         readArrays(gpa, bytes[0..length]) catch continue;
         const prefix = try rewriteIpc(gpa, bytes[0..length]);
         defer gpa.free(prefix);
@@ -461,7 +433,6 @@ test "[failure] - [Arrow IPC]: every truncation reads a prefix of the stream or 
     }
 }
 
-/// A reader that delivers `bytes` up to offset `fail_at`, then fails with `ReadFailed`.
 const FailingReader = struct {
     bytes: []const u8,
     fail_at: usize,
@@ -507,8 +478,6 @@ test "[failure] - [Arrow IPC]: a stream that ends inside a message is refused as
 test "[failure] - [Arrow IPC]: a compressed buffer whose declared length is wrong is refused as an invalid body" {
     const bytes = try fixtureIpcWith(gpa, support.fixtures.pruning, .{}, .{ .compression = .zstd });
     defer gpa.free(bytes);
-    // A compressed buffer is its decoded length, as an i64, then a zstd frame. The
-    // length must match what the frame decodes to, so one byte more is refused.
     const body = firstBatchBody(bytes, 0);
     const zstd_frame = [_]u8{ 0x28, 0xB5, 0x2F, 0xFD };
     const frame = body + (std.mem.indexOf(u8, bytes[body..], &zstd_frame) orelse return error.TestUnexpectedResult);
@@ -540,9 +509,6 @@ test "[failure] - [Arrow IPC]: a stream without the continuation marker is refus
 }
 
 test "[failure] - [Arrow IPC]: an allocation failure at any point leaks nothing" {
-    // Three row groups give three batches, each with a dictionary batch for the
-    // string field. The dictionary output's own failures, over a larger
-    // fixture, are in the dictionary suite.
     const options: zparq.RecordBatchReaderOptions = .{ .dictionary_fields = &.{1} };
     var counted: std.heap.DebugAllocator(.{}) = .init;
     var counting = std.testing.FailingAllocator.init(counted.allocator(), .{});
@@ -555,7 +521,6 @@ test "[failure] - [Arrow IPC]: an allocation failure at any point leaks nothing"
         if (fixtureIpc(induced.allocator(), support.fixtures.dictionary_v2, options)) |written| {
             induced.allocator().free(written);
         } else |err| switch (err) {
-            // The output sink is an `Allocating` writer, which reports its own failure as WriteFailed.
             error.OutOfMemory, error.WriteFailed => {},
             else => return err,
         }
@@ -586,8 +551,6 @@ test "[failure] - [Arrow IPC]: an allocation failure while compressing leaks not
     }
 }
 
-/// The first batch of `dictionary_fallback` with its string fields as
-/// dictionaries, written `times` times to one IPC file. Caller frees.
 fn repeatedDictionaryFile(allocator: std.mem.Allocator, times: usize) ![]u8 {
     var reader = try zparq.openBuffer(allocator, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
@@ -611,16 +574,13 @@ test "[edge] - [Arrow IPC file]: batches that repeat a dictionary write it once"
     defer gpa.free(once);
     const twice = try repeatedDictionaryFile(gpa, 2);
     defer gpa.free(twice);
-    // A url of the first row group: its bytes are in the dictionary batch only.
-    const value = "u56132/1";
-    try std.testing.expectEqual(std.mem.count(u8, once, value), std.mem.count(u8, twice, value));
-    try std.testing.expect(std.mem.count(u8, once, value) > 0);
+    const url_of_the_first_group = "u56132/1";
+    try std.testing.expectEqual(std.mem.count(u8, once, url_of_the_first_group), std.mem.count(u8, twice, url_of_the_first_group));
+    try std.testing.expect(std.mem.count(u8, once, url_of_the_first_group) > 0);
     try std.testing.expectEqual(2 * try readFileRows(gpa, once), try readFileRows(gpa, twice));
 }
 
 test "[failure] - [Arrow IPC file]: a batch whose dictionary differs from an earlier one is refused" {
-    // Each row group of the fixture gives a batch with its own dictionary. The
-    // file format holds one dictionary per field, and a stream may replace it.
     const options: zparq.RecordBatchReaderOptions = .{ .dictionary_fields = &.{0} };
     try std.testing.expectError(error.DictionaryReplacement, fixtureFile(gpa, support.fixtures.dictionary_fallback, options, .{}));
     const stream = try fixtureIpc(gpa, support.fixtures.dictionary_fallback, options);
@@ -628,9 +588,24 @@ test "[failure] - [Arrow IPC file]: a batch whose dictionary differs from an ear
     try std.testing.expectEqual(@as(usize, 3000), try readRows(gpa, stream));
 }
 
+test "[edge] - [Arrow IPC]: values of the greatest fixed width have a schema" {
+    var value: zparq.arrow.Schema = .{ .format = "w:2147483647", .name = "value" };
+    var children = [_]*zparq.arrow.Schema{&value};
+    const root: zparq.arrow.Schema = .{ .format = "+s", .name = "", .n_children = 1, .children = &children };
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    var writer: zparq.ipc.StreamWriter = try .init(gpa, &output.writer, &root, .{});
+    defer writer.deinit();
+    try writer.finish();
+    var input: std.Io.Reader = .fixed(output.written());
+    var reader: zparq.ipc.StreamReader = try .init(gpa, &input, .{});
+    defer reader.deinit();
+    var read = try reader.arrowSchema();
+    defer read.release.?(&read);
+    try std.testing.expectEqualStrings("w:2147483647", std.mem.span(read.children.?[0].format.?));
+}
+
 test "[failure] - [Arrow IPC]: a schema whose parsed fields pass the metadata limit is refused" {
-    // Each Int32 field costs a few bytes of message and a full field record in
-    // memory, so the parsed schema outgrows a limit its message fits.
     const count = 2000;
     var names: [count][8:0]u8 = undefined;
     var children: [count]zparq.arrow.Schema = undefined;
@@ -657,8 +632,6 @@ test "[failure] - [Arrow IPC]: a schema whose parsed fields pass the metadata li
 }
 
 test "[failure] - [Arrow IPC]: an offsets buffer whose interior leaves the value range is refused" {
-    // The base is 1 and the end is 5, but the interior offset is -2^31, which
-    // lies below the base and cannot be rebased into an i32.
     const offsets = [_]i32{ 1, std.math.minInt(i32), 5 };
     const data = [_]u8{ 'a', 'b', 'c', 'd', 'e', 'f' };
     const buffers = [_]?*const anyopaque{ null, &offsets, &data };
@@ -676,8 +649,6 @@ test "[failure] - [Arrow IPC]: an offsets buffer whose interior leaves the value
 }
 
 test "[failure] - [Arrow IPC]: an offsets buffer that decreases from base zero is refused" {
-    // The base is zero, so the offsets are copied as they are. The last one is
-    // below the one before it.
     const offsets = [_]i32{ 0, 5, 3 };
     const data = [_]u8{ 'a', 'b', 'c' };
     const buffers = [_]?*const anyopaque{ null, &offsets, &data };
@@ -778,13 +749,10 @@ test "[failure] - [Arrow IPC]: a view that names bytes past its data buffer is r
     try std.testing.expectError(error.InvalidArray, writer.writeArray(&root_array));
 }
 
-/// The valid inputs a damage campaign picks from and mutates: a nested file, a flat
-/// one, and the flat one with its string field as dictionary and as view arrays.
 const IpcSeeds = struct { inputs: []const []const u8 };
 
 const IpcKind = enum { stream, file };
 
-/// The string field of `flat_plain`, the field the dictionary and view seeds export.
 const string_field = 5;
 
 fn writeFixture(allocator: std.mem.Allocator, kind: IpcKind, bytes: []const u8, options: zparq.RecordBatchReaderOptions) ![]u8 {
@@ -826,8 +794,6 @@ test "[fuzz] - [Arrow IPC]: damaged streams read rows or a named error without a
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const seeds = try ipcSeeds(arena.allocator(), .stream);
-    // Each seed must read before it is damaged, so a dictionary or view stream
-    // that fails to read fails here rather than passing as a damaged input.
     for (seeds.inputs) |input| _ = try readRows(gpa, input);
     try std.testing.fuzz(seeds, damageIpcStream, .{ .corpus = &.{ "", "\x00\x01\x02", "\xff\x80\x7f\x00" } });
 }

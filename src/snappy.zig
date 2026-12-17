@@ -644,7 +644,19 @@ inline fn writeFarCopy(output: [*]u8, offset: usize, length: usize) [*]u8 {
 
 // --- Window ---
 
-const WindowError = error{ CorruptCompressedData, DecompressedSizeMismatch, Truncated, OutOfMemory };
+const SourceError = error{ CorruptCompressedData, DecompressedSizeMismatch, Truncated, OutOfMemory };
+
+pub const Source = struct {
+    size: usize,
+    context: *anyopaque,
+    read: *const fn (context: *anyopaque, offset: usize, size: usize) ?[]const u8,
+};
+
+pub fn decodeFrom(source: Source, output: []u8) SourceError!void {
+    var window: Window = try .init(source, output.len, true);
+    _ = try window.extend(output, source);
+    if (window.end != output.len or !window.isRead(source)) return error.CorruptCompressedData;
+}
 
 const WindowBuffer = std.array_list.Aligned(u8, .@"16");
 
@@ -653,14 +665,8 @@ const part_size = 64 * 1024;
 
 const longest_copy = 64;
 
-pub const WindowSource = struct {
-    context: *anyopaque,
-    read: *const fn (context: *anyopaque, offset: usize, size: usize) ?[]const u8,
-};
-
 pub const Window = struct {
     size: usize,
-    stored_size: usize,
     first: usize,
     stored: usize,
     start: usize = 0,
@@ -668,14 +674,14 @@ pub const Window = struct {
     decoder: Decoder = .{},
     slides: bool,
 
-    pub fn init(source: WindowSource, stored_size: usize, size: usize, slides: bool) WindowError!Window {
-        const front = source.read(source.context, 0, @min(stored_size, 5)) orelse return error.Truncated;
+    pub fn init(source: Source, size: usize, slides: bool) SourceError!Window {
+        const front = source.read(source.context, 0, @min(source.size, 5)) orelse return error.Truncated;
         const head = header(front) orelse return error.CorruptCompressedData;
         if (head.size != size) return error.DecompressedSizeMismatch;
-        return .{ .size = size, .stored_size = stored_size, .first = head.first, .stored = head.first, .slides = slides };
+        return .{ .size = size, .first = head.first, .stored = head.first, .slides = slides };
     }
 
-    pub fn reach(window: *Window, allocator: std.mem.Allocator, buffer: *WindowBuffer, source: WindowSource, from: usize, count: usize) WindowError!void {
+    pub fn reach(window: *Window, allocator: std.mem.Allocator, buffer: *WindowBuffer, source: Source, from: usize, count: usize) SourceError!void {
         const until = @min(from +| count, window.size);
         if (until <= window.end) return;
         std.debug.assert(from >= window.start);
@@ -699,18 +705,22 @@ pub const Window = struct {
         return buffer.allocatedSlice()[from - window.start .. window.end - window.start];
     }
 
-    pub fn finish(window: *Window, allocator: std.mem.Allocator, buffer: *WindowBuffer, source: WindowSource) WindowError!void {
+    pub fn finish(window: *Window, allocator: std.mem.Allocator, buffer: *WindowBuffer, source: Source) SourceError!void {
         while (window.end < window.size) try window.reach(allocator, buffer, source, window.end, 1);
-        if (window.stored != window.stored_size or !window.decoder.isDone()) return error.CorruptCompressedData;
+        if (!window.isRead(source)) return error.CorruptCompressedData;
     }
 
-    fn extend(window: *Window, bytes: []u8, source: WindowSource) WindowError!bool {
+    fn isRead(window: *const Window, source: Source) bool {
+        return window.stored == source.size and window.decoder.isDone();
+    }
+
+    fn extend(window: *Window, bytes: []u8, source: Source) SourceError!bool {
         const limit = @min(bytes.len, window.size - window.start);
         while (window.end - window.start < limit) {
-            const left = window.stored_size - window.stored;
+            const left = source.size - window.stored;
             if (left == 0) return error.CorruptCompressedData;
             const room = limit - (window.end - window.start);
-            const wanted = room / 32 + 512 + @as(usize, @intCast(@as(u128, room) * window.stored_size / window.size));
+            const wanted = room / 32 + 512 + @as(usize, @intCast(@as(u128, room) * source.size / window.size));
             const input = source.read(source.context, window.stored, @min(left, wanted)) orelse return error.Truncated;
             const at = window.end - window.start;
             const part = window.decoder.decode(input, input.len == left, bytes[0..limit], at);
@@ -723,10 +733,10 @@ pub const Window = struct {
         return true;
     }
 
-    fn restart(window: *Window, allocator: std.mem.Allocator, buffer: *WindowBuffer, source: WindowSource) WindowError!void {
+    fn restart(window: *Window, allocator: std.mem.Allocator, buffer: *WindowBuffer, source: Source) SourceError!void {
         buffer.clearAndFree(allocator);
         try buffer.ensureTotalCapacityPrecise(allocator, window.size);
-        window.* = .{ .size = window.size, .stored_size = window.stored_size, .first = window.first, .stored = window.first, .slides = true };
+        window.* = .{ .size = window.size, .first = window.first, .stored = window.first, .slides = true };
         _ = try window.extend(buffer.allocatedSlice(), source);
     }
 };
@@ -1098,8 +1108,8 @@ const TestSource = struct {
     piece: usize,
     readable: usize,
 
-    fn source(from: *TestSource) WindowSource {
-        return .{ .context = from, .read = read };
+    fn source(from: *TestSource) Source {
+        return .{ .size = from.bytes.len, .context = from, .read = read };
     }
 
     fn read(context: *anyopaque, offset: usize, size: usize) ?[]const u8 {
@@ -1125,7 +1135,7 @@ fn expectBody(random: std.Random, stored: []const u8, raw: []const u8, slides: b
     var buffer: WindowBuffer = .empty;
     defer buffer.deinit(gpa);
     try buffer.ensureTotalCapacityPrecise(gpa, @min(raw.len, window_capacity));
-    var window: Window = try .init(from.source(), stored.len, raw.len, slides);
+    var window: Window = try .init(from.source(), raw.len, slides);
     var at: usize = 0;
     while (at < raw.len) {
         const count = @min(raw.len - at, random.intRangeAtMost(usize, 1, 60_000));
@@ -1134,6 +1144,10 @@ fn expectBody(random: std.Random, stored: []const u8, raw: []const u8, slides: b
         at += count;
     }
     try window.finish(gpa, &buffer, from.source());
+    const whole = try gpa.alloc(u8, raw.len);
+    defer gpa.free(whole);
+    try decodeFrom(from.source(), whole);
+    try std.testing.expectEqualSlices(u8, raw, whole);
     return buffer.capacity >= raw.len;
 }
 
@@ -1203,18 +1217,14 @@ test "[failure] - [snappy window]: a damaged or short page fails, and leaks noth
     for (0..40) |round| {
         const bytes = try gpa.dupe(u8, stored);
         defer gpa.free(bytes);
-        var from: TestSource = .{ .bytes = bytes, .piece = 100_000, .readable = bytes.len };
-        var size = bytes.len;
-        if (round % 2 == 0) from.readable = random.uintLessThan(usize, bytes.len) else {
-            size = random.uintLessThan(usize, bytes.len);
-            from.bytes = bytes[0..size];
-            from.readable = size;
-        }
+        var from: TestSource = .{ .bytes = bytes, .piece = 100_000, .readable = random.uintLessThan(usize, bytes.len) };
+        if (round % 2 > 0) from.bytes = bytes[0..from.readable];
         for (0..random.uintLessThan(usize, 4)) |_| bytes[random.intRangeLessThan(usize, 3, bytes.len)] +%= 1;
         var buffer: WindowBuffer = .empty;
         defer buffer.deinit(gpa);
-        try buffer.ensureTotalCapacityPrecise(gpa, 200_000);
-        var window = Window.init(from.source(), size, raw.len, round % 3 == 0) catch continue;
+        try buffer.ensureTotalCapacityPrecise(gpa, raw.len);
+        if (decodeFrom(from.source(), buffer.allocatedSlice()[0..raw.len])) |_| return error.TestUnexpectedResult else |_| {}
+        var window = Window.init(from.source(), raw.len, round % 3 == 0) catch continue;
         if (window.finish(gpa, &buffer, from.source())) |_| return error.TestUnexpectedResult else |_| {}
     }
 }

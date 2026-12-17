@@ -1,4 +1,8 @@
-//! Incremental column reads, borrowed ranges, and cursor failure cleanup.
+//! Columns read by a cursor: steps of any size give the rows of the whole column, views may borrow
+//! from a page, and a cursor that failed stays failed.
+//!
+//! The lending file has PLAIN pages, so the views of its required columns lie in the page and are
+//! not copied. Each way of writing has to take such views.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -20,8 +24,6 @@ const fixtures = .{
     support.fixtures.snappy_v2,
 };
 
-/// Streams one column in every row size of `row_sizes` and compares each
-/// stream with the column read whole, which is read once for all sizes.
 fn compare(reader: *zparq.Reader, group: usize, column: usize, row_sizes: []const usize) !void {
     var expected = try reader.readColumn(gpa, group, column, .{});
     defer expected.deinit(gpa);
@@ -84,9 +86,6 @@ test "[integration] - [column cursor]: page slices preserve values and null posi
 }
 
 test "[failure] - [column cursor]: releases partial state on allocation failures" {
-    // Each failure point reopens the file, so the sweep costs grow with the
-    // allocation count. One plain, one dictionary, one Snappy, and one Zstd
-    // fixture cover the page paths.
     const swept = .{ support.fixtures.flat_plain, support.fixtures.dictionary_v2, support.fixtures.snappy_v1, support.fixtures.zstd_v1 };
     inline for (swept) |bytes| try std.testing.checkAllAllocationFailures(gpa, readStreaming, .{@as([]const u8, bytes)});
 }
@@ -180,9 +179,6 @@ test "[edge] - [column cursor]: exact string output budget and declared-size tru
     try std.testing.expectError(error.OutputTooLarge, cursor.next());
     cursor.options.max_output_bytes = 1024;
     cursor.rewind();
-    // A declared size too small for the first page header stops the chunk. The
-    // header is cut at the declared end, so it does not parse, as it does not
-    // in the whole-column read of the same chunk.
     reader.metadata.row_groups[0].columns[5].total_compressed_size = 1;
     try cursor.select(0, 5);
     try std.testing.expectError(error.InvalidThrift, cursor.next());
@@ -217,10 +213,8 @@ test "[edge] - [column cursor]: selecting a leaf of an empty row group reads no 
 test "[unit] - [view copy]: a view past the first rows copies its own values for each leaf kind" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
-    // flat_plain's columns: i32, s (byte array), and flba (fixed width). The boolean
-    // column's bits cost two bytes for every eight rows, so no budget splits its page.
-    const cases = [_]usize{ 1, 5, 6 };
-    for (cases) |column| {
+    for ([_][]const u8{ "i32", "s", "flba" }) |name| {
+        const column = reader.findColumn(name).?;
         var whole = try reader.readColumn(gpa, 0, column, .{});
         defer whole.deinit(gpa);
         var cursor = try zparq.ColumnCursor.init(&reader, 0, column, .{ .max_rows = 8, .max_output_bytes = 16 });
@@ -246,14 +240,9 @@ test "[unit] - [view copy]: a view past the first rows copies its own values for
     }
 }
 
-/// Rows of the lending file, and rows of each of its pages.
 const lend_rows = 3000;
 const lend_page_rows = 1000;
 
-/// Writes `lend_rows` rows in PLAIN pages of `lend_page_rows` rows with
-/// `options`: a required INT64 `id` holding the row number, a required DOUBLE
-/// `x` holding a quarter of it, and a nullable INT32 `n` holding it, null on
-/// every seventh row. A cursor lends the values of `id` and `x` from each page.
 fn lendingFile(options: zparq.writer.WriterOptions) !std.Io.Writer.Allocating {
     var ids: [lend_rows]i64 = undefined;
     var xs: [lend_rows]f64 = undefined;
@@ -295,10 +284,6 @@ const lend_fields = [_]zparq.writer.Field{
     .{ .name = "n", .physical_type = .int32 },
 };
 
-/// Streams the three columns of the lending file in windows of 300 rows and
-/// checks every value. The windows of `id` and `x` borrow their values, from
-/// inside `buffer` when it is the reader's source and the pages are not
-/// compressed; the windows of `n` hold nulls and copy theirs.
 fn expectLent(reader: *zparq.Reader, buffer: ?[]const u8) !void {
     for (0..3) |column| {
         var cursor = try zparq.ColumnCursor.init(reader, 0, column, .{ .max_rows = 300 });
@@ -372,7 +357,6 @@ test "[unit] - [view copy]: a copy of a lent view owns its values after the curs
         const view = (try cursor.next()).?;
         try std.testing.expect(view.batch.borrowed_values != null);
         const copy = try view.copy(gpa);
-        // The cursor reads on into the next page before it is released.
         while (try cursor.next()) |_| {}
         break :owned copy;
     };
@@ -382,13 +366,8 @@ test "[unit] - [view copy]: a copy of a lent view owns its values after the curs
     for (try owned.values(i64), 300..) |value, row| try std.testing.expectEqual(@as(i64, @intCast(row)), value);
 }
 
-/// The ways a writer takes a cursor's views.
 const CopyRoute = enum { append_column, append_leaf, write_batch, buffered };
 
-/// Copies the lending file into a new file through `route` with `options`,
-/// reading its columns with cursors in step, and checks the new file against
-/// the source. The cursors' windows of `id` and `x` are lent, so each route
-/// reads borrowed values.
 fn copyLent(route: CopyRoute, options: zparq.writer.WriterOptions) !void {
     var file = try lendingFile(.{ .max_page_rows = lend_page_rows, .compression = .uncompressed });
     defer file.deinit();
@@ -399,8 +378,6 @@ fn copyLent(route: CopyRoute, options: zparq.writer.WriterOptions) !void {
     defer for (&cursors) |*cursor| cursor.deinit();
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    // Each writer writes the file's leading magic, so only the route's own is made.
-    // `appendLeaf` takes a writer made from a schema: the source's own.
     var writer: ?zparq.writer.Writer = switch (route) {
         .append_leaf => try zparq.writer.Writer.initSchema(gpa, &output.writer, source.metadata.schema, options),
         .append_column, .write_batch => try zparq.writer.Writer.init(gpa, &output.writer, &lend_fields, options),
@@ -428,7 +405,6 @@ fn copyLent(route: CopyRoute, options: zparq.writer.WriterOptions) !void {
             }
         }
     }
-    // Each page of 1,000 rows is read in windows of 300, 300, 300, and 100 rows.
     try std.testing.expectEqual(@as(usize, 12), windows);
     try std.testing.expectEqual(2 * windows, lent);
     if (buffered) |*b| try b.finish() else try writer.?.finish();
@@ -456,8 +432,6 @@ fn copyLent(route: CopyRoute, options: zparq.writer.WriterOptions) !void {
 }
 
 test "[integration] - [writer]: every writer route copies lent values into its pages" {
-    // Page coalescing stages values in the writer; a dictionary writes each value
-    // through the per-slot path. Both read the lent values one by one.
     const option_cases = [_]zparq.writer.WriterOptions{ .{}, .{ .coalesce_pages = true }, .{ .dictionary = .all } };
     for (option_cases) |options| {
         for (std.enums.values(CopyRoute)) |route| try copyLent(route, options);
@@ -465,7 +439,6 @@ test "[integration] - [writer]: every writer route copies lent values into its p
 }
 
 test "[unit] - [view copy]: a BOOLEAN view past the first rows copies its bits and nulls" {
-    // 100 nullable BOOLEAN rows: row i is null when i % 7 == 3, else i % 3 == 0.
     const rows = 100;
     var column: zparq.ColumnChunk = .{ .physical_type = .boolean, .max_definition_level = 1, .len = rows, .value_count = rows, .row_count = rows };
     defer column.deinit(gpa);
@@ -492,8 +465,8 @@ test "[unit] - [view copy]: a BOOLEAN view past the first rows copies its bits a
     }
     var reader = try zparq.openBuffer(gpa, out.written(), .{});
     defer reader.deinit();
-    // Four bytes of output hold 16 rows: two bytes of bits and two of validity.
-    var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_output_bytes = 4 });
+    const bits_and_validity_of_16_rows = 4;
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_output_bytes = bits_and_validity_of_16_rows });
     defer cursor.deinit();
     var copied: usize = 0;
     var past_first = false;

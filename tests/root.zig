@@ -1,5 +1,5 @@
-//! Public-behavior suites for `zparq`, one folder per surface: reading,
-//! Arrow exchange, writing, and Arrow IPC.
+//! The public behavior of `zparq`, one folder for each surface: reading, Arrow exchange, writing,
+//! and Arrow IPC.
 
 test {
     _ = @import("read/test_footer.zig");

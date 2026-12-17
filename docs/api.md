@@ -189,7 +189,6 @@ writer.deinit() void
   - `truncate_bounds` is `?usize`, default null: the length that `BYTE_ARRAY` bounds are cut to, in a text between two characters.
 - `WriterOptions.columns` lists `ColumnOptions`, `{ path, encoding, dictionary, compression, compression_level }`, for leaves that are encoded or compressed in another way than the file's. A level that is null is the default of the codec named beside it, or the file's level if none is.
 - `init` fails with `InvalidSchema` for fields or a schema that cannot be written, and with `InvalidOptions` for an option out of its range, a path that names no leaf, and an encoding or a level that its leaf's type or its codec does not have. A codec that is not written fails with `UnsupportedCompression`.
-- `appendLeaf` needs a writer from `initSchema`, and fails with `InvalidState` otherwise.
 - `WriterOptions.sorting_columns` lists `metadata.SortingColumn`, `{ column, descending, nulls_first }`: the order the caller's rows have. It is written and not checked, and `metadata.RowGroup.sorting_columns` gives it back.
 - `appendColumn` and `appendLeaf` check shape, nulls, row counts, and UTF-8 before writing, so a failed check leaves the writer usable.
 - `finish` rejects an incomplete group and cannot be repeated. `deinit` never fails. Flushing is not an fsync.

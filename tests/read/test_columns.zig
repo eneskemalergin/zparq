@@ -1,5 +1,12 @@
-//! Column decoding through `Reader.readColumn`. Expected values are the
-//! values `tools/fixtures.py` gave PyArrow 25.0.1 or DuckDB 1.5.5 to write.
+//! Columns read whole, from memory and from files, sound and damaged. The expected values of a
+//! fixture are those that `tools/fixtures.py` gave PyArrow or DuckDB to write.
+//!
+//! Several tests build a page by hand. Its header states, in Thrift's compact protocol, the type of
+//! the page, its two sizes, the number of values, and the encodings of values and levels. A body
+//! begins with the level sections.
+//!
+//! Damaged pages are read whole, by cursors, and as records. Each read has to end in values or in a
+//! named error, and the testing allocator finds what is left behind.
 
 const std = @import("std");
 
@@ -85,41 +92,24 @@ fn expectFlatColumns(bytes: []const u8) !void {
     }
 }
 
-test "[failure] - [columns]: the comparisons refuse a moved null, a changed value, and a missing row" {
+test "[failure] - [columns]: the comparison finds a moved null, a changed value, and a missing row" {
     var reader = try zparq.openBuffer(gpa, flat_plain, .{});
     defer reader.deinit();
-    // Column 2 is an i64 column whose nulls are rows 1 and 4.
-    {
-        var batch = try reader.readColumn(gpa, 0, 2, .{});
-        defer batch.deinit(gpa);
-        try std.testing.expectError(error.TestExpectedEqual, expectValidity(&batch, &.{ true, true, true, true, false, true, true, true }));
-    }
-    {
-        var expected = try reader.readColumn(gpa, 0, 2, .{});
-        defer expected.deinit(gpa);
-        var moved = try reader.readColumn(gpa, 0, 2, .{});
-        defer moved.deinit(gpa);
-        // Rows 1 and 2 swap their null flags, so the null count is unchanged.
-        moved.validity_bits.items[0] ^= 0b110;
-        try std.testing.expectError(error.TestExpectedEqual, support.expectSameBatch(&expected, &moved));
-    }
-    {
-        var expected = try reader.readColumn(gpa, 0, 2, .{});
-        defer expected.deinit(gpa);
-        var changed = try reader.readColumn(gpa, 0, 2, .{});
-        defer changed.deinit(gpa);
-        // The low byte of the first value, which is present.
-        changed.value_bytes.items[0] ^= 1;
-        try std.testing.expectError(error.TestExpectedEqual, support.expectSameBatch(&expected, &changed));
-    }
-    {
-        var expected = try reader.readColumn(gpa, 0, 2, .{});
-        defer expected.deinit(gpa);
-        var short = try reader.readColumn(gpa, 0, 2, .{});
-        defer short.deinit(gpa);
-        short.len -= 1;
-        try std.testing.expectError(error.TestExpectedEqual, support.expectSameBatch(&expected, &short));
-    }
+    const column = 2;
+    const rows_1_and_2 = 0b110;
+    var expected = try reader.readColumn(gpa, 0, column, .{});
+    defer expected.deinit(gpa);
+    var changed = try reader.readColumn(gpa, 0, column, .{});
+    defer changed.deinit(gpa);
+    try std.testing.expectEqual(@as(?usize, null), try support.firstDifference(&expected, &changed));
+    changed.validity_bits.items[0] ^= rows_1_and_2;
+    try std.testing.expectEqual(@as(?usize, 1), try support.firstDifference(&expected, &changed));
+    changed.validity_bits.items[0] ^= rows_1_and_2;
+    changed.value_bytes.items[0] ^= 1;
+    try std.testing.expectEqual(@as(?usize, 0), try support.firstDifference(&expected, &changed));
+    changed.value_bytes.items[0] ^= 1;
+    changed.len -= 1;
+    try std.testing.expectEqual(@as(?usize, 7), try support.firstDifference(&expected, &changed));
 }
 
 test "[integration] - [plain columns]: preserves physical values and nulls in uncompressed and Snappy pages" {
@@ -142,8 +132,6 @@ test "[integration] - [encoded columns]: preserves independently written Gzip an
 }
 
 test "[regression] - [columns]: DuckDB-written copies read every value" {
-    // DuckDB writes FIXED_LEN_BYTE_ARRAY as BYTE_ARRAY, whose null slots are
-    // empty, so the copy's binary column is not compared with the flat helper.
     {
         var reader = try zparq.openBuffer(gpa, duckdb_flat_plain, .{});
         defer reader.deinit();
@@ -195,8 +183,6 @@ test "[regression] - [columns]: DuckDB-written copies read every value" {
         }
     }
     {
-        // Each row is a null list, an empty list, or [tN, NULL]. The entries
-        // of the first two take no element slot; [tN, NULL] takes two slots.
         const names = [_][]const u8{ "t0", "t1", "t2" };
         var want: [82]?[]const u8 = undefined;
         var n: usize = 0;
@@ -239,7 +225,6 @@ test "[integration] - [nested columns]: lists get one slot per element and row o
     var reader = try zparq.openBuffer(gpa, nested, .{});
     defer reader.deinit();
 
-    // [[1, 2], null, [], [3, null, 4]]
     var batch = try reader.readColumn(gpa, 0, 0, .{});
     defer batch.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 7), batch.len);
@@ -281,7 +266,6 @@ test "[integration] - [nested columns]: struct fields keep definition levels wit
     var reader = try zparq.openBuffer(gpa, nested, .{});
     defer reader.deinit();
 
-    // point: [{x: 1, y: null}, null, {x: 3, y: 4}, {x: null, y: 6}]
     var x = try reader.readColumn(gpa, 0, 1, .{});
     defer x.deinit(gpa);
     try expectValidity(&x, &.{ true, false, true, false });
@@ -349,8 +333,6 @@ test "[failure] - [columns]: enforces byte budgets and permits reuse after failu
     try std.testing.expectError(error.OutOfMemory, reader.readColumn(std.testing.failing_allocator, 0, 1, .{}));
 }
 
-/// One required int64 column of `rows` random values as one Snappy page, which Snappy
-/// cannot shrink, so the stored page is as large as its values. Caller frees.
 fn snappyPage(rows: usize, random: std.Random, encoding: zparq.writer.IntegerEncoding, checksums: bool) ![]u8 {
     var values: zparq.ColumnChunk = .{ .physical_type = .int64, .layout = .spaced, .len = rows, .value_count = rows, .row_count = rows };
     defer values.deinit(gpa);
@@ -376,8 +358,7 @@ test "[property] - [columns]: a large Snappy page reads from a file as from a bu
     defer tmp.cleanup();
     const io = std.testing.io;
     const rows = 40_000;
-    // PLAIN values are read as their page is decompressed. The streams of BYTE_STREAM_SPLIT
-    // need the whole page, whose stored bytes are read from a file in pieces.
+    const file_piece = 256 * 1024;
     for ([_]zparq.writer.IntegerEncoding{ .plain, .byte_stream_split }, [_]bool{ true, false }) |encoding, checksums| {
         const bytes = try snappyPage(rows, random, encoding, checksums);
         defer gpa.free(bytes);
@@ -391,19 +372,14 @@ test "[property] - [columns]: a large Snappy page reads from a file as from a bu
         const chunk = from_buffer.metadata.row_groups[0].columns[0];
         const start: usize = @intCast(chunk.data_page_offset);
         const size: usize = @intCast(chunk.total_compressed_size);
-        // Larger than the 256 KiB that a file source reads at a time.
-        try std.testing.expect(size > 300_000);
+        try std.testing.expect(size > file_piece);
         var batch: zparq.ColumnChunk = .{};
         defer batch.deinit(gpa);
         var expected: zparq.ColumnChunk = .{};
         defer expected.deinit(gpa);
-        // The page undamaged, then with one byte changed: the bytes after its header,
-        // which hold the block's size and first tag, and places across its pieces.
         for (0..12) |round| {
-            const at = start + switch (round) {
-                0...5 => 20 + 8 * round,
-                else => random.uintLessThan(usize, size - 100) + 100,
-            };
+            const behind_the_header = 20 + 8 * round;
+            const at = start + if (round < 6) behind_the_header else random.uintLessThan(usize, size - 100) + 100;
             if (round > 0) {
                 bytes[at] ^= 0x5a;
                 try file.writePositionalAll(io, bytes[at..][0..1], at);
@@ -424,8 +400,6 @@ test "[property] - [columns]: a large Snappy page reads from a file as from a bu
     }
 }
 
-/// Appends the rows of `view`: the bytes of an INT64, and the length and bytes of a byte array,
-/// or the largest length for a null.
 fn appendRows(list: *std.ArrayList(u8), view: zparq.ColumnView) !void {
     if (view.batch.physical_type == .int64) return list.appendSlice(gpa, std.mem.sliceAsBytes(try view.values(i64)));
     for (0..view.len) |i| {
@@ -443,8 +417,6 @@ test "[property] - [columns]: a Snappy page too large to hold whole gives its va
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
-    // Each file has one page of more than 256 KiB: PLAIN integers, PLAIN byte arrays with nulls
-    // and a value of 200,000 bytes, and indices of 16 bits.
     for ([_]struct { rows: usize, text: bool, dictionary: bool }{
         .{ .rows = 40_000, .text = false, .dictionary = false },
         .{ .rows = 4_000, .text = true, .dictionary = false },
@@ -535,22 +507,19 @@ test "[failure] - [columns]: a file shortened after open fails reads past its ne
     defer file.close(io);
     var reader = try zparq.openFile(gpa, io, file, .{});
     defer reader.deinit();
-    // A chunk is read up to its declared end. Column 0 ends at byte 46, so it
-    // still reads from a file cut there; column 1 starts past the new end.
-    try file.setLength(io, 46);
+    const first = reader.metadata.row_groups[0].columns[0];
+    try file.setLength(io, @intCast(first.data_page_offset + first.total_compressed_size));
     var batch = try reader.readColumn(gpa, 0, 0, .{});
     defer batch.deinit(gpa);
     try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 1, .{}));
 }
 
+const bytes_missing = 12;
+
 test "[failure] - [columns]: a page that ends past its declared chunk end is refused on every path" {
-    // point.x starts at byte 80 with a 63-byte page header and 23 bytes of
-    // payload, so its page ends at byte 166. A declared size of 74 ends the
-    // chunk at 154, inside the payload. This writer's pages never end past
-    // their chunks, so every read path refuses the page.
     var reader = try zparq.openBuffer(gpa, nested, .{});
     defer reader.deinit();
-    reader.metadata.row_groups[0].columns[1].total_compressed_size = 74;
+    reader.metadata.row_groups[0].columns[1].total_compressed_size -= bytes_missing;
     try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 1, .{}));
     try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 1, .{ .layout = .dense }));
     var cursor = try zparq.ColumnCursor.init(&reader, 0, 1, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 });
@@ -559,8 +528,6 @@ test "[failure] - [columns]: a page that ends past its declared chunk end is ref
 }
 
 test "[failure] - [columns]: a chunk of a row group with no rows refuses values on every path" {
-    // Column i32 of flat_plain.parquet holds 8 values in one page. Its row group and
-    // chunk declare none, so every read path must refuse the values the page holds.
     var reader = try zparq.openBuffer(gpa, flat_plain, .{});
     defer reader.deinit();
     reader.metadata.row_groups[0].num_rows = 0;
@@ -574,8 +541,6 @@ test "[failure] - [columns]: a chunk of a row group with no rows refuses values 
 }
 
 test "[failure] - [columns]: a page holding more values than its chunk is CorruptPage on every path" {
-    // The i32 chunk of flat_plain.parquet holds its 8 values in one page. Declared
-    // as a 4-row group with 4 values, the page holds more values than the chunk.
     var reader = try zparq.openBuffer(gpa, flat_plain, .{});
     defer reader.deinit();
     reader.metadata.row_groups[0].num_rows = 4;
@@ -590,13 +555,10 @@ test "[failure] - [columns]: a page holding more values than its chunk is Corrup
 }
 
 test "[failure] - [columns]: a chunk whose declared size holds another page is refused on every path" {
-    // Column b of flat_plain.parquet ends its page at byte 46, where column i32 begins.
-    // Declared up to the end of column i32's chunk (byte 131), the chunk holds b's
-    // page and then a page of 8 values. The pages must fill the declared size, so
-    // every path refuses.
     var reader = try zparq.openBuffer(gpa, flat_plain, .{});
     defer reader.deinit();
-    reader.metadata.row_groups[0].columns[0].total_compressed_size = 127;
+    const columns = reader.metadata.row_groups[0].columns;
+    columns[0].total_compressed_size += columns[1].total_compressed_size;
     try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{}));
     var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 });
     defer cursor.deinit();
@@ -604,20 +566,16 @@ test "[failure] - [columns]: a chunk whose declared size holds another page is r
 }
 
 test "[integration] - [columns]: a parquet-mr 1.2.8 file may end a page in its padding" {
-    // The same chunk, declared 74 bytes, read from a file that names a writer
-    // whose chunks can run past the declared end.
     var reader = try zparq.openBuffer(gpa, nested, .{});
     defer reader.deinit();
     reader.metadata.created_by = "parquet-mr version 1.2.8 (build 0fda28af84b9746396014ad6a415b90592a98b3b)";
-    reader.metadata.row_groups[0].columns[1].total_compressed_size = 74;
+    reader.metadata.row_groups[0].columns[1].total_compressed_size -= bytes_missing;
     var batch = try reader.readColumn(gpa, 0, 1, .{});
     defer batch.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 4), batch.len);
     try std.testing.expectEqual(@as(usize, 2), batch.nullCount());
 }
 
-/// Opens `bytes` with `options` and reads every column of every row group
-/// into one reused batch.
 fn readEveryColumn(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.ReaderOptions) !void {
     var reader = try zparq.openBuffer(allocator, bytes, options);
     defer reader.deinit();
@@ -639,11 +597,11 @@ test "[failure] - [columns]: budgeted decoding preserves allocation errors and c
 }
 
 test "[failure] - [Snappy columns]: honors page and decode limits" {
-    // Six INT64 values occupy 48 bytes; the prefixed definition levels occupy six.
-    var reader = try zparq.openBuffer(gpa, snappy_v1, .{ .max_uncompressed_page_bytes = 53 });
+    const page_bytes = 6 * @sizeOf(i64) + 6;
+    var reader = try zparq.openBuffer(gpa, snappy_v1, .{ .max_uncompressed_page_bytes = page_bytes - 1 });
     defer reader.deinit();
     try std.testing.expectError(error.PageTooLarge, reader.readColumn(gpa, 0, 2, .{}));
-    reader.options.max_uncompressed_page_bytes = 54;
+    reader.options.max_uncompressed_page_bytes = page_bytes;
     reader.options.max_decode_bytes = 256;
     try std.testing.expectError(error.DecodeTooLarge, reader.readColumn(gpa, 0, 2, .{}));
     reader.options.max_decode_bytes = 4096;
@@ -694,8 +652,9 @@ test "[integration] - [columns]: preserves PLAIN bits and verifies page checksum
         try reader.readColumnInto(gpa, 0, 1, .{}, &batch);
         const values = try batch.values(f32);
         try std.testing.expectEqual(@as(usize, 3), values.len);
-        // Signaling NaNs and negative zero must survive a physical read unchanged.
-        for (values, [_]u32{ 0x7f800001, 0xff800001, 0x80000000 }) |value, expected| {
+        const signaling_nans = [_]u32{ 0x7f800001, 0xff800001 };
+        const negative_zero = 0x80000000;
+        for (values, signaling_nans ++ .{negative_zero}) |value, expected| {
             try std.testing.expectEqual(expected, @as(u32, @bitCast(value)));
         }
         break :blk @intCast(chunk.data_page_offset + chunk.total_compressed_size - 1);
@@ -708,8 +667,7 @@ test "[integration] - [columns]: preserves PLAIN bits and verifies page checksum
     corrupt.options.verify_checksums = false;
     try corrupt.readColumnInto(gpa, 0, 0, .{}, &batch);
     try std.testing.expectEqual(@as(usize, 3), batch.rowCount());
-    // The flipped byte is the top byte of the last value: 0x00000003 becomes 0xff000003.
-    try std.testing.expectEqual(@as(i32, -16777213), (try batch.values(i32))[2]);
+    try std.testing.expectEqual(@as(i32, @bitCast(@as(u32, 0xff00_0003))), (try batch.values(i32))[2]);
 }
 
 test "[failure] - [columns]: frees partial state on every allocation failure" {
@@ -760,21 +718,19 @@ test "[integration] - [plain columns]: countTrue counts true Boolean values in a
 }
 
 test "[failure] - [columns]: refuses unknown page types, encodings, and physical types" {
-    // The first page header starts at byte 4; its page type is the zigzag varint
-    // after field 1. Value 4 is not a Parquet page type.
+    const unknown_id = 2 * 4;
+    const first_page_type = 5;
     var page_type = flat_plain.*;
-    try std.testing.expectEqual(@as(u8, 0), page_type[5]);
-    page_type[5] = 0x08;
+    try std.testing.expectEqual(@as(u8, 0), page_type[first_page_type]);
+    page_type[first_page_type] = unknown_id;
     var bad_page = try zparq.openBuffer(gpa, &page_type, .{});
     defer bad_page.deinit();
     try std.testing.expectError(error.UnsupportedPage, bad_page.readColumn(gpa, 0, 0, .{}));
 
-    // A data page header with num_values 8, PLAIN values, and RLE levels. The
-    // value encoding 4 (BIT_PACKED) is not one the reader decodes.
-    const header = [_]u8{ 0x15, 0x10, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06 };
+    const eight_plain_values = [_]u8{ 0x15, 2 * 8, 0x15, 0 };
     var encoding = flat_plain.*;
-    const at = std.mem.indexOf(u8, &encoding, &header) orelse return error.TestUnexpectedResult;
-    encoding[at + 3] = 0x08;
+    const at = std.mem.indexOf(u8, &encoding, &eight_plain_values) orelse return error.TestUnexpectedResult;
+    encoding[at + 3] = unknown_id;
     var bad_encoding = try zparq.openBuffer(gpa, &encoding, .{});
     defer bad_encoding.deinit();
     try std.testing.expectError(error.UnsupportedEncoding, bad_encoding.readColumn(gpa, 0, 0, .{}));
@@ -788,9 +744,6 @@ test "[failure] - [columns]: refuses unknown page types, encodings, and physical
 }
 
 test "[failure] - [columns]: refuses a footer count past the default decode budget" {
-    // Column 5 is a byte array. Its footer count alone asks for more than the
-    // default budget, so the offsets reservation is refused before any page is
-    // read. The dense layout reserves no validity bitmap first.
     var reader = try zparq.openBuffer(gpa, flat_plain, .{});
     defer reader.deinit();
     reader.metadata.row_groups[0].num_rows = 1 << 31;
@@ -808,9 +761,6 @@ const int32_column: zparq.metadata.Column = .{
     .element_definition_level = 0,
 };
 
-/// Opens a reader whose one row group has one chunk of `column`, made of `chunk`
-/// bytes that the writer would not produce. Eight zero bytes follow the chunk,
-/// where a footer tail would be.
 fn openChunk(
     allocator: std.mem.Allocator,
     chunk: []const u8,
@@ -854,13 +804,18 @@ fn openChunk(
     };
 }
 
-test "[unit] - [compression]: decodes a Brotli page under a small decode budget" {
-    // V1 data page: one required INT32 whose 4-byte value is a 13-byte Brotli stream of "abab".
+const header_bytes = 17;
+
+fn pageHeader(uncompressed: u8, stored: u8, values: u8, encoding: zparq.Encoding) [header_bytes]u8 {
+    const rle: u8 = @intCast(2 * support.enumToInt(zparq.Encoding.rle));
+    return .{ 0x15, 0, 0x15, 2 * uncompressed, 0x15, 2 * stored, 0x2c, 0x15, 2 * values, 0x15, @intCast(2 * support.enumToInt(encoding)), 0x15, rle, 0x15, rle, 0, 0 };
+}
+
+const one_and_two = [_]u8{ 1, 0, 0, 0, 2, 0, 0, 0 };
+
+test "[unit] - [compression]: decodes a Brotli page under a decode budget that has no room for the codec's own tables" {
     const stream = [_]u8{ 0x62, 0x00, 0x00, 0x00, 0x54, 0x98, 0x58, 0x01, 0x02, 0x49, 0x01, 0x50, 0x07 };
-    const header = [_]u8{ 0x15, 0, 0x15, 8, 0x15, 26, 0x2c, 0x15, 2, 0x15, 0, 0x15, 6, 0x15, 6, 0, 0 };
-    const bytes = header ++ stream;
-    // libbrotlidec allocates the stream's prefix tables outside the budget,
-    // so a 2 KiB budget covers the page's own buffers.
+    const bytes = pageHeader("abab".len, stream.len, 1, .plain) ++ stream;
     var reader = try openChunk(gpa, &bytes, int32_column, 1, .brotli, .{ .max_decode_bytes = 2048 });
     defer reader.deinit();
     var batch = try reader.readColumn(gpa, 0, 0, .{ .layout = .dense });
@@ -869,40 +824,32 @@ test "[unit] - [compression]: decodes a Brotli page under a small decode budget"
 }
 
 test "[unit] - [compression]: a Snappy page body keeps capacity for the page alone" {
-    // V1 data page: one required INT32 whose 4-byte value is a 6-byte Snappy block of "abab".
     const stream = [_]u8{ 4, 0x0c, 'a', 'b', 'a', 'b' };
-    const header = [_]u8{ 0x15, 0, 0x15, 8, 0x15, 12, 0x2c, 0x15, 2, 0x15, 0, 0x15, 6, 0x15, 6, 0, 0 };
-    const bytes = header ++ stream;
+    const bytes = pageHeader("abab".len, stream.len, 1, .plain) ++ stream;
     var reader = try openChunk(gpa, &bytes, int32_column, 1, .snappy, .{});
     defer reader.deinit();
     var batch = try reader.readColumn(gpa, 0, 0, .{ .layout = .dense });
     defer batch.deinit(gpa);
     try std.testing.expectEqualSlices(u8, "abab", batch.value_bytes.items);
-    // The body is sized to its page, not to the growth `resize` would allow.
-    try std.testing.expectEqual(@as(usize, 4), reader.scratch.decompressed.capacity);
+    try std.testing.expectEqual("abab".len, reader.scratch.decompressed.capacity);
 }
 
 test "[failure] - [data page]: a PLAIN value section with bytes past its values is corrupt" {
-    // A required INT32 v1 page of two values with one byte past them: type
-    // DATA_PAGE, sizes 9, num_values 2, PLAIN values, RLE levels.
-    const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x12, 0x15, 0x12, 0x2c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 1, 0, 0, 0, 2, 0, 0, 0, 9 };
+    const body = one_and_two ++ [_]u8{9};
+    const bytes = pageHeader(body.len, body.len, 2, .plain) ++ body;
     var reader = try openChunk(gpa, &bytes, int32_column, 2, .uncompressed, .{});
     defer reader.deinit();
     try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{ .layout = .dense }));
 }
 
 test "[unit] - [data page]: eight zero bytes after the values are the padding of fastparquet" {
-    // A required INT32 v1 page of two values: type DATA_PAGE, sizes 8, num_values 2, PLAIN
-    // values, RLE levels. The two sizes count the bytes after the values too.
-    const page = [_]u8{ 0x15, 0x00, 0x15, 0x10, 0x15, 0x10, 0x2c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 1, 0, 0, 0, 2, 0, 0, 0 };
     for (0..18) |extra| {
         for ([_]u8{ 0, 1 }) |last| {
-            var bytes: [page.len + 18]u8 = @splat(0);
-            bytes[0..page.len].* = page;
-            bytes[3] += @intCast(extra * 2);
-            bytes[5] += @intCast(extra * 2);
-            if (extra > 0) bytes[page.len + extra - 1] = last;
-            var reader = try openChunk(gpa, bytes[0 .. page.len + extra], int32_column, 2, .uncompressed, .{});
+            var body: [one_and_two.len + 18]u8 = one_and_two ++ @as([18]u8, @splat(0));
+            const size: u8 = @intCast(one_and_two.len + extra);
+            if (extra > 0) body[size - 1] = last;
+            const bytes = pageHeader(size, size, 2, .plain) ++ body;
+            var reader = try openChunk(gpa, bytes[0 .. header_bytes + @as(usize, size)], int32_column, 2, .uncompressed, .{});
             defer reader.deinit();
             if (extra == 0 or (extra == 8 and last == 0)) {
                 var batch = try reader.readColumn(gpa, 0, 0, .{});
@@ -913,49 +860,42 @@ test "[unit] - [data page]: eight zero bytes after the values are the padding of
     }
 }
 
-/// Appends `size` as the Thrift compact protocol stores an i32.
-fn appendSize(list: *std.ArrayList(u8), size: usize) !void {
-    var left = 2 * size;
+fn appendLength(list: *std.ArrayList(u8), length: usize) !void {
+    var left = length;
     while (left >= 0x80) : (left >>= 7) try list.append(gpa, @as(u8, @truncate(left)) | 0x80);
     try list.append(gpa, @intCast(left));
 }
 
-/// Bytes that Snappy compresses alone.
 const snappy_block = 64 * 1024;
 
-/// A required v1 page of `values` PLAIN values, whose `body` is stored as Snappy literals of a
-/// block each. Caller frees.
 fn literalPage(body: []const u8, values: usize) ![]u8 {
-    // A Snappy block is its length, then for each literal a tag, its length less one, and its bytes.
     var stored: std.ArrayList(u8) = .empty;
     defer stored.deinit(gpa);
-    var length = body.len;
-    while (length >= 0x80) : (length >>= 7) try stored.append(gpa, @as(u8, @truncate(length)) | 0x80);
-    try stored.append(gpa, @intCast(length));
+    try appendLength(&stored, body.len);
     var at: usize = 0;
     while (at < body.len) : (at += snappy_block) {
         const literal = body[at..@min(at + snappy_block, body.len)];
-        try stored.append(gpa, 61 << 2);
+        const literal_with_a_length_of_two_bytes = 61 << 2;
+        try stored.append(gpa, literal_with_a_length_of_two_bytes);
         try stored.appendSlice(gpa, std.mem.asBytes(&@as(u16, @intCast(literal.len - 1))));
         try stored.appendSlice(gpa, literal);
     }
-    // The header: type DATA_PAGE, the two sizes, then num_values, PLAIN values, and RLE levels.
     var bytes: std.ArrayList(u8) = .empty;
     errdefer bytes.deinit(gpa);
-    try bytes.appendSlice(gpa, &.{ 0x15, 0x00, 0x15 });
-    try appendSize(&bytes, body.len);
-    try bytes.append(gpa, 0x15);
-    try appendSize(&bytes, stored.items.len);
-    try bytes.appendSlice(gpa, &.{ 0x2c, 0x15 });
-    try appendSize(&bytes, values);
-    try bytes.appendSlice(gpa, &.{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00 });
+    const small = pageHeader(0, 0, 0, .plain);
+    try bytes.appendSlice(gpa, small[0..3]);
+    try appendLength(&bytes, 2 * body.len);
+    try bytes.appendSlice(gpa, small[4..5]);
+    try appendLength(&bytes, 2 * stored.items.len);
+    try bytes.appendSlice(gpa, small[6..8]);
+    try appendLength(&bytes, 2 * values);
+    try bytes.appendSlice(gpa, small[9..]);
     try bytes.appendSlice(gpa, stored.items);
     return bytes.toOwnedSlice(gpa);
 }
 
 test "[edge] - [data page]: the bytes after the values of a large Snappy page may start in one block and end in the next" {
     const zeros: [9]u8 = @splat(0);
-    // The values end shortly before the end of a block, or with it.
     for ([_]usize{ 4 * snappy_block - 8, 4 * snappy_block - 4, 4 * snappy_block, 5 * snappy_block - 4 }) |size| {
         for ([_][]const u8{ "", zeros[0..8], zeros[0..7] ++ .{1}, .{1} ++ zeros[0..7], zeros[0..7], zeros[0..9] }, 0..) |tail, k| {
             var body: std.ArrayList(u8) = .empty;
@@ -976,7 +916,6 @@ test "[edge] - [data page]: the bytes after the values of a large Snappy page ma
 }
 
 test "[edge] - [column cursor]: values that a view reads in place stay when the end of their page is read" {
-    // The padding of the page lies past the block that its last values fill.
     const width = 16;
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
@@ -1024,11 +963,9 @@ test "[unit] - [columns]: a file of fastparquet, which pads its pages, reads who
 }
 
 test "[failure] - [data page]: a BYTE_STREAM_SPLIT section of another length than its values is corrupt" {
-    // A required INT32 v1 page of three values: type DATA_PAGE, sizes 12, num_values 3,
-    // BYTE_STREAM_SPLIT values, RLE levels. The value count is the byte at `count_at`.
-    var bytes = [_]u8{ 0x15, 0x00, 0x15, 0x18, 0x15, 0x18, 0x2c, 0x15, 0x06, 0x15, 0x12, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    const count_at = 8;
+    const three_values = [_]u8{ 1, 2, 3 } ++ @as([9]u8, @splat(0));
     {
+        const bytes = pageHeader(three_values.len, three_values.len, 3, .byte_stream_split) ++ three_values;
         var reader = try openChunk(gpa, &bytes, int32_column, 3, .uncompressed, .{});
         defer reader.deinit();
         var batch = try reader.readColumn(gpa, 0, 0, .{});
@@ -1036,7 +973,7 @@ test "[failure] - [data page]: a BYTE_STREAM_SPLIT section of another length tha
         try support.expectValues(i32, &.{ 1, 2, 3 }, try batch.values(i32));
     }
     for ([_]u8{ 2, 4 }) |count| {
-        bytes[count_at] = count * 2;
+        const bytes = pageHeader(three_values.len, three_values.len, count, .byte_stream_split) ++ three_values;
         var reader = try openChunk(gpa, &bytes, int32_column, count, .uncompressed, .{});
         defer reader.deinit();
         try std.testing.expectError(error.CorruptPage, reader.readColumn(gpa, 0, 0, .{}));
@@ -1044,17 +981,17 @@ test "[failure] - [data page]: a BYTE_STREAM_SPLIT section of another length tha
 }
 
 test "[unit] - [columns]: a page header with a long bound is read, and refused past the header limit" {
-    // The data page's statistics carry a 70000-byte binary, as a writer that does not
-    // shorten the bounds of long text stores them. Whole-column reads and cursors apply
-    // the same limit.
     var chunk: std.ArrayList(u8) = .empty;
     defer chunk.deinit(gpa);
-    // type DATA_PAGE, sizes 4 and 4, data_page_header { num_values 1, PLAIN, RLE, RLE,
-    // statistics { max: binary of 70000 bytes } }; the 70000-byte length is varint f0 a2 04.
-    // The payload is one INT32 value, 1.
-    try chunk.appendSlice(gpa, &.{ 0x15, 0x00, 0x15, 0x08, 0x15, 0x08, 0x2c, 0x15, 0x02, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x1c, 0x18, 0xf0, 0xa2, 0x04 });
-    try chunk.appendNTimes(gpa, 'x', 70_000);
-    try chunk.appendSlice(gpa, &.{ 0x00, 0x00, 0x00, 1, 0, 0, 0 });
+    const header = pageHeader(@sizeOf(i32), @sizeOf(i32), 1, .plain);
+    const ends = 2;
+    const statistics_with_a_maximum = [_]u8{ 0x1c, 0x18 };
+    const maximum_bytes = 70_000;
+    try chunk.appendSlice(gpa, header[0 .. header_bytes - ends] ++ statistics_with_a_maximum);
+    try appendLength(&chunk, maximum_bytes);
+    try chunk.appendNTimes(gpa, 'x', maximum_bytes);
+    try chunk.appendNTimes(gpa, 0, 1 + ends);
+    try chunk.appendSlice(gpa, one_and_two[0..4]);
     var reader = try openChunk(gpa, chunk.items, int32_column, 1, .uncompressed, .{});
     defer reader.deinit();
     var batch = try reader.readColumn(gpa, 0, 0, .{});
@@ -1071,29 +1008,43 @@ test "[unit] - [columns]: a page header with a long bound is read, and refused p
 }
 
 test "[failure] - [columns]: a page that starts at its chunk's declared end is not read" {
-    // A complete v1 data page, but the chunk declares zero bytes, so the page
-    // starts at the declared end and is not read.
-    const bytes = [_]u8{ 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15, 0x01, 0x1c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 'a', 'b', 'c' };
+    const bytes = pageHeader(one_and_two.len, one_and_two.len, 2, .plain) ++ one_and_two;
     var reader = try openChunk(gpa, &bytes, int32_column, 2, .uncompressed, .{});
     defer reader.deinit();
     reader.metadata.row_groups[0].columns[0].total_compressed_size = 0;
     try std.testing.expectError(error.Truncated, reader.readColumn(gpa, 0, 0, .{}));
 }
 
+const repeated_column: zparq.metadata.Column = .{ .node = 0, .path = &.{"x"}, .physical_type = .int32, .type_length = 0, .max_definition_level = 1, .max_repetition_level = 1, .element_definition_level = 1, .list_definition_levels = &.{1} };
+
+test "[unit] - [columns]: levels in the old BIT_PACKED encoding start at the highest bit" {
+    const repetition = 0b0101_0000;
+    const definition = 0b1111_0000;
+    const body = [_]u8{ repetition, definition } ++ one_and_two ++ one_and_two;
+    var header = pageHeader(body.len, body.len, 5, .plain);
+    for ([_]usize{ 12, 14 }) |level_encoding| header[level_encoding] = 2 * 4;
+    var reader = try openChunk(gpa, &(header ++ body), repeated_column, 5, .uncompressed, .{});
+    defer reader.deinit();
+    reader.metadata.row_groups[0].num_rows = 3;
+    var batch = try reader.readColumn(gpa, 0, 0, .{});
+    defer batch.deinit(gpa);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1, 0, 1, 0 }, batch.rep_levels.items);
+    try std.testing.expectEqualSlices(u16, &.{ 1, 1, 1, 1, 0 }, batch.def_levels.items);
+    try support.expectValues(i32, &.{ 1, 2, 1, 2 }, try batch.values(i32));
+    try std.testing.expectEqual(3, batch.rowCount());
+}
+
 test "[failure] - [columns]: a repeated chunk that starts inside a record is corrupt" {
-    // A repeated INT32 leaf of two values, both at definition level 1. The first
-    // chunk's repetition levels are 1, 1, so it starts inside a record; the second
-    // chunk's are 0, 0, two records of one value each.
-    const repeated: zparq.metadata.Column = .{ .node = 0, .path = &.{"x"}, .physical_type = .int32, .type_length = 0, .max_definition_level = 1, .max_repetition_level = 1, .element_definition_level = 1, .list_definition_levels = &.{1} };
-    // A v1 page: its header gives the body size (20), two values, PLAIN, and RLE levels.
-    // The body is the repetition levels, the definition levels, then 1 and 2.
-    const starts_inside = [_]u8{ 0x15, 0x00, 0x15, 0x28, 0x15, 0x28, 0x2c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 2, 0, 0, 0, 4, 1, 2, 0, 0, 0, 4, 1, 1, 0, 0, 0, 2, 0, 0, 0 };
-    var bad = try openChunk(gpa, &starts_inside, repeated, 2, .uncompressed, .{});
+    const run_of_two = 2 << 1;
+    const levels_1_1 = [_]u8{ 2, 0, 0, 0, run_of_two, 1 };
+    const levels_0_0 = [_]u8{ 2, 0, 0, 0, run_of_two, 0 };
+    const starts_inside = pageHeader(20, 20, 2, .plain) ++ levels_1_1 ++ levels_1_1 ++ one_and_two;
+    var bad = try openChunk(gpa, &starts_inside, repeated_column, 2, .uncompressed, .{});
     defer bad.deinit();
     try std.testing.expectError(error.CorruptPage, bad.readColumn(gpa, 0, 0, .{}));
 
-    const starts_records = [_]u8{ 0x15, 0x00, 0x15, 0x28, 0x15, 0x28, 0x2c, 0x15, 0x04, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00, 2, 0, 0, 0, 4, 0, 2, 0, 0, 0, 4, 1, 1, 0, 0, 0, 2, 0, 0, 0 };
-    var good = try openChunk(gpa, &starts_records, repeated, 2, .uncompressed, .{});
+    const starts_records = pageHeader(20, 20, 2, .plain) ++ levels_0_0 ++ levels_1_1 ++ one_and_two;
+    var good = try openChunk(gpa, &starts_records, repeated_column, 2, .uncompressed, .{});
     defer good.deinit();
     var batch = try good.readColumn(gpa, 0, 0, .{});
     defer batch.deinit(gpa);
@@ -1102,35 +1053,27 @@ test "[failure] - [columns]: a repeated chunk that starts inside a record is cor
     try std.testing.expectEqual(@as(usize, 2), batch.rowCount());
 }
 
-/// Appends a v1 PLAIN page of entries without a value. Each level section is one
-/// bit-packed group, which holds up to 8 levels of 2 bits.
 fn appendLevelsPage(chunk: *std.ArrayList(u8), repetition: []const u2, definition: []const u2) !void {
-    // The header: 14 bytes of body, the entries, PLAIN, and RLE levels.
-    const entries: u8 = @intCast(2 * repetition.len);
-    try chunk.appendSlice(gpa, &.{ 0x15, 0x00, 0x15, 0x1c, 0x15, 0x1c, 0x2c, 0x15, entries, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00 });
+    const packed_group = 0x03;
+    try chunk.appendSlice(gpa, &pageHeader(14, 14, @intCast(repetition.len), .plain));
     for ([_][]const u2{ repetition, definition }) |levels| {
         var group: [2]u8 = @splat(0);
         for (levels, 0..) |level, i| group[i / 4] |= @as(u8, level) << @intCast(2 * (i % 4));
-        try chunk.appendSlice(gpa, &.{ 3, 0, 0, 0, 0x03, group[0], group[1] });
+        try chunk.appendSlice(gpa, &.{ 3, 0, 0, 0, packed_group, group[0], group[1] });
     }
 }
 
 test "[failure] - [columns]: an entry that adds to a list no element started is corrupt" {
-    // repeated group a { repeated group b { optional int32 x } }: an entry with an
-    // element of `a` has definition level 1 or more, and one with an element of `b` 2.
     const column: zparq.metadata.Column = .{ .node = 0, .path = &.{ "a", "b", "x" }, .physical_type = .int32, .type_length = 0, .max_definition_level = 3, .max_repetition_level = 2, .element_definition_level = 2, .list_definition_levels = &.{ 1, 2 } };
     const Case = struct { repetition: []const u2, definition: []const u2, valid: bool };
     for ([_]Case{
         .{ .repetition = &.{ 0, 1, 1, 0, 0 }, .definition = &.{ 1, 1, 2, 0, 0 }, .valid = true },
         .{ .repetition = &.{ 0, 2, 1, 2 }, .definition = &.{ 2, 2, 2, 2 }, .valid = true },
-        // The entry before has no element of `a`; then the entry itself has none.
         .{ .repetition = &.{ 0, 1 }, .definition = &.{ 0, 2 }, .valid = false },
         .{ .repetition = &.{ 0, 1 }, .definition = &.{ 2, 0 }, .valid = false },
-        // The same for `b`, inside an element of `a`.
         .{ .repetition = &.{ 0, 1, 2 }, .definition = &.{ 2, 1, 2 }, .valid = false },
         .{ .repetition = &.{ 0, 0, 2 }, .definition = &.{ 0, 2, 1 }, .valid = false },
     }) |case| {
-        // All the entries in one page, then one page for each.
         for ([_]usize{ case.repetition.len, 1 }) |per_page| {
             var chunk: std.ArrayList(u8) = .empty;
             defer chunk.deinit(gpa);
@@ -1149,136 +1092,64 @@ test "[failure] - [columns]: an entry that adds to a list no element started is 
     }
 }
 
-/// An INDEX_PAGE header with a 4-byte body, as written before a page's values.
-const index_page = [_]u8{
-    0x15, 0x02, // type: INDEX_PAGE
-    0x15, 0x08, // uncompressed_page_size: 4
-    0x15, 0x08, // compressed_page_size: 4
-    0x3c, 0x00, // index_page_header: an empty struct
-    0x00, // end of the PageHeader
-    0xde, 0xad, 0xbe, 0xef, // the index page's body
+const index_page = blk: {
+    const page_type = [_]u8{ 0x15, 0x02 };
+    const sizes = [_]u8{ 0x15, 2 * 4, 0x15, 2 * 4 };
+    const empty_header = [_]u8{ 0x3c, 0x00, 0x00 };
+    const body = [_]u8{ 0xde, 0xad, 0xbe, 0xef };
+    break :blk page_type ++ sizes ++ empty_header ++ body;
 };
 
-test "[integration] - [columns]: skips an index page between data pages and keeps the row count" {
-    // The last chunk of flat_plain.parquet is one data page of 8 values. The
-    // file gets an index page after that page and a copy of the page after
-    // the index page, and the chunk is declared 16 values long. Reading it
-    // must return the 8 values twice and never decode the index page's body.
-    const column = 6;
+const last_column = 6;
+
+fn withIndexPage(comptime after_values: bool, twice: bool) !struct { file: []u8, size: i64 } {
     var original = try zparq.openBuffer(gpa, flat_plain, .{});
     defer original.deinit();
-    const start: usize = @intCast(original.metadata.row_groups[0].columns[column].data_page_offset);
-    const size: usize = @intCast(original.metadata.row_groups[0].columns[column].total_compressed_size);
-    var values = try original.readColumn(gpa, 0, column, .{});
-    defer values.deinit(gpa);
-    const end = start + size;
-
-    var file: std.ArrayList(u8) = .empty;
-    defer file.deinit(gpa);
-    try file.appendSlice(gpa, flat_plain[0..end]);
-    try file.appendSlice(gpa, &index_page);
-    try file.appendSlice(gpa, flat_plain[start..end]);
-    try file.appendSlice(gpa, flat_plain[end..]);
-
-    var reader = try zparq.openBuffer(gpa, file.items, .{});
-    defer reader.deinit();
-    reader.metadata.row_groups[0].num_rows = 16;
-    reader.metadata.row_groups[0].columns[column].num_values = 16;
-    reader.metadata.row_groups[0].columns[column].total_compressed_size = @intCast(2 * size + index_page.len);
-    var batch = try reader.readColumn(gpa, 0, column, .{});
-    defer batch.deinit(gpa);
-
-    try std.testing.expectEqual(@as(usize, 16), batch.rowCount());
-    try std.testing.expectEqual(2 * values.nullCount(), batch.nullCount());
-    for (0..16) |i| {
-        try std.testing.expectEqual(values.isNull(i % 8), batch.isNull(i));
-        if (!batch.isNull(i)) try std.testing.expectEqualStrings(values.byteArray(i % 8), batch.byteArray(i));
-    }
+    const chunk = original.metadata.row_groups[0].columns[last_column];
+    const start: usize = @intCast(chunk.data_page_offset);
+    const end = start + @as(usize, @intCast(chunk.total_compressed_size));
+    const at = if (after_values) end else start;
+    const again = if (twice) flat_plain[start..end] else "";
+    const file = try std.mem.concat(gpa, u8, &.{ flat_plain[0..at], &index_page, again, flat_plain[at..] });
+    return .{ .file = file, .size = @intCast(end - start + index_page.len + again.len) };
 }
 
-test "[integration] - [columns]: an index page after a chunk's last values ends the chunk" {
-    // The chunk of flat_plain.parquet's last column holds its 8 values, then an
-    // index page. The chunk is declared to end after the index page, and the
-    // read returns exactly the 8 values.
-    const column = 6;
+test "[integration] - [columns]: an index page between data pages, after them, or before them is skipped" {
     var original = try zparq.openBuffer(gpa, flat_plain, .{});
     defer original.deinit();
-    const start: usize = @intCast(original.metadata.row_groups[0].columns[column].data_page_offset);
-    const size: usize = @intCast(original.metadata.row_groups[0].columns[column].total_compressed_size);
-    var values = try original.readColumn(gpa, 0, column, .{});
-    defer values.deinit(gpa);
-    const end = start + size;
-
-    var file: std.ArrayList(u8) = .empty;
-    defer file.deinit(gpa);
-    try file.appendSlice(gpa, flat_plain[0..end]);
-    try file.appendSlice(gpa, &index_page);
-    try file.appendSlice(gpa, flat_plain[end..]);
-
-    var reader = try zparq.openBuffer(gpa, file.items, .{});
-    defer reader.deinit();
-    reader.metadata.row_groups[0].columns[column].total_compressed_size = @intCast(size + index_page.len);
-    var batch = try reader.readColumn(gpa, 0, column, .{});
-    defer batch.deinit(gpa);
-
-    try std.testing.expectEqual(values.rowCount(), batch.rowCount());
-    try std.testing.expectEqual(values.nullCount(), batch.nullCount());
-    for (0..batch.rowCount()) |i| {
-        try std.testing.expectEqual(values.isNull(i), batch.isNull(i));
-        if (!batch.isNull(i)) try std.testing.expectEqualStrings(values.byteArray(i), batch.byteArray(i));
-    }
-}
-
-test "[integration] - [columns]: an index page before the first data page is skipped by both readers" {
-    // The chunk of flat_plain.parquet's last column is one data page of 8 values, and
-    // it is the last chunk of the file. The index page goes in front of that page,
-    // inside the chunk's declared size. Whole reads and cursors must both return the
-    // values of the unspliced file.
-    const column = 6;
-    var original = try zparq.openBuffer(gpa, flat_plain, .{});
-    defer original.deinit();
-    const start: usize = @intCast(original.metadata.row_groups[0].columns[column].data_page_offset);
-    const size: usize = @intCast(original.metadata.row_groups[0].columns[column].total_compressed_size);
-    var expected = try original.readColumn(gpa, 0, column, .{});
+    var expected = try original.readColumn(gpa, 0, last_column, .{});
     defer expected.deinit(gpa);
-
-    var file: std.ArrayList(u8) = .empty;
-    defer file.deinit(gpa);
-    try file.appendSlice(gpa, flat_plain[0..start]);
-    try file.appendSlice(gpa, &index_page);
-    try file.appendSlice(gpa, flat_plain[start..]);
-
-    var reader = try zparq.openBuffer(gpa, file.items, .{});
-    defer reader.deinit();
-    reader.metadata.row_groups[0].columns[column].total_compressed_size = @intCast(size + index_page.len);
-    var batch = try reader.readColumn(gpa, 0, column, .{});
-    defer batch.deinit(gpa);
-    try std.testing.expectEqual(expected.rowCount(), batch.rowCount());
-    try std.testing.expectEqual(expected.nullCount(), batch.nullCount());
-    for (0..batch.rowCount()) |i| {
-        try std.testing.expectEqual(expected.isNull(i), batch.isNull(i));
-        if (!batch.isNull(i)) try std.testing.expectEqualStrings(expected.byteArray(i), batch.byteArray(i));
+    const between = try withIndexPage(true, true);
+    const after = try withIndexPage(true, false);
+    const before = try withIndexPage(false, false);
+    for ([_]@TypeOf(between){ between, after, before }, [_]usize{ 2, 1, 1 }) |spliced, copies| {
+        defer gpa.free(spliced.file);
+        var reader = try zparq.openBuffer(gpa, spliced.file, .{});
+        defer reader.deinit();
+        const chunk = &reader.metadata.row_groups[0].columns[last_column];
+        reader.metadata.row_groups[0].num_rows = @intCast(copies * expected.len);
+        chunk.num_values = @intCast(copies * expected.len);
+        chunk.total_compressed_size = spliced.size;
+        var batch = try reader.readColumn(gpa, 0, last_column, .{});
+        defer batch.deinit(gpa);
+        var cursor = try zparq.ColumnCursor.init(&reader, 0, last_column, .{ .max_rows = 3 });
+        defer cursor.deinit();
+        var row: usize = 0;
+        while (try cursor.next()) |view| for (0..view.len) |i| {
+            const source = row % expected.len;
+            try std.testing.expectEqual(expected.isNull(source), batch.isNull(row));
+            try std.testing.expectEqual(expected.isNull(source), view.isNull(i));
+            if (!view.isNull(i)) {
+                try std.testing.expectEqualStrings(expected.byteArray(source), batch.byteArray(row));
+                try std.testing.expectEqualStrings(expected.byteArray(source), view.byteArray(i));
+            }
+            row += 1;
+        };
+        try std.testing.expectEqual(copies * expected.len, row);
+        try std.testing.expectEqual(row, batch.rowCount());
     }
-
-    var cursor = try zparq.ColumnCursor.init(&reader, 0, column, .{ .max_rows = 3 });
-    defer cursor.deinit();
-    var offset: usize = 0;
-    while (try cursor.next()) |view| {
-        for (0..view.len) |i| {
-            try std.testing.expectEqual(expected.isNull(offset + i), view.isNull(i));
-            if (!view.isNull(i)) try std.testing.expectEqualStrings(expected.byteArray(offset + i), view.byteArray(i));
-        }
-        offset += view.len;
-    }
-    try std.testing.expectEqual(expected.rowCount(), offset);
 }
 
-/// Flips each byte of `file[first..last]`, a range of its pages, in turn and
-/// reads every column of the damaged copy whole and through a cursor, and every
-/// record as record batches. Each read must end in values or a named error; the
-/// testing allocator fails the test on a leaked byte. The footer is never
-/// damaged, so one reader, its cursors, and its record stream serve every
-/// flip, rewound before each read.
 fn damagePageBytes(file: []const u8, first: usize, last: usize) !void {
     const damaged = try gpa.dupe(u8, file);
     defer gpa.free(damaged);
@@ -1314,13 +1185,11 @@ fn damagePageBytes(file: []const u8, first: usize, last: usize) !void {
     }
 }
 
-/// The byte range of `file`'s pages: from the leading magic to the footer.
 fn pageBytes(file: []const u8) struct { first: usize, last: usize } {
     const footer_len = std.mem.readInt(u32, file[file.len - 8 ..][0..4], .little);
     return .{ .first = 4, .last = file.len - 8 - footer_len };
 }
 
-/// Flips every page byte of `file` in part `part` of `parts` equal parts.
 fn damagePagePart(file: []const u8, part: usize, parts: usize) !void {
     const range = pageBytes(file);
     const size = range.last - range.first;
@@ -1378,8 +1247,6 @@ test "[fuzz] - [page reader]: damaged pages read values or a named error without
     });
 }
 
-/// A file of eight required INT32 rows that alternate 1 and 2, in one chunk of a
-/// dictionary page and a data page, with page checksums and no page index.
 fn dictionaryChunkFile() !std.Io.Writer.Allocating {
     var values: zparq.ColumnChunk = .{ .physical_type = .int32, .len = 8, .value_count = 8, .row_count = 8 };
     defer values.deinit(gpa);
@@ -1408,7 +1275,6 @@ test "[failure] - [dictionary page]: a second dictionary page in a chunk is corr
     defer expected.deinit(gpa);
     try support.expectValues(i32, &.{ 1, 2, 1, 2, 1, 2, 1, 2 }, try expected.values(i32));
 
-    // The dictionary page twice, then the data page; the chunk is declared to hold both.
     var spliced: std.ArrayList(u8) = .empty;
     defer spliced.deinit(gpa);
     try spliced.appendSlice(gpa, file[0..data]);
@@ -1432,9 +1298,8 @@ test "[failure] - [dictionary page]: a dictionary page whose checksum fails is r
     var original = try zparq.openBuffer(gpa, file, .{});
     const data: usize = @intCast(original.metadata.row_groups[0].columns[0].data_page_offset);
     original.deinit();
-    // The last byte of the dictionary page is the last byte of its entries; 3
-    // becomes the high byte of entry 2, which then reads 0x03000002.
-    file[data - 1] ^= 0x03;
+    const last_byte_of_the_second_entry = data - 1;
+    file[last_byte_of_the_second_entry] ^= 0x03;
     var reader = try zparq.openBuffer(gpa, file, .{});
     defer reader.deinit();
     try std.testing.expectError(error.PageChecksumMismatch, reader.readColumn(gpa, 0, 0, .{}));

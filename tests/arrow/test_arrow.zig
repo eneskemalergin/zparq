@@ -1,4 +1,9 @@
-//! Arrow descriptor movement, sliced imports, and independent release lifetimes.
+//! Arrow exchange: chunks moved out, arrays taken in, record streams, and the Arrow type of each
+//! annotation.
+//!
+//! Streamed arrays are compared with `readRowGroupFields` for the same rows: validity, offsets from
+//! the first row of the batch, and values, null slots included. Arrays have to stay valid after
+//! their stream and their reader, so some tests hold them to the end.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -38,8 +43,6 @@ fn roundtrip(allocator: std.mem.Allocator) !void {
     }
 }
 
-/// Streams every batch of `reader`'s row groups through the C stream and
-/// returns the rows read. Checks the struct schema and each array's children.
 fn recordStreamRows(allocator: std.mem.Allocator, reader: *const zparq.Reader, fields: []const usize, max_rows: usize) !i64 {
     var records = try zparq.RecordBatchReader.init(allocator, reader, .{ .fields = fields, .max_rows = max_rows });
     var stream = zparq.arrow.exportRecordStream(records) catch |err| {
@@ -69,50 +72,36 @@ fn streamFailure(stream: *zparq.arrow.Stream) anyerror {
     return error.TestUnexpectedResult;
 }
 
-/// Checks that `streamed` holds the rows `[start, start + streamed.length)` of
-/// `expected`, recursively: validity, offsets rebased to the batch, and value
-/// bytes. Null slots compare equal only when both hold zero.
-fn expectSameRows(schema: *const zparq.arrow.Schema, expected: *const zparq.arrow.Array, start: usize, streamed: *const zparq.arrow.Array) !void {
+fn sameRows(schema: *const zparq.arrow.Schema, expected: *const zparq.arrow.Array, start: usize, streamed: *const zparq.arrow.Array) bool {
     const format = std.mem.span(schema.format.?);
     const len: usize = @intCast(streamed.length);
-    for (0..len) |i| try std.testing.expectEqual(support.validAt(expected, start + i), support.validAt(streamed, i));
+    for (0..len) |i| if (support.validAt(expected, start + i) != support.validAt(streamed, i)) return false;
     if (std.mem.eql(u8, format, "+s")) {
-        try std.testing.expectEqual(expected.n_children, streamed.n_children);
-        for (0..@intCast(streamed.n_children)) |i| try expectSameRows(schema.children.?[i], expected.children.?[i], start, streamed.children.?[i]);
-        return;
+        if (expected.n_children != streamed.n_children) return false;
+        return for (0..@intCast(streamed.n_children)) |i| {
+            if (!sameRows(schema.children.?[i], expected.children.?[i], start, streamed.children.?[i])) break false;
+        } else true;
     }
-    if (std.mem.eql(u8, format, "+l") or std.mem.eql(u8, format, "+m")) {
-        const offsets_e: [*]align(1) const i32 = @ptrCast(expected.buffers.?[1].?);
-        const offsets_s: [*]align(1) const i32 = @ptrCast(streamed.buffers.?[1].?);
-        for (0..len + 1) |i| try std.testing.expectEqual(offsets_e[start + i] - offsets_e[start], offsets_s[i] - offsets_s[0]);
-        const child_start: usize = @intCast(offsets_e[start]);
-        try expectSameRows(schema.children.?[0], expected.children.?[0], child_start, streamed.children.?[0]);
-        return;
+    const a: [*]const u8 = @ptrCast(expected.buffers.?[1].?);
+    const b: [*]const u8 = @ptrCast(streamed.buffers.?[1].?);
+    if (std.mem.eql(u8, format, "b")) return for (0..len) |i| {
+        const row = start + i;
+        if (a[row / 8] >> @intCast(row % 8) & 1 != b[i / 8] >> @intCast(i % 8) & 1) break false;
+    } else true;
+    const has_offsets = for ([_][]const u8{ "+l", "+m", "z", "u" }) |known| {
+        if (std.mem.eql(u8, format, known)) break true;
+    } else false;
+    if (!has_offsets) {
+        const width = support.fixedWidth(format);
+        return std.mem.eql(u8, a[start * width ..][0 .. len * width], b[0 .. len * width]);
     }
-    if (std.mem.eql(u8, format, "z") or std.mem.eql(u8, format, "u")) {
-        const offsets_e: [*]align(1) const i32 = @ptrCast(expected.buffers.?[1].?);
-        const offsets_s: [*]align(1) const i32 = @ptrCast(streamed.buffers.?[1].?);
-        for (0..len + 1) |i| try std.testing.expectEqual(offsets_e[start + i] - offsets_e[start], offsets_s[i] - offsets_s[0]);
-        const from: usize = @intCast(offsets_e[start]);
-        const to: usize = @intCast(offsets_e[start + len]);
-        const bytes_e: [*]const u8 = @ptrCast(expected.buffers.?[2].?);
-        const bytes_s: [*]const u8 = @ptrCast(streamed.buffers.?[2].?);
-        try std.testing.expectEqualSlices(u8, bytes_e[from..to], bytes_s[0 .. to - from]);
-        return;
-    }
-    if (std.mem.eql(u8, format, "b")) {
-        const bits_e: [*]const u8 = @ptrCast(expected.buffers.?[1].?);
-        const bits_s: [*]const u8 = @ptrCast(streamed.buffers.?[1].?);
-        for (0..len) |i| try std.testing.expectEqual((bits_e[(start + i) / 8] >> @intCast((start + i) % 8)) & 1, (bits_s[i / 8] >> @intCast(i % 8)) & 1);
-        return;
-    }
-    const width = support.fixedWidth(format);
-    const values_e: [*]const u8 = @ptrCast(expected.buffers.?[1].?);
-    const values_s: [*]const u8 = @ptrCast(streamed.buffers.?[1].?);
-    try std.testing.expectEqualSlices(u8, values_e[start * width ..][0 .. len * width], values_s[0 .. len * width]);
+    const first = support.offsetAt(a, start, false);
+    for (0..len + 1) |i| if (support.offsetAt(a, start + i, false) - first != support.offsetAt(b, i, false) - support.offsetAt(b, 0, false)) return false;
+    if (schema.n_children > 0) return sameRows(schema.children.?[0], expected.children.?[0], first, streamed.children.?[0]);
+    const size = support.offsetAt(a, start + len, false) - first;
+    return std.mem.eql(u8, @as([*]const u8, @ptrCast(expected.buffers.?[2].?))[first..][0..size], @as([*]const u8, @ptrCast(streamed.buffers.?[2].?))[0..size]);
 }
 
-/// Checks that the stream's batches of `group`, concatenated, equal `readRowGroupFields` over the same fields.
 fn expectStreamMatchesRecords(allocator: std.mem.Allocator, reader: *zparq.Reader, group: usize, fields: []const usize) !void {
     var expected = try zparq.readRowGroupFields(allocator, reader, group, fields);
     defer expected.deinit();
@@ -122,16 +111,13 @@ fn expectStreamMatchesRecords(allocator: std.mem.Allocator, reader: *zparq.Reade
     while (try records.nextArray()) |value| {
         var streamed = value;
         defer streamed.release.?(&streamed);
-        try expectSameRows(&expected.schema, &expected.array, start, &streamed);
+        try std.testing.expect(sameRows(&expected.schema, &expected.array, start, &streamed));
         start += @intCast(streamed.length);
     }
     try std.testing.expectEqual(@as(usize, @intCast(expected.array.length)), start);
 }
 
 test "[regression] - [record stream]: a flat leaf beside a list in one struct streams the record tree's rows" {
-    // `s` is a struct of `a: int64` and `l: list<int32>`, with a null struct, a
-    // null `a`, a null list, an empty list, and a null element: the flat leaf
-    // `a` is adopted from its window while its parent also holds a list.
     var reader = try zparq.openBuffer(gpa, support.fixtures.struct_list, .{});
     defer reader.deinit();
     try expectStreamMatchesRecords(gpa, &reader, 0, &.{0});
@@ -192,7 +178,6 @@ test "[integration] - [Arrow release]: array and schema survive reader destructi
 }
 
 test "[unit] - [Arrow release]: an exported batch owns the values it borrowed" {
-    // A batch whose values lie in a page it borrows from, as a column cursor's does.
     var page = [_]i64{ 4, -5, 6 };
     var batch: zparq.ColumnChunk = .{ .physical_type = .int64, .len = 3, .value_count = 3, .row_count = 3, .borrowed_values = std.mem.sliceAsBytes(&page) };
     defer batch.deinit(gpa);
@@ -311,7 +296,7 @@ test "[integration] - [Arrow stream]: every fixture streams the same arrays as r
     }
 }
 
-test "[failure] - [Arrow stream]: the row comparison refuses rows that start one row late" {
+test "[failure] - [Arrow stream]: the row comparison finds rows that start one row late" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
     const fields = try gpa.alloc(usize, reader.metadata.schema[0].num_children);
@@ -319,10 +304,10 @@ test "[failure] - [Arrow stream]: the row comparison refuses rows that start one
     for (fields, 0..) |*field, i| field.* = i;
     var expected = try zparq.readRowGroupFields(gpa, &reader, 0, fields);
     defer expected.deinit();
-    // Seven rows from the first row compared with seven rows from the second: the values differ.
     var shorter = expected.array;
     shorter.length -= 1;
-    try std.testing.expectError(error.TestExpectedEqual, expectSameRows(&expected.schema, &expected.array, 1, &shorter));
+    try std.testing.expect(sameRows(&expected.schema, &expected.array, 0, &shorter));
+    try std.testing.expect(!sameRows(&expected.schema, &expected.array, 1, &shorter));
 }
 
 test "[unit] - [Arrow arrays]: a null column has no buffer, at the top or in a struct" {
@@ -337,7 +322,6 @@ test "[unit] - [Arrow arrays]: a null column has no buffer, at the top or in a s
     var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
     defer writer.deinit();
     try writer.beginRowGroup(3);
-    // The struct is null in the second row.
     for ([_][3]u16{ .{ 0, 0, 0 }, .{ 1, 0, 1 } }, 1..) |levels, deepest| {
         var batch: zparq.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = @intCast(deepest), .len = 3, .value_count = 3, .row_count = 3, .null_slots = 3, .null_entries = 3 };
         defer batch.deinit(gpa);
@@ -379,7 +363,6 @@ test "[unit] - [Arrow arrays]: a null column in lists has a null for each elemen
     var writer = try zparq.writer.Writer.initSchema(gpa, &output.writer, &schema, .{});
     defer writer.deinit();
     try writer.beginRowGroup(4);
-    // [null, null], null, [], [null], and the same with structs, of which one is null itself.
     for ([_][5]u16{ .{ 2, 2, 0, 1, 2 }, .{ 3, 2, 0, 1, 3 } }, 3..) |levels, deepest| {
         var batch: zparq.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = @intCast(deepest), .max_repetition_level = 1, .element_definition_level = 2, .len = 5, .value_count = 3, .row_count = 4, .null_slots = 3, .null_entries = 5 };
         defer batch.deinit(gpa);
@@ -393,7 +376,6 @@ test "[unit] - [Arrow arrays]: a null column in lists has a null for each elemen
     try writer.finish();
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
-    // All rows at once, and one at a time.
     for ([_]usize{ 65_536, 1 }) |rows| {
         var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_rows = rows });
         defer stream.deinit();
@@ -501,7 +483,6 @@ test "[edge] - [Arrow stream]: large offsets leave dictionary and view arrays in
     try std.testing.expectEqualStrings("vu", std.mem.span(view_schema.children.?[0].format.?));
 }
 
-/// Counts allocation calls of a backing allocator.
 const CountingAllocator = struct {
     backing: std.mem.Allocator,
     allocs: usize = 0,
@@ -535,7 +516,6 @@ const CountingAllocator = struct {
 test "[integration] - [Arrow stream]: a released batch's storage serves the next batch without allocating" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
-    // One field, then every field: each column must get back storage of its own type.
     for ([_][]const usize{ &.{1}, &.{} }) |fields| {
         var counting: CountingAllocator = .{ .backing = gpa };
         var records = try zparq.RecordBatchReader.init(counting.allocator(), &reader, .{ .fields = fields, .max_rows = 1 });
@@ -564,7 +544,6 @@ test "[integration] - [Arrow stream]: held arrays keep their values while later 
     defer expected.deinit();
     var records = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 1 }, .max_rows = 1 });
     defer records.deinit();
-    // Every array is held until the stream has ended, then checked row by row.
     var held: std.ArrayList(zparq.arrow.Array) = .empty;
     defer {
         for (held.items) |*array| array.release.?(array);
@@ -579,7 +558,7 @@ test "[integration] - [Arrow stream]: held arrays keep their values while later 
         start += @intCast(array.length);
     }
     try std.testing.expectEqual(@as(usize, @intCast(expected.array.length)), start);
-    for (held.items, starts.items) |*array, first| try expectSameRows(&expected.schema, &expected.array, first, array);
+    for (held.items, starts.items) |*array, first| try std.testing.expect(sameRows(&expected.schema, &expected.array, first, array));
 }
 
 test "[integration] - [Arrow stream]: arrays released between next, rewind, and deinit leave no storage" {
@@ -593,9 +572,9 @@ test "[integration] - [Arrow stream]: arrays released between next, rewind, and 
     first.release.?(&first);
     records.rewind();
     var third = (try records.nextArray()) orelse return error.TestUnexpectedResult;
-    try expectSameRows(&expected.schema, &expected.array, 0, &third);
+    try std.testing.expect(sameRows(&expected.schema, &expected.array, 0, &third));
     records.deinit();
-    try expectSameRows(&expected.schema, &expected.array, 2, &second);
+    try std.testing.expect(sameRows(&expected.schema, &expected.array, 2, &second));
     second.release.?(&second);
     third.release.?(&third);
 }
@@ -684,8 +663,6 @@ test "[failure] - [Arrow import]: refuses 64-bit offsets that decrease, are nega
 }
 
 test "[integration] - [Arrow import]: reads string and binary views, inline and in data buffers" {
-    // Row 0 is inline, row 1 is null, row 2 starts the first data buffer, and row 3 is
-    // a range of the second. Imported from offset 1, the array holds rows 1 to 3.
     const validity = [_]u8{0x0d};
     var views: [64]u8 = @splat(0);
     std.mem.writeInt(i32, views[0..4], 3, .little);
@@ -860,12 +837,11 @@ test "[failure] - [Arrow exchange]: refuses dense batches and unmapped descripto
     schema.format = "i";
     array.length = std.math.maxInt(i64);
     array.offset = std.math.maxInt(i64);
-    try std.testing.expectError(error.OffsetOverflow, zparq.arrow.importArray(gpa, &array, &schema));
+    try std.testing.expectError(error.InvalidArray, zparq.arrow.importArray(gpa, &array, &schema));
     try std.testing.expect(array.release != null and schema.release != null);
 }
 
 test "[edge] - [Arrow records]: an unrecognized logical annotation reads the physical type" {
-    // The annotation is ignored with the converted type, so the leaf reads as its INT32 values.
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
     try std.testing.expectEqualStrings("i32", reader.metadata.schema[2].name);
@@ -875,7 +851,6 @@ test "[edge] - [Arrow records]: an unrecognized logical annotation reads the phy
     try std.testing.expectEqualStrings("i", std.mem.span(record.schema.children.?[1].format.?));
     try std.testing.expectEqual(@as(i64, 8), record.array.children.?[1].length);
 
-    // A group with an unrecognized annotation is a struct.
     var nested_reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer nested_reader.deinit();
     try std.testing.expectEqualStrings("point", nested_reader.metadata.schema[4].name);
@@ -905,7 +880,6 @@ test "[unit] - [Arrow records]: JSON and ENUM read as UTF-8 and BSON as binary, 
     try expectFormat(&reader, "z");
 }
 
-/// Checks the Arrow format of the top-level field `s` (schema node 6) of a whole row group read by `readRowGroup`.
 fn expectFormat(reader: *zparq.Reader, expected: []const u8) !void {
     var record = try zparq.readRowGroup(gpa, reader, 0);
     defer record.deinit();
@@ -926,7 +900,6 @@ test "[edge] - [Arrow records]: VARIANT, GEOMETRY, GEOGRAPHY, FILE, and FINITE_V
         reader.metadata.schema[6].logical_type = annotation;
         try expectFormat(&reader, "z");
     }
-    // A group with one of these annotations is a struct, as with an unrecognized one.
     var nested_reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer nested_reader.deinit();
     nested_reader.metadata.schema[4].logical_type = .{ .variant = null };
@@ -954,7 +927,6 @@ test "[failure] - [Arrow records]: refuses unsupported group annotations and leg
 
     schema[4].logical_type = .json;
     try std.testing.expectError(error.UnsupportedLogicalType, zparq.readRowGroup(gpa, &reader, 0));
-    // The excluded list still fails the projection of the point field alone.
     schema[1].logical_type = .json;
     try std.testing.expectError(error.UnsupportedLogicalType, zparq.readRowGroupFields(gpa, &reader, 0, &.{1}));
     schema[1].logical_type = .list;

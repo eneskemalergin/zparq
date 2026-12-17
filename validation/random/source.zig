@@ -35,8 +35,8 @@ pub const Source = struct {
         const maker: random_arrays.Maker = .{
             .arena = arena,
             .random = random,
-            .longest = if (!long and case.oneIn(8)) 40 else 3,
-            .text = if (long) 3000 else 14,
+            .longest_list = if (!long and case.oneIn(8)) 40 else 3,
+            .longest_text = if (long) 3000 else 14,
             .breaks = !sound,
             .repeats = random.boolean(),
         };

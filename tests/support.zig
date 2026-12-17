@@ -1,6 +1,10 @@
-//! Fixtures and comparison helpers shared by the public suites. The fixtures
-//! are small files written by PyArrow or DuckDB with the recipes in
-//! `tools/fixtures.py`, embedded once.
+//! Fixtures and helpers that the suites share. The fixtures are small files that PyArrow or DuckDB
+//! wrote by the recipes in `tools/fixtures.py`.
+//!
+//! Zig 0.16 and 0.17 name some things in two ways: the members of a type's info, the conversions of
+//! enums, and the repetition of a text. The helpers for these compile with both, and the formatter
+//! leaves the conversions alone, since that of 0.17 would rename them to builtins that 0.16 has
+//! not.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -38,29 +42,18 @@ pub const fixtures = struct {
     pub const zstd_v2 = @embedFile("data/zstd_v2.parquet");
 };
 
-// Zig 0.17's `zig fmt` rewrites `@intFromEnum` and `@enumFromInt` to
-// `@backingInt` and `@fromBackingInt`, which Zig 0.16 cannot compile. These
-// shims keep the conversions out of the formatter's reach. They copy
-// `src/compat.zig`, which the tests cannot import.
 // zig fmt: off
 
-/// The integer value of an enum: `@intFromEnum` on both versions. Zig 0.17's
-/// formatter rewrites that builtin to `@backingInt`, which Zig 0.16 lacks.
 pub fn enumToInt(e: anytype) @typeInfo(@TypeOf(e)).@"enum".tag_type {
     return @intFromEnum(e);
 }
 
-/// The value of enum `E` for the integer `raw`: `@enumFromInt` on both versions.
-/// Zig 0.17's formatter rewrites that builtin to `@fromBackingInt`, which Zig
-/// 0.16 lacks.
 pub fn enumFromInt(comptime E: type, raw: anytype) E {
     return @enumFromInt(raw);
 }
 
 // zig fmt: on
 
-/// The fixture names in declaration order. Zig 0.17 lists a container's
-/// declarations as `decl_names`; Zig 0.16 lists `decls` with a name each.
 pub fn fixtureNames() []const [:0]const u8 {
     const info = @typeInfo(fixtures).@"struct";
     if (comptime @hasField(@TypeOf(info), "decl_names")) return info.decl_names;
@@ -70,8 +63,6 @@ pub fn fixtureNames() []const [:0]const u8 {
     return &out;
 }
 
-/// The member names of the error set `Set`, or null for `anyerror`. Zig 0.17
-/// lists them as `error_names`; Zig 0.16 lists the errors with a name each.
 pub fn errorNames(comptime Set: type) ?[]const [:0]const u8 {
     const info = @typeInfo(Set).error_set;
     if (comptime @typeInfo(@TypeOf(info)) != .optional) return info.error_names;
@@ -82,8 +73,6 @@ pub fn errorNames(comptime Set: type) ?[]const [:0]const u8 {
     return &out;
 }
 
-/// `std.testing.expectEqualSlices` for fixed-width values, which
-/// `ColumnChunk.values` returns as they lie in their page, so unaligned.
 pub fn expectValues(comptime T: type, expected: []align(1) const T, actual: []align(1) const T) !void {
     if (expected.len != actual.len) {
         std.debug.print("expected {d} values, found {d}\n", .{ expected.len, actual.len });
@@ -97,8 +86,6 @@ pub fn expectValues(comptime T: type, expected: []align(1) const T, actual: []al
     }
 }
 
-/// The bytes of `s` repeated `n` times, as a comptime-known slice. Zig 0.17
-/// removed the `**` operator on arrays and slices.
 pub fn repeat(comptime s: []const u8, comptime n: usize) []const u8 {
     comptime {
         @setEvalBranchQuota(n * s.len * 16 + 1000);
@@ -108,45 +95,42 @@ pub fn repeat(comptime s: []const u8, comptime n: usize) []const u8 {
     }
 }
 
-/// Checks that `actual` holds the rows of `expected` for a flat column: the
-/// length, each row's null flag, and each present value through the accessor
-/// of its physical type. Byte layouts are checked by the suites that own them.
 pub fn expectSameBatch(expected: *const zparq.ColumnChunk, actual: *const zparq.ColumnChunk) !void {
-    try std.testing.expectEqual(expected.physical_type, actual.physical_type);
-    try std.testing.expectEqual(expected.len, actual.len);
     try std.testing.expectEqual(expected.nullCount(), actual.nullCount());
-    for (0..expected.len) |i| {
-        const null_row = expected.isNull(i);
-        try std.testing.expectEqual(null_row, actual.isNull(i));
-        if (null_row) continue;
-        switch (expected.physical_type) {
-            .boolean => try std.testing.expectEqual(expected.boolean(i), actual.boolean(i)),
-            .int32 => try std.testing.expectEqual((try expected.values(i32))[i], (try actual.values(i32))[i]),
-            .int64 => try std.testing.expectEqual((try expected.values(i64))[i], (try actual.values(i64))[i]),
-            .float => try std.testing.expectEqual(@as(u32, @bitCast((try expected.values(f32))[i])), @as(u32, @bitCast((try actual.values(f32))[i]))),
-            .double => try std.testing.expectEqual(@as(u64, @bitCast((try expected.values(f64))[i])), @as(u64, @bitCast((try actual.values(f64))[i]))),
-            .byte_array, .fixed_len_byte_array => try std.testing.expectEqualSlices(u8, expected.byteArray(i), actual.byteArray(i)),
-            else => return error.TestUnexpectedResult,
-        }
-    }
+    try std.testing.expectEqual(@as(?usize, null), try firstDifference(expected, actual));
 }
 
-/// Whether row `i` of `array` is valid. An array without a validity buffer has
-/// every row valid.
+pub fn firstDifference(expected: *const zparq.ColumnChunk, actual: *const zparq.ColumnChunk) !?usize {
+    if (expected.physical_type != actual.physical_type) return 0;
+    const shorter = @min(expected.len, actual.len);
+    for (0..shorter) |row| {
+        if (expected.isNull(row) != actual.isNull(row)) return row;
+        if (expected.isNull(row)) continue;
+        const same = switch (expected.physical_type) {
+            .boolean => expected.boolean(row) == actual.boolean(row),
+            .byte_array, .fixed_len_byte_array => std.mem.eql(u8, expected.byteArray(row), actual.byteArray(row)),
+            .int32, .int64, .float, .double => |physical| blk: {
+                const width = physical.fixedWidth(0).?;
+                break :blk std.mem.eql(u8, expected.valueBytes()[row * width ..][0..width], actual.valueBytes()[row * width ..][0..width]);
+            },
+            else => return error.TestUnexpectedResult,
+        };
+        if (!same) return row;
+    }
+    return if (expected.len == actual.len) null else shorter;
+}
+
 pub fn validAt(array: *const zparq.arrow.Array, i: usize) bool {
     const validity: ?[*]const u8 = if (array.buffers.?[0]) |ptr| @ptrCast(ptr) else null;
     const bitmap = validity orelse return true;
     return (bitmap[i / 8] >> @intCast(i % 8)) & 1 == 1;
 }
 
-/// Bytes of one fixed-width value for an Arrow format string.
 pub fn fixedWidth(format: []const u8) usize {
     if (std.mem.startsWith(u8, format, "w:")) return std.fmt.parseInt(usize, format[2..], 10) catch unreachable;
     if (std.mem.startsWith(u8, format, "d:")) return 16;
     if (std.mem.startsWith(u8, format, "ts")) return 8;
-    // Time32 counts seconds or milliseconds; Time64 counts microseconds or nanoseconds.
     if (std.mem.startsWith(u8, format, "tt")) return if (format[2] == 's' or format[2] == 'm') 4 else 8;
-    // Date32 counts days; Date64 counts milliseconds.
     if (std.mem.startsWith(u8, format, "td")) return if (format[2] == 'D') 4 else 8;
     return switch (format[0]) {
         'c', 'C' => 1,
@@ -157,7 +141,6 @@ pub fn fixedWidth(format: []const u8) usize {
     };
 }
 
-/// The entry `index` of an offsets buffer: 64-bit entries when `wide`, else 32-bit.
 pub fn offsetAt(offsets: [*]const u8, index: usize, wide: bool) usize {
     const value: i64 = if (wide) std.mem.readInt(i64, offsets[index * 8 ..][0..8], .little) else std.mem.readInt(i32, offsets[index * 4 ..][0..4], .little);
     return @intCast(value);

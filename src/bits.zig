@@ -65,6 +65,13 @@ pub fn load64(bits: []const u8, start: usize) u64 {
     return (low >> shift) | (high << @intCast(@as(u7, 64) - shift));
 }
 
+pub fn spread(out: []u8, bits: []const u8, start: usize) void {
+    const Bytes = @Vector(64, u8);
+    var i: usize = 0;
+    while (i + 64 <= out.len) : (i += 64) out[i..][0..64].* = @select(u8, @as(@Vector(64, bool), @bitCast(load64(bits, start + i))), @as(Bytes, @splat(1)), @as(Bytes, @splat(0)));
+    for (out[i..], start + i..) |*byte, at| byte.* = @intFromBool(get(bits, at));
+}
+
 pub inline fn loadAs(comptime T: type, bytes: *const [@sizeOf(T)]u8) T {
     return @as(*align(1) const T, @ptrCast(bytes)).*;
 }
@@ -161,6 +168,31 @@ pub fn count(bits: []const u8, start: usize, len: usize) usize {
         k += take;
     }
     return total;
+}
+
+pub fn largest(comptime T: type, values: []const T) T {
+    const lanes = 64 / @sizeOf(T);
+    var most: @Vector(lanes, T) = @splat(0);
+    var i: usize = 0;
+    while (i + lanes <= values.len) : (i += lanes) most = @max(most, @as(@Vector(lanes, T), values[i..][0..lanes].*));
+    var result = @reduce(.Max, most);
+    for (values[i..]) |value| result = @max(result, value);
+    return result;
+}
+
+pub fn ascends(comptime T: type, values: []align(1) const T) bool {
+    const lanes = 64 / @sizeOf(T);
+    const Lanes = @Vector(lanes, T);
+    var falls: @Vector(lanes, bool) = @splat(false);
+    var i: usize = 0;
+    while (i + lanes < values.len) : (i += lanes) {
+        const here = loadAs(Lanes, @ptrCast(values[i..][0..lanes]));
+        const next = loadAs(Lanes, @ptrCast(values[i + 1 ..][0..lanes]));
+        falls = @select(bool, next < here, @as(@Vector(lanes, bool), @splat(true)), falls);
+    }
+    if (@reduce(.Or, falls)) return false;
+    while (i + 1 < values.len) : (i += 1) if (values[i + 1] < values[i]) return false;
+    return true;
 }
 
 // --- Levels as masks ---

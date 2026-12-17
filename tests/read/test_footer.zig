@@ -1,6 +1,7 @@
-//! Footer location and `FileMetaData` parsing through the public open
-//! functions. Expected values are the metadata PyArrow 25.0.1 reports for the
-//! fixtures written by `tools/fixtures.py`.
+//! Finding and parsing a footer through the open functions. The expected metadata is what PyArrow
+//! reports for the fixtures that `tools/fixtures.py` writes.
+//!
+//! Some tests change one number of a footer in place, and a constant names its byte.
 
 const std = @import("std");
 
@@ -74,10 +75,8 @@ test "[integration] - [footer]: derives nested paths and level maxima" {
     try std.testing.expectEqual(@as(?usize, 1), reader.findColumn("point.x"));
     try std.testing.expectEqual(@as(?usize, 2), reader.findColumn("point.y"));
     try std.testing.expectEqual(@as(?usize, null), reader.findColumn("point"));
-    // optional list, repeated group, optional element.
     try std.testing.expectEqual(@as(u16, 3), columns[0].max_definition_level);
     try std.testing.expectEqual(@as(u16, 1), columns[0].max_repetition_level);
-    // optional struct, optional field.
     try std.testing.expectEqual(@as(u16, 2), columns[1].max_definition_level);
     try std.testing.expectEqual(@as(u16, 0), columns[1].max_repetition_level);
     try std.testing.expectEqualSlices(u16, &.{2}, columns[0].list_definition_levels);
@@ -89,7 +88,6 @@ test "[integration] - [footer]: derives nested paths and level maxima" {
 test "[integration] - [footer]: gives the definition level of each list a leaf is in" {
     var reader = try zparq.openBuffer(std.testing.allocator, support.fixtures.case_types, .{});
     defer reader.deinit();
-    // An optional map of required keys to optional lists of optional elements.
     const leaf = reader.findColumn("groups.key_value.value.list.element").?;
     try std.testing.expectEqualSlices(u16, &.{ 2, 4 }, reader.metadata.columns[leaf].list_definition_levels);
 }
@@ -97,8 +95,6 @@ test "[integration] - [footer]: gives the definition level of each list a leaf i
 test "[unit] - [footer]: finds top-level fields by name and skips nested names" {
     var reader = try zparq.openBuffer(std.testing.allocator, nested, .{});
     defer reader.deinit();
-    // Top-level fields `list_i32` (a three-level list: group, repeated `list`,
-    // leaf `element`) and `point` (a struct of `x` and `y`).
     try std.testing.expectEqual(@as(?usize, 0), reader.fieldIndex("list_i32"));
     try std.testing.expectEqual(@as(?usize, 1), reader.fieldIndex("point"));
     for ([_][]const u8{ "list", "element", "x", "point.x", "missing", "" }) |name| {
@@ -124,11 +120,10 @@ test "[failure] - [footer]: rejects missing or wrong magic and impossible footer
 
     copy = flat_plain.*;
     const footer_len = std.mem.readInt(u32, copy[copy.len - 8 ..][0..4], .little);
-    std.mem.writeInt(u32, copy[copy.len - 8 ..][0..4], @intCast(copy.len - 11), .little);
+    const longest = copy.len - 12;
+    std.mem.writeInt(u32, copy[copy.len - 8 ..][0..4], @intCast(longest + 1), .little);
     try std.testing.expectError(error.Truncated, zparq.openBuffer(gpa, &copy, .{}));
-    // The longest legal footer starts at the first page header. Its field 2 is
-    // an i32 where FileMetaData's schema list belongs, which is malformed.
-    std.mem.writeInt(u32, copy[copy.len - 8 ..][0..4], @intCast(copy.len - 12), .little);
+    std.mem.writeInt(u32, copy[copy.len - 8 ..][0..4], @intCast(longest), .little);
     try std.testing.expectError(error.InvalidThrift, zparq.openBuffer(gpa, &copy, .{}));
     std.mem.writeInt(u32, copy[copy.len - 8 ..][0..4], footer_len, .little);
     try std.testing.expectError(error.FooterTooLarge, zparq.openBuffer(gpa, &copy, .{ .max_footer_bytes = footer_len - 1 }));
@@ -139,8 +134,6 @@ test "[failure] - [footer]: rejects missing or wrong magic and impossible footer
 test "[failure] - [footer]: every truncation of the footer bytes returns an error" {
     const footer_len = std.mem.readInt(u32, flat_plain[flat_plain.len - 8 ..][0..4], .little);
     const footer_start = flat_plain.len - 8 - footer_len;
-    // Shorten the declared footer from the front, so parsing starts inside
-    // it, and from the back, so parsing runs out of bytes.
     var buffer: [flat_plain.len]u8 = undefined;
     for (1..footer_len) |cut| {
         buffer = flat_plain.*;
@@ -184,14 +177,13 @@ test "[integration] - [footer]: openFile reads the same metadata with positional
 }
 
 test "[integration] - [footer]: accepts row groups before the schema" {
-    // Compact fields: version=1, empty row groups, schema(root, required
-    // INT32 x), num_rows=0. Schema uses a long field id after row groups.
-    const footer = [_]u8{
-        0x15, 2,    0x39, 0x0c, 0x09, 4,   0x2c,
-        0x48, 1,    'r',  0x15, 2,    0,   0x15,
-        2,    0x25, 0,    0x18, 1,    'x', 0,
-        0x16, 0,    0,
-    };
+    const version_1 = [_]u8{ 0x15, 2 };
+    const no_row_groups = [_]u8{ 0x39, 0x0c };
+    const schema_of_two_nodes = [_]u8{ 0x09, 4, 0x2c };
+    const root = [_]u8{ 0x48, 1, 'r', 0x15, 2, 0 };
+    const required_int32_x = [_]u8{ 0x15, 2, 0x25, 0, 0x18, 1, 'x', 0 };
+    const no_rows = [_]u8{ 0x16, 0, 0 };
+    const footer = version_1 ++ no_row_groups ++ schema_of_two_nodes ++ root ++ required_int32_x ++ no_rows;
     var bytes: [12 + footer.len]u8 = undefined;
     @memcpy(bytes[0..4], "PAR1");
     @memcpy(bytes[4..][0..footer.len], &footer);
@@ -206,21 +198,18 @@ test "[integration] - [footer]: accepts row groups before the schema" {
 }
 
 test "[failure] - [footer]: rejects a column chunk with values and a zero declared size" {
-    // Byte 729 of snappy_v1.parquet is column `b`'s total_compressed_size (49).
-    // Zeroed, the footer declares an empty chunk for 8 values. parquet-rs and
-    // PyArrow read no rows of `b`; zparq refuses the file at open.
     var bytes: [support.fixtures.snappy_v1.len]u8 = support.fixtures.snappy_v1.*;
-    try std.testing.expectEqual(@as(u8, 0x62), bytes[729]);
-    bytes[729] = 0;
+    const declared_size_of_b = 729;
+    try std.testing.expectEqual(@as(u8, 2 * 49), bytes[declared_size_of_b]);
+    bytes[declared_size_of_b] = 0;
     try std.testing.expectError(error.InvalidMetadata, zparq.openBuffer(std.testing.allocator, &bytes, .{}));
 }
 
 test "[integration] - [footer]: a wrong file row count reads as the sum of the row groups" {
-    // Byte 721 of flat_plain.parquet is the file's num_rows (8). Declared as 7, the
-    // footer disagrees with its one row group, which holds 8 rows and reads whole.
     var bytes: [support.fixtures.flat_plain.len]u8 = support.fixtures.flat_plain.*;
-    try std.testing.expectEqual(@as(u8, 0x10), bytes[721]);
-    bytes[721] = 0x0e;
+    const rows_of_the_file = 721;
+    try std.testing.expectEqual(@as(u8, 2 * 8), bytes[rows_of_the_file]);
+    bytes[rows_of_the_file] = 2 * 7;
     var reader = try zparq.openBuffer(std.testing.allocator, &bytes, .{});
     defer reader.deinit();
     try std.testing.expectEqual(@as(i64, 8), reader.metadata.num_rows);
@@ -235,9 +224,8 @@ test "[failure] - [footer]: frees partial state on every allocation failure" {
 }
 
 test "[failure] - [footer]: refuses parsed metadata past its limits" {
-    // A 64-byte budget cannot hold the nested schema's tables, nor two elements its
-    // schema, and the default limits read the same bytes.
-    var options: zparq.ReaderOptions = .{ .limits = .{ .max_metadata_bytes = 64 } };
+    const less_than_its_tables = 64;
+    var options: zparq.ReaderOptions = .{ .limits = .{ .max_metadata_bytes = less_than_its_tables } };
     try std.testing.expectError(error.MetadataTooLarge, zparq.openBuffer(std.testing.allocator, nested, options));
     options.limits = .{ .max_schema_elements = 2 };
     try std.testing.expectError(error.MetadataTooLarge, zparq.openBuffer(std.testing.allocator, nested, options));
@@ -246,7 +234,6 @@ test "[failure] - [footer]: refuses parsed metadata past its limits" {
     reader.deinit();
 }
 
-/// Checks that the error set `Set` has a member for each of `names`.
 fn expectErrorMembers(comptime Set: type, names: []const []const u8) !void {
     const members = support.errorNames(Set) orelse return error.TestUnexpectedResult;
     for (names) |name| {
@@ -270,7 +257,6 @@ test "[unit] - [public API]: each error set names the errors the API reference l
     try expectErrorMembers(zparq.writer.RecordWriteError, &.{ "InvalidArray", "UnsupportedType", "GroupTooLarge", "StreamFailed" });
 }
 
-/// Opens a copy of `nested` whose footer has up to four damaged bytes.
 fn damageFooter(_: void, smith: *std.testing.Smith) anyerror!void {
     var copy = nested[0..nested.len].*;
     const len = std.mem.readInt(u32, copy[copy.len - 8 ..][0..4], .little);

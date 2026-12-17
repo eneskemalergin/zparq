@@ -46,93 +46,6 @@ const continuation: u32 = 0xFFFF_FFFF;
 
 const read_chunk = 1024 * 1024;
 
-const zero_offsets: [2]u64 = .{ 0, 0 };
-
-const Body = struct {
-    allocator: std.mem.Allocator,
-    refs: usize,
-    bytes: []align(8) u8,
-
-    fn wrap(allocator: std.mem.Allocator, bytes: []align(8) u8) ReadError!*Body {
-        errdefer allocator.free(bytes);
-        const body = try allocator.create(Body);
-        body.* = .{ .allocator = allocator, .refs = 1, .bytes = bytes };
-        return body;
-    }
-
-    fn retain(body: *Body) *Body {
-        body.refs += 1;
-        return body;
-    }
-
-    fn release(body: *Body) void {
-        body.refs -= 1;
-        if (body.refs != 0) return;
-        const allocator = body.allocator;
-        allocator.free(body.bytes);
-        allocator.destroy(body);
-    }
-};
-
-const BatchMemory = struct {
-    allocator: std.mem.Allocator,
-    arena: std.heap.ArenaAllocator,
-    bodies: std.ArrayList(*Body) = .empty,
-    built: usize = 0,
-    refs: usize = 0,
-
-    fn create(allocator: std.mem.Allocator) ReadError!*BatchMemory {
-        const block = try allocator.create(BatchMemory);
-        block.* = .{ .allocator = allocator, .arena = .init(allocator) };
-        return block;
-    }
-
-    fn discard(block: *BatchMemory) void {
-        block.releaseBodies();
-        block.arena.deinit();
-        block.allocator.destroy(block);
-    }
-
-    fn releaseBodies(block: *BatchMemory) void {
-        for (block.bodies.items) |body| body.release();
-        block.bodies.deinit(block.allocator);
-    }
-
-    fn release(block: *BatchMemory) void {
-        block.refs -= 1;
-        if (block.refs != 0) return;
-        block.releaseBodies();
-        const allocator = block.allocator;
-        block.arena.deinit();
-        allocator.destroy(block);
-    }
-};
-
-const Frame = struct {
-    allocator: std.mem.Allocator,
-    metadata: []align(8) u8,
-    message: Message,
-    body: *Body,
-
-    fn deinit(frame: *Frame) void {
-        frame.body.release();
-        frame.allocator.free(frame.metadata);
-    }
-};
-
-const LoadedBatch = struct {
-    length: usize,
-    nodes: []const FieldNode,
-    buffers: []BufferSpan,
-    variadic: []const i64,
-};
-
-const LoadedDictionary = struct {
-    id: i64,
-    batch: LoadedBatch,
-    body: *Body,
-};
-
 pub const StreamReader = struct {
     allocator: std.mem.Allocator,
     source: *std.Io.Reader,
@@ -155,19 +68,14 @@ pub const StreamReader = struct {
         if (frame.message.kind != .schema) return error.InvalidStream;
         var budget: memory.Budget = .{ .used = 0, .limit = options.max_message_metadata_bytes };
         var charge: memory.BudgetAllocator = .{ .backing = self.arena.allocator(), .budget = &budget };
-        self.fields = decodeFields(charge.allocator(), frame.message.header) catch |err| {
+        self.fields = readSchema(charge.allocator(), frame.message.header) catch |err| {
             return if (err == error.OutOfMemory and budget.denied) error.MetadataTooLarge else err;
         };
         return self;
     }
 
     pub fn deinit(self: *StreamReader) void {
-        for (self.dictionaries.items) |dictionary| {
-            dictionary.body.release();
-            self.allocator.free(dictionary.batch.nodes);
-            self.allocator.free(dictionary.batch.buffers);
-            self.allocator.free(dictionary.batch.variadic);
-        }
+        for (self.dictionaries.items) |*dictionary| dictionary.batch.deinit(self.allocator);
         self.dictionaries.deinit(self.allocator);
         self.arena.deinit();
         self.* = undefined;
@@ -175,32 +83,19 @@ pub const StreamReader = struct {
 
     pub fn arrowSchema(self: *StreamReader) ReadError!arrow.Schema {
         if (self.state != .open) return error.InvalidState;
-        const block = try BatchMemory.create(self.allocator);
-        errdefer block.discard();
-        const arena = block.arena.allocator();
-        const children = try arena.alloc(*arrow.Schema, self.fields.len);
-        for (self.fields, children) |*field, *slot| slot.* = try schemaOf(block, field, 1);
-        block.built += 1;
-        block.refs = block.built;
-        return .{
-            .format = "+s",
-            .name = "",
-            .n_children = @intCast(children.len),
-            .children = if (children.len == 0) null else children.ptr,
-            .release = releaseSchema,
-            .private_data = block,
-        };
+        const owner = try arrow.SchemaOwner.create(self.allocator);
+        errdefer owner.destroy();
+        var schema = try owner.add("+s", "");
+        try exportFields(owner, &schema, self.fields);
+        return schema;
     }
 
     pub fn nextArray(self: *StreamReader) ReadError!?arrow.Array {
         if (self.state == .finished) return null;
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
-        while (true) {
-            var frame = (try self.readFrame()) orelse {
-                self.state = .finished;
-                return null;
-            };
+        while (try self.readFrame()) |next| {
+            var frame = next;
             defer frame.deinit();
             switch (frame.message.kind) {
                 .dictionary_batch => try self.storeDictionary(&frame),
@@ -208,16 +103,17 @@ pub const StreamReader = struct {
                 .schema, .none => return error.InvalidStream,
             }
         }
+        self.state = .finished;
+        return null;
     }
 
     fn readFrame(self: *StreamReader) ReadError!?Frame {
         if (self.messages_left) |left| {
-            if (left == 0) return self.finishFileMessages();
+            if (left == 0) return self.endFile();
             self.messages_left = left - 1;
         }
         if (!try self.hasInput()) return if (self.messages_left == null) null else error.TruncatedStream;
-        const marker = try self.takeU32();
-        if (marker != continuation) return error.InvalidStream;
+        if (try self.takeU32() != continuation) return error.InvalidStream;
         const length = try self.takeU32();
         if (length == 0) return null;
         if (length > self.options.max_message_metadata_bytes) return error.MetadataTooLarge;
@@ -226,9 +122,8 @@ pub const StreamReader = struct {
         errdefer self.allocator.free(metadata);
         const message = try readMessage(metadata);
         if (message.body_length > self.options.max_message_body_bytes) return error.BodyTooLarge;
-        const body_length: usize = @intCast(message.body_length);
-        if (body_length % 8 != 0) return error.InvalidStream;
-        const body = try Body.wrap(self.allocator, try self.readBytes(body_length));
+        if (@rem(message.body_length, 8) != 0) return error.InvalidStream;
+        const body = try Body.wrap(self.allocator, try self.readBytes(@intCast(message.body_length)));
         return .{ .allocator = self.allocator, .metadata = metadata, .message = message, .body = body };
     }
 
@@ -238,402 +133,298 @@ pub const StreamReader = struct {
         var filled: usize = 0;
         while (filled < length) {
             if (filled == bytes.len) bytes = try self.allocator.realloc(bytes, @min(length, 2 * bytes.len));
-            self.source.readSliceAll(bytes[filled..]) catch |err| return mapReadError(err);
+            self.source.readSliceAll(bytes[filled..]) catch |err| return truncated(err);
             filled = bytes.len;
         }
         return bytes;
     }
 
     fn takeU32(self: *StreamReader) ReadError!u32 {
-        return self.source.takeInt(u32, .little) catch |err| mapReadError(err);
+        return self.source.takeInt(u32, .little) catch |err| truncated(err);
     }
 
-    fn finishFileMessages(self: *StreamReader) ReadError!?Frame {
+    fn endFile(self: *StreamReader) ReadError!?Frame {
         if (!try self.hasInput()) return null;
-        if (try self.takeU32() != continuation) return error.InvalidStream;
-        if (try self.takeU32() != 0) return error.InvalidStream;
-        if (try self.hasInput()) return error.InvalidStream;
+        if (try self.takeU32() != continuation or try self.takeU32() != 0 or try self.hasInput()) return error.InvalidStream;
         return null;
     }
 
     fn hasInput(self: *StreamReader) ReadError!bool {
-        _ = self.source.peekByte() catch |err| switch (err) {
-            error.EndOfStream => return false,
-            error.ReadFailed => return error.ReadFailed,
-        };
+        _ = self.source.peekByte() catch |err| return if (err == error.EndOfStream) false else error.ReadFailed;
         return true;
     }
 
-    fn batchBody(self: *StreamReader, frame: *Frame, view: BatchView, batch: LoadedBatch) ReadError!*Body {
-        const codec = view.codec orelse return frame.body.retain();
-        const bytes = try decodeBody(self.allocator, codec, frame.body.bytes, batch.buffers, self.options.max_message_body_bytes);
-        return Body.wrap(self.allocator, bytes);
-    }
-
     fn storeDictionary(self: *StreamReader, frame: *Frame) ReadError!void {
-        const view = try DictionaryView.decode(frame.message.header);
-        if (view.is_delta) return error.UnsupportedType;
-        const batch = try copyBatch(self.allocator, view.batch);
-        errdefer freeBatch(self.allocator, batch);
-        const body = try self.batchBody(frame, view.batch, batch);
-        errdefer body.release();
-        for (self.dictionaries.items) |*entry| {
-            if (entry.id != view.id) continue;
-            freeBatch(self.allocator, entry.batch);
-            entry.body.release();
-            entry.* = .{ .id = view.id, .batch = batch, .body = body };
-            return;
-        }
-        try self.dictionaries.append(self.allocator, .{ .id = view.id, .batch = batch, .body = body });
+        const table = frame.message.header;
+        if ((try table.scalar(u8, 2, 0)) != 0) return error.UnsupportedType;
+        const id = try table.scalar(i64, 0, 0);
+        var batch: LoadedBatch = try .load(self.allocator, (try table.table(1)) orelse return error.InvalidSchema, frame.body, self.options.max_message_body_bytes);
+        errdefer batch.deinit(self.allocator);
+        const known = findDictionary(self.dictionaries.items, id) orelse return self.dictionaries.append(self.allocator, .{ .id = id, .batch = batch });
+        known.batch.deinit(self.allocator);
+        known.batch = batch;
     }
 
     fn buildRecord(self: *StreamReader, frame: *Frame) ReadError!arrow.Array {
-        const view = try BatchView.decode(frame.message.header);
-        const length = std.math.cast(usize, view.length) orelse return error.Overflow;
-        const batch = try copyBatch(self.allocator, view);
-        defer freeBatch(self.allocator, batch);
-        const block = try BatchMemory.create(self.allocator);
-        errdefer block.discard();
-        const body = try self.batchBody(frame, view, batch);
-        block.bodies.append(self.allocator, body) catch |err| {
-            body.release();
-            return err;
-        };
-        var ctx: Context = .{
-            .arena = block.arena.allocator(),
-            .block = block,
-            .body = body.bytes,
-            .batch = batch,
-            .dictionaries = self.dictionaries.items,
-        };
-        const children = try ctx.arena.alloc(*arrow.Array, self.fields.len);
-        for (self.fields, children) |*field, *slot| slot.* = try ctx.describe(field, length, 0);
-        try ctx.finish();
-        const root = try ctx.arena.create(arrow.Array);
-        block.built += 1;
-        root.* = .{
-            .length = @intCast(length),
-            .null_count = 0,
-            .n_buffers = 1,
-            .buffers = &root_buffer,
-            .n_children = @intCast(children.len),
-            .children = if (children.len == 0) null else children.ptr,
-            .release = releaseArray,
-            .private_data = block,
-        };
-        block.refs = block.built;
-        return root.*;
+        var batch: LoadedBatch = try .load(self.allocator, frame.message.header, frame.body, self.options.max_message_body_bytes);
+        defer batch.deinit(self.allocator);
+        const owner = try ArrayOwner.create(self.allocator);
+        errdefer owner.destroy();
+        try owner.keep(batch.body);
+        var cursor: BatchCursor = .{ .owner = owner, .batch = &batch, .dictionaries = self.dictionaries.items };
+        const children = try cursor.takeFields(self.fields, batch.length);
+        try cursor.finish();
+        return owner.add(&.{null}, children, batch.length, 0);
     }
 };
 
-const root_buffer: [1]?*const anyopaque = .{null};
+fn truncated(err: error{ EndOfStream, ReadFailed }) ReadError {
+    return if (err == error.EndOfStream) error.TruncatedStream else error.ReadFailed;
+}
 
-const Context = struct {
-    arena: std.mem.Allocator,
-    block: *BatchMemory,
-    body: []const u8,
-    batch: LoadedBatch,
-    next_node: usize = 0,
-    next_buffer: usize = 0,
-    next_variadic: usize = 0,
-    dictionaries: []const LoadedDictionary,
+const Body = struct {
+    allocator: std.mem.Allocator,
+    references: usize = 1,
+    bytes: []align(8) u8,
 
-    fn describe(ctx: *Context, field: *const Field, expected: ?usize, depth: usize) ReadError!*arrow.Array {
-        if (depth > max_depth) return error.UnsupportedType;
-        const node = try ctx.takeNode();
-        const length = std.math.cast(usize, node.length) orelse return error.InvalidArray;
-        if (expected) |want| if (length != want) return error.InvalidArray;
-        const nulls = std.math.cast(usize, node.null_count) orelse return error.InvalidArray;
-        if (nulls > length) return error.InvalidArray;
-        if (field.dictionary) |dictionary| return ctx.describeDictionary(field, dictionary, length, nulls);
-        var buffers: [3]?*const anyopaque = @splat(null);
-        var count: usize = 0;
-        var children: []*arrow.Array = &.{};
-        var extra_buffers: []?*const anyopaque = &.{};
-        switch (field.type) {
-            .bool => {
-                buffers[0] = try ctx.validity(length, nulls);
-                buffers[1] = try ctx.bitmap(length);
-                count = 2;
-            },
-            .int, .float, .decimal, .date, .time, .timestamp, .fixed_binary => {
-                buffers[0] = try ctx.validity(length, nulls);
-                buffers[1] = try ctx.fixed(length, try fixedWidth(field.type));
-                count = 2;
-            },
-            .binary, .utf8, .large_binary, .large_utf8 => {
-                const wide = field.type == .large_binary or field.type == .large_utf8;
-                buffers[0] = try ctx.validity(length, nulls);
-                const span = try ctx.offsets(length, wide);
-                const data = try ctx.takeBytes();
-                if (span.end > data.len) return error.InvalidArray;
-                buffers[1] = span.pointer;
-                buffers[2] = @ptrCast(data.ptr);
-                count = 3;
-            },
-            .binary_view, .utf8_view => {
-                buffers[0] = try ctx.validity(length, nulls);
-                const view_ptr = try ctx.views(length);
-                const variadic = try ctx.takeVariadic();
-                const data_buffers = try ctx.arena.alloc(?*const anyopaque, variadic + 3);
-                const sizes = try ctx.arena.alloc(i64, variadic);
-                data_buffers[0] = buffers[0];
-                data_buffers[1] = view_ptr;
-                for (0..variadic) |i| {
-                    const data = try ctx.takeBytes();
-                    data_buffers[2 + i] = @ptrCast(data.ptr);
-                    sizes[i] = @intCast(data.len);
-                }
-                const view_bytes: [*]const u8 = @ptrCast(view_ptr);
-                try checkReadViews(view_bytes[0 .. length * arrow.view_bytes], sizes);
-                data_buffers[2 + variadic] = @ptrCast(sizes.ptr);
-                extra_buffers = data_buffers;
-                count = variadic + 3;
-            },
-            .list, .large_list, .map => {
-                buffers[0] = try ctx.validity(length, nulls);
-                const span = try ctx.offsets(length, field.type == .large_list);
-                buffers[1] = span.pointer;
-                count = 2;
-                if (field.children.len != 1) return error.InvalidSchema;
-                const child = try ctx.arena.alloc(*arrow.Array, 1);
-                child[0] = try ctx.describe(&field.children[0], null, depth + 1);
-                if (@as(i64, @intCast(span.end)) > child[0].length) return error.InvalidArray;
-                children = child;
-            },
-            .struct_ => {
-                buffers[0] = try ctx.validity(length, nulls);
-                count = 1;
-                children = try ctx.arena.alloc(*arrow.Array, field.children.len);
-                for (field.children, children) |*child_field, *slot| {
-                    slot.* = try ctx.describe(child_field, length, depth + 1);
-                }
-            },
-        }
-        if (extra_buffers.len != 0) {
-            return ctx.newArray(extra_buffers, children, length, nulls);
-        }
-        return ctx.newArray(buffers[0..count], children, length, nulls);
+    fn wrap(allocator: std.mem.Allocator, bytes: []align(8) u8) error{OutOfMemory}!*Body {
+        errdefer allocator.free(bytes);
+        const body = try allocator.create(Body);
+        body.* = .{ .allocator = allocator, .bytes = bytes };
+        return body;
     }
 
-    fn describeDictionary(ctx: *Context, field: *const Field, dictionary: Dictionary, length: usize, nulls: usize) ReadError!*arrow.Array {
-        const entry = findDictionary(ctx.dictionaries, dictionary.id) orelse return error.InvalidStream;
-        const width = try fixedWidth(dictionary.index);
-        const signed = dictionary.index.int.signed;
-        const valid_ptr = try ctx.validity(length, nulls);
-        const indices = try ctx.fixed(length, width);
-        const values: i64 = @intCast(entry.batch.length);
-        if (indices) |raw_indices| {
-            const raw: [*]const u8 = @ptrCast(raw_indices);
-            for (0..length) |i| {
-                if (valid_ptr) |raw_validity| {
-                    const valid = @as([*]const u8, @ptrCast(raw_validity));
-                    if (!bits.get(valid[0 .. (length + 7) / 8], i)) continue;
-                }
-                const index = readIndex(raw[i * width ..][0..width], signed);
-                if (index < 0 or index >= values) return error.InvalidArray;
-            }
-        }
-        var value_field = field.*;
-        value_field.dictionary = null;
-        var dictionary_context: Context = .{
-            .arena = ctx.arena,
-            .block = ctx.block,
-            .body = entry.body.bytes,
-            .batch = entry.batch,
-            .dictionaries = ctx.dictionaries,
-        };
-        const dictionary_array = try dictionary_context.describe(&value_field, entry.batch.length, 0);
-        try dictionary_context.finish();
-        const body = entry.body.retain();
-        ctx.block.bodies.append(ctx.block.allocator, body) catch |err| {
-            body.release();
-            return err;
-        };
-        const buffers = [2]?*const anyopaque{ valid_ptr, indices };
-        const array = try ctx.newArray(&buffers, try ctx.arena.alloc(*arrow.Array, 0), length, nulls);
-        array.dictionary = dictionary_array;
-        return array;
-    }
-
-    fn takeNode(ctx: *Context) ReadError!FieldNode {
-        if (ctx.next_node >= ctx.batch.nodes.len) return error.InvalidStream;
-        ctx.next_node += 1;
-        const node = ctx.batch.nodes[ctx.next_node - 1];
-        if (node.length < 0 or node.null_count < 0) return error.InvalidArray;
-        return node;
-    }
-
-    fn takeBytes(ctx: *Context) ReadError![]const u8 {
-        if (ctx.next_buffer >= ctx.batch.buffers.len) return error.InvalidStream;
-        const span = ctx.batch.buffers[ctx.next_buffer];
-        ctx.next_buffer += 1;
-        if (span.offset < 0 or span.length < 0) return error.InvalidStream;
-        const offset: usize = @intCast(span.offset);
-        const length: usize = @intCast(span.length);
-        const end = std.math.add(usize, offset, length) catch return error.InvalidStream;
-        if (end > ctx.body.len) return error.InvalidStream;
-        return ctx.body[offset..end];
-    }
-
-    fn takeVariadic(ctx: *Context) ReadError!usize {
-        if (ctx.next_variadic >= ctx.batch.variadic.len) return error.InvalidStream;
-        ctx.next_variadic += 1;
-        const count = ctx.batch.variadic[ctx.next_variadic - 1];
-        if (count < 0) return error.InvalidStream;
-        const remaining = ctx.batch.buffers.len - ctx.next_buffer;
-        if (count > remaining) return error.InvalidStream;
-        return @intCast(count);
-    }
-
-    fn validity(ctx: *Context, length: usize, nulls: usize) ReadError!?*const anyopaque {
-        const bytes = try ctx.takeBytes();
-        if (bytes.len == 0) {
-            if (nulls != 0) return error.InvalidArray;
-            return null;
-        }
-        if (bytes.len < (length + 7) / 8) return error.InvalidArray;
-        if (length - bits.count(bytes, 0, length) != nulls) return error.InvalidArray;
-        return bytes.ptr;
-    }
-
-    fn bitmap(ctx: *Context, length: usize) ReadError!?*const anyopaque {
-        const bytes = try ctx.takeBytes();
-        if (bytes.len < (length + 7) / 8) return error.InvalidArray;
-        if (length == 0) return null;
-        return bytes.ptr;
-    }
-
-    fn fixed(ctx: *Context, length: usize, width: usize) ReadError!?*const anyopaque {
-        const bytes = try ctx.takeBytes();
-        const need = std.math.mul(usize, length, width) catch return error.Overflow;
-        if (bytes.len < need) return error.InvalidArray;
-        if (length == 0) return null;
-        return bytes.ptr;
-    }
-
-    fn offsets(ctx: *Context, length: usize, wide: bool) ReadError!Offsets {
-        const width: usize = if (wide) 8 else 4;
-        const bytes = try ctx.takeBytes();
-        const entries = length + 1;
-        const need = std.math.mul(usize, entries, width) catch return error.Overflow;
-        if (bytes.len < need) return error.InvalidArray;
-        const first = readOffset(bytes, 0, wide);
-        if (first < 0) return error.InvalidArray;
-        var previous = first;
-        for (1..entries) |i| {
-            const value = readOffset(bytes, i, wide);
-            if (value < previous) return error.InvalidArray;
-            previous = value;
-        }
-        return .{ .pointer = bytes.ptr, .end = @intCast(previous) };
-    }
-
-    fn views(ctx: *Context, length: usize) ReadError!*const anyopaque {
-        const bytes = try ctx.takeBytes();
-        const need = std.math.mul(usize, length, arrow.view_bytes) catch return error.Overflow;
-        if (bytes.len < need) return error.InvalidArray;
-        if (length == 0) return &zero_offsets;
-        return bytes.ptr;
-    }
-
-    fn finish(ctx: *Context) ReadError!void {
-        if (ctx.next_node != ctx.batch.nodes.len or ctx.next_buffer != ctx.batch.buffers.len or ctx.next_variadic != ctx.batch.variadic.len) return error.InvalidStream;
-    }
-
-    fn newArray(ctx: *Context, buffers_in: []const ?*const anyopaque, children: []*arrow.Array, length: usize, nulls: usize) ReadError!*arrow.Array {
-        const array = try ctx.arena.create(arrow.Array);
-        ctx.block.built += 1;
-        const buffers = try ctx.arena.dupe(?*const anyopaque, buffers_in);
-        array.* = .{
-            .length = @intCast(length),
-            .null_count = @intCast(nulls),
-            .n_buffers = @intCast(buffers.len),
-            .buffers = buffers.ptr,
-            .n_children = @intCast(children.len),
-            .children = if (children.len == 0) null else children.ptr,
-            .release = releaseArray,
-            .private_data = ctx.block,
-        };
-        return array;
+    fn release(body: *Body) void {
+        body.references -= 1;
+        if (body.references > 0) return;
+        const allocator = body.allocator;
+        allocator.free(body.bytes);
+        allocator.destroy(body);
     }
 };
 
-const Offsets = struct { pointer: ?*const anyopaque, end: usize };
+const Frame = struct {
+    allocator: std.mem.Allocator,
+    metadata: []align(8) u8,
+    message: Message,
+    body: *Body,
 
-fn findDictionary(dictionaries: []const LoadedDictionary, id: i64) ?LoadedDictionary {
-    for (dictionaries) |entry| if (entry.id == id) return entry;
+    fn deinit(frame: *Frame) void {
+        frame.body.release();
+        frame.allocator.free(frame.metadata);
+    }
+};
+
+const LoadedBatch = struct {
+    length: usize,
+    nodes: []Node = &.{},
+    buffers: []Span = &.{},
+    variadic: []Count = &.{},
+    body: *Body,
+
+    fn load(allocator: std.mem.Allocator, table: Table, body: *Body, most_bytes: usize) ReadError!LoadedBatch {
+        const length = try table.scalar(i64, 0, 0);
+        if (length < 0) return error.InvalidSchema;
+        var batch: LoadedBatch = .{ .length = std.math.cast(usize, length) orelse return error.Overflow, .body = body };
+        body.references += 1;
+        errdefer batch.deinit(allocator);
+        batch.nodes = try readStructs(Node, allocator, (try table.vector(1)) orelse return error.InvalidSchema);
+        batch.buffers = try readStructs(Span, allocator, (try table.vector(2)) orelse return error.InvalidSchema);
+        if (try table.vector(4)) |counts| batch.variadic = try readStructs(Count, allocator, counts);
+        if (try table.table(3)) |compression| {
+            if ((try compression.scalar(u8, 1, 0)) != 0) return error.UnsupportedType;
+            const codec = std.enums.fromInt(BodyCodec, try compression.scalar(u8, 0, 0)) orelse return error.UnsupportedType;
+            const decoded = try Body.wrap(allocator, try decodeBody(allocator, codec, body.bytes, batch.buffers, most_bytes));
+            batch.body.release();
+            batch.body = decoded;
+        }
+        return batch;
+    }
+
+    fn deinit(batch: *LoadedBatch, allocator: std.mem.Allocator) void {
+        batch.body.release();
+        allocator.free(batch.nodes);
+        allocator.free(batch.buffers);
+        allocator.free(batch.variadic);
+    }
+};
+
+const LoadedDictionary = struct { id: i64, batch: LoadedBatch };
+
+fn findDictionary(dictionaries: []LoadedDictionary, id: i64) ?*LoadedDictionary {
+    for (dictionaries) |*dictionary| if (dictionary.id == id) return dictionary;
     return null;
 }
 
-fn readOffset(bytes: []const u8, index: usize, wide: bool) i64 {
-    if (wide) return std.mem.readInt(i64, bytes[index * 8 ..][0..8], .little);
-    return std.mem.readInt(i32, bytes[index * 4 ..][0..4], .little);
-}
-
-fn readIndex(bytes: []const u8, signed: bool) i64 {
-    return switch (bytes.len) {
-        1 => if (signed) @as(i64, std.mem.readInt(i8, bytes[0..1], .little)) else @as(i64, bytes[0]),
-        2 => if (signed) @as(i64, std.mem.readInt(i16, bytes[0..2], .little)) else @as(i64, std.mem.readInt(u16, bytes[0..2], .little)),
-        4 => if (signed) @as(i64, std.mem.readInt(i32, bytes[0..4], .little)) else @as(i64, std.mem.readInt(u32, bytes[0..4], .little)),
-        else => if (signed) std.mem.readInt(i64, bytes[0..8], .little) else std.math.cast(i64, std.mem.readInt(u64, bytes[0..8], .little)) orelse -1,
-    };
-}
-
-fn checkReadViews(views: []const u8, sizes: []const i64) ReadError!void {
-    var i: usize = 0;
-    while (i < views.len) : (i += arrow.view_bytes) {
-        const view = views[i..][0..arrow.view_bytes];
-        const length = std.mem.readInt(i32, view[0..4], .little);
-        if (length < 0) return error.InvalidArray;
-        if (length <= arrow.view_inline_max) continue;
-        const buffer = std.mem.readInt(i32, view[8..12], .little);
-        const offset = std.mem.readInt(i32, view[12..16], .little);
-        if (buffer < 0 or @as(usize, @intCast(buffer)) >= sizes.len) return error.InvalidArray;
-        if (offset < 0) return error.InvalidArray;
-        const end = std.math.add(i64, offset, length) catch return error.InvalidArray;
-        if (end > sizes[@intCast(buffer)]) return error.InvalidArray;
-    }
-}
-
-fn copyBatch(allocator: std.mem.Allocator, view: BatchView) ReadError!LoadedBatch {
-    const length = std.math.cast(usize, view.length) orelse return error.Overflow;
-    try view.nodes.requireExtent(16);
-    try view.buffers.requireExtent(16);
-    if (view.variadic) |vector| try vector.requireExtent(8);
-    const nodes = try allocator.alloc(FieldNode, view.nodes.count);
-    errdefer allocator.free(nodes);
-    for (nodes, 0..) |*node, i| node.* = try view.node(i);
-    const buffers = try allocator.alloc(BufferSpan, view.buffers.count);
-    errdefer allocator.free(buffers);
-    for (buffers, 0..) |*span, i| span.* = try view.buffer(i);
-    const variadic_count: usize = if (view.variadic) |vector| vector.count else 0;
-    const variadic = try allocator.alloc(i64, variadic_count);
-    errdefer allocator.free(variadic);
-    for (variadic, 0..) |*count, i| count.* = try view.variadicCount(i);
-    return .{ .length = length, .nodes = nodes, .buffers = buffers, .variadic = variadic };
-}
-
-fn freeBatch(allocator: std.mem.Allocator, batch: LoadedBatch) void {
-    allocator.free(batch.nodes);
-    allocator.free(batch.buffers);
-    allocator.free(batch.variadic);
-}
-
-fn mapReadError(err: anytype) ReadError {
-    return switch (err) {
-        error.EndOfStream => error.TruncatedStream,
-        error.ReadFailed => error.ReadFailed,
-    };
-}
-
-// --- C Stream export ---
-
-const StreamOwner = struct {
+const ArrayOwner = struct {
     allocator: std.mem.Allocator,
-    reader: StreamReader,
-    source: ?*std.Io.Reader = null,
-    last_error: ?[*:0]const u8 = null,
+    arena: std.heap.ArenaAllocator,
+    bodies: std.ArrayList(*Body) = .empty,
+    references: usize = 0,
+
+    fn create(allocator: std.mem.Allocator) error{OutOfMemory}!*ArrayOwner {
+        const owner = try allocator.create(ArrayOwner);
+        owner.* = .{ .allocator = allocator, .arena = .init(allocator) };
+        return owner;
+    }
+
+    fn destroy(owner: *ArrayOwner) void {
+        const allocator = owner.allocator;
+        for (owner.bodies.items) |body| body.release();
+        owner.arena.deinit();
+        allocator.destroy(owner);
+    }
+
+    pub fn release(owner: *ArrayOwner) void {
+        owner.references -= 1;
+        if (owner.references == 0) owner.destroy();
+    }
+
+    fn keep(owner: *ArrayOwner, body: *Body) error{OutOfMemory}!void {
+        try owner.bodies.append(owner.arena.allocator(), body);
+        body.references += 1;
+    }
+
+    fn add(owner: *ArrayOwner, buffers: []const ?*const anyopaque, children: []*arrow.Array, length: usize, nulls: usize) error{OutOfMemory}!arrow.Array {
+        const kept = try owner.arena.allocator().dupe(?*const anyopaque, buffers);
+        owner.references += 1;
+        return .{
+            .length = @intCast(length),
+            .null_count = @intCast(nulls),
+            .n_buffers = @intCast(kept.len),
+            .buffers = kept.ptr,
+            .n_children = @intCast(children.len),
+            .children = if (children.len == 0) null else children.ptr,
+            .release = arrow.releaseWith(arrow.Array, ArrayOwner),
+            .private_data = owner,
+        };
+    }
+};
+
+const no_views: [arrow.view_bytes]u8 align(8) = @splat(0);
+
+const BatchCursor = struct {
+    owner: *ArrayOwner,
+    batch: *const LoadedBatch,
+    dictionaries: []LoadedDictionary,
+    node: usize = 0,
+    buffer: usize = 0,
+    variadic: usize = 0,
+
+    fn takeFields(cursor: *BatchCursor, fields: []const Field, length: ?usize) ReadError![]*arrow.Array {
+        const arena = cursor.owner.arena.allocator();
+        const arrays = try arena.alloc(*arrow.Array, fields.len);
+        for (fields, arrays) |*field, *array| {
+            array.* = try arena.create(arrow.Array);
+            array.*.* = try cursor.takeField(field, length);
+        }
+        return arrays;
+    }
+
+    fn takeField(cursor: *BatchCursor, field: *const Field, expected: ?usize) ReadError!arrow.Array {
+        if (cursor.node == cursor.batch.nodes.len) return error.InvalidStream;
+        const node = cursor.batch.nodes[cursor.node];
+        cursor.node += 1;
+        const length = std.math.cast(usize, node.length) orelse return error.InvalidArray;
+        const nulls = std.math.cast(usize, node.null_count) orelse return error.InvalidArray;
+        if (nulls > length or length != expected orelse length) return error.InvalidArray;
+        const arena = cursor.owner.arena.allocator();
+        var buffers: std.ArrayList(?*const anyopaque) = .empty;
+        try buffers.append(arena, try cursor.takeValidity(length, nulls));
+        var children: []*arrow.Array = &.{};
+        if (field.dictionary) |dictionary| {
+            const indices = try cursor.takeSlots(length, dictionary.index.width);
+            try buffers.append(arena, if (length == 0) null else indices.ptr);
+            var array = try cursor.owner.add(buffers.items, children, length, nulls);
+            array.dictionary = try cursor.entriesOf(field, dictionary, indices, buffers.items[0], length);
+            return array;
+        }
+        switch (field.format.store) {
+            .boolean, .fixed => {
+                const slots = if (field.format.store == .fixed) try cursor.takeSlots(length, field.format.width) else try cursor.takeSlots(length / 8 + @intFromBool(length % 8 != 0), 1);
+                try buffers.append(arena, if (length == 0) null else slots.ptr);
+            },
+            .var32, .var64 => {
+                const offsets, const end = try cursor.takeOffsets(length, field.format.store == .var64);
+                const data = try cursor.takeBuffer();
+                if (end > data.len) return error.InvalidArray;
+                try buffers.appendSlice(arena, &.{ offsets, data.ptr });
+            },
+            .view => {
+                const views = try cursor.takeSlots(length, arrow.view_bytes);
+                if (cursor.variadic == cursor.batch.variadic.len) return error.InvalidStream;
+                const count = std.math.cast(usize, cursor.batch.variadic[cursor.variadic].count) orelse return error.InvalidStream;
+                cursor.variadic += 1;
+                if (count > cursor.batch.buffers.len - cursor.buffer) return error.InvalidStream;
+                const sizes = try arena.alloc(i64, count);
+                try buffers.append(arena, if (length == 0) &no_views else views.ptr);
+                for (sizes) |*size| {
+                    const data = try cursor.takeBuffer();
+                    size.* = @intCast(data.len);
+                    try buffers.append(arena, data.ptr);
+                }
+                try arrow.checkViews(views, sizes);
+                try buffers.append(arena, sizes.ptr);
+            },
+            .list32, .list64 => {
+                const offsets, const end = try cursor.takeOffsets(length, field.format.store == .list64);
+                try buffers.append(arena, offsets);
+                children = try cursor.takeFields(field.children, null);
+                if (end > children[0].length) return error.InvalidArray;
+            },
+            .structure => children = try cursor.takeFields(field.children, length),
+        }
+        return cursor.owner.add(buffers.items, children, length, nulls);
+    }
+
+    fn entriesOf(cursor: *BatchCursor, field: *const Field, dictionary: Dictionary, indices: []const u8, validity: ?*const anyopaque, length: usize) ReadError!*arrow.Array {
+        const entry = findDictionary(cursor.dictionaries, dictionary.id) orelse return error.InvalidStream;
+        const width = dictionary.index.width;
+        const signed = dictionary.index.code == 1;
+        for (0..length) |i| {
+            if (validity) |bitmap| if (!bits.get(@as([*]const u8, @ptrCast(bitmap))[0 .. i / 8 + 1], i)) continue;
+            const index = bits.loadBytes(indices[0 .. length * width], i * width, width);
+            if (index >= entry.batch.length or (signed and index >> @intCast(8 * width - 1) != 0)) return error.InvalidArray;
+        }
+        var values = field.*;
+        values.dictionary = null;
+        try cursor.owner.keep(entry.batch.body);
+        var of_entries: BatchCursor = .{ .owner = cursor.owner, .batch = &entry.batch, .dictionaries = cursor.dictionaries };
+        const arrays = try of_entries.takeFields(&.{values}, entry.batch.length);
+        try of_entries.finish();
+        return arrays[0];
+    }
+
+    fn finish(cursor: *const BatchCursor) ReadError!void {
+        const batch = cursor.batch;
+        if (cursor.node != batch.nodes.len or cursor.buffer != batch.buffers.len or cursor.variadic != batch.variadic.len) return error.InvalidStream;
+    }
+
+    fn takeBuffer(cursor: *BatchCursor) ReadError![]const u8 {
+        if (cursor.buffer == cursor.batch.buffers.len) return error.InvalidStream;
+        const span = cursor.batch.buffers[cursor.buffer];
+        cursor.buffer += 1;
+        return span.of(cursor.batch.body.bytes) orelse error.InvalidStream;
+    }
+
+    fn takeSlots(cursor: *BatchCursor, count: usize, width: usize) ReadError![]const u8 {
+        const bytes = try cursor.takeBuffer();
+        const size = std.math.mul(usize, count, width) catch return error.Overflow;
+        return if (bytes.len < size) error.InvalidArray else bytes[0..size];
+    }
+
+    fn takeValidity(cursor: *BatchCursor, length: usize, nulls: usize) ReadError!?*const anyopaque {
+        const bytes = try cursor.takeBuffer();
+        if (bytes.len == 0 and nulls == 0) return null;
+        if (bytes.len < (length + 7) / 8 or length - bits.count(bytes, 0, length) != nulls) return error.InvalidArray;
+        return bytes.ptr;
+    }
+
+    fn takeOffsets(cursor: *BatchCursor, length: usize, wide: bool) ReadError!struct { *const anyopaque, usize } {
+        const bytes = try cursor.takeSlots(length + 1, if (wide) 8 else 4);
+        const span = if (wide) arrow.spanOf(u64, std.mem.bytesAsSlice(u64, bytes)) else arrow.spanOf(u32, std.mem.bytesAsSlice(u32, bytes));
+        return .{ bytes.ptr, (span orelse return error.InvalidArray)[1] };
+    }
 };
 
 pub const FileReader = struct {
@@ -642,12 +433,23 @@ pub const FileReader = struct {
     stream: StreamReader,
 
     pub fn openBuffer(allocator: std.mem.Allocator, bytes: []const u8, options: ReaderOptions) ReadError!FileReader {
-        const region = try fileRegion(bytes);
+        const trailer = 4 + file_magic.len;
+        if (bytes.len < 8 + trailer) return error.InvalidStream;
+        if (!std.mem.startsWith(u8, bytes, file_magic) or !std.mem.endsWith(u8, bytes, file_magic)) return error.InvalidStream;
+        const footer_end = bytes.len - trailer;
+        const footer_length = std.mem.readInt(u32, bytes[footer_end..][0..4], .little);
+        if (footer_length > footer_end - 8) return error.InvalidStream;
+        const footer_start = footer_end - footer_length;
+        const footer = try rootOf(bytes[footer_start..footer_end]);
+        if ((try footer.table(1)) == null) return error.InvalidSchema;
+        var messages: usize = 1;
+        for (2..4) |blocks| if (try footer.vector(blocks)) |vector| {
+            messages += vector.count;
+        };
         const source = try allocator.create(std.Io.Reader);
         errdefer allocator.destroy(source);
-        source.* = std.Io.Reader.fixed(region.body);
-        const stream = try StreamReader.open(allocator, source, options, region.messages);
-        return .{ .allocator = allocator, .source = source, .stream = stream };
+        source.* = .fixed(bytes[8..footer_start]);
+        return .{ .allocator = allocator, .source = source, .stream = try .open(allocator, source, options, messages) };
     }
 
     pub fn deinit(self: *FileReader) void {
@@ -665,151 +467,35 @@ pub const FileReader = struct {
     }
 };
 
-const Region = struct { body: []const u8, messages: usize };
-
-fn fileRegion(bytes: []const u8) ReadError!Region {
-    const magic = "ARROW1";
-    const trailer = 10;
-    if (bytes.len < 8 + trailer) return error.InvalidStream;
-    if (!std.mem.eql(u8, bytes[0..magic.len], magic)) return error.InvalidStream;
-    if (!std.mem.eql(u8, bytes[bytes.len - magic.len ..], magic)) return error.InvalidStream;
-    const footer_length: usize = std.mem.readInt(u32, bytes[bytes.len - trailer ..][0..4], .little);
-    if (footer_length > bytes.len - 8 - trailer) return error.InvalidStream;
-    const footer_start = bytes.len - trailer - footer_length;
-    const footer = try FooterView.decode(bytes[footer_start .. bytes.len - trailer]);
-    const dictionaries = footer.dictionaries.count;
-    const records = footer.records.count;
-    return .{ .body = bytes[8..footer_start], .messages = 1 + dictionaries + records };
-}
-
 pub fn exportStream(reader: StreamReader) error{OutOfMemory}!arrow.Stream {
-    return exportOwned(reader, null);
+    return arrow.exportSource(reader.allocator, reader);
 }
 
 pub fn exportFileStream(file: FileReader) error{OutOfMemory}!arrow.Stream {
-    return exportOwned(file.stream, file.source);
+    return arrow.exportSource(file.allocator, file);
 }
 
-fn exportOwned(reader: StreamReader, source: ?*std.Io.Reader) error{OutOfMemory}!arrow.Stream {
-    const owner = try reader.allocator.create(StreamOwner);
-    owner.* = .{ .allocator = reader.allocator, .reader = reader, .source = source };
-    return .{ .get_schema = streamSchema, .get_next = streamNext, .get_last_error = streamLastError, .release = releaseStream, .private_data = owner };
-}
-
-fn streamOwner(stream: *arrow.Stream) *StreamOwner {
-    return @ptrCast(@alignCast(stream.private_data.?));
-}
-
-const streamStatus = arrow.streamStatus;
-
-fn streamSchema(stream: *arrow.Stream, schema: *arrow.Schema) callconv(.c) c_int {
-    schema.* = .{};
-    const owner = streamOwner(stream);
-    schema.* = owner.reader.arrowSchema() catch |err| {
-        owner.last_error = @errorName(err).ptr;
-        return streamStatus(err);
-    };
-    owner.last_error = null;
-    return 0;
-}
-
-fn streamNext(stream: *arrow.Stream, array: *arrow.Array) callconv(.c) c_int {
-    array.* = .{};
-    const owner = streamOwner(stream);
-    const next = owner.reader.nextArray() catch |err| {
-        owner.last_error = @errorName(err).ptr;
-        return streamStatus(err);
-    } orelse {
-        owner.last_error = null;
-        return 0;
-    };
-    array.* = next;
-    owner.last_error = null;
-    return 0;
-}
-
-fn streamLastError(stream: *arrow.Stream) callconv(.c) ?[*:0]const u8 {
-    return streamOwner(stream).last_error;
-}
-
-fn releaseStream(stream: *arrow.Stream) callconv(.c) void {
-    const owner = streamOwner(stream);
-    const allocator = owner.allocator;
-    owner.reader.deinit();
-    if (owner.source) |source| allocator.destroy(source);
-    allocator.destroy(owner);
-    stream.release = null;
-    stream.private_data = null;
-}
-
-// --- Descriptor release ---
-
-fn releaseArray(array: *arrow.Array) callconv(.c) void {
-    const block: *BatchMemory = @ptrCast(@alignCast(array.private_data.?));
-    arrow.releaseChildren(array);
-    array.release = null;
-    array.private_data = null;
-    block.release();
-}
-
-fn releaseSchema(schema: *arrow.Schema) callconv(.c) void {
-    const block: *BatchMemory = @ptrCast(@alignCast(schema.private_data.?));
-    arrow.releaseChildren(schema);
-    schema.release = null;
-    schema.private_data = null;
-    block.release();
-}
-
-// --- Schema descriptors ---
-
-fn schemaOf(block: *BatchMemory, field: *const Field, depth: usize) ReadError!*arrow.Schema {
-    if (depth > max_depth) return error.UnsupportedType;
-    const arena = block.arena.allocator();
-    const node = try arena.create(arrow.Schema);
-    block.built += 1;
-    var flags: i64 = if (field.nullable) 2 else 0;
-    const name = try arena.dupeSentinel(u8, field.name, 0);
-    if (field.dictionary) |dictionary| {
-        if (dictionary.ordered) flags |= 1;
-        const value = try arena.create(arrow.Schema);
-        block.built += 1;
-        const value_children = try schemasOf(block, field.children, depth);
-        value.* = .{
-            .format = (try formatOf(arena, field.type)).ptr,
-            .name = "",
-            .n_children = @intCast(value_children.len),
-            .children = if (value_children.len == 0) null else value_children.ptr,
-            .release = releaseSchema,
-            .private_data = block,
-        };
-        node.* = .{
-            .format = (try formatOf(arena, dictionary.index)).ptr,
-            .name = name.ptr,
-            .flags = flags,
-            .dictionary = value,
-            .release = releaseSchema,
-            .private_data = block,
-        };
-        return node;
+fn exportFields(owner: *arrow.SchemaOwner, parent: *arrow.Schema, fields: []const Field) error{OutOfMemory}!void {
+    if (fields.len == 0) return;
+    const arena = owner.arena.allocator();
+    const children = try arena.alloc(*arrow.Schema, fields.len);
+    parent.n_children = @intCast(fields.len);
+    parent.children = children.ptr;
+    for (fields, children) |field, *child| {
+        child.* = try arena.create(arrow.Schema);
+        child.*.* = try owner.add(if (field.dictionary) |dictionary| dictionary.index.text else field.format.text, field.name);
+        child.*.flags = 2 * @as(i64, @intFromBool(field.nullable));
+        if (field.dictionary) |dictionary| {
+            child.*.flags |= @intFromBool(dictionary.ordered);
+            const values = try arena.create(arrow.Schema);
+            values.* = try owner.add(field.format.text, "");
+            child.*.dictionary = values;
+            try exportFields(owner, values, field.children);
+        } else {
+            child.*.flags |= 4 * @as(i64, @intFromBool(field.keys_sorted));
+            try exportFields(owner, child.*, field.children);
+        }
     }
-    if (field.type == .map and field.type.map.keys_sorted) flags |= 4;
-    const children = try schemasOf(block, field.children, depth);
-    node.* = .{
-        .format = (try formatOf(arena, field.type)).ptr,
-        .name = name.ptr,
-        .flags = flags,
-        .n_children = @intCast(children.len),
-        .children = if (children.len == 0) null else children.ptr,
-        .release = releaseSchema,
-        .private_data = block,
-    };
-    return node;
-}
-
-fn schemasOf(block: *BatchMemory, fields: []const Field, depth: usize) ReadError![]*arrow.Schema {
-    const children = try block.arena.allocator().alloc(*arrow.Schema, fields.len);
-    for (fields, children) |*field, *slot| slot.* = try schemaOf(block, field, depth + 1);
-    return children;
 }
 
 // --- Writer ---
@@ -822,15 +508,13 @@ pub const WriterOptions = struct {
 
 const file_magic = "ARROW1";
 
-const Kind = enum { stream, file };
-
 pub const StreamWriter = struct {
     allocator: std.mem.Allocator,
     sink: *std.Io.Writer,
     arena: std.heap.ArenaAllocator,
     fields: []const Field,
     compression: ?BodyCodec,
-    kind: Kind,
+    is_file: bool,
     position: u64 = 0,
     dictionary_blocks: std.ArrayList(Block) = .empty,
     record_blocks: std.ArrayList(Block) = .empty,
@@ -838,95 +522,76 @@ pub const StreamWriter = struct {
     state: enum { open, failed, finished } = .open,
 
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) WriteError!StreamWriter {
-        return open(allocator, sink, schema, options, .stream);
+        return open(allocator, sink, schema, options, false);
     }
 
-    fn openFile(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) WriteError!StreamWriter {
-        return open(allocator, sink, schema, options, .file);
-    }
-
-    fn open(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions, kind: Kind) WriteError!StreamWriter {
+    fn open(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions, is_file: bool) WriteError!StreamWriter {
         var arena = std.heap.ArenaAllocator.init(allocator);
-        var next_id: i64 = 0;
-        const fields = topLevelFields(arena.allocator(), schema, &next_id) catch |err| {
+        const fields = fieldsOf(arena.allocator(), schema) catch |err| {
             arena.deinit();
             return err;
         };
-        var self: StreamWriter = .{ .allocator = allocator, .sink = sink, .arena = arena, .fields = fields, .compression = options.compression, .kind = kind };
+        var self: StreamWriter = .{ .allocator = allocator, .sink = sink, .arena = arena, .fields = fields, .compression = options.compression, .is_file = is_file };
         errdefer self.deinit();
-        if (kind == .file) {
-            try sink.writeAll(file_magic);
-            try sink.splatByteAll(0, 2);
-            self.position = 8;
-        }
-        const metadata = try schemaMessage(allocator, fields);
+        if (is_file) try self.write(&.{ file_magic, &.{ 0, 0 } });
+        const metadata = try messageOf(allocator, .schema, 0, writeSchema, .{fields});
         defer allocator.free(metadata);
         try self.emit(metadata, &.{});
         return self;
     }
 
     pub fn deinit(self: *StreamWriter) void {
-        self.dictionary_blocks.deinit(self.allocator);
-        self.record_blocks.deinit(self.allocator);
-        for (self.written.items) |item| self.allocator.free(item.body);
-        self.written.deinit(self.allocator);
+        for (self.written.items) |item| self.allocator.free(item.values);
+        inline for (.{ &self.dictionary_blocks, &self.record_blocks, &self.written }) |list| list.deinit(self.allocator);
         self.arena.deinit();
         self.* = undefined;
     }
 
-    fn emit(self: *StreamWriter, metadata: []const u8, pieces: []const []const u8) WriteError!void {
-        const sink = self.sink;
-        try sink.writeInt(u32, continuation, .little);
-        try sink.writeInt(u32, std.math.cast(u32, metadata.len) orelse return error.Overflow, .little);
-        try sink.writeAll(metadata);
-        var size: u64 = 8 + metadata.len;
-        for (pieces) |piece| {
-            try sink.writeAll(piece);
-            const padded = std.mem.alignForward(usize, piece.len, 8);
-            try sink.splatByteAll(0, padded - piece.len);
-            size += padded;
+    fn write(self: *StreamWriter, parts: []const []const u8) WriteError!void {
+        for (parts) |part| {
+            try self.sink.writeAll(part);
+            self.position += part.len;
         }
-        self.position += size;
+    }
+
+    fn emit(self: *StreamWriter, metadata: []const u8, pieces: []const []const u8) WriteError!void {
+        const length = std.math.cast(u32, metadata.len) orelse return error.Overflow;
+        try self.write(&.{ &littleBytes(continuation), &littleBytes(length), metadata });
+        const zeros: [7]u8 = @splat(0);
+        for (pieces) |piece| try self.write(&.{ piece, zeros[0 .. std.mem.alignForward(usize, piece.len, 8) - piece.len] });
     }
 
     pub fn writeArray(self: *StreamWriter, array: *const arrow.Array) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
-        if (array.n_children < 0 or @as(usize, @intCast(array.n_children)) != self.fields.len) return error.InvalidArray;
-        if (array.length < 0 or array.null_count > 0) return error.InvalidArray;
-        const length: usize = @intCast(array.length);
-        const root_offset = try nonNegative(array.offset);
+        if (array.null_count > 0) return error.InvalidArray;
+        const length = std.math.cast(usize, array.length) orelse return error.InvalidArray;
+        const start = std.math.cast(usize, array.offset) orelse return error.InvalidArray;
         var layout: Layout = .{ .allocator = self.allocator };
         defer layout.deinit();
-        for (self.fields, 0..) |*field, i| {
-            const child = try childArray(array, i);
-            const start = try addOffset(root_offset, child.offset);
-            try layout.add(field, child, start, length);
+        try layout.addChildren(self.fields, array, start, length);
+        for (layout.dictionaries.items) |pending| {
+            var entries: Layout = .{ .allocator = self.allocator };
+            defer entries.deinit();
+            const count = std.math.cast(usize, pending.array.length) orelse return error.InvalidArray;
+            try entries.add(&pending.field, pending.array, 0, count);
+            if (entries.dictionaries.items.len != 0) return error.UnsupportedType;
+            if (!self.is_file or try self.isNew(pending.id, count, entries.pieces.items)) try self.writeBatch(&entries, count, pending.id);
         }
-        for (layout.dictionaries.items) |pending| try self.writeDictionary(pending);
-        try self.writeRecord(&layout, length);
+        try self.writeBatch(&layout, length, null);
     }
 
     pub fn writeStream(self: *StreamWriter, stream: *arrow.Stream) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
-        const get_schema = stream.get_schema orelse return error.StreamFailed;
-        const get_next = stream.get_next orelse return error.StreamFailed;
-        var schema: arrow.Schema = .{};
-        const schema_status = get_schema(stream, &schema);
-        if (schema_status != 0) return arrow.streamFailure(schema_status);
-        defer if (schema.release) |release| release(&schema);
+        var schema = try arrow.schemaOf(stream);
+        defer arrow.release(&schema);
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
-        var next_id: i64 = 0;
-        const fields = try topLevelFields(scratch.allocator(), &schema, &next_id);
-        if (!sameFormats(self.fields, fields)) return error.InvalidSchema;
-        while (true) {
-            var array: arrow.Array = .{};
-            const next_status = get_next(stream, &array);
-            if (next_status != 0) return arrow.streamFailure(next_status);
-            if (array.release == null) break;
-            defer if (array.release) |release| release(&array);
+        if (!sameTypes(self.fields, try fieldsOf(scratch.allocator(), &schema))) return error.InvalidSchema;
+        while (try arrow.nextOf(stream)) |next| {
+            var array = next;
+            defer arrow.release(&array);
             try self.writeArray(&array);
         }
     }
@@ -934,106 +599,63 @@ pub const StreamWriter = struct {
     pub fn finish(self: *StreamWriter) WriteError!void {
         if (self.state != .open) return error.InvalidState;
         errdefer self.state = .failed;
-        try self.writeEndOfStream();
-        if (self.kind == .file) try self.writeFooter();
+        try self.write(&.{ &littleBytes(continuation), &littleBytes(@as(u32, 0)) });
+        if (self.is_file) {
+            const footer = try footerOf(self.allocator, self.fields, self.dictionary_blocks.items, self.record_blocks.items);
+            defer self.allocator.free(footer);
+            const length = std.math.cast(u32, footer.len) orelse return error.Overflow;
+            try self.write(&.{ footer, &littleBytes(length), file_magic });
+        }
         try self.sink.flush();
         self.state = .finished;
     }
 
-    fn writeEndOfStream(self: *StreamWriter) WriteError!void {
-        try self.sink.writeInt(u32, continuation, .little);
-        try self.sink.writeInt(u32, 0, .little);
-    }
-
-    fn writeFooter(self: *StreamWriter) WriteError!void {
-        const footer = try footerBytes(self.allocator, self.fields, self.dictionary_blocks.items, self.record_blocks.items);
-        defer self.allocator.free(footer);
-        try self.sink.writeAll(footer);
-        try self.sink.writeInt(u32, std.math.cast(u32, footer.len) orelse return error.Overflow, .little);
-        try self.sink.writeAll(file_magic);
-    }
-
-    fn writeRecord(self: *StreamWriter, layout: *Layout, length: usize) WriteError!void {
-        try self.encode(layout);
-        const spans = try bodySpans(self.allocator, layout.pieces.items);
-        defer self.allocator.free(spans.buffers);
-        const metadata = try recordBatchMessage(self.allocator, .{
-            .length = @intCast(length),
-            .nodes = layout.nodes.items,
-            .buffers = spans.buffers,
-            .variadic = layout.variadic.items,
-            .codec = self.compression,
-        }, spans.body_length);
+    fn writeBatch(self: *StreamWriter, layout: *Layout, length: usize, dictionary: ?i64) WriteError!void {
+        if (self.compression) |codec| try layout.compress(codec);
+        const spans = try self.allocator.alloc(Span, layout.pieces.items.len);
+        defer self.allocator.free(spans);
+        var size: usize = 0;
+        for (layout.pieces.items, spans) |piece, *span| {
+            span.* = .{ .offset = @intCast(size), .length = @intCast(piece.len) };
+            size += std.mem.alignForward(usize, piece.len, 8);
+        }
+        const kind: HeaderKind = if (dictionary == null) .record_batch else .dictionary_batch;
+        const metadata = try messageOf(self.allocator, kind, @intCast(size), writeBatchHeader, .{ layout, length, spans, self.compression, dictionary });
         defer self.allocator.free(metadata);
-        const offset = self.position;
+        const block: Block = .{ .offset = @intCast(self.position), .metadata_length = std.math.cast(i32, 8 + metadata.len) orelse return error.Overflow, .body_length = @intCast(size) };
         try self.emit(metadata, layout.pieces.items);
-        if (self.kind == .file) try self.record_blocks.append(self.allocator, try block(offset, metadata.len, spans.body_length));
+        if (self.is_file) try (if (dictionary == null) &self.record_blocks else &self.dictionary_blocks).append(self.allocator, block);
     }
 
-    fn writeDictionary(self: *StreamWriter, pending: Pending) WriteError!void {
-        var layout: Layout = .{ .allocator = self.allocator };
-        defer layout.deinit();
-        const values = pending.array;
-        try layout.add(&pending.field, values, try nonNegative(values.offset), try nonNegative(values.length));
-        if (layout.dictionaries.items.len != 0) return error.UnsupportedType;
-        if (self.kind == .file) if (try self.sameAsWritten(pending.id, values.length, layout.pieces.items)) return;
-        try self.encode(&layout);
-        const spans = try bodySpans(self.allocator, layout.pieces.items);
-        defer self.allocator.free(spans.buffers);
-        const metadata = try dictionaryBatchMessage(self.allocator, pending.id, .{
-            .length = values.length,
-            .nodes = layout.nodes.items,
-            .buffers = spans.buffers,
-            .variadic = layout.variadic.items,
-            .codec = self.compression,
-        }, spans.body_length);
-        defer self.allocator.free(metadata);
-        const offset = self.position;
-        try self.emit(metadata, layout.pieces.items);
-        if (self.kind == .file) try self.dictionary_blocks.append(self.allocator, try block(offset, metadata.len, spans.body_length));
-    }
-
-    fn sameAsWritten(self: *StreamWriter, id: i64, length: i64, pieces: []const []const u8) WriteError!bool {
+    fn isNew(self: *StreamWriter, id: i64, length: usize, pieces: []const []const u8) WriteError!bool {
         var size: usize = 8;
         for (pieces) |piece| size += 8 + piece.len;
-        const body = try self.allocator.alloc(u8, size);
-        var kept = false;
-        defer if (!kept) self.allocator.free(body);
-        std.mem.writeInt(i64, body[0..8], length, .little);
-        var at: usize = 8;
+        var values: std.ArrayList(u8) = try .initCapacity(self.allocator, size);
+        errdefer values.deinit(self.allocator);
+        values.appendSliceAssumeCapacity(&littleBytes(@as(u64, length)));
         for (pieces) |piece| {
-            std.mem.writeInt(u64, body[at..][0..8], piece.len, .little);
-            @memcpy(body[at + 8 ..][0..piece.len], piece);
-            at += 8 + piece.len;
+            values.appendSliceAssumeCapacity(&littleBytes(@as(u64, piece.len)));
+            values.appendSliceAssumeCapacity(piece);
         }
         for (self.written.items) |item| if (item.id == id) {
-            if (std.mem.eql(u8, item.body, body)) return true;
-            return error.DictionaryReplacement;
+            if (!std.mem.eql(u8, item.values, values.items)) return error.DictionaryReplacement;
+            values.deinit(self.allocator);
+            return false;
         };
-        try self.written.append(self.allocator, .{ .id = id, .body = body });
-        kept = true;
-        return false;
-    }
-
-    fn block(offset: u64, metadata_length: usize, body_length: i64) WriteError!Block {
-        return .{
-            .offset = std.math.cast(i64, offset) orelse return error.Overflow,
-            .metadata_length = std.math.cast(i32, 8 + metadata_length) orelse return error.Overflow,
-            .body_length = body_length,
-        };
-    }
-
-    fn encode(self: *StreamWriter, layout: *Layout) WriteError!void {
-        const codec = self.compression orelse return;
-        try encodePieces(layout.allocator, codec, layout.pieces.items, &layout.owned);
+        try self.written.append(self.allocator, .{ .id = id, .values = values.items });
+        return true;
     }
 };
+
+fn littleBytes(value: anytype) [@sizeOf(@TypeOf(value))]u8 {
+    return std.mem.toBytes(std.mem.nativeToLittle(@TypeOf(value), value));
+}
 
 pub const FileWriter = struct {
     inner: StreamWriter,
 
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: WriterOptions) WriteError!FileWriter {
-        return .{ .inner = try StreamWriter.openFile(allocator, sink, schema, options) };
+        return .{ .inner = try .open(allocator, sink, schema, options, true) };
     }
 
     pub fn deinit(self: *FileWriter) void {
@@ -1054,381 +676,139 @@ pub const FileWriter = struct {
     }
 };
 
-const WrittenDictionary = struct { id: i64, body: []u8 };
+const WrittenDictionary = struct { id: i64, values: []u8 };
 
-const Pending = struct {
-    id: i64,
-    field: Field,
-    array: *const arrow.Array,
-};
+const Pending = struct { id: i64, field: Field, array: *const arrow.Array };
 
 const Layout = struct {
     allocator: std.mem.Allocator,
-    nodes: std.ArrayList(FieldNode) = .empty,
+    nodes: std.ArrayList(Node) = .empty,
     pieces: std.ArrayList([]const u8) = .empty,
-    variadic: std.ArrayList(i64) = .empty,
+    variadic: std.ArrayList(Count) = .empty,
     dictionaries: std.ArrayList(Pending) = .empty,
     owned: std.ArrayList([]u8) = .empty,
 
-    fn deinit(self: *Layout) void {
-        for (self.owned.items) |bytes| self.allocator.free(bytes);
-        self.owned.deinit(self.allocator);
-        self.nodes.deinit(self.allocator);
-        self.pieces.deinit(self.allocator);
-        self.variadic.deinit(self.allocator);
-        self.dictionaries.deinit(self.allocator);
+    fn deinit(layout: *Layout) void {
+        for (layout.owned.items) |bytes| layout.allocator.free(bytes);
+        inline for (.{ &layout.nodes, &layout.pieces, &layout.variadic, &layout.dictionaries, &layout.owned }) |list| list.deinit(layout.allocator);
     }
 
-    fn scratch(self: *Layout, len: usize) WriteError![]u8 {
-        const bytes = try self.allocator.alloc(u8, len);
-        errdefer self.allocator.free(bytes);
-        try self.owned.append(self.allocator, bytes);
+    fn scratch(layout: *Layout, len: usize) error{OutOfMemory}![]u8 {
+        try layout.owned.ensureUnusedCapacity(layout.allocator, 1);
+        const bytes = try layout.allocator.alloc(u8, len);
+        layout.owned.appendAssumeCapacity(bytes);
         return bytes;
     }
 
-    fn push(self: *Layout, piece: []const u8) WriteError!void {
-        try self.pieces.append(self.allocator, piece);
+    fn addChildren(layout: *Layout, fields: []const Field, array: *const arrow.Array, from: usize, count: usize) WriteError!void {
+        if (std.math.cast(usize, array.n_children) != fields.len) return error.InvalidArray;
+        for (fields, 0..) |*field, i| try layout.add(field, (array.children orelse return error.InvalidArray)[i], from, count);
     }
 
-    fn add(self: *Layout, field: *const Field, array: *const arrow.Array, start: usize, length: usize) WriteError!void {
-        const held = try addOffset(try nonNegative(array.length), array.offset);
-        if (try checkedAdd(start, length) > held) return error.InvalidArray;
-        const nulls = try nullCount(array, start, length);
-        try self.nodes.append(self.allocator, .{ .length = @intCast(length), .null_count = @intCast(nulls) });
+    fn add(layout: *Layout, field: *const Field, array: *const arrow.Array, from: usize, count: usize) WriteError!void {
+        const offset = std.math.cast(usize, array.offset) orelse return error.InvalidArray;
+        const length = std.math.cast(usize, array.length) orelse return error.InvalidArray;
+        const start = std.math.add(usize, from, offset) catch return error.Overflow;
+        const stop = std.math.add(usize, start, count) catch return error.Overflow;
+        if (from + count > length) return error.InvalidArray;
+        _ = std.math.mul(usize, stop +| 1, @max(16, field.format.width)) catch return error.Overflow;
+        const validity = arrow.bufferOf(array, 0);
+        const whole = count == length and array.null_count >= 0;
+        const nulls: usize = if (whole) @intCast(array.null_count) else if (validity) |bitmap| count - bits.count(bitmap[0 .. (stop + 7) / 8], start, count) else 0;
+        if (nulls > count) return error.InvalidArray;
+        try layout.nodes.append(layout.allocator, .{ .length = @intCast(count), .null_count = @intCast(nulls) });
+        try layout.pushBits(validity, start, if (nulls == 0) 0 else count);
         if (field.dictionary) |dictionary| {
-            try self.validity(array, start, length, nulls);
-            try self.fixed(array, start, length, try fixedWidth(dictionary.index));
-            const values = array.dictionary orelse return error.InvalidArray;
-            var value = field.*;
-            value.dictionary = null;
-            try self.dictionaries.append(self.allocator, .{ .id = dictionary.id, .field = value, .array = values });
-            return;
+            try layout.pushSlots(array, start, count, dictionary.index.width);
+            var values = field.*;
+            values.dictionary = null;
+            return layout.dictionaries.append(layout.allocator, .{ .id = dictionary.id, .field = values, .array = array.dictionary orelse return error.InvalidArray });
         }
-        switch (field.type) {
-            .bool => {
-                try self.validity(array, start, length, nulls);
-                try self.bitmap(array, 1, start, length);
+        switch (field.format.store) {
+            .boolean => try layout.pushBits(arrow.bufferOf(array, 1), start, count),
+            .fixed => try layout.pushSlots(array, start, count, field.format.width),
+            .var32, .var64 => {
+                const first, const end = try layout.pushOffsets(array, start, count, field.format.store == .var64);
+                const data = arrow.bufferOf(array, 2);
+                if (data == null and first < end) return error.InvalidArray;
+                try layout.push(if (first == end) &.{} else data.?[first..end]);
             },
-            .int, .float, .decimal, .date, .time, .timestamp, .fixed_binary => {
-                try self.validity(array, start, length, nulls);
-                try self.fixed(array, start, length, try fixedWidth(field.type));
+            .view => try layout.pushViews(array, start, count),
+            .list32, .list64 => {
+                const first, const end = try layout.pushOffsets(array, start, count, field.format.store == .list64);
+                try layout.addChildren(field.children, array, first, end - first);
             },
-            .binary, .utf8 => try self.variable(array, start, length, nulls, false),
-            .large_binary, .large_utf8 => try self.variable(array, start, length, nulls, true),
-            .binary_view, .utf8_view => {
-                try self.validity(array, start, length, nulls);
-                try self.views(array, start, length);
-            },
-            .list, .map => try self.list(array, field, start, length, nulls, false),
-            .large_list => try self.list(array, field, start, length, nulls, true),
-            .struct_ => {
-                try self.validity(array, start, length, nulls);
-                if (field.children.len != try childCount(array)) return error.InvalidArray;
-                for (field.children, 0..) |*child_field, i| {
-                    const child = try childArray(array, i);
-                    try self.add(child_field, child, try addOffset(start, child.offset), length);
-                }
-            },
+            .structure => try layout.addChildren(field.children, array, start, count),
         }
     }
 
-    fn validity(self: *Layout, array: *const arrow.Array, start: usize, length: usize, nulls: usize) WriteError!void {
-        if (nulls == 0) return self.push(&.{});
-        const raw = try bufferAt(array, 0) orelse return error.InvalidArray;
-        try self.pushBitmap(raw, start, length);
+    fn push(layout: *Layout, piece: []const u8) error{OutOfMemory}!void {
+        try layout.pieces.append(layout.allocator, piece);
     }
 
-    fn bitmap(self: *Layout, array: *const arrow.Array, index: usize, start: usize, length: usize) WriteError!void {
-        const raw = try bufferAt(array, index) orelse {
-            if (length == 0) return self.push(&.{});
-            return error.InvalidArray;
-        };
-        try self.pushBitmap(raw, start, length);
+    fn pushSlots(layout: *Layout, array: *const arrow.Array, start: usize, count: usize, width: usize) WriteError!void {
+        if (count == 0) return layout.push(&.{});
+        const slots = arrow.bufferOf(array, 1) orelse return error.InvalidArray;
+        try layout.push(slots[start * width ..][0 .. count * width]);
     }
 
-    fn pushBitmap(self: *Layout, raw: [*]const u8, start: usize, length: usize) WriteError!void {
-        const end_bytes = (try checkedAdd(try checkedAdd(start, length), 7)) / 8;
-        if (start % 8 == 0) return self.push(raw[start / 8 ..][0 .. end_bytes - start / 8]);
-        const out = try self.scratch((length + 7) / 8);
-        bits.fillBytes(out, 0);
-        bits.copy(out, 0, raw[0..end_bytes], start, length);
-        return self.push(out);
+    fn pushBits(layout: *Layout, bitmap: ?[*]const u8, start: usize, count: usize) WriteError!void {
+        if (count == 0) return layout.push(&.{});
+        const known = (bitmap orelse return error.InvalidArray)[0 .. (start + count + 7) / 8];
+        if (start % 8 == 0) return layout.push(known[start / 8 ..]);
+        const moved = try layout.scratch((count + 7) / 8);
+        @memset(moved, 0);
+        bits.copy(moved, 0, known, start, count);
+        try layout.push(moved);
     }
 
-    fn fixed(self: *Layout, array: *const arrow.Array, start: usize, length: usize, width: usize) WriteError!void {
-        const raw = try bufferAt(array, 1) orelse {
-            if (length == 0) return self.push(&.{});
-            return error.InvalidArray;
-        };
-        const from = std.math.mul(usize, start, width) catch return error.Overflow;
-        const count = std.math.mul(usize, length, width) catch return error.Overflow;
-        try self.push(raw[from..][0..count]);
+    fn pushOffsets(layout: *Layout, array: *const arrow.Array, start: usize, count: usize, wide: bool) WriteError![2]usize {
+        return if (wide) layout.pushOffsetsOf(u64, array, start, count) else layout.pushOffsetsOf(u32, array, start, count);
     }
 
-    fn variable(self: *Layout, array: *const arrow.Array, start: usize, length: usize, nulls: usize, wide: bool) WriteError!void {
-        try self.validity(array, start, length, nulls);
-        const span = try self.offsets(array, start, length, wide);
-        const size: usize = @intCast(span.end - span.base);
-        if (size == 0) return self.push(&.{});
-        const raw = try bufferAt(array, 2) orelse return error.InvalidArray;
-        try self.push(raw[@intCast(span.base)..][0..size]);
-    }
-
-    fn views(self: *Layout, array: *const arrow.Array, start: usize, length: usize) WriteError!void {
-        const count = try dataBufferCount(array);
-        const raw = try bufferAt(array, 1) orelse {
-            if (length != 0) return error.InvalidArray;
-            try self.push(&.{});
-            return self.variadicCount(count);
-        };
-        const from = try checkedMul(start, 16);
-        const view_array = raw[from..][0..try checkedMul(length, 16)];
-        const sizes = try bufferAt(array, 2 + count);
-        if (count > 0 and sizes == null) return error.InvalidArray;
-        try checkWrittenViews(view_array, count, sizes);
-        try self.push(view_array);
-        for (0..count) |i| {
-            const raw_sizes = sizes orelse return error.InvalidArray;
-            const value = std.mem.readInt(i64, raw_sizes[i * 8 ..][0..8], .little);
-            const size = std.math.cast(usize, value) orelse return error.InvalidArray;
-            if (size == 0) {
-                try self.push(&.{});
-            } else {
-                const data = try bufferAt(array, 2 + i) orelse return error.InvalidArray;
-                try self.push(data[0..size]);
-            }
+    fn pushOffsetsOf(layout: *Layout, comptime Offset: type, array: *const arrow.Array, start: usize, count: usize) WriteError![2]usize {
+        const none = [_]Offset{0};
+        const offsets: []align(1) const Offset = if (arrow.offsetsOf(Offset, array)) |known| known[start..][0 .. count + 1] else if (count == 0) &none else return error.InvalidArray;
+        const span = arrow.spanOf(Offset, offsets) orelse return error.InvalidArray;
+        if (span[0] == 0 and arrow.offsetsOf(Offset, array) != null) {
+            try layout.push(std.mem.sliceAsBytes(offsets));
+            return span;
         }
-        try self.variadicCount(count);
+        const moved = try layout.scratch(offsets.len * @sizeOf(Offset));
+        for (std.mem.bytesAsSlice(Offset, moved), offsets) |*out, offset| out.* = offset - offsets[0];
+        try layout.push(moved);
+        return span;
     }
 
-    fn variadicCount(self: *Layout, count: usize) WriteError!void {
-        try self.variadic.append(self.allocator, @intCast(count));
+    fn pushViews(layout: *Layout, array: *const arrow.Array, start: usize, count: usize) WriteError!void {
+        if (array.n_buffers < 3) return error.InvalidArray;
+        const sizes = try arrow.viewSizes(array);
+        try layout.pushSlots(array, start, count, arrow.view_bytes);
+        try arrow.checkViews(layout.pieces.getLast(), sizes);
+        for (sizes, 2..) |size, i| {
+            const length = std.math.cast(usize, size) orelse return error.InvalidArray;
+            try layout.push(if (length == 0) &.{} else (arrow.bufferOf(array, i) orelse return error.InvalidArray)[0..length]);
+        }
+        try layout.variadic.append(layout.allocator, .{ .count = @intCast(sizes.len) });
     }
 
-    fn list(self: *Layout, array: *const arrow.Array, field: *const Field, start: usize, length: usize, nulls: usize, wide: bool) WriteError!void {
-        try self.validity(array, start, length, nulls);
-        const span = try self.offsets(array, start, length, wide);
-        if (array.n_children != 1 or field.children.len != 1) return error.InvalidArray;
-        const child = try childArray(array, 0);
-        const child_start = try addOffset(try nonNegative(child.offset), span.base);
-        const child_length = span.end - span.base;
-        try self.add(&field.children[0], child, child_start, @intCast(child_length));
-    }
-
-    fn offsets(self: *Layout, array: *const arrow.Array, start: usize, length: usize, wide: bool) WriteError!Span {
-        const width: usize = if (wide) 8 else 4;
-        const entries = try checkedAdd(length, 1);
-        const raw = try bufferAt(array, 1) orelse {
-            if (length != 0) return error.InvalidArray;
-            const zero = try self.scratch(width);
-            @memset(zero, 0);
-            try self.push(zero);
-            return .{ .base = 0, .end = 0 };
+    fn compress(layout: *Layout, codec: BodyCodec) WriteError!void {
+        for (layout.pieces.items) |*piece| if (piece.len > 0) {
+            const out = try layout.scratch(8 + @max(compressBound(codec, piece.len), piece.len));
+            const size = compressInto(codec, out[8..], piece.*) orelse piece.len;
+            const shrinks = size < piece.len;
+            if (!shrinks) @memcpy(out[8..][0..piece.len], piece.*);
+            out[0..8].* = littleBytes(if (shrinks) @as(i64, @intCast(piece.len)) else stored_plain);
+            piece.* = out[0 .. 8 + if (shrinks) size else piece.len];
         };
-        const base = try offsetAt(raw, start, wide);
-        const end = try offsetAt(raw, try checkedAdd(start, length), wide);
-        if (base < 0 or end < base) return error.InvalidArray;
-        if (base == 0) {
-            var previous: i64 = 0;
-            for (0..entries) |i| {
-                const value = try offsetAt(raw, start + i, wide);
-                if (value < previous or value > end) return error.InvalidArray;
-                previous = value;
-            }
-            const from = try checkedMul(start, width);
-            try self.push(raw[from..][0..try checkedMul(entries, width)]);
-            return .{ .base = 0, .end = end };
-        }
-        const out = try self.scratch(try checkedMul(entries, width));
-        var previous = base;
-        for (0..entries) |i| {
-            const value = try offsetAt(raw, start + i, wide);
-            if (value < previous or value > end) return error.InvalidArray;
-            previous = value;
-            const rebased = value - base;
-            if (wide) {
-                std.mem.writeInt(i64, out[i * 8 ..][0..8], rebased, .little);
-            } else {
-                const narrow = std.math.cast(i32, rebased) orelse return error.InvalidArray;
-                std.mem.writeInt(i32, out[i * 4 ..][0..4], narrow, .little);
-            }
-        }
-        try self.push(out);
-        return .{ .base = base, .end = end };
     }
 };
 
-const Span = struct { base: i64, end: i64 };
+// --- Types ---
 
-const BodySpans = struct { buffers: []BufferSpan, body_length: i64 };
+const max_depth = 64;
 
-fn bodySpans(allocator: std.mem.Allocator, pieces: []const []const u8) WriteError!BodySpans {
-    const buffers = try allocator.alloc(BufferSpan, pieces.len);
-    var position: i64 = 0;
-    for (pieces, buffers) |piece, *span| {
-        span.* = .{ .offset = position, .length = @intCast(piece.len) };
-        position += @intCast(std.mem.alignForward(usize, piece.len, 8));
-    }
-    return .{ .buffers = buffers, .body_length = position };
-}
-
-fn childArray(array: *const arrow.Array, index: usize) WriteError!*const arrow.Array {
-    const children = array.children orelse return error.InvalidArray;
-    return children[index];
-}
-
-fn childSchema(schema: *const arrow.Schema, index: usize) WriteError!*const arrow.Schema {
-    const children = schema.children orelse return error.InvalidSchema;
-    return children[index];
-}
-
-fn nonNegative(value: i64) WriteError!usize {
-    return std.math.cast(usize, value) orelse error.InvalidArray;
-}
-
-fn childCount(array: *const arrow.Array) WriteError!usize {
-    return nonNegative(array.n_children);
-}
-
-fn addOffset(base: usize, offset: i64) WriteError!usize {
-    const delta = try nonNegative(offset);
-    return std.math.add(usize, base, delta) catch error.Overflow;
-}
-
-fn bufferAt(array: *const arrow.Array, index: usize) WriteError!?[*]const u8 {
-    if (array.n_buffers < 0 or index >= @as(usize, @intCast(array.n_buffers))) return error.InvalidArray;
-    const buffers = array.buffers orelse return null;
-    const ptr = buffers[index] orelse return null;
-    return @ptrCast(ptr);
-}
-
-fn dataBufferCount(array: *const arrow.Array) WriteError!usize {
-    if (array.n_buffers < 3) return error.InvalidArray;
-    return @intCast(array.n_buffers - 3);
-}
-
-fn checkWrittenViews(views: []const u8, count: usize, sizes: ?[*]const u8) WriteError!void {
-    var i: usize = 0;
-    while (i < views.len) : (i += arrow.view_bytes) {
-        const view = views[i..][0..arrow.view_bytes];
-        const length = std.mem.readInt(i32, view[0..4], .little);
-        if (length < 0) return error.InvalidArray;
-        if (length <= arrow.view_inline_max) continue;
-        const buffer = std.mem.readInt(i32, view[8..12], .little);
-        const offset = std.mem.readInt(i32, view[12..16], .little);
-        if (buffer < 0 or @as(usize, @intCast(buffer)) >= count or offset < 0) return error.InvalidArray;
-        const raw_sizes = sizes orelse return error.InvalidArray;
-        const size = std.mem.readInt(i64, raw_sizes[@as(usize, @intCast(buffer)) * 8 ..][0..8], .little);
-        if (size < 0 or @as(i64, offset) + length > size) return error.InvalidArray;
-    }
-}
-
-fn offsetAt(raw: [*]const u8, index: usize, wide: bool) WriteError!i64 {
-    const at = try checkedMul(index, if (wide) 8 else 4);
-    if (wide) return std.mem.readInt(i64, raw[at..][0..8], .little);
-    return std.mem.readInt(i32, raw[at..][0..4], .little);
-}
-
-const checkedAdd = arrow.checkedAdd;
-const checkedMul = arrow.checkedMul;
-
-fn nullCount(array: *const arrow.Array, start: usize, length: usize) WriteError!usize {
-    if (start == try nonNegative(array.offset) and length == try nonNegative(array.length) and array.null_count >= 0) {
-        return @intCast(array.null_count);
-    }
-    const raw = try bufferAt(array, 0) orelse return 0;
-    const end_bytes = (start + length + 7) / 8;
-    return length - bits.count(raw[0..end_bytes], start, length);
-}
-
-// --- The schema ---
-
-fn topLevelFields(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64) WriteError![]Field {
-    const text = std.mem.span(schema.format orelse return error.InvalidSchema);
-    if (!std.mem.eql(u8, text, "+s") or schema.dictionary != null) return error.InvalidSchema;
-    return childFields(arena, schema, next_id, 0);
-}
-
-fn childFields(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64, depth: usize) WriteError![]Field {
-    if (depth > max_depth) return error.UnsupportedType;
-    if (schema.n_children < 0) return error.InvalidSchema;
-    const count: usize = @intCast(schema.n_children);
-    const fields = try arena.alloc(Field, count);
-    for (fields, 0..) |*field, i| {
-        const child = try childSchema(schema, i);
-        field.* = try fieldOf(arena, child, next_id, depth + 1);
-    }
-    return fields;
-}
-
-fn fieldOf(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64, depth: usize) WriteError!Field {
-    const text = std.mem.span(schema.format orelse return error.InvalidSchema);
-    const name = if (schema.name) |name_text| try arena.dupe(u8, std.mem.span(name_text)) else "";
-    const nullable = schema.flags & 2 != 0;
-    if (schema.dictionary) |values| {
-        if (values.dictionary != null) return error.UnsupportedType;
-        const index = try fromFormat(text);
-        if (index != .int) return error.InvalidSchema;
-        const value_text = std.mem.span(values.format orelse return error.InvalidSchema);
-        const value_type = try ownType(arena, try fromFormat(value_text));
-        const id = next_id.*;
-        next_id.* += 1;
-        const children = try childFields(arena, values, next_id, depth);
-        if (!value_type.takesChildren(children.len)) return error.InvalidSchema;
-        return .{
-            .name = name,
-            .nullable = nullable,
-            .type = value_type,
-            .dictionary = .{ .id = id, .index = index, .ordered = schema.flags & 1 != 0 },
-            .children = children,
-        };
-    }
-    var t = try ownType(arena, try fromFormat(text));
-    if (t == .map) t.map.keys_sorted = schema.flags & 4 != 0;
-    const children = try childFields(arena, schema, next_id, depth);
-    if (!t.takesChildren(children.len)) return error.InvalidSchema;
-    return .{ .name = name, .nullable = nullable, .type = t, .children = children };
-}
-
-fn ownType(arena: std.mem.Allocator, t: Type) WriteError!Type {
-    return switch (t) {
-        .timestamp => |timestamp| .{ .timestamp = .{ .unit = timestamp.unit, .zone = try arena.dupe(u8, timestamp.zone) } },
-        else => t,
-    };
-}
-
-fn sameFormats(a: []const Field, b: []const Field) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |left, right| {
-        if (!sameType(left.type, right.type)) return false;
-        if (left.dictionary == null or right.dictionary == null) {
-            if (left.dictionary != null or right.dictionary != null) return false;
-        } else {
-            const x = left.dictionary.?;
-            const y = right.dictionary.?;
-            if (x.id != y.id or x.ordered != y.ordered or !sameType(x.index, y.index)) return false;
-        }
-        if (!sameFormats(left.children, right.children)) return false;
-    }
-    return true;
-}
-
-fn sameType(a: Type, b: Type) bool {
-    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
-    return switch (a) {
-        .timestamp => |left| left.unit == b.timestamp.unit and std.mem.eql(u8, left.zone, b.timestamp.zone),
-        else => std.meta.eql(a, b),
-    };
-}
-
-// --- Messages ---
-
-const metadata_version = 4;
-const oldest_metadata_version = 3;
-
-const TimeUnit = enum(u16) { second = 0, millisecond = 1, microsecond = 2, nanosecond = 3 };
-const DateUnit = enum(u16) { day = 0, millisecond = 1 };
-const Precision = enum(u16) { half = 0, single = 1, double = 2 };
+const FormatError = error{ UnsupportedType, InvalidSchema };
 
 const TypeId = enum(u8) {
     null = 1,
@@ -1452,581 +832,323 @@ const TypeId = enum(u8) {
     utf8_view = 24,
 };
 
-const Type = union(enum) {
-    bool,
-    int: struct { bits: u8, signed: bool },
-    float: Precision,
-    decimal: struct { precision: i32, scale: i32, bits: i32 },
-    date: DateUnit,
-    time: struct { unit: TimeUnit, bits: i32 },
-    timestamp: struct { unit: TimeUnit, zone: []const u8 },
-    fixed_binary: i32,
-    binary,
-    large_binary,
-    utf8,
-    large_utf8,
-    binary_view,
-    utf8_view,
-    list,
-    large_list,
-    struct_,
-    map: struct { keys_sorted: bool },
+const Store = enum { boolean, fixed, var32, var64, view, list32, list64, structure };
 
-    pub fn takesChildren(t: Type, count: usize) bool {
-        return switch (t) {
-            .list, .large_list, .map => count == 1,
-            .struct_ => true,
-            else => count == 0,
-        };
+const Format = struct {
+    text: []const u8,
+    id: TypeId,
+    store: Store = .fixed,
+    width: usize = 0,
+    code: u16 = 0,
+    precision: i32 = 0,
+    scale: i32 = 0,
+
+    fn same(a: Format, b: Format) bool {
+        if (a.id == .decimal and b.id == .decimal) return a.precision == b.precision and a.scale == b.scale and a.width == b.width;
+        return std.mem.eql(u8, a.text, b.text);
     }
 };
 
-const Dictionary = struct {
-    id: i64,
-    index: Type,
-    ordered: bool,
+const formats = [_]Format{
+    .{ .text = "b", .id = .bool, .store = .boolean },
+    .{ .text = "c", .id = .int, .width = 1, .code = 1 },
+    .{ .text = "C", .id = .int, .width = 1 },
+    .{ .text = "s", .id = .int, .width = 2, .code = 1 },
+    .{ .text = "S", .id = .int, .width = 2 },
+    .{ .text = "i", .id = .int, .width = 4, .code = 1 },
+    .{ .text = "I", .id = .int, .width = 4 },
+    .{ .text = "l", .id = .int, .width = 8, .code = 1 },
+    .{ .text = "L", .id = .int, .width = 8 },
+    .{ .text = "e", .id = .floating_point, .width = 2, .code = 0 },
+    .{ .text = "f", .id = .floating_point, .width = 4, .code = 1 },
+    .{ .text = "g", .id = .floating_point, .width = 8, .code = 2 },
+    .{ .text = "tdD", .id = .date, .width = 4, .code = 0 },
+    .{ .text = "tdm", .id = .date, .width = 8, .code = 1 },
+    .{ .text = "tts", .id = .time, .width = 4, .code = 0 },
+    .{ .text = "ttm", .id = .time, .width = 4, .code = 1 },
+    .{ .text = "ttu", .id = .time, .width = 8, .code = 2 },
+    .{ .text = "ttn", .id = .time, .width = 8, .code = 3 },
+    .{ .text = "z", .id = .binary, .store = .var32 },
+    .{ .text = "u", .id = .utf8, .store = .var32 },
+    .{ .text = "Z", .id = .large_binary, .store = .var64 },
+    .{ .text = "U", .id = .large_utf8, .store = .var64 },
+    .{ .text = "vz", .id = .binary_view, .store = .view },
+    .{ .text = "vu", .id = .utf8_view, .store = .view },
+    .{ .text = "+l", .id = .list, .store = .list32 },
+    .{ .text = "+m", .id = .map, .store = .list32 },
+    .{ .text = "+L", .id = .large_list, .store = .list64 },
+    .{ .text = "+s", .id = .struct_, .store = .structure },
 };
 
-const Field = struct {
-    name: []const u8 = "",
-    nullable: bool = false,
-    type: Type,
-    dictionary: ?Dictionary = null,
-    children: []const Field = &.{},
-};
+const units = "smun";
 
-const FormatError = error{ UnsupportedType, InvalidSchema };
-const DecodeError = ParseError || FormatError || error{OutOfMemory};
-
-fn formatOf(allocator: std.mem.Allocator, t: Type) error{OutOfMemory}![:0]u8 {
-    return switch (t) {
-        .bool => allocator.dupeSentinel(u8, "b", 0),
-        .int => |int| allocator.dupeSentinel(u8, switch (int.bits) {
-            8 => if (int.signed) "c" else "C",
-            16 => if (int.signed) "s" else "S",
-            32 => if (int.signed) "i" else "I",
-            else => if (int.signed) "l" else "L",
-        }, 0),
-        .float => |precision| allocator.dupeSentinel(u8, switch (precision) {
-            .half => "e",
-            .single => "f",
-            .double => "g",
-        }, 0),
-        .decimal => |decimal| if (decimal.bits == 256)
-            std.fmt.allocPrintSentinel(allocator, "d:{d},{d},256", .{ decimal.precision, decimal.scale }, 0)
-        else
-            std.fmt.allocPrintSentinel(allocator, "d:{d},{d}", .{ decimal.precision, decimal.scale }, 0),
-        .date => |unit| allocator.dupeSentinel(u8, if (unit == .day) "tdD" else "tdm", 0),
-        .time => |time| allocator.dupeSentinel(u8, switch (time.unit) {
-            .second => "tts",
-            .millisecond => "ttm",
-            .microsecond => "ttu",
-            .nanosecond => "ttn",
-        }, 0),
-        .timestamp => |timestamp| std.fmt.allocPrintSentinel(allocator, "ts{c}:{s}", .{ timeUnitChar(timestamp.unit), timestamp.zone }, 0),
-        .fixed_binary => |width| std.fmt.allocPrintSentinel(allocator, "w:{d}", .{width}, 0),
-        .binary => allocator.dupeSentinel(u8, "z", 0),
-        .large_binary => allocator.dupeSentinel(u8, "Z", 0),
-        .utf8 => allocator.dupeSentinel(u8, "u", 0),
-        .large_utf8 => allocator.dupeSentinel(u8, "U", 0),
-        .binary_view => allocator.dupeSentinel(u8, "vz", 0),
-        .utf8_view => allocator.dupeSentinel(u8, "vu", 0),
-        .list => allocator.dupeSentinel(u8, "+l", 0),
-        .large_list => allocator.dupeSentinel(u8, "+L", 0),
-        .struct_ => allocator.dupeSentinel(u8, "+s", 0),
-        .map => allocator.dupeSentinel(u8, "+m", 0),
-    };
-}
-
-fn timeUnitChar(unit: TimeUnit) u8 {
-    return switch (unit) {
-        .second => 's',
-        .millisecond => 'm',
-        .microsecond => 'u',
-        .nanosecond => 'n',
-    };
-}
-
-fn fromFormat(format: []const u8) FormatError!Type {
-    if (format.len == 1) return switch (format[0]) {
-        'b' => .bool,
-        'c' => .{ .int = .{ .bits = 8, .signed = true } },
-        'C' => .{ .int = .{ .bits = 8, .signed = false } },
-        's' => .{ .int = .{ .bits = 16, .signed = true } },
-        'S' => .{ .int = .{ .bits = 16, .signed = false } },
-        'i' => .{ .int = .{ .bits = 32, .signed = true } },
-        'I' => .{ .int = .{ .bits = 32, .signed = false } },
-        'l' => .{ .int = .{ .bits = 64, .signed = true } },
-        'L' => .{ .int = .{ .bits = 64, .signed = false } },
-        'e' => .{ .float = .half },
-        'f' => .{ .float = .single },
-        'g' => .{ .float = .double },
-        'z' => .binary,
-        'Z' => .large_binary,
-        'u' => .utf8,
-        'U' => .large_utf8,
-        else => error.UnsupportedType,
-    };
-    if (std.mem.eql(u8, format, "vz")) return .binary_view;
-    if (std.mem.eql(u8, format, "vu")) return .utf8_view;
-    if (std.mem.eql(u8, format, "+l")) return .list;
-    if (std.mem.eql(u8, format, "+L")) return .large_list;
-    if (std.mem.eql(u8, format, "+s")) return .struct_;
-    if (std.mem.eql(u8, format, "+m")) return .{ .map = .{ .keys_sorted = false } };
-    if (std.mem.eql(u8, format, "tdD")) return .{ .date = .day };
-    if (std.mem.eql(u8, format, "tdm")) return .{ .date = .millisecond };
-    if (std.mem.eql(u8, format, "tts")) return .{ .time = .{ .unit = .second, .bits = 32 } };
-    if (std.mem.eql(u8, format, "ttm")) return .{ .time = .{ .unit = .millisecond, .bits = 32 } };
-    if (std.mem.eql(u8, format, "ttu")) return .{ .time = .{ .unit = .microsecond, .bits = 64 } };
-    if (std.mem.eql(u8, format, "ttn")) return .{ .time = .{ .unit = .nanosecond, .bits = 64 } };
-    if (std.mem.startsWith(u8, format, "w:")) {
-        const width = std.fmt.parseInt(i32, format[2..], 10) catch return error.InvalidSchema;
-        if (width <= 0) return error.InvalidSchema;
-        return .{ .fixed_binary = width };
+fn formatOf(text: []const u8) FormatError!Format {
+    for (formats) |known| if (std.mem.eql(u8, known.text, text)) return known;
+    if (std.mem.startsWith(u8, text, "w:")) {
+        const width = std.fmt.parseInt(i32, text[2..], 10) catch return error.InvalidSchema;
+        return if (width <= 0) error.InvalidSchema else .{ .text = text, .id = .fixed_size_binary, .width = @intCast(width) };
     }
-    if (std.mem.startsWith(u8, format, "d:")) return decimalFromFormat(format[2..]);
-    if (format.len >= 4 and std.mem.startsWith(u8, format, "ts") and format[3] == ':') {
-        const unit: TimeUnit = switch (format[2]) {
-            's' => .second,
-            'm' => .millisecond,
-            'u' => .microsecond,
-            'n' => .nanosecond,
-            else => return error.InvalidSchema,
-        };
-        return .{ .timestamp = .{ .unit = unit, .zone = format[4..] } };
+    if (std.mem.startsWith(u8, text, "d:")) {
+        var numbers = [_]i32{ 0, 0, 128 };
+        var parts = std.mem.splitScalar(u8, text[2..], ',');
+        var count: usize = 0;
+        while (parts.next()) |part| : (count += 1) {
+            if (count == numbers.len) return error.InvalidSchema;
+            numbers[count] = std.fmt.parseInt(i32, part, 10) catch return error.InvalidSchema;
+        }
+        return if (count < 2) error.InvalidSchema else decimalOf(text, numbers);
+    }
+    if (text.len >= 4 and std.mem.startsWith(u8, text, "ts") and text[3] == ':') {
+        const unit = std.mem.indexOfScalar(u8, units, text[2]) orelse return error.InvalidSchema;
+        return .{ .text = text, .id = .timestamp, .width = 8, .code = @intCast(unit) };
     }
     return error.UnsupportedType;
 }
 
-fn decimalFromFormat(rest: []const u8) FormatError!Type {
-    var parts = std.mem.splitScalar(u8, rest, ',');
-    const precision_text = parts.next() orelse return error.InvalidSchema;
-    const scale_text = parts.next() orelse return error.InvalidSchema;
-    const size_text = parts.next();
-    if (parts.next() != null) return error.InvalidSchema;
-    const precision = std.fmt.parseInt(i32, precision_text, 10) catch return error.InvalidSchema;
-    const scale = std.fmt.parseInt(i32, scale_text, 10) catch return error.InvalidSchema;
-    const size: i32 = if (size_text) |text| blk: {
-        if (std.mem.eql(u8, text, "256")) break :blk 256;
-        if (std.mem.eql(u8, text, "128")) break :blk 128;
-        return error.UnsupportedType;
-    } else 128;
-    const limit: i32 = if (size == 256) 76 else 38;
-    if (precision < 1 or precision > limit) return error.InvalidSchema;
-    return .{ .decimal = .{ .precision = precision, .scale = scale, .bits = size } };
-}
-
-// --- Writing ---
-
-const Batch = struct {
-    length: i64,
-    nodes: []const FieldNode,
-    buffers: []const BufferSpan,
-    variadic: []const i64,
-    codec: ?BodyCodec = null,
-};
-
-const FieldNode = struct { length: i64, null_count: i64 };
-const BufferSpan = struct { offset: i64, length: i64 };
-
-pub const BodyCodec = enum(u8) { lz4_frame = 0, zstd = 1 };
-
-const HeaderKind = enum(u8) { none = 0, schema = 1, dictionary_batch = 2, record_batch = 3 };
-
-const WrittenType = struct { id: TypeId, mark: usize };
-
-fn writeType(builder: *Builder, t: Type) BuildError!WrittenType {
-    return switch (t) {
-        .bool => .{ .id = .bool, .mark = try builder.table(&.{}) },
-        .int => |int| .{ .id = .int, .mark = try builder.table(&.{ .{ .i32 = int.bits }, .{ .u8 = @intFromBool(int.signed) } }) },
-        .float => |precision| .{ .id = .floating_point, .mark = try builder.table(&.{.{ .i16 = @intCast(compat.enumToInt(precision)) }}) },
-        .decimal => |decimal| .{ .id = .decimal, .mark = try builder.table(&.{ .{ .i32 = decimal.precision }, .{ .i32 = decimal.scale }, .{ .i32 = decimal.bits } }) },
-        .date => |unit| .{ .id = .date, .mark = try builder.table(&.{.{ .i16 = @intCast(compat.enumToInt(unit)) }}) },
-        .time => |time| .{ .id = .time, .mark = try builder.table(&.{ .{ .i16 = @intCast(compat.enumToInt(time.unit)) }, .{ .i32 = time.bits } }) },
-        .timestamp => |timestamp| .{ .id = .timestamp, .mark = try builder.table(&.{ .{ .i16 = @intCast(compat.enumToInt(timestamp.unit)) }, .{ .ref = try builder.string(timestamp.zone) } }) },
-        .fixed_binary => |width| .{ .id = .fixed_size_binary, .mark = try builder.table(&.{.{ .i32 = width }}) },
-        .binary => .{ .id = .binary, .mark = try builder.table(&.{}) },
-        .large_binary => .{ .id = .large_binary, .mark = try builder.table(&.{}) },
-        .utf8 => .{ .id = .utf8, .mark = try builder.table(&.{}) },
-        .large_utf8 => .{ .id = .large_utf8, .mark = try builder.table(&.{}) },
-        .binary_view => .{ .id = .binary_view, .mark = try builder.table(&.{}) },
-        .utf8_view => .{ .id = .utf8_view, .mark = try builder.table(&.{}) },
-        .list => .{ .id = .list, .mark = try builder.table(&.{}) },
-        .large_list => .{ .id = .large_list, .mark = try builder.table(&.{}) },
-        .struct_ => .{ .id = .struct_, .mark = try builder.table(&.{}) },
-        .map => |map| .{ .id = .map, .mark = try builder.table(&.{.{ .u8 = @intFromBool(map.keys_sorted) }}) },
+fn decimalOf(text: []const u8, numbers: [3]i32) FormatError!Format {
+    const precision, const scale, const size = numbers;
+    const most: i32 = switch (size) {
+        128 => 38,
+        256 => 76,
+        else => return error.UnsupportedType,
     };
+    if (precision < 1 or precision > most) return error.InvalidSchema;
+    return .{ .text = text, .id = .decimal, .width = @intCast(@divExact(size, 8)), .precision = precision, .scale = scale };
 }
 
-fn writeField(builder: *Builder, field: Field) (BuildError)!usize {
-    const child_marks = try builder.allocator.alloc(usize, field.children.len);
-    defer builder.allocator.free(child_marks);
-    for (field.children, child_marks) |child, *mark| mark.* = try writeField(builder, child);
-    const name = try builder.string(field.name);
-    const type_table = try writeType(builder, field.type);
-    const dictionary: Value = if (field.dictionary) |dictionary| .{ .ref = try writeDictionaryEncoding(builder, dictionary) } else .none;
-    const children: Value = if (field.children.len == 0) .none else .{ .ref = try builder.referenceVector(child_marks) };
-    return builder.table(&.{
-        .{ .ref = name },
-        .{ .u8 = @intFromBool(field.nullable) },
-        .{ .u8 = compat.enumToInt(type_table.id) },
-        .{ .ref = type_table.mark },
-        dictionary,
-        children,
-    });
-}
+const Dictionary = struct { id: i64, index: Format, ordered: bool };
 
-fn writeDictionaryEncoding(builder: *Builder, dictionary: Dictionary) BuildError!usize {
-    const index = try writeType(builder, dictionary.index);
-    return builder.table(&.{ .{ .i64 = dictionary.id }, .{ .ref = index.mark }, .{ .u8 = @intFromBool(dictionary.ordered) } });
-}
+const Field = struct {
+    name: []const u8 = "",
+    nullable: bool = false,
+    format: Format,
+    keys_sorted: bool = false,
+    dictionary: ?Dictionary = null,
+    children: []const Field = &.{},
 
-fn writeBatch(builder: *Builder, batch: Batch) BuildError!usize {
-    try builder.startVector(batch.nodes.len, 16, 8);
-    var n = batch.nodes.len;
-    while (n > 0) {
-        n -= 1;
-        _ = try builder.scalar(i64, batch.nodes[n].null_count);
-        _ = try builder.scalar(i64, batch.nodes[n].length);
-    }
-    const nodes = try builder.endVector(batch.nodes.len);
-    try builder.startVector(batch.buffers.len, 16, 8);
-    var b = batch.buffers.len;
-    while (b > 0) {
-        b -= 1;
-        _ = try builder.scalar(i64, batch.buffers[b].length);
-        _ = try builder.scalar(i64, batch.buffers[b].offset);
-    }
-    const buffers = try builder.endVector(batch.buffers.len);
-    const compression: Value = if (batch.codec) |codec| .{ .ref = try builder.table(&.{ .{ .u8 = compat.enumToInt(codec) }, .{ .u8 = 0 } }) } else .none;
-    try builder.startVector(batch.variadic.len, 8, 8);
-    var v = batch.variadic.len;
-    while (v > 0) {
-        v -= 1;
-        _ = try builder.scalar(i64, batch.variadic[v]);
-    }
-    const variadic = try builder.endVector(batch.variadic.len);
-    return builder.table(&.{ .{ .i64 = batch.length }, .{ .ref = nodes }, .{ .ref = buffers }, compression, .{ .ref = variadic } });
-}
-
-const Block = struct {
-    offset: i64,
-    metadata_length: i32,
-    body_length: i64,
-};
-
-fn footerBytes(allocator: std.mem.Allocator, fields: []const Field, dictionaries: []const Block, records: []const Block) ![]u8 {
-    var builder = Builder.init(allocator);
-    defer builder.deinit();
-    const schema = try writeSchemaTable(&builder, fields);
-    const dictionary_vector = try writeBlocks(&builder, dictionaries);
-    const record_vector = try writeBlocks(&builder, records);
-    const root = try builder.table(&.{
-        .{ .i16 = metadata_version },
-        .{ .ref = schema },
-        .{ .ref = dictionary_vector },
-        .{ .ref = record_vector },
-    });
-    return builder.finish(root);
-}
-
-fn writeBlocks(builder: *Builder, blocks: []const Block) BuildError!usize {
-    try builder.startVector(blocks.len, 24, 8);
-    var i = blocks.len;
-    while (i > 0) {
-        i -= 1;
-        _ = try builder.scalar(i64, blocks[i].body_length);
-        _ = try builder.scalar(i64, blocks[i].metadata_length);
-        _ = try builder.scalar(i64, blocks[i].offset);
-    }
-    return builder.endVector(blocks.len);
-}
-
-const FooterView = struct {
-    schema: Table,
-    dictionaries: Vector,
-    records: Vector,
-
-    pub fn decode(bytes: []const u8) DecodeError!FooterView {
-        const root = try Table.root(bytes);
-        const version = try root.scalar(i16, 0, 0);
-        if (version < oldest_metadata_version or version > metadata_version) return error.UnsupportedType;
-        const schema = (try root.table(1)) orelse return error.InvalidSchema;
-        return .{
-            .schema = schema,
-            .dictionaries = (try root.vector(2)) orelse .{ .bytes = bytes, .start = 0, .count = 0 },
-            .records = (try root.vector(3)) orelse .{ .bytes = bytes, .start = 0, .count = 0 },
+    fn check(field: Field) error{InvalidSchema}!Field {
+        const fits = switch (field.format.store) {
+            .list32, .list64 => field.children.len == 1,
+            .structure => true,
+            else => field.children.len == 0,
         };
-    }
-
-    pub fn dictionary(self: FooterView, index: usize) ParseError!Block {
-        return blockAt(self.dictionaries, index);
-    }
-
-    pub fn record(self: FooterView, index: usize) ParseError!Block {
-        return blockAt(self.records, index);
+        return if (fits) field else error.InvalidSchema;
     }
 };
 
-fn blockAt(vector: Vector, index: usize) ParseError!Block {
-    const pos = try vector.at(index, 24);
-    const bytes = vector.bytes;
-    return .{
-        .offset = std.mem.readInt(i64, bytes[pos..][0..8], .little),
-        .metadata_length = std.mem.readInt(i32, bytes[pos + 8 ..][0..4], .little),
-        .body_length = std.mem.readInt(i64, bytes[pos + 16 ..][0..8], .little),
-    };
+fn fieldsOf(arena: std.mem.Allocator, schema: *const arrow.Schema) WriteError![]Field {
+    const format = std.mem.span(schema.format orelse return error.InvalidSchema);
+    if (!std.mem.eql(u8, format, "+s") or schema.dictionary != null) return error.InvalidSchema;
+    var next_id: i64 = 0;
+    return childFields(arena, schema, &next_id, 0);
 }
 
-fn writeMessage(allocator: std.mem.Allocator, header: HeaderKind, body_length: i64, build: anytype) ![]u8 {
-    var builder = Builder.init(allocator);
-    defer builder.deinit();
-    const header_mark = try build.write(&builder);
-    const message = try builder.table(&.{
-        .{ .i16 = metadata_version },
-        .{ .u8 = compat.enumToInt(header) },
-        .{ .ref = header_mark },
-        .{ .i64 = body_length },
-    });
-    return builder.finish(message);
-}
-
-fn writeSchemaTable(builder: *Builder, fields: []const Field) BuildError!usize {
-    const marks = try builder.allocator.alloc(usize, fields.len);
-    defer builder.allocator.free(marks);
-    for (fields, marks) |field, *mark| mark.* = try writeField(builder, field);
-    const vector = try builder.referenceVector(marks);
-    return builder.table(&.{ .none, .{ .ref = vector } });
-}
-
-const SchemaHeader = struct {
-    fields: []const Field,
-
-    fn write(self: SchemaHeader, builder: *Builder) BuildError!usize {
-        return writeSchemaTable(builder, self.fields);
-    }
-};
-
-fn schemaMessage(allocator: std.mem.Allocator, fields: []const Field) ![]u8 {
-    return writeMessage(allocator, .schema, 0, SchemaHeader{ .fields = fields });
-}
-
-const RecordHeader = struct {
-    batch: Batch,
-
-    fn write(self: RecordHeader, builder: *Builder) BuildError!usize {
-        return writeBatch(builder, self.batch);
-    }
-};
-
-fn recordBatchMessage(allocator: std.mem.Allocator, batch: Batch, body_length: i64) ![]u8 {
-    return writeMessage(allocator, .record_batch, body_length, RecordHeader{ .batch = batch });
-}
-
-const DictionaryHeader = struct {
-    id: i64,
-    batch: Batch,
-
-    fn write(self: DictionaryHeader, builder: *Builder) BuildError!usize {
-        const data = try writeBatch(builder, self.batch);
-        return builder.table(&.{ .{ .i64 = self.id }, .{ .ref = data }, .none });
-    }
-};
-
-fn dictionaryBatchMessage(allocator: std.mem.Allocator, id: i64, batch: Batch, body_length: i64) ![]u8 {
-    return writeMessage(allocator, .dictionary_batch, body_length, DictionaryHeader{ .id = id, .batch = batch });
-}
-
-// --- Reading ---
-
-fn enumOf(comptime E: type, value: anytype) FormatError!E {
-    return std.enums.fromInt(E, value) orelse error.UnsupportedType;
-}
-
-const Message = struct {
-    kind: HeaderKind,
-    header: Table,
-    body_length: i64,
-};
-
-fn readMessage(bytes: []const u8) DecodeError!Message {
-    const root = try Table.root(bytes);
-    const version = try root.scalar(i16, 0, 0);
-    if (version < oldest_metadata_version or version > metadata_version) return error.UnsupportedType;
-    const kind: HeaderKind = enumOf(HeaderKind, try root.scalar(u8, 1, 0)) catch return error.UnsupportedType;
-    if (kind == .none) return error.InvalidSchema;
-    const header = (try root.table(2)) orelse return error.InvalidSchema;
-    const body_length = try root.scalar(i64, 3, 0);
-    if (body_length < 0) return error.InvalidSchema;
-    return .{ .kind = kind, .header = header, .body_length = body_length };
-}
-
-fn decodeFields(arena: std.mem.Allocator, header: Table) DecodeError![]Field {
-    const vector = (try header.vector(1)) orelse return error.InvalidSchema;
-    return decodeFieldVector(arena, vector, 0);
-}
-
-fn decodeFieldVector(arena: std.mem.Allocator, vector: Vector, depth: usize) DecodeError![]Field {
+fn childFields(arena: std.mem.Allocator, schema: *const arrow.Schema, next_id: *i64, depth: usize) WriteError![]Field {
     if (depth > max_depth) return error.UnsupportedType;
-    try vector.requireExtent(4);
-    const fields = try arena.alloc(Field, vector.count);
-    for (fields, 0..) |*field, i| field.* = try decodeField(arena, try vector.table(i), depth);
+    const count = std.math.cast(usize, schema.n_children) orelse return error.InvalidSchema;
+    const fields = try arena.alloc(Field, count);
+    for (fields, 0..) |*field, i| {
+        const child = (schema.children orelse return error.InvalidSchema)[i];
+        const values = child.dictionary orelse child;
+        if (values != child and values.dictionary != null) return error.UnsupportedType;
+        const format = try arena.dupe(u8, std.mem.span(values.format orelse return error.InvalidSchema));
+        field.* = .{
+            .name = if (child.name) |name| try arena.dupe(u8, std.mem.span(name)) else "",
+            .nullable = child.flags & 2 != 0,
+            .format = try formatOf(format),
+            .keys_sorted = values == child and child.flags & 4 != 0,
+        };
+        if (values != child) {
+            const index = try formatOf(std.mem.span(child.format orelse return error.InvalidSchema));
+            if (index.id != .int) return error.InvalidSchema;
+            field.dictionary = .{ .id = next_id.*, .index = index, .ordered = child.flags & 1 != 0 };
+            next_id.* += 1;
+        }
+        field.children = try childFields(arena, values, next_id, depth + 1);
+        field.* = try field.check();
+    }
     return fields;
 }
 
-const max_depth = 64;
-
-fn decodeField(arena: std.mem.Allocator, table: Table, depth: usize) DecodeError!Field {
-    const name = (try table.string(0)) orelse "";
-    const nullable = (try table.scalar(u8, 1, 0)) != 0;
-    const type_id = enumOf(TypeId, try table.scalar(u8, 2, 0)) catch return error.UnsupportedType;
-    const type_table = (try table.table(3)) orelse return error.InvalidSchema;
-    const t = try decodeType(arena, type_id, type_table);
-    var dictionary: ?Dictionary = null;
-    if (try table.table(4)) |encoding| {
-        const index_table = (try encoding.table(1)) orelse return error.InvalidSchema;
-        const index = try decodeType(arena, .int, index_table);
-        if (index != .int) return error.InvalidSchema;
-        dictionary = .{ .id = try encoding.scalar(i64, 0, 0), .index = index, .ordered = (try encoding.scalar(u8, 2, 0)) != 0 };
+fn sameTypes(a: []const Field, b: []const Field) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!x.format.same(y.format) or !sameTypes(x.children, y.children)) return false;
+        if (x.format.id == .map and x.keys_sorted != y.keys_sorted) return false;
+        if ((x.dictionary == null) != (y.dictionary == null)) return false;
+        const mine = x.dictionary orelse continue;
+        const other = y.dictionary.?;
+        if (mine.id != other.id or mine.ordered != other.ordered or !mine.index.same(other.index)) return false;
     }
-    const children: []const Field = if (try table.vector(5)) |vector| try decodeFieldVector(arena, vector, depth + 1) else &.{};
-    if (!t.takesChildren(children.len)) return error.InvalidSchema;
-    return .{
-        .name = try arena.dupe(u8, name),
-        .nullable = nullable,
-        .type = t,
-        .dictionary = dictionary,
-        .children = children,
-    };
+    return true;
 }
 
-fn decodeType(arena: std.mem.Allocator, id: TypeId, table: Table) DecodeError!Type {
-    return switch (id) {
-        .bool => .bool,
-        .int => blk: {
-            const size = try table.scalar(i32, 0, 0);
-            if (size != 8 and size != 16 and size != 32 and size != 64) return error.UnsupportedType;
-            break :blk .{ .int = .{ .bits = @intCast(size), .signed = (try table.scalar(u8, 1, 0)) != 0 } };
-        },
-        .floating_point => .{ .float = enumOf(Precision, try table.scalar(u16, 0, 0)) catch return error.UnsupportedType },
-        .decimal => blk: {
-            const size = try table.scalar(i32, 2, 128);
-            if (size != 128 and size != 256) return error.UnsupportedType;
-            const precision = try table.scalar(i32, 0, 0);
-            const limit: i32 = if (size == 256) 76 else 38;
-            if (precision < 1 or precision > limit) return error.InvalidSchema;
-            break :blk .{ .decimal = .{ .precision = precision, .scale = try table.scalar(i32, 1, 0), .bits = size } };
-        },
-        .date => .{ .date = enumOf(DateUnit, try table.scalar(u16, 0, 1)) catch return error.UnsupportedType },
-        .time => blk: {
-            const unit = enumOf(TimeUnit, try table.scalar(u16, 0, 1)) catch return error.UnsupportedType;
-            const size = try table.scalar(i32, 1, 32);
-            const valid = switch (unit) {
-                .second, .millisecond => size == 32,
-                .microsecond, .nanosecond => size == 64,
-            };
-            if (!valid) return error.InvalidSchema;
-            break :blk .{ .time = .{ .unit = unit, .bits = size } };
-        },
-        .timestamp => blk: {
-            const unit = enumOf(TimeUnit, try table.scalar(u16, 0, 0)) catch return error.UnsupportedType;
-            const zone = (try table.string(1)) orelse "";
-            break :blk .{ .timestamp = .{ .unit = unit, .zone = try arena.dupe(u8, zone) } };
-        },
-        .fixed_size_binary => blk: {
-            const width = try table.scalar(i32, 0, 0);
-            if (width <= 0) return error.InvalidSchema;
-            break :blk .{ .fixed_binary = width };
-        },
-        .binary => .binary,
-        .large_binary => .large_binary,
-        .utf8 => .utf8,
-        .large_utf8 => .large_utf8,
-        .binary_view => .binary_view,
-        .utf8_view => .utf8_view,
-        .list => .list,
-        .large_list => .large_list,
-        .struct_ => .struct_,
-        .map => .{ .map = .{ .keys_sorted = (try table.scalar(u8, 0, 0)) != 0 } },
-        .null => error.UnsupportedType,
-    };
-}
+// --- Messages ---
 
-const BatchView = struct {
+const metadata_version = 4;
+const oldest_metadata_version = 3;
+
+const HeaderKind = enum(u8) { none = 0, schema = 1, dictionary_batch = 2, record_batch = 3 };
+
+const Node = struct { length: i64, null_count: i64 };
+
+const Count = struct { count: i64 };
+
+const Block = struct { offset: i64, metadata_length: i64, body_length: i64 };
+
+const Span = struct {
+    offset: i64,
     length: i64,
-    nodes: Vector,
-    buffers: Vector,
-    variadic: ?Vector,
-    codec: ?BodyCodec,
 
-    pub fn decode(table: Table) DecodeError!BatchView {
-        const length = try table.scalar(i64, 0, 0);
-        if (length < 0) return error.InvalidSchema;
-        const nodes = (try table.vector(1)) orelse return error.InvalidSchema;
-        const buffers = (try table.vector(2)) orelse return error.InvalidSchema;
-        const codec: ?BodyCodec = if (try table.table(3)) |compression| blk: {
-            if ((try compression.scalar(u8, 1, 0)) != 0) return error.UnsupportedType;
-            break :blk enumOf(BodyCodec, try compression.scalar(u8, 0, 0)) catch return error.UnsupportedType;
-        } else null;
-        return .{ .length = length, .nodes = nodes, .buffers = buffers, .variadic = try table.vector(4), .codec = codec };
-    }
-
-    pub fn node(self: BatchView, index: usize) ParseError!FieldNode {
-        const pos = try self.nodes.at(index, 16);
-        const bytes = self.nodes.bytes;
-        return .{
-            .length = std.mem.readInt(i64, bytes[pos..][0..8], .little),
-            .null_count = std.mem.readInt(i64, bytes[pos + 8 ..][0..8], .little),
-        };
-    }
-
-    pub fn buffer(self: BatchView, index: usize) ParseError!BufferSpan {
-        const pos = try self.buffers.at(index, 16);
-        const bytes = self.buffers.bytes;
-        return .{
-            .offset = std.mem.readInt(i64, bytes[pos..][0..8], .little),
-            .length = std.mem.readInt(i64, bytes[pos + 8 ..][0..8], .little),
-        };
-    }
-
-    pub fn variadicCount(self: BatchView, index: usize) ParseError!i64 {
-        const vector = self.variadic orelse return 0;
-        const pos = try vector.at(index, 8);
-        return std.mem.readInt(i64, vector.bytes[pos..][0..8], .little);
+    fn of(span: Span, bytes: []const u8) ?[]const u8 {
+        const offset = std.math.cast(usize, span.offset) orelse return null;
+        const length = std.math.cast(usize, span.length) orelse return null;
+        return if (offset > bytes.len or length > bytes.len - offset) null else bytes[offset..][0..length];
     }
 };
 
-const DictionaryView = struct {
-    id: i64,
-    batch: BatchView,
-    is_delta: bool,
+fn messageOf(allocator: std.mem.Allocator, kind: HeaderKind, body_length: i64, comptime write_header: anytype, args: anytype) BuildError![]u8 {
+    var builder: Builder = .{ .allocator = allocator };
+    defer builder.deinit();
+    const header = try @call(.auto, write_header, .{&builder} ++ args);
+    return builder.finish(try builder.table(&.{ .{ .i16 = metadata_version }, .{ .u8 = compat.enumToInt(kind) }, .{ .ref = header }, .{ .i64 = body_length } }));
+}
 
-    pub fn decode(table: Table) DecodeError!DictionaryView {
-        const data = (try table.table(1)) orelse return error.InvalidSchema;
-        return .{
-            .id = try table.scalar(i64, 0, 0),
-            .batch = try BatchView.decode(data),
-            .is_delta = (try table.scalar(u8, 2, 0)) != 0,
-        };
-    }
-};
+fn footerOf(allocator: std.mem.Allocator, fields: []const Field, dictionaries: []const Block, records: []const Block) BuildError![]u8 {
+    var builder: Builder = .{ .allocator = allocator };
+    defer builder.deinit();
+    const schema = try writeSchema(&builder, fields);
+    const dictionary_blocks = try builder.structs(Block, dictionaries);
+    const record_blocks = try builder.structs(Block, records);
+    return builder.finish(try builder.table(&.{ .{ .i16 = metadata_version }, .{ .ref = schema }, .{ .ref = dictionary_blocks }, .{ .ref = record_blocks } }));
+}
 
-fn fixedWidth(t: Type) error{UnsupportedType}!usize {
-    return switch (t) {
-        .bool => error.UnsupportedType,
-        .int => |int| int.bits / 8,
-        .float => |precision| switch (precision) {
-            .half => 2,
-            .single => 4,
-            .double => 8,
-        },
-        .decimal => |decimal| @intCast(@divExact(decimal.bits, 8)),
-        .date => |unit| if (unit == .day) 4 else 8,
-        .time => |time| @intCast(@divExact(time.bits, 8)),
-        .timestamp => 8,
-        .fixed_binary => |width| @intCast(width),
-        else => error.UnsupportedType,
+fn writeSchema(builder: *Builder, fields: []const Field) BuildError!usize {
+    const marks = try writeFields(builder, fields);
+    defer builder.allocator.free(marks);
+    return builder.table(&.{ .none, .{ .ref = try builder.references(marks) } });
+}
+
+fn writeFields(builder: *Builder, fields: []const Field) BuildError![]usize {
+    const marks = try builder.allocator.alloc(usize, fields.len);
+    errdefer builder.allocator.free(marks);
+    for (fields, marks) |field, *mark| mark.* = try writeField(builder, field);
+    return marks;
+}
+
+fn writeField(builder: *Builder, field: Field) BuildError!usize {
+    const children = try writeFields(builder, field.children);
+    defer builder.allocator.free(children);
+    const name = try builder.string(field.name);
+    const values = try writeType(builder, field.format, field.keys_sorted);
+    const encoding: Value = if (field.dictionary) |dictionary| .{ .ref = try builder.table(&.{ .{ .i64 = dictionary.id }, .{ .ref = try writeType(builder, dictionary.index, false) }, .{ .u8 = @intFromBool(dictionary.ordered) } }) } else .none;
+    const child_fields: Value = if (children.len == 0) .none else .{ .ref = try builder.references(children) };
+    return builder.table(&.{ .{ .ref = name }, .{ .u8 = @intFromBool(field.nullable) }, .{ .u8 = compat.enumToInt(field.format.id) }, .{ .ref = values }, encoding, child_fields });
+}
+
+fn writeType(builder: *Builder, format: Format, keys_sorted: bool) BuildError!usize {
+    const code: Value = .{ .i16 = @intCast(format.code) };
+    const size: Value = .{ .i32 = @intCast(if (format.id == .fixed_size_binary) format.width else 8 * format.width) };
+    return switch (format.id) {
+        .int => builder.table(&.{ size, .{ .u8 = @intCast(format.code) } }),
+        .floating_point, .date => builder.table(&.{code}),
+        .time => builder.table(&.{ code, size }),
+        .timestamp => builder.table(&.{ code, .{ .ref = try builder.string(format.text[4..]) } }),
+        .decimal => builder.table(&.{ .{ .i32 = format.precision }, .{ .i32 = format.scale }, size }),
+        .fixed_size_binary => builder.table(&.{size}),
+        .map => builder.table(&.{.{ .u8 = @intFromBool(keys_sorted) }}),
+        else => builder.table(&.{}),
     };
+}
+
+fn writeBatchHeader(builder: *Builder, layout: *const Layout, length: usize, spans: []const Span, codec: ?BodyCodec, dictionary: ?i64) BuildError!usize {
+    const nodes = try builder.structs(Node, layout.nodes.items);
+    const buffers = try builder.structs(Span, spans);
+    const compression: Value = if (codec) |known| .{ .ref = try builder.table(&.{ .{ .u8 = compat.enumToInt(known) }, .{ .u8 = 0 } }) } else .none;
+    const variadic = try builder.structs(Count, layout.variadic.items);
+    const batch = try builder.table(&.{ .{ .i64 = @intCast(length) }, .{ .ref = nodes }, .{ .ref = buffers }, compression, .{ .ref = variadic } });
+    return if (dictionary) |id| builder.table(&.{ .{ .i64 = id }, .{ .ref = batch }, .none }) else batch;
+}
+
+const DecodeError = ParseError || FormatError || error{OutOfMemory};
+
+const Message = struct { kind: HeaderKind, header: Table, body_length: i64 };
+
+fn readMessage(bytes: []const u8) DecodeError!Message {
+    const root = try rootOf(bytes);
+    const kind = std.enums.fromInt(HeaderKind, try root.scalar(u8, 1, 0)) orelse return error.UnsupportedType;
+    const header = (try root.table(2)) orelse return error.InvalidSchema;
+    const body_length = try root.scalar(i64, 3, 0);
+    if (kind == .none or body_length < 0) return error.InvalidSchema;
+    return .{ .kind = kind, .header = header, .body_length = body_length };
+}
+
+fn rootOf(bytes: []const u8) DecodeError!Table {
+    const root: Table = try .at(bytes, try readAt(u32, bytes, 0));
+    const version = try root.scalar(i16, 0, 0);
+    return if (version < oldest_metadata_version or version > metadata_version) error.UnsupportedType else root;
+}
+
+fn readSchema(arena: std.mem.Allocator, header: Table) DecodeError![]Field {
+    return readFields(arena, (try header.vector(1)) orelse return error.InvalidSchema, 0);
+}
+
+fn readFields(arena: std.mem.Allocator, vector: Vector, depth: usize) DecodeError![]Field {
+    if (depth > max_depth) return error.UnsupportedType;
+    try vector.requireExtent(4);
+    const fields = try arena.alloc(Field, vector.count);
+    for (fields, 0..) |*field, i| {
+        const table = try vector.table(i);
+        const id = std.enums.fromInt(TypeId, try table.scalar(u8, 2, 0)) orelse return error.UnsupportedType;
+        const values = (try table.table(3)) orelse return error.InvalidSchema;
+        field.* = .{
+            .name = try arena.dupe(u8, (try table.string(0)) orelse ""),
+            .nullable = (try table.scalar(u8, 1, 0)) != 0,
+            .format = try readType(arena, id, values),
+            .keys_sorted = id == .map and (try values.scalar(u8, 0, 0)) != 0,
+        };
+        if (try table.table(4)) |encoding| {
+            const index = try readType(arena, .int, (try encoding.table(1)) orelse return error.InvalidSchema);
+            field.dictionary = .{ .id = try encoding.scalar(i64, 0, 0), .index = index, .ordered = (try encoding.scalar(u8, 2, 0)) != 0 };
+        }
+        if (try table.vector(5)) |children| field.children = try readFields(arena, children, depth + 1);
+        field.* = try field.check();
+    }
+    return fields;
+}
+
+fn readType(arena: std.mem.Allocator, id: TypeId, table: Table) DecodeError!Format {
+    var code: u16 = 0;
+    var size: ?i32 = null;
+    switch (id) {
+        .int => {
+            size = try table.scalar(i32, 0, 0);
+            code = @intFromBool((try table.scalar(u8, 1, 0)) != 0);
+        },
+        .floating_point => code = try table.scalar(u16, 0, 0),
+        .date => code = try table.scalar(u16, 0, 1),
+        .time => {
+            code = try table.scalar(u16, 0, 1);
+            size = try table.scalar(i32, 1, 32);
+        },
+        .timestamp => {
+            code = try table.scalar(u16, 0, 0);
+            if (code >= units.len) return error.UnsupportedType;
+            return formatOf(try std.fmt.allocPrint(arena, "ts{c}:{s}", .{ units[code], (try table.string(1)) orelse "" }));
+        },
+        .fixed_size_binary => return formatOf(try std.fmt.allocPrint(arena, "w:{d}", .{try table.scalar(i32, 0, 0)})),
+        .decimal => {
+            const numbers = [_]i32{ try table.scalar(i32, 0, 0), try table.scalar(i32, 1, 0), try table.scalar(i32, 2, 128) };
+            const wide = if (numbers[2] == 256) ",256" else "";
+            return decimalOf(try std.fmt.allocPrint(arena, "d:{d},{d}{s}", .{ numbers[0], numbers[1], wide }), numbers);
+        },
+        else => {},
+    }
+    for (formats) |known| if (known.id == id and known.code == code) {
+        if (size == null or 8 * known.width == size.?) return known;
+        if (id == .time) return error.InvalidSchema;
+    };
+    return error.UnsupportedType;
 }
 
 // --- Flatbuffers ---
@@ -2049,201 +1171,144 @@ const Builder = struct {
     allocator: std.mem.Allocator,
     reversed: std.ArrayList(u8) = .empty,
 
-    pub fn init(allocator: std.mem.Allocator) Builder {
-        return .{ .allocator = allocator };
+    fn deinit(builder: *Builder) void {
+        builder.reversed.deinit(builder.allocator);
     }
 
-    pub fn deinit(self: *Builder) void {
-        self.reversed.deinit(self.allocator);
-        self.* = undefined;
+    fn append(builder: *Builder, bytes: []const u8) error{OutOfMemory}!usize {
+        const reversed = try builder.reversed.addManyAsSlice(builder.allocator, bytes.len);
+        for (reversed, 1..) |*byte, back| byte.* = bytes[bytes.len - back];
+        return builder.reversed.items.len;
     }
 
-    pub fn mark(self: *const Builder) usize {
-        return self.reversed.items.len;
+    fn pad(builder: *Builder, alignment: usize, size: usize) error{OutOfMemory}!void {
+        const end = builder.reversed.items.len + size;
+        try builder.reversed.appendNTimes(builder.allocator, 0, std.mem.alignForward(usize, end, alignment) - end);
     }
 
-    fn pad(self: *Builder, alignment: usize, size: usize) BuildError!void {
-        const zeros = (alignment - (self.mark() + size) % alignment) % alignment;
-        for (0..zeros) |_| try self.reversed.append(self.allocator, 0);
+    fn scalar(builder: *Builder, value: anytype) error{OutOfMemory}!usize {
+        const bytes = littleBytes(value);
+        try builder.pad(bytes.len, bytes.len);
+        return builder.append(&bytes);
     }
 
-    fn appendLe(self: *Builder, comptime T: type, value: T) BuildError!usize {
-        var bytes: [@sizeOf(T)]u8 = undefined;
-        std.mem.writeInt(T, &bytes, value, .little);
-        var i = bytes.len;
-        while (i > 0) {
-            i -= 1;
-            try self.reversed.append(self.allocator, bytes[i]);
-        }
-        return self.mark();
+    fn reference(builder: *Builder, target: usize) BuildError!usize {
+        try builder.pad(4, 4);
+        return builder.scalar(std.math.cast(u32, builder.reversed.items.len + 4 - target) orelse return error.Overflow);
     }
 
-    pub fn scalar(self: *Builder, comptime T: type, value: T) BuildError!usize {
-        try self.pad(@sizeOf(T), @sizeOf(T));
-        return self.appendLe(T, value);
-    }
-
-    fn reference(self: *Builder, target: usize) BuildError!usize {
-        try self.pad(4, 4);
-        const distance = std.math.cast(u32, self.mark() + 4 - target) orelse return error.Overflow;
-        return self.appendLe(u32, distance);
-    }
-
-    pub fn string(self: *Builder, text: []const u8) BuildError!usize {
+    fn string(builder: *Builder, text: []const u8) BuildError!usize {
         const length = std.math.cast(u32, text.len) orelse return error.Overflow;
-        try self.pad(4, text.len + 1 + 4);
-        try self.reversed.append(self.allocator, 0);
-        var i = text.len;
-        while (i > 0) {
-            i -= 1;
-            try self.reversed.append(self.allocator, text[i]);
-        }
-        return self.appendLe(u32, length);
+        try builder.pad(4, text.len + 1);
+        _ = try builder.append(&.{0});
+        _ = try builder.append(text);
+        return builder.scalar(length);
     }
 
-    pub fn table(self: *Builder, values: []const Value) BuildError!usize {
-        std.debug.assert(values.len <= max_fields);
-        var slots: [max_fields]usize = @splat(0);
-        var sizes: [max_fields]usize = @splat(0);
+    fn table(builder: *Builder, values: []const Value) BuildError!usize {
+        var ends: [max_fields]usize = @splat(0);
         var i = values.len;
         while (i > 0) {
             i -= 1;
-            switch (values[i]) {
-                .none => {},
-                .u8 => |v| {
-                    slots[i] = try self.scalar(u8, v);
-                    sizes[i] = 1;
-                },
-                .i16 => |v| {
-                    slots[i] = try self.scalar(i16, v);
-                    sizes[i] = 2;
-                },
-                .i32 => |v| {
-                    slots[i] = try self.scalar(i32, v);
-                    sizes[i] = 4;
-                },
-                .i64 => |v| {
-                    slots[i] = try self.scalar(i64, v);
-                    sizes[i] = 8;
-                },
-                .ref => |target| {
-                    slots[i] = try self.reference(target);
-                    sizes[i] = 4;
-                },
-            }
+            ends[i] = switch (values[i]) {
+                .none => 0,
+                .ref => |target| try builder.reference(target),
+                inline else => |value| try builder.scalar(value),
+            };
         }
-        try self.pad(4, 4);
-        const table_mark = try self.appendLe(i32, 0);
-        var table_size: usize = 4;
-        for (values, 0..) |value, field| {
-            if (value == .none) continue;
-            table_size = @max(table_size, table_mark - slots[field] + sizes[field]);
+        const mark = try builder.scalar(@as(i32, 0));
+        var size: usize = 4;
+        for (values, ends[0..values.len]) |value, end| size = @max(size, switch (value) {
+            .none => 0,
+            .ref => mark - end + 4,
+            inline else => |known| mark - end + @sizeOf(@TypeOf(known)),
+        });
+        const vtable_size = 2 * (values.len + 2);
+        try builder.pad(2, vtable_size);
+        i = values.len;
+        while (i > 0) {
+            i -= 1;
+            _ = try builder.scalar(if (ends[i] == 0) 0 else std.math.cast(u16, mark - ends[i]) orelse return error.Overflow);
         }
-        const count = values.len;
-        try self.pad(2, 2 * (count + 2));
-        var field = count;
-        while (field > 0) {
-            field -= 1;
-            const offset: u16 = if (values[field] == .none) 0 else std.math.cast(u16, table_mark - slots[field]) orelse return error.Overflow;
-            _ = try self.appendLe(u16, offset);
-        }
-        _ = try self.appendLe(u16, std.math.cast(u16, table_size) orelse return error.Overflow);
-        const vtable_mark = try self.appendLe(u16, @intCast(2 * (count + 2)));
-        const soffset = std.math.cast(i32, @as(isize, @intCast(vtable_mark)) - @as(isize, @intCast(table_mark))) orelse return error.Overflow;
-        self.patch(table_mark, @bitCast(soffset));
-        return table_mark;
+        _ = try builder.scalar(std.math.cast(u16, size) orelse return error.Overflow);
+        const vtable = try builder.scalar(@as(u16, @intCast(vtable_size)));
+        const distance = littleBytes(std.math.cast(i32, vtable - mark) orelse return error.Overflow);
+        for (distance, 1..) |byte, back| builder.reversed.items[mark - back] = byte;
+        return mark;
     }
 
-    pub fn startVector(self: *Builder, count: usize, size: usize, alignment: usize) BuildError!void {
-        std.debug.assert(alignment == 4 or alignment == 8);
-        const bytes = std.math.mul(usize, count, size) catch return error.Overflow;
-        try self.pad(alignment, bytes);
+    fn structs(builder: *Builder, comptime T: type, items: []const T) BuildError!usize {
+        const fields = @typeInfo(T).@"struct".fields;
+        try builder.pad(8, std.math.mul(usize, items.len, 8 * fields.len) catch return error.Overflow);
+        var i = items.len;
+        while (i > 0) {
+            i -= 1;
+            inline for (1..fields.len + 1) |back| _ = try builder.scalar(@as(i64, @field(items[i], fields[fields.len - back].name)));
+        }
+        return builder.scalar(std.math.cast(u32, items.len) orelse return error.Overflow);
     }
 
-    pub fn endVector(self: *Builder, count: usize) BuildError!usize {
-        return self.appendLe(u32, std.math.cast(u32, count) orelse return error.Overflow);
-    }
-
-    pub fn referenceVector(self: *Builder, targets: []const usize) BuildError!usize {
-        try self.startVector(targets.len, 4, 4);
+    fn references(builder: *Builder, targets: []const usize) BuildError!usize {
         var i = targets.len;
         while (i > 0) {
             i -= 1;
-            _ = try self.reference(targets[i]);
+            _ = try builder.reference(targets[i]);
         }
-        return self.endVector(targets.len);
+        return builder.scalar(std.math.cast(u32, targets.len) orelse return error.Overflow);
     }
 
-    pub fn finish(self: *Builder, root: usize) BuildError![]u8 {
-        try self.pad(8, 4);
-        _ = try self.reference(root);
-        const size = self.mark();
-        const out = try self.allocator.alloc(u8, size);
-        for (out, 0..) |*byte, i| byte.* = self.reversed.items[size - 1 - i];
+    fn finish(builder: *Builder, root: usize) BuildError![]u8 {
+        try builder.pad(8, 4);
+        const size = try builder.reference(root);
+        const out = try builder.allocator.alloc(u8, size);
+        for (out, 1..) |*byte, back| byte.* = builder.reversed.items[size - back];
         return out;
-    }
-
-    fn patch(self: *Builder, mark_value: usize, value: u32) void {
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(u32, &bytes, value, .little);
-        for (bytes, 0..) |byte, k| self.reversed.items[mark_value - 1 - k] = byte;
     }
 };
 
 const Table = struct {
     bytes: []const u8,
     pos: usize,
-    vtable: usize,
-    vtable_size: usize,
-    table_size: usize,
+    vtable: []const u8,
+    size: usize,
 
-    pub fn root(bytes: []const u8) ParseError!Table {
-        const pos = try readAt(u32, bytes, 0);
-        return tableAt(bytes, pos);
-    }
-
-    fn tableAt(bytes: []const u8, pos: usize) ParseError!Table {
-        const soffset = try readAt(i32, bytes, pos);
-        const vtable = std.math.cast(usize, @as(isize, @intCast(pos)) - soffset) orelse return error.InvalidFlatbuffer;
+    fn at(bytes: []const u8, pos: usize) ParseError!Table {
+        const vtable = std.math.cast(usize, @as(isize, @intCast(pos)) - try readAt(i32, bytes, pos)) orelse return error.InvalidFlatbuffer;
         const vtable_size = try readAt(u16, bytes, vtable);
-        const table_size = try readAt(u16, bytes, vtable + 2);
-        if (vtable_size < 4 or vtable_size % 2 != 0 or table_size < 4) return error.InvalidFlatbuffer;
-        if (vtable_size > bytes.len - vtable) return error.InvalidFlatbuffer;
-        if (table_size > bytes.len - pos) return error.InvalidFlatbuffer;
-        return .{ .bytes = bytes, .pos = pos, .vtable = vtable, .vtable_size = vtable_size, .table_size = table_size };
+        const size = try readAt(u16, bytes, vtable + 2);
+        if (vtable_size < 4 or vtable_size % 2 != 0 or size < 4) return error.InvalidFlatbuffer;
+        _ = try sliceAt(bytes, pos, size);
+        return .{ .bytes = bytes, .pos = pos, .vtable = try sliceAt(bytes, vtable, vtable_size), .size = size };
     }
 
-    fn fieldPos(self: Table, id: usize, size: usize) ParseError!?usize {
+    fn place(self: Table, id: usize, size: usize) ParseError!?usize {
         const entry = 4 + 2 * id;
-        if (entry + 2 > self.vtable_size) return null;
-        const offset = try readAt(u16, self.bytes, self.vtable + entry);
+        if (entry + 2 > self.vtable.len) return null;
+        const offset = try readAt(u16, self.vtable, entry);
         if (offset == 0) return null;
-        if (@as(usize, offset) + size > self.table_size) return error.InvalidFlatbuffer;
-        return self.pos + offset;
+        return if (offset + size > self.size) error.InvalidFlatbuffer else self.pos + offset;
     }
 
-    pub fn scalar(self: Table, comptime T: type, id: usize, default: T) ParseError!T {
-        const pos = (try self.fieldPos(id, @sizeOf(T))) orelse return default;
-        return readAt(T, self.bytes, pos);
+    fn scalar(self: Table, comptime T: type, id: usize, default: T) ParseError!T {
+        return readAt(T, self.bytes, (try self.place(id, @sizeOf(T))) orelse return default);
     }
 
-    pub fn table(self: Table, id: usize) ParseError!?Table {
-        const pos = (try self.fieldPos(id, 4)) orelse return null;
-        return try tableAt(self.bytes, try followReference(self.bytes, pos));
+    fn follow(self: Table, id: usize) ParseError!?usize {
+        return try followReference(self.bytes, (try self.place(id, 4)) orelse return null);
     }
 
-    pub fn string(self: Table, id: usize) ParseError!?[]const u8 {
-        const pos = (try self.fieldPos(id, 4)) orelse return null;
-        const at = try followReference(self.bytes, pos);
-        const length = try readAt(u32, self.bytes, at);
-        return try sliceAt(self.bytes, at + 4, length);
+    fn table(self: Table, id: usize) ParseError!?Table {
+        return try .at(self.bytes, (try self.follow(id)) orelse return null);
     }
 
-    pub fn vector(self: Table, id: usize) ParseError!?Vector {
-        const pos = (try self.fieldPos(id, 4)) orelse return null;
-        const at = try followReference(self.bytes, pos);
-        const count = try readAt(u32, self.bytes, at);
-        return .{ .bytes = self.bytes, .start = at + 4, .count = count };
+    fn string(self: Table, id: usize) ParseError!?[]const u8 {
+        const known = (try self.vector(id)) orelse return null;
+        return try sliceAt(known.bytes, known.start, known.count);
+    }
+
+    fn vector(self: Table, id: usize) ParseError!?Vector {
+        const start = (try self.follow(id)) orelse return null;
+        return .{ .bytes = self.bytes, .start = start + 4, .count = try readAt(u32, self.bytes, start) };
     }
 };
 
@@ -2252,58 +1317,48 @@ const Vector = struct {
     start: usize,
     count: usize,
 
-    pub fn at(self: Vector, index: usize, size: usize) ParseError!usize {
-        if (index >= self.count) return error.InvalidFlatbuffer;
-        const pos = std.math.add(usize, self.start, std.math.mul(usize, index, size) catch return error.InvalidFlatbuffer) catch return error.InvalidFlatbuffer;
-        _ = try sliceAt(self.bytes, pos, size);
-        return pos;
+    fn requireExtent(self: Vector, size: usize) ParseError!void {
+        _ = try sliceAt(self.bytes, self.start, std.math.mul(usize, self.count, size) catch return error.InvalidFlatbuffer);
     }
 
-    pub fn requireExtent(self: Vector, size: usize) ParseError!void {
-        const total = std.math.mul(usize, self.count, size) catch return error.InvalidFlatbuffer;
-        _ = try sliceAt(self.bytes, self.start, total);
-    }
-
-    pub fn table(self: Vector, index: usize) ParseError!Table {
-        const pos = try self.at(index, 4);
-        return Table.tableAt(self.bytes, try followReference(self.bytes, pos));
-    }
-
-    pub fn string(self: Vector, index: usize) ParseError![]const u8 {
-        const pos = try self.at(index, 4);
-        const at_pos = try followReference(self.bytes, pos);
-        const length = try readAt(u32, self.bytes, at_pos);
-        return sliceAt(self.bytes, at_pos + 4, length);
+    fn table(self: Vector, index: usize) ParseError!Table {
+        return .at(self.bytes, try followReference(self.bytes, self.start + 4 * index));
     }
 };
 
+fn readStructs(comptime T: type, allocator: std.mem.Allocator, vector: Vector) (ParseError || error{OutOfMemory})![]T {
+    const fields = @typeInfo(T).@"struct".fields;
+    try vector.requireExtent(8 * fields.len);
+    const items = try allocator.alloc(T, vector.count);
+    for (items, 0..) |*item, i| inline for (fields, 0..) |field, k| {
+        @field(item, field.name) = std.mem.readInt(i64, vector.bytes[vector.start + 8 * (fields.len * i + k) ..][0..8], .little);
+    };
+    return items;
+}
+
 fn followReference(bytes: []const u8, pos: usize) ParseError!usize {
     const distance = try readAt(u32, bytes, pos);
-    if (distance == 0) return error.InvalidFlatbuffer;
-    const target = std.math.add(usize, pos, distance) catch return error.InvalidFlatbuffer;
-    if (target >= bytes.len) return error.InvalidFlatbuffer;
-    return target;
+    return if (distance == 0 or distance >= bytes.len - pos) error.InvalidFlatbuffer else pos + distance;
 }
 
 fn readAt(comptime T: type, bytes: []const u8, pos: usize) ParseError!T {
-    const slice = try sliceAt(bytes, pos, @sizeOf(T));
-    return std.mem.readInt(T, slice[0..@sizeOf(T)], .little);
+    const known = try sliceAt(bytes, pos, @sizeOf(T));
+    return std.mem.readInt(T, known[0..@sizeOf(T)], .little);
 }
 
 fn sliceAt(bytes: []const u8, pos: usize, length: usize) ParseError![]const u8 {
-    const end = std.math.add(usize, pos, length) catch return error.InvalidFlatbuffer;
-    if (end > bytes.len) return error.InvalidFlatbuffer;
-    return bytes[pos..end];
+    return if (pos > bytes.len or length > bytes.len - pos) error.InvalidFlatbuffer else bytes[pos..][0..length];
 }
 
 // --- Body compression ---
 
-const EncodeError = error{ OutOfMemory, CompressionFailed };
+pub const BodyCodec = enum(u8) { lz4_frame = 0, zstd = 1 };
+
 const BodyError = error{ OutOfMemory, InvalidBody, BodyTooLarge };
 
 const zstd_level = 1;
 
-const stored: i64 = -1;
+const stored_plain: i64 = -1;
 
 fn compressBound(codec: BodyCodec, length: usize) usize {
     return switch (codec) {
@@ -2312,239 +1367,184 @@ fn compressBound(codec: BodyCodec, length: usize) usize {
     };
 }
 
-fn compressInto(codec: BodyCodec, dst: []u8, src: []const u8) EncodeError!usize {
-    const size = switch (codec) {
-        .zstd => codec_mod.ZSTD_compress(dst.ptr, dst.len, src.ptr, src.len, zstd_level),
-        .lz4_frame => codec_mod.LZ4F_compressFrame(dst.ptr, dst.len, src.ptr, src.len, null),
-    };
-    const failed = switch (codec) {
-        .zstd => codec_mod.ZSTD_isError(size) != 0,
-        .lz4_frame => codec_mod.LZ4F_isError(size) != 0,
-    };
-    if (failed) return error.CompressionFailed;
-    return size;
-}
-
-fn decompressInto(codec: BodyCodec, dst: []u8, src: []const u8) BodyError!void {
+fn compressInto(codec: BodyCodec, out: []u8, bytes: []const u8) ?usize {
     switch (codec) {
         .zstd => {
-            const size = codec_mod.ZSTD_decompress(dst.ptr, dst.len, src.ptr, src.len);
-            if (codec_mod.ZSTD_isError(size) != 0 or size != dst.len) return error.InvalidBody;
+            const size = codec_mod.ZSTD_compress(out.ptr, out.len, bytes.ptr, bytes.len, zstd_level);
+            return if (codec_mod.ZSTD_isError(size) != 0) null else size;
         },
-        .lz4_frame => try decompressFrame(dst, src),
+        .lz4_frame => {
+            const size = codec_mod.LZ4F_compressFrame(out.ptr, out.len, bytes.ptr, bytes.len, null);
+            return if (codec_mod.LZ4F_isError(size) != 0) null else size;
+        },
     }
 }
 
-fn decompressFrame(dst: []u8, src: []const u8) BodyError!void {
+fn decompressInto(codec: BodyCodec, out: []u8, bytes: []const u8) BodyError!void {
+    if (codec == .zstd) return if (codec_mod.ZSTD_decompress(out.ptr, out.len, bytes.ptr, bytes.len) != out.len) error.InvalidBody;
     var context: ?*anyopaque = null;
     if (codec_mod.LZ4F_createDecompressionContext(&context, codec_mod.lz4f_version) != 0) return error.OutOfMemory;
     defer _ = codec_mod.LZ4F_freeDecompressionContext(context);
     var written: usize = 0;
     var consumed: usize = 0;
-    while (true) {
-        var out_size: usize = dst.len - written;
-        var in_size: usize = src.len - consumed;
-        const hint = codec_mod.LZ4F_decompress(context, dst[written..].ptr, &out_size, src[consumed..].ptr, &in_size, null);
-        if (codec_mod.LZ4F_isError(hint) != 0) return error.InvalidBody;
+    var ended = false;
+    while (!ended) {
+        var out_size = out.len - written;
+        var in_size = bytes.len - consumed;
+        const hint = codec_mod.LZ4F_decompress(context, out[written..].ptr, &out_size, bytes[consumed..].ptr, &in_size, null);
         written += out_size;
         consumed += in_size;
-        if (hint == 0) break;
-        if (out_size == 0 and in_size == 0) return error.InvalidBody;
+        ended = hint == 0;
+        if (codec_mod.LZ4F_isError(hint) != 0 or (!ended and out_size == 0 and in_size == 0)) return error.InvalidBody;
     }
-    if (written != dst.len or consumed != src.len) return error.InvalidBody;
+    if (written != out.len or consumed != bytes.len) return error.InvalidBody;
 }
 
-fn encodePieces(allocator: std.mem.Allocator, codec: BodyCodec, pieces: [][]const u8, scratch: *std.ArrayList([]u8)) EncodeError!void {
-    for (pieces) |*piece| {
-        if (piece.len == 0) continue;
-        const bound = @max(compressBound(codec, piece.len), piece.len);
-        try scratch.ensureUnusedCapacity(allocator, 1);
-        const out = try allocator.alloc(u8, 8 + bound);
-        scratch.appendAssumeCapacity(out);
-        const size = compressInto(codec, out[8..], piece.*) catch |err| switch (err) {
-            error.CompressionFailed => null,
-            else => return err,
-        };
-        if (size) |compressed| if (compressed < piece.len) {
-            std.mem.writeInt(i64, out[0..8], @intCast(piece.len), .little);
-            piece.* = out[0 .. 8 + compressed];
-            continue;
-        };
-        std.mem.writeInt(i64, out[0..8], stored, .little);
-        @memcpy(out[8..][0..piece.len], piece.*);
-        piece.* = out[0 .. 8 + piece.len];
-    }
-}
-
-fn decodeBody(allocator: std.mem.Allocator, codec: BodyCodec, compressed: []const u8, spans: []BufferSpan, limit: usize) BodyError![]align(8) u8 {
+fn decodeBody(allocator: std.mem.Allocator, codec: BodyCodec, body: []const u8, spans: []Span, most_bytes: usize) BodyError![]align(8) u8 {
     var total: usize = 0;
     for (spans) |span| {
-        const size = try storedSize(compressed, span);
-        if (size.length == 0) continue;
-        total = std.mem.alignForward(usize, total, 8);
-        total = std.math.add(usize, total, size.length) catch return error.BodyTooLarge;
-        if (total > limit) return error.BodyTooLarge;
+        const stored = try Stored.of(span, body);
+        if (stored.length > 0) total = std.mem.alignForward(usize, total, 8) +| stored.length;
+        if (total > most_bytes) return error.BodyTooLarge;
     }
-    const bytes = try allocator.alignedAlloc(u8, .@"8", total);
-    errdefer allocator.free(bytes);
-    var position: usize = 0;
+    const decoded = try allocator.alignedAlloc(u8, .@"8", total);
+    errdefer allocator.free(decoded);
+    var end: usize = 0;
     for (spans) |*span| {
-        const size = try storedSize(compressed, span.*);
-        if (size.length == 0) {
-            span.* = .{ .offset = 0, .length = 0 };
-            continue;
+        const stored = try Stored.of(span.*, body);
+        const start = if (stored.length == 0) 0 else std.mem.alignForward(usize, end, 8);
+        const out = decoded[start..][0..stored.length];
+        if (stored.length > 0) {
+            if (stored.plain) @memcpy(out, stored.bytes) else try decompressInto(codec, out, stored.bytes);
+            end = start + stored.length;
         }
-        position = std.mem.alignForward(usize, position, 8);
-        const out = bytes[position..][0..size.length];
-        const body = compressed[size.start..size.end];
-        if (size.stored) {
-            @memcpy(out, body);
-        } else {
-            try decompressInto(codec, out, body);
-        }
-        span.* = .{ .offset = @intCast(position), .length = @intCast(size.length) };
-        position += size.length;
+        span.* = .{ .offset = @intCast(start), .length = @intCast(stored.length) };
     }
-    return bytes;
+    return decoded;
 }
 
 const Stored = struct {
-    start: usize,
-    end: usize,
-    length: usize,
-    stored: bool,
-};
+    bytes: []const u8 = &.{},
+    length: usize = 0,
+    plain: bool = true,
 
-fn storedSize(compressed: []const u8, span: BufferSpan) BodyError!Stored {
-    if (span.offset < 0 or span.length < 0) return error.InvalidBody;
-    const offset: usize = @intCast(span.offset);
-    const length: usize = @intCast(span.length);
-    const end = std.math.add(usize, offset, length) catch return error.InvalidBody;
-    if (end > compressed.len) return error.InvalidBody;
-    if (length == 0) return .{ .start = offset, .end = offset, .length = 0, .stored = true };
-    if (length < 8) return error.InvalidBody;
-    const prefix = std.mem.readInt(i64, compressed[offset..][0..8], .little);
-    if (prefix == stored) return .{ .start = offset + 8, .end = end, .length = length - 8, .stored = true };
-    if (prefix < 0) return error.InvalidBody;
-    return .{ .start = offset + 8, .end = end, .length = @intCast(prefix), .stored = false };
-}
-
-// --- Tests ---
-
-const DeltaDictionaryHeader = struct {
-    pub fn write(_: DeltaDictionaryHeader, builder: *Builder) BuildError!usize {
-        try builder.startVector(0, 16, 8);
-        const nodes = try builder.endVector(0);
-        try builder.startVector(0, 16, 8);
-        const buffers = try builder.endVector(0);
-        const data = try builder.table(&.{ .{ .i64 = 0 }, .{ .ref = nodes }, .{ .ref = buffers } });
-        return builder.table(&.{ .{ .i64 = 0 }, .{ .ref = data }, .{ .u8 = 1 } });
+    fn of(span: Span, body: []const u8) error{InvalidBody}!Stored {
+        const bytes = span.of(body) orelse return error.InvalidBody;
+        if (bytes.len == 0) return .{};
+        if (bytes.len < 8) return error.InvalidBody;
+        const length = std.mem.readInt(i64, bytes[0..8], .little);
+        if (length == stored_plain) return .{ .bytes = bytes[8..], .length = bytes.len - 8 };
+        return .{ .bytes = bytes[8..], .length = std.math.cast(usize, length) orelse return error.InvalidBody, .plain = false };
     }
 };
 
-fn appendMessage(bytes: *std.ArrayList(u8), allocator: std.mem.Allocator, metadata: []const u8) !void {
-    try bytes.appendSlice(allocator, &std.mem.toBytes(@as(u32, 0xFFFF_FFFF)));
-    try bytes.appendSlice(allocator, &std.mem.toBytes(@as(u32, @intCast(metadata.len))));
-    try bytes.appendSlice(allocator, metadata);
+// --- Tests ---
+
+const gpa = std.testing.allocator;
+
+fn writeDelta(builder: *Builder) BuildError!usize {
+    const none = try builder.references(&.{});
+    const batch = try builder.table(&.{ .{ .i64 = 0 }, .{ .ref = none }, .{ .ref = none } });
+    return builder.table(&.{ .{ .i64 = 0 }, .{ .ref = batch }, .{ .u8 = 1 } });
 }
 
 test "[failure] - [IPC reader]: a delta dictionary batch is refused by name" {
-    const gpa = std.testing.allocator;
-    const fields = [_]Field{.{ .name = "s", .nullable = true, .type = .utf8, .dictionary = .{ .id = 0, .index = .{ .int = .{ .bits = 32, .signed = true } }, .ordered = false } }};
-    const schema = try schemaMessage(gpa, &fields);
+    const fields = [_]Field{.{ .name = "s", .nullable = true, .format = try formatOf("u"), .dictionary = .{ .id = 0, .index = try formatOf("i"), .ordered = false } }};
+    const schema = try messageOf(gpa, .schema, 0, writeSchema, .{&fields});
     defer gpa.free(schema);
-    const delta = try writeMessage(gpa, .dictionary_batch, 0, DeltaDictionaryHeader{});
+    const delta = try messageOf(gpa, .dictionary_batch, 0, writeDelta, .{});
     defer gpa.free(delta);
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(gpa);
-    try appendMessage(&bytes, gpa, schema);
-    try appendMessage(&bytes, gpa, delta);
-    var source = std.Io.Reader.fixed(bytes.items);
+    for ([_][]const u8{ schema, delta }) |metadata| {
+        try bytes.appendSlice(gpa, &littleBytes(continuation));
+        try bytes.appendSlice(gpa, &littleBytes(@as(u32, @intCast(metadata.len))));
+        try bytes.appendSlice(gpa, metadata);
+    }
+    var source: std.Io.Reader = .fixed(bytes.items);
     var reader = try StreamReader.init(gpa, &source, .{});
     defer reader.deinit();
     try std.testing.expectError(error.UnsupportedType, reader.nextArray());
 }
 
-test "[unit] - [format]: type names round trip through the C Data formats" {
-    const gpa = std.testing.allocator;
-    const formats = [_][]const u8{ "c", "C", "i", "L", "e", "g", "tdD", "tdm", "ttn", "tsm:UTC", "tsu:", "w:16", "d:38,9", "d:76,2,256", "z", "U", "vu", "+m", "+L" };
-    for (formats) |format| {
-        const t = try fromFormat(format);
-        const back = try formatOf(gpa, t);
-        defer gpa.free(back);
-        try std.testing.expectEqualStrings(format, back);
+test "[unit] - [format]: every type keeps its C Data format through the schema message" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var texts: std.ArrayList([]const u8) = .empty;
+    for (formats) |known| try texts.append(arena.allocator(), known.text);
+    try texts.appendSlice(arena.allocator(), &.{ "tss:", "tsm:UTC", "tsu:", "tsn:Europe/Paris", "w:16", "d:38,9", "d:3,-2", "d:76,2,256" });
+    for (texts.items) |text| {
+        const format = try formatOf(text);
+        var builder: Builder = .{ .allocator = gpa };
+        defer builder.deinit();
+        const values = try writeType(&builder, format, false);
+        const bytes = try builder.finish(values);
+        defer gpa.free(bytes);
+        const read = try readType(arena.allocator(), format.id, try .at(bytes, try readAt(u32, bytes, 0)));
+        try std.testing.expectEqualStrings(text, read.text);
+        try std.testing.expectEqual(format.width, read.width);
+        try std.testing.expectEqual(format.store, read.store);
     }
 }
 
 test "[failure] - [format]: unknown and invalid formats are named errors" {
-    try std.testing.expectError(error.UnsupportedType, fromFormat("+w:4"));
-    try std.testing.expectError(error.UnsupportedType, fromFormat("n"));
-    try std.testing.expectError(error.InvalidSchema, fromFormat("w:0"));
-    try std.testing.expectError(error.InvalidSchema, fromFormat("d:39,2"));
-    try std.testing.expectError(error.InvalidSchema, fromFormat("tsx:UTC"));
+    for ([_][]const u8{ "", "n", "+w:4", "d:38,2,64" }) |text| try std.testing.expectError(error.UnsupportedType, formatOf(text));
+    for ([_][]const u8{ "w:0", "w:", "d:39,2", "d:9", "d:9,2,128,1", "tsx:UTC" }) |text| try std.testing.expectError(error.InvalidSchema, formatOf(text));
+}
+
+fn schemaWith(id: u8, child_count: usize) ![]u8 {
+    var builder: Builder = .{ .allocator = gpa };
+    defer builder.deinit();
+    const name = try builder.string("value");
+    const values = try builder.table(&.{});
+    const child = try builder.table(&.{ .{ .ref = name }, .{ .u8 = 1 }, .{ .u8 = compat.enumToInt(TypeId.bool) }, .{ .ref = values } });
+    const children = try builder.references(([_]usize{ child, child })[0..child_count]);
+    const field = try builder.table(&.{ .{ .ref = name }, .{ .u8 = 1 }, .{ .u8 = id }, .{ .ref = values }, .none, .{ .ref = children } });
+    const fields = try builder.references(&.{field});
+    const schema = try builder.table(&.{ .none, .{ .ref = fields } });
+    return builder.finish(try builder.table(&.{ .{ .i16 = metadata_version }, .{ .u8 = compat.enumToInt(HeaderKind.schema) }, .{ .ref = schema }, .{ .i64 = 0 } }));
 }
 
 test "[failure] - [format]: a schema field with children that its type does not take is refused" {
-    const gpa = std.testing.allocator;
-    const cases = [_]struct { id: u8, children: usize, valid: bool }{
-        .{ .id = 5, .children = 0, .valid = true },   .{ .id = 5, .children = 1, .valid = false },
-        .{ .id = 12, .children = 0, .valid = false }, .{ .id = 12, .children = 1, .valid = true },
-        .{ .id = 12, .children = 2, .valid = false }, .{ .id = 13, .children = 2, .valid = true },
-    };
-    for (cases) |case| {
-        var builder = Builder.init(gpa);
-        defer builder.deinit();
-        const name = try builder.string("value");
-        const empty = try builder.table(&.{});
-        const child = try builder.table(&.{ .{ .ref = name }, .{ .u8 = 1 }, .{ .u8 = 6 }, .{ .ref = empty } });
-        const children = try builder.referenceVector(([_]@TypeOf(child){ child, child })[0..case.children]);
-        const field = try builder.table(&.{ .{ .ref = name }, .{ .u8 = 1 }, .{ .u8 = case.id }, .{ .ref = empty }, .none, .{ .ref = children } });
-        const fields = try builder.referenceVector(&.{field});
-        const schema = try builder.table(&.{ .none, .{ .ref = fields } });
-        const message = try builder.table(&.{ .{ .i16 = metadata_version }, .{ .u8 = compat.enumToInt(HeaderKind.schema) }, .{ .ref = schema }, .{ .i64 = 0 } });
-        const bytes = try builder.finish(message);
+    for ([_]struct { TypeId, usize, bool }{
+        .{ .utf8, 0, true }, .{ .utf8, 1, false }, .{ .list, 0, false },
+        .{ .list, 1, true }, .{ .list, 2, false }, .{ .struct_, 2, true },
+    }) |case| {
+        const id, const children, const valid = case;
+        const bytes = try schemaWith(compat.enumToInt(id), children);
         defer gpa.free(bytes);
-        const decoded = try readMessage(bytes);
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        const read = decodeFields(arena.allocator(), decoded.header);
-        if (case.valid) {
-            try std.testing.expectEqual(case.children, (try read)[0].children.len);
-        } else try std.testing.expectError(error.InvalidSchema, read);
+        const fields = readSchema(arena.allocator(), (try readMessage(bytes)).header);
+        if (valid) try std.testing.expectEqual(children, (try fields)[0].children.len) else try std.testing.expectError(error.InvalidSchema, fields);
     }
 }
 
 test "[failure] - [format]: a schema field of a type zparq does not read is refused by name" {
-    const gpa = std.testing.allocator;
-    for ([_]u8{ 1, 11, 14, 16, 18, 22, 25, 26 }) |id| {
-        var builder = Builder.init(gpa);
-        defer builder.deinit();
-        const name = try builder.string("value");
-        const type_table = try builder.table(&.{});
-        const field = try builder.table(&.{ .{ .ref = name }, .{ .u8 = 1 }, .{ .u8 = id }, .{ .ref = type_table } });
-        const fields = try builder.referenceVector(&.{field});
-        const schema = try builder.table(&.{ .none, .{ .ref = fields } });
-        const message = try builder.table(&.{ .{ .i16 = metadata_version }, .{ .u8 = compat.enumToInt(HeaderKind.schema) }, .{ .ref = schema }, .{ .i64 = 0 } });
-        const bytes = try builder.finish(message);
+    const interval = 11;
+    const fixed_size_list = 16;
+    const duration = 18;
+    const run_end_encoded = 22;
+    const list_views = [_]u8{ 25, 26 };
+    const unions = 14;
+    for ([_]u8{ compat.enumToInt(TypeId.null), interval, unions, fixed_size_list, duration, run_end_encoded } ++ list_views) |id| {
+        const bytes = try schemaWith(id, 0);
         defer gpa.free(bytes);
-        const decoded = try readMessage(bytes);
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        try std.testing.expectError(error.UnsupportedType, decodeFields(arena.allocator(), decoded.header));
+        try std.testing.expectError(error.UnsupportedType, readSchema(arena.allocator(), (try readMessage(bytes)).header));
     }
 }
 
 test "[unit] - [flatbuffer]: a table with scalars, a string, and a vector reads back" {
-    const gpa = std.testing.allocator;
-    var builder = Builder.init(gpa);
+    var builder: Builder = .{ .allocator = gpa };
     defer builder.deinit();
     const name = try builder.string("col");
     const first = try builder.table(&.{ .{ .i64 = 7 }, .{ .u8 = 3 } });
-    const items = try builder.referenceVector(&.{first});
-    const root = try builder.table(&.{ .{ .ref = name }, .none, .{ .i16 = -2 }, .{ .ref = items } });
-    const bytes = try builder.finish(root);
+    const items = try builder.references(&.{first});
+    const bytes = try builder.finish(try builder.table(&.{ .{ .ref = name }, .none, .{ .i16 = -2 }, .{ .ref = items } }));
     defer gpa.free(bytes);
-    const table = try Table.root(bytes);
+    const table: Table = try .at(bytes, try readAt(u32, bytes, 0));
     try std.testing.expectEqualStrings("col", (try table.string(0)).?);
     try std.testing.expectEqual(@as(u8, 9), try table.scalar(u8, 1, 9));
     try std.testing.expectEqual(@as(i16, -2), try table.scalar(i16, 2, 0));
@@ -2553,19 +1553,17 @@ test "[unit] - [flatbuffer]: a table with scalars, a string, and a vector reads 
     const child = try list.table(0);
     try std.testing.expectEqual(@as(i64, 7), try child.scalar(i64, 0, 0));
     try std.testing.expectEqual(@as(u8, 3), try child.scalar(u8, 1, 0));
-    try std.testing.expect((try child.vector(5)) == null);
+    try std.testing.expectEqual(@as(?Vector, null), try child.vector(5));
 }
 
 test "[failure] - [flatbuffer]: a reference past the buffer is refused" {
-    const gpa = std.testing.allocator;
-    var builder = Builder.init(gpa);
+    var builder: Builder = .{ .allocator = gpa };
     defer builder.deinit();
     const name = try builder.string("x");
-    const root = try builder.table(&.{.{ .ref = name }});
-    const bytes = try builder.finish(root);
+    const bytes = try builder.finish(try builder.table(&.{.{ .ref = name }}));
     defer gpa.free(bytes);
-    var damaged = try gpa.dupe(u8, bytes);
-    defer gpa.free(damaged);
-    std.mem.writeInt(u32, damaged[0..4], @intCast(damaged.len), .little);
-    try std.testing.expectError(error.InvalidFlatbuffer, Table.root(damaged));
+    for ([_]usize{ bytes.len, bytes.len + 1, 0, std.math.maxInt(u32) }) |target| {
+        bytes[0..4].* = littleBytes(@as(u32, @intCast(target)));
+        try std.testing.expectError(error.InvalidFlatbuffer, rootOf(bytes));
+    }
 }

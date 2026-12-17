@@ -1,5 +1,6 @@
 //! The dictionary policy `auto`, the default: a column chunk has a dictionary as long as it is
-//! smaller with it.
+//! smaller with it. The same rows are written with a dictionary, without one, and by the policy,
+//! and the sizes are compared.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -9,7 +10,6 @@ const gpa = std.testing.allocator;
 const Options = zparq.writer.WriterOptions;
 const rows = 40_000;
 
-/// Writes INT64 columns of `rows` values each as one row group.
 fn writeNumbers(columns: []const [rows]i64, options: Options) !std.Io.Writer.Allocating {
     var output: std.Io.Writer.Allocating = .init(gpa);
     errdefer output.deinit();
@@ -31,9 +31,6 @@ fn writeNumbers(columns: []const [rows]i64, options: Options) !std.Io.Writer.All
 
 const names = [_][]const u8{ "distinct", "few", "drawn", "turning", "e", "f", "g", "h" };
 
-/// Distinct values, for which a dictionary only costs, values drawn from 100, for which it
-/// pays, those drawn from 9,000, which are mostly new on the first page and seldom later, and
-/// a column that changes from 100 values to distinct ones.
 fn numbers(columns: *[4][rows]i64) void {
     var prng = std.Random.DefaultPrng.init(1);
     const random = prng.random();
@@ -77,7 +74,6 @@ test "[unit] - [auto dictionary]: a chunk is about as small as the smaller of bo
         try std.testing.expectEqual(off[0], auto[0]);
         try std.testing.expectEqual(all[1], auto[1]);
         try std.testing.expectEqual(all[2], auto[2]);
-        // A dictionary that has begun ends when the values turn, at the cost of a page's indices.
         try std.testing.expect(auto[3] < all[3]);
         try std.testing.expect(@divFloor(auto[3] * 100, @min(off[3], all[3])) <= 105);
     }
@@ -86,7 +82,6 @@ test "[unit] - [auto dictionary]: a chunk is about as small as the smaller of bo
 test "[unit] - [auto dictionary]: a chunk of one page has the smaller form, byte arrays too" {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
-    // 40 names that are all different, and 40 of which three are.
     for ([_]struct { distinct: usize, dictionary: bool }{ .{ .distinct = 40, .dictionary = false }, .{ .distinct = 3, .dictionary = true } }) |case| {
         var batch: zparq.ColumnChunk = .{ .physical_type = .byte_array, .len = 40, .value_count = 40, .row_count = 40 };
         defer batch.deinit(gpa);
@@ -126,8 +121,6 @@ test "[unit] - [auto dictionary]: the other form is the encoding that the column
     const columns = try gpa.create([4][rows]i64);
     defer gpa.destroy(columns);
     numbers(columns);
-    // Numbers that come four times each: a dictionary is a third of PLAIN, and the differences
-    // of DELTA_BINARY_PACKED take a bit. Those of 100 random numbers take 64.
     for (&columns[0], 0..) |*value, i| value.* = @intCast(i / 4);
     for ([_]zparq.writer.IntegerEncoding{ .plain, .delta_binary_packed }, [_][2]bool{ .{ true, true }, .{ false, true } }) |encoding, dictionaries| {
         var file = try writeNumbers(columns[0..2], .{ .compression = .uncompressed, .encodings = .{ .integer = encoding } });
@@ -164,8 +157,6 @@ test "[unit] - [auto dictionary]: pages do not wait for a dictionary that the ch
     }
 }
 
-/// Writes two pages of `distinct` texts into two columns of one row group, whose chunks are
-/// open together.
 fn writeTexts(allocator: std.mem.Allocator, distinct: usize) !void {
     var batch: zparq.ColumnChunk = .{ .physical_type = .byte_array, .len = 600, .value_count = 600, .row_count = 600 };
     defer batch.deinit(gpa);
@@ -192,6 +183,5 @@ fn writeTexts(allocator: std.mem.Allocator, distinct: usize) !void {
 }
 
 test "[failure] - [auto dictionary]: frees partial state on allocation failure" {
-    // All distinct: the chunks do without a dictionary. Of 40 texts, they keep it.
     for ([_]usize{ 600, 40 }) |distinct| try std.testing.checkAllAllocationFailures(gpa, writeTexts, .{distinct});
 }

@@ -93,9 +93,11 @@ pub const Reader = struct {
     metadata: metadata.FileMetaData,
     options: ReaderOptions,
     scratch: decode.Scratch = .{},
+    shared: decode.Shared = .{},
 
     pub fn deinit(reader: *Reader) void {
         reader.scratch.deinit(reader.gpa);
+        reader.shared.deinit(reader.gpa);
         reader.arena.deinit();
         reader.* = undefined;
     }
@@ -225,17 +227,10 @@ pub fn openBuffer(gpa: std.mem.Allocator, bytes: []const u8, options: ReaderOpti
     if (!std.mem.eql(u8, bytes[0..4], file_magic)) return error.InvalidMagic;
     const footer = bytes[bytes.len - 8 - footer_len ..][0..footer_len];
 
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const meta = try metadata.parse(arena.allocator(), footer, options.limits);
-    return .{
-        .gpa = gpa,
-        .arena = arena,
-        .source = .{ .buffer = bytes },
-        .footer_len = footer_len,
-        .metadata = meta,
-        .options = options,
-    };
+    var reader: Reader = .{ .gpa = gpa, .arena = .init(gpa), .source = .{ .buffer = bytes }, .footer_len = footer_len, .metadata = undefined, .options = options };
+    errdefer reader.arena.deinit();
+    reader.metadata = try metadata.parse(reader.arena.allocator(), footer, options.limits);
+    return reader;
 }
 
 pub fn openFile(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, options: ReaderOptions) FileOpenError!Reader {
@@ -253,19 +248,12 @@ pub fn openFileRegion(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off
     try source.read(&head, 0);
     if (!std.mem.eql(u8, &head, file_magic)) return error.InvalidMagic;
 
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const footer = try arena.allocator().alloc(u8, footer_len);
+    var reader: Reader = .{ .gpa = gpa, .arena = .init(gpa), .source = .{ .file = source }, .footer_len = footer_len, .metadata = undefined, .options = options };
+    errdefer reader.arena.deinit();
+    const footer = try reader.arena.allocator().alloc(u8, footer_len);
     try source.read(footer, size - 8 - footer_len);
-    const meta = try metadata.parse(arena.allocator(), footer, options.limits);
-    return .{
-        .gpa = gpa,
-        .arena = arena,
-        .source = .{ .file = source },
-        .footer_len = footer_len,
-        .metadata = meta,
-        .options = options,
-    };
+    reader.metadata = try metadata.parse(reader.arena.allocator(), footer, options.limits);
+    return reader;
 }
 
 fn checkTail(size: u64, tail: []const u8, options: ReaderOptions) OpenError!u32 {
@@ -350,7 +338,7 @@ pub const ColumnChunk = struct {
         std.debug.assert(batch.dictionary and rows <= batch.value_count);
         if (rows == 0) return 0;
         if (batch.null_slots != 0 and bits.count(batch.validity_bits.items, 0, rows) == 0) return 0;
-        return largestIndex(batch.dictionaryIndices()[0..rows]) + 1;
+        return bits.largest(u32, batch.dictionaryIndices()[0..rows]) + 1;
     }
 
     pub fn dictionaryEntry(batch: *const ColumnChunk, index: u32) []const u8 {
@@ -411,17 +399,7 @@ pub const ColumnChunk = struct {
     }
 
     pub fn countTrue(batch: *const ColumnChunk) usize {
-        const bytes = batch.booleanBitmap();
-        std.debug.assert(bytes.len >= (batch.value_count + 7) / 8);
-        const full = batch.value_count / 8;
-        var total: usize = 0;
-        for (bytes[0..full]) |byte| total += @popCount(byte);
-        const remainder = batch.value_count % 8;
-        if (remainder != 0) {
-            const mask: u8 = (@as(u8, 1) << @intCast(remainder)) - 1;
-            total += @popCount(bytes[full] & mask);
-        }
-        return total;
+        return bits.count(batch.booleanBitmap(), 0, batch.value_count);
     }
 
     pub fn byteArray(batch: *const ColumnChunk, i: usize) []const u8 {
@@ -565,7 +543,7 @@ pub const FlatRows = struct {
     },
 
     pub fn of(batch: *const ColumnChunk, offset: usize, len: usize) FlatRows {
-        std.debug.assert(batch.layout == .spaced and !batch.dictionary and offset + len <= batch.value_count);
+        std.debug.assert(!batch.dictionary and offset + len <= batch.value_count);
         return .{
             .len = len,
             .nulls = if (batch.validity()) |validity| len - bits.count(validity, offset, len) else 0,
@@ -592,6 +570,47 @@ pub const FlatRows = struct {
             .fixed => |*slots| slots.* = slots.*[from * width ..][0 .. len * width],
             .boolean => |*run| run.start += from,
             .bytes => |*run| run.offsets = run.offsets[from..][0 .. len + 1],
+        }
+        return result;
+    }
+
+    pub fn copy(rows: FlatRows, allocator: std.mem.Allocator, physical: PhysicalType, type_length: u32) error{OutOfMemory}!ColumnChunk {
+        var result: ColumnChunk = .{
+            .physical_type = physical,
+            .type_length = type_length,
+            .max_definition_level = 1,
+            .len = rows.len,
+            .value_count = rows.len,
+            .row_count = rows.len,
+            .null_entries = rows.nulls,
+            .null_slots = rows.nulls,
+        };
+        errdefer result.deinit(allocator);
+        const bitmap_len = (rows.len + 7) / 8;
+        if (rows.nulls > 0) {
+            try result.validity_bits.appendNTimes(allocator, 0, bitmap_len);
+            bits.copy(result.validity_bits.items, 0, rows.validity, rows.validity_start, rows.len);
+        }
+        switch (rows.values) {
+            .fixed => |slots| {
+                try result.value_bytes.appendSlice(allocator, slots);
+                if (rows.nulls > 0) for (0..rows.len) |i| if (rows.isNull(i)) {
+                    const width = slots.len / rows.len;
+                    @memset(result.value_bytes.items[i * width ..][0..width], 0);
+                };
+            },
+            .boolean => |run| {
+                try result.value_bytes.appendNTimes(allocator, 0, bitmap_len);
+                bits.copy(result.value_bytes.items, 0, run.bitmap, run.start, rows.len);
+                if (rows.nulls > 0) for (result.value_bytes.items, result.validity_bits.items) |*byte, valid| {
+                    byte.* &= valid;
+                };
+            },
+            .bytes => |run| {
+                const start = run.offsets[0];
+                for (try result.offsets.addManyAsSlice(allocator, rows.len + 1), run.offsets[0 .. rows.len + 1]) |*offset, from| offset.* = from - start;
+                try result.bytes.appendSlice(allocator, run.data[start..run.offsets[rows.len]]);
+            },
         }
         return result;
     }
@@ -624,26 +643,6 @@ pub const FlatRows = struct {
         };
     }
 };
-
-pub fn ascends(offsets: []align(1) const u32) bool {
-    const Lanes = @Vector(16, u32);
-    var falls: @Vector(16, bool) = @splat(false);
-    var i: usize = 0;
-    while (i + 17 <= offsets.len) : (i += 16) {
-        const here = bits.loadAs(Lanes, @ptrCast(offsets[i..][0..16]));
-        const next = bits.loadAs(Lanes, @ptrCast(offsets[i + 1 ..][0..16]));
-        falls = @select(bool, next < here, @as(@Vector(16, bool), @splat(true)), falls);
-    }
-    if (@reduce(.Or, falls)) return false;
-    while (i + 1 < offsets.len) : (i += 1) if (offsets[i + 1] < offsets[i]) return false;
-    return true;
-}
-
-fn largestIndex(indices: []const u32) u32 {
-    var largest: u32 = 0;
-    for (indices) |index| largest = @max(largest, index);
-    return largest;
-}
 
 const ListView = struct {
     offsets: []u32,
@@ -732,6 +731,16 @@ pub const ColumnView = struct {
         return view.batch.byteArray(view.offset + index);
     }
 
+    fn outputBytes(view: ColumnView, len: usize) error{UnsupportedPhysicalType}!usize {
+        const bitmap = (len + 7) / 8;
+        const offsets = view.batch.offsets.items;
+        return bitmap + switch (view.batch.physical_type) {
+            .boolean => bitmap,
+            .byte_array => offsets[view.offset + len] - offsets[view.offset] + 4 * (len + 1),
+            else => |physical| len * (physical.fixedWidth(view.batch.type_length) orelse return error.UnsupportedPhysicalType),
+        };
+    }
+
     pub fn nullCount(view: ColumnView) usize {
         const validity = view.batch.validity() orelse return 0;
         return view.len - bits.count(validity, view.offset, view.len);
@@ -743,67 +752,39 @@ pub const ColumnView = struct {
 
     pub fn copy(view: ColumnView, allocator: std.mem.Allocator) error{ OutOfMemory, UnsupportedPhysicalType }!ColumnChunk {
         const source = view.batch;
-        var result: ColumnChunk = .{
-            .physical_type = source.physical_type,
-            .type_length = source.type_length,
-            .max_definition_level = source.max_definition_level,
-            .layout = .spaced,
-            .len = view.len,
-            .value_count = view.len,
-            .row_count = view.len,
-            .null_entries = view.nullCount(),
-            .null_slots = view.nullCount(),
-        };
+        switch (source.physical_type) {
+            .boolean, .byte_array => {},
+            else => |physical| if (physical.fixedWidth(source.type_length) == null) return error.UnsupportedPhysicalType,
+        }
+        const rows: FlatRows = if (source.dictionary) .{ .len = view.len, .nulls = view.nullCount(), .validity = source.validity_bits.items, .validity_start = view.offset, .values = .{ .fixed = &.{} } } else .of(source, view.offset, view.len);
+        var result = try rows.copy(allocator, source.physical_type, source.type_length);
         errdefer result.deinit(allocator);
-        if (result.null_slots != 0) {
-            try result.validity_bits.resize(allocator, (view.len + 7) / 8);
-            @memset(result.validity_bits.items, 0);
-            bits.copy(result.validity_bits.items, 0, source.validity_bits.items, view.offset, view.len);
-        }
-        if (source.dictionary) {
-            try result.offsets.append(allocator, 0);
-            try result.offsets.ensureTotalCapacityPrecise(allocator, view.len + 1);
-            for (0..view.len) |index| {
-                try result.bytes.appendSlice(allocator, view.byteArray(index));
-                result.offsets.appendAssumeCapacity(std.math.cast(u32, result.bytes.items.len) orelse return error.OutOfMemory);
-            }
-        } else if (source.physical_type == .byte_array) {
-            const start = source.offsets.items[view.offset];
-            const end = source.offsets.items[view.offset + view.len];
-            try result.offsets.resize(allocator, view.len + 1);
-            for (result.offsets.items, source.offsets.items[view.offset..][0 .. view.len + 1]) |*out, offset| out.* = offset - start;
-            try result.bytes.appendSlice(allocator, source.bytes.items[start..end]);
-        } else if (source.physical_type == .boolean) {
-            try result.value_bytes.resize(allocator, (view.len + 7) / 8);
-            @memset(result.value_bytes.items, 0);
-            bits.copy(result.value_bytes.items, 0, source.value_bytes.items, view.offset, view.len);
-        } else {
-            const width = source.physical_type.fixedWidth(source.type_length) orelse return error.UnsupportedPhysicalType;
-            try result.value_bytes.appendSlice(allocator, source.valueBytes()[view.offset * width ..][0 .. view.len * width]);
-        }
+        result.max_definition_level = source.max_definition_level;
         if (source.max_definition_level > 1) try result.def_levels.appendSlice(allocator, source.def_levels.items[view.offset..][0..view.len]);
+        if (!source.dictionary) return result;
+        try result.offsets.ensureTotalCapacityPrecise(allocator, view.len + 1);
+        result.offsets.appendAssumeCapacity(0);
+        for (0..view.len) |index| {
+            try result.bytes.appendSlice(allocator, view.byteArray(index));
+            result.offsets.appendAssumeCapacity(std.math.cast(u32, result.bytes.items.len) orelse return error.OutOfMemory);
+        }
         return result;
     }
 };
 
 pub const ColumnCursor = struct {
     pages: PageReader,
+    shared: decode.Shared = .{},
     options: ColumnCursorOptions,
     offset: usize = 0,
     failed: bool = false,
 
     pub fn init(reader: *const Reader, row_group: usize, column_index: usize, options: ColumnCursorOptions) CursorError!ColumnCursor {
-        var result = try initLeaf(reader, row_group, column_index, options);
-        errdefer result.deinit();
-        if (result.pages.column.max_repetition_level != 0) return error.UnsupportedNesting;
-        return result;
-    }
-
-    fn initLeaf(reader: *const Reader, row_group: usize, column_index: usize, options: ColumnCursorOptions) CursorError!ColumnCursor {
         if (options.max_rows == 0 or options.max_output_bytes == 0 or options.max_header_bytes == 0) return error.InvalidOptions;
-        var pages = try PageReader.init(reader, row_group, column_index);
-        pages.borrow_values = true;
-        return .{ .pages = pages, .options = options };
+        var cursor: ColumnCursor = .{ .pages = .{ .reader = reader, .allocator = reader.gpa, .borrow_values = true }, .options = options };
+        errdefer cursor.deinit();
+        try cursor.select(row_group, column_index);
+        return cursor;
     }
 
     pub fn rewind(cursor: *ColumnCursor) void {
@@ -813,17 +794,16 @@ pub const ColumnCursor = struct {
     }
 
     pub fn select(cursor: *ColumnCursor, group: usize, column: usize) CursorError!void {
-        var replacement = try init(cursor.pages.reader, group, column, cursor.options);
-        replacement.pages.header_bytes.deinit(cursor.pages.reader.gpa);
-        replacement.pages.scratch = cursor.pages.scratch;
-        replacement.pages.batch = cursor.pages.batch;
-        replacement.pages.stored = cursor.pages.stored;
-        replacement.pages.header_bytes = cursor.pages.header_bytes;
-        cursor.* = replacement;
-        cursor.rewind();
+        const reader = cursor.pages.reader;
+        _ = try reader.chunkSpan(group, column);
+        if (reader.metadata.columns[column].max_repetition_level != 0) return error.UnsupportedNesting;
+        try cursor.pages.open(group, column);
+        cursor.offset = 0;
+        cursor.failed = false;
     }
 
     pub fn deinit(cursor: *ColumnCursor) void {
+        cursor.shared.deinit(cursor.pages.reader.gpa);
         cursor.pages.deinit();
         cursor.* = undefined;
     }
@@ -835,35 +815,15 @@ pub const ColumnCursor = struct {
             if (cursor.pages.pending() == 0) return null;
             try cursor.readPage();
         }
-        const available = @min(cursor.options.max_rows, cursor.pages.batch.valueCount() - cursor.offset);
-        var count = available;
-        const budget = cursor.options.max_output_bytes;
-        const batch = &cursor.pages.batch;
-        const width: usize = batch.physical_type.fixedWidth(batch.type_length) orelse switch (batch.physical_type) {
-            .boolean, .byte_array => 0,
-            else => return error.UnsupportedPhysicalType,
-        };
-        if (batch.physical_type == .byte_array) {
-            const base = batch.offsets.items[cursor.offset];
-            var lo: usize = 0;
-            var hi = count;
-            while (lo < hi) {
-                const mid = lo + (hi - lo + 1) / 2;
-                const bytes: u128 = @as(u128, batch.offsets.items[cursor.offset + mid] - base) + (@as(u128, mid) + 1) * 4 + (mid + 7) / 8;
-                if (bytes <= budget) lo = mid else hi = mid - 1;
-            }
-            count = lo;
-        } else {
-            while (count > 0) {
-                const bytes: u128 = @as(u128, count) * width + (count + 7) / 8 + (if (batch.physical_type == .boolean) (count + 7) / 8 else @as(usize, 0));
-                if (bytes <= budget) break;
-                count = @min(count - 1, if (width == 0) budget *| 4 else budget / width);
-            }
+        var view: ColumnView = .{ .batch = &cursor.pages.batch, .offset = cursor.offset, .len = 0 };
+        var most = @min(cursor.options.max_rows, view.batch.valueCount() - cursor.offset);
+        while (view.len < most) {
+            const len = most - (most - view.len) / 2;
+            if (try view.outputBytes(len) <= cursor.options.max_output_bytes) view.len = len else most = len - 1;
         }
-        if (count == 0) return error.OutputTooLarge;
-        const result: ColumnView = .{ .batch = batch, .offset = cursor.offset, .len = count };
-        cursor.offset += count;
-        return result;
+        if (view.len == 0) return error.OutputTooLarge;
+        cursor.offset += view.len;
+        return view;
     }
 
     fn readPage(cursor: *ColumnCursor) CursorError!void {
@@ -871,6 +831,7 @@ pub const ColumnCursor = struct {
             .max_stored_page_bytes = cursor.options.max_stored_page_bytes,
             .max_header_bytes = cursor.options.max_header_bytes,
             .max_decode_bytes = cursor.options.max_decode_bytes orelse default_cursor_decode_bytes,
+            .shared = &cursor.shared,
         }, cursor.options.max_rows);
         cursor.offset = 0;
     }
@@ -940,10 +901,10 @@ test "[failure] - [column cursor]: a page window cut short fails in the header o
     const total: u64 = @intCast(reader.metadata.row_groups[0].columns[0].total_compressed_size);
     var cursor = try ColumnCursor.init(&reader, 0, 0, .{});
     defer cursor.deinit();
-    cursor.pages.end = cursor.pages.start + 1;
+    cursor.pages.chunk.end = cursor.pages.chunk.start + 1;
     try std.testing.expectError(error.InvalidThrift, cursor.next());
     try cursor.select(0, 0);
-    cursor.pages.end = cursor.pages.start + total - 1;
+    cursor.pages.chunk.end = cursor.pages.chunk.start + total - 1;
     try std.testing.expectError(error.Truncated, cursor.next());
 }
 

@@ -6,8 +6,9 @@
 //! `decodeEntries` appends the next ones to the batch. Not even the body of a large Snappy page is
 //! held whole: it is read through a window. The dictionary stays in `Scratch` for the chunk.
 //!
-//! A `PageReader` borrows its reader and keeps its buffers from page to page and from chunk to
-//! chunk. Limits come with each call, so that the leaves of a stream can share one budget.
+//! A `PageReader` borrows its reader and keeps the buffers of its chunk from page to page. What one
+//! call alone needs is in `Shared`, which comes with the limits of each call, so that the leaves of
+//! a stream use one set of buffers and one budget.
 
 const std = @import("std");
 
@@ -41,47 +42,57 @@ pub const Error = error{
     OutOfMemory,
 };
 
-const Options = struct {
-    verify_checksums: bool = true,
-    max_page_bytes: u32 = 64 * 1024 * 1024,
-    max_decode_bytes: usize = std.math.maxInt(usize),
-    borrow_values: bool = false,
-};
-
 const DecodeBuffer = std.array_list.Aligned(u8, .@"16");
 
 const DictSlot = struct { index: u32 = 0, stamp: u32 = 0 };
+
+pub const Shared = struct {
+    codec: codec.Scratch = .{},
+    header: std.ArrayList(u8) = .empty,
+    stored: std.ArrayList(u8) = .empty,
+    ahead: ReadAhead = .{},
+    indices: std.ArrayList(u32) = .empty,
+    levels: std.ArrayList(u16) = .empty,
+    bitmap: std.ArrayList(u8) = .empty,
+    temp_bytes: std.ArrayList(u8) = .empty,
+    temp_ends: std.ArrayList(u32) = .empty,
+
+    pub fn deinit(shared: *Shared, allocator: std.mem.Allocator) void {
+        shared.codec.deinit();
+        inline for (.{ &shared.header, &shared.stored, &shared.ahead.bytes, &shared.indices, &shared.levels, &shared.bitmap, &shared.temp_bytes, &shared.temp_ends }) |list| list.deinit(allocator);
+        shared.* = undefined;
+    }
+
+    pub fn heldBytes(shared: *const Shared) usize {
+        return capacityOf(.{ shared.indices, shared.levels, shared.bitmap, shared.temp_bytes, shared.temp_ends });
+    }
+};
+
+const ReadAhead = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    start: u64 = 0,
+
+    const size = 16 * 1024;
+
+    fn at(ahead: *const ReadAhead, offset: u64) []const u8 {
+        if (offset < ahead.start or offset - ahead.start >= ahead.bytes.items.len) return &.{};
+        return ahead.bytes.items[@intCast(offset - ahead.start)..];
+    }
+};
 
 pub const Scratch = struct {
     decompressed: DecodeBuffer = .empty,
     level_bytes: std.ArrayList(u8) = .empty,
     slides: bool = false,
-    indices: std.ArrayList(u32) = .empty,
-    levels: std.ArrayList(u16) = .empty,
-    bitmap: std.ArrayList(u8) = .empty,
     dict_values: DecodeBuffer = .empty,
     dict_ends: std.ArrayList(u32) = .empty,
     dict_count: usize = 0,
     dict_map: std.ArrayList(DictSlot) = .empty,
     dict_generation: u32 = 1,
     previous: std.ArrayList(u8) = .empty,
-    temp_bytes: std.ArrayList(u8) = .empty,
-    temp_ends: std.ArrayList(u32) = .empty,
-    codec: codec.Scratch = .{},
 
     pub fn deinit(scratch: *Scratch, allocator: std.mem.Allocator) void {
-        scratch.codec.deinit(allocator);
-        scratch.decompressed.deinit(allocator);
-        scratch.level_bytes.deinit(allocator);
-        scratch.indices.deinit(allocator);
-        scratch.levels.deinit(allocator);
-        scratch.bitmap.deinit(allocator);
-        scratch.dict_values.deinit(allocator);
-        scratch.dict_ends.deinit(allocator);
-        scratch.dict_map.deinit(allocator);
-        scratch.previous.deinit(allocator);
-        scratch.temp_bytes.deinit(allocator);
-        scratch.temp_ends.deinit(allocator);
+        inline for (.{ &scratch.decompressed, &scratch.level_bytes, &scratch.dict_values, &scratch.dict_ends, &scratch.dict_map, &scratch.previous }) |list| list.deinit(allocator);
         scratch.* = undefined;
     }
 
@@ -92,53 +103,30 @@ pub const Scratch = struct {
             scratch.dict_generation = 1;
         }
     }
-
-    pub fn swapStep(scratch: *Scratch, other: *Scratch) void {
-        std.mem.swap(@TypeOf(scratch.indices), &scratch.indices, &other.indices);
-        std.mem.swap(@TypeOf(scratch.levels), &scratch.levels, &other.levels);
-        std.mem.swap(@TypeOf(scratch.bitmap), &scratch.bitmap, &other.bitmap);
-        std.mem.swap(@TypeOf(scratch.temp_bytes), &scratch.temp_bytes, &other.temp_bytes);
-        std.mem.swap(@TypeOf(scratch.temp_ends), &scratch.temp_ends, &other.temp_ends);
-    }
-
-    pub fn stepBytes(scratch: *const Scratch) u128 {
-        var used: u128 = 0;
-        inline for (.{ scratch.indices, scratch.levels, scratch.bitmap, scratch.temp_bytes, scratch.temp_ends }) |list| {
-            used += @as(u128, list.capacity) * @sizeOf(@TypeOf(list.items[0]));
-        }
-        return used;
-    }
 };
 
-pub fn retainedBytes(batch: *const ColumnChunk, scratch: *const Scratch) u128 {
-    var used: u128 = batchBytes(batch) + dictionaryBytes(batch);
-    inline for (.{ scratch.decompressed, scratch.level_bytes, scratch.indices, scratch.levels, scratch.bitmap, scratch.dict_values, scratch.dict_ends, scratch.dict_map, scratch.previous, scratch.temp_bytes, scratch.temp_ends }) |list| {
-        used += @as(u128, list.capacity) * @sizeOf(@TypeOf(list.items[0]));
-    }
-    return used;
+fn capacityOf(lists: anytype) usize {
+    var total: usize = 0;
+    inline for (lists) |list| total += list.capacity * @sizeOf(std.meta.Elem(@TypeOf(list.items)));
+    return total;
 }
 
-pub fn batchBytes(batch: *const ColumnChunk) u128 {
-    var used: u128 = 0;
-    inline for (.{ batch.validity_bits, batch.value_bytes, batch.offsets, batch.bytes, batch.def_levels, batch.rep_levels }) |list| {
-        used += @as(u128, list.capacity) * @sizeOf(@TypeOf(list.items[0]));
-    }
-    return used;
+pub fn batchBytes(batch: *const ColumnChunk) usize {
+    return capacityOf(.{ batch.validity_bits, batch.value_bytes, batch.offsets, batch.bytes, batch.dict_offsets, batch.def_levels, batch.rep_levels });
 }
 
-pub fn dictionaryBytes(batch: *const ColumnChunk) u128 {
-    return @as(u128, batch.dict_offsets.capacity) * @sizeOf(u32);
-}
+const Reading = enum { held, streamed, windowed };
 
 const Context = struct {
     allocator: std.mem.Allocator,
     scratch_allocator: std.mem.Allocator,
     scratch: *Scratch,
+    shared: *Shared,
     column: Column,
     compression: metadata.Codec,
-    options: Options,
-    pieces: ?codec.Pieces = null,
-    stored: ?snappy.WindowSource = null,
+    borrow_values: bool = false,
+    reading: Reading = .held,
+    stored: ?snappy.Source = null,
 };
 
 const Levels = union(enum) {
@@ -146,13 +134,18 @@ const Levels = union(enum) {
     rle: encodings.RleDecoder,
     msb: encodings.MsbDecoder,
 
+    fn ofRuns(section: []const u8, max_level: u16, entries: usize) Error!Levels {
+        const width = encodings.bitWidth(max_level);
+        try encodings.checkCount(section, width, entries);
+        return .{ .rle = try .init(section, width) };
+    }
+
     fn decode(levels: *Levels, out: []u16, max_level: u16) Error!void {
         switch (levels.*) {
             .none => return error.CorruptPage,
-            .rle => |*decoder| try decoder.decode(u16, out),
-            .msb => |*decoder| try decoder.decode(u16, out),
+            inline .rle, .msb => |*decoder| try decoder.decode(u16, out),
         }
-        try checkLevels(out, max_level);
+        if (bits.largest(u16, out) > max_level) return error.CorruptPage;
     }
 };
 
@@ -179,8 +172,8 @@ const window_from = 128 * 1024;
 
 const window_step = 4096;
 
-fn readsWindow(compression: metadata.Codec, column: Column, header: metadata.PageHeader) bool {
-    if (compression != .snappy or header.uncompressed_size < window_from) return false;
+fn readsWindow(column: Column, header: metadata.PageHeader) bool {
+    if (header.uncompressed_size < window_from) return false;
     const info = header.data orelse return false;
     if (header.page_type != .data_page or column.physical_type == .boolean) return false;
     if (column.max_repetition_level > 0 and info.repetition_level_encoding != .rle) return false;
@@ -205,12 +198,6 @@ const Counts = struct {
 const count_step = 4096;
 
 fn reserveChunk(ctx: Context, batch: *ColumnChunk, entries: usize) Error!void {
-    var guard: Guard = .{};
-    const inner = try guard.enter(ctx, batch);
-    reserveInner(inner, batch, entries) catch |err| return guard.map(err);
-}
-
-fn reserveInner(ctx: Context, batch: *ColumnChunk, entries: usize) Error!void {
     const allocator = ctx.allocator;
     const bitmap_len = entries / 8 + 1;
     if (batch.max_definition_level > 0 and batch.layout == .spaced) try batch.validity_bits.ensureTotalCapacity(allocator, bitmap_len);
@@ -221,7 +208,8 @@ fn reserveInner(ctx: Context, batch: *ColumnChunk, entries: usize) Error!void {
             if (batch.offsets.items.len == 0) batch.offsets.appendAssumeCapacity(0);
         },
         else => {
-            const len = std.math.mul(usize, entries, try valueWidth(batch)) catch return error.ChunkTooLarge;
+            const width = widthOf(ctx.column) orelse return error.UnsupportedPhysicalType;
+            const len = std.math.mul(usize, entries, width) catch return error.ChunkTooLarge;
             try batch.value_bytes.ensureTotalCapacity(allocator, len);
         },
     }
@@ -237,11 +225,6 @@ fn checkTrailingPage(header: metadata.PageHeader) Error!void {
     }
 }
 
-fn checkPage(options: Options, header: metadata.PageHeader, payload: []const u8) Error!void {
-    if (header.uncompressed_size > options.max_page_bytes) return error.PageTooLarge;
-    if (options.verify_checksums and !metadata.checksumMatches(header, payload)) return error.PageChecksumMismatch;
-}
-
 fn setColumn(batch: *ColumnChunk, column: Column, layout: Layout) void {
     batch.physical_type = column.physical_type;
     batch.type_length = if (column.physical_type == .fixed_len_byte_array) @intCast(column.type_length) else 0;
@@ -251,41 +234,17 @@ fn setColumn(batch: *ColumnChunk, column: Column, layout: Layout) void {
     batch.layout = layout;
 }
 
-fn decodeDictionary(ctx: Context, batch: *const ColumnChunk, header: metadata.PageHeader, payload: []const u8) Error!void {
-    var guard: Guard = .{};
-    const inner = try guard.enter(ctx, batch);
-    decodeDictionaryInner(inner, header, payload, batch.dictionary) catch |err| return guard.map(err);
-}
-
-fn startDataPage(ctx: Context, batch: *const ColumnChunk, cursor: *Cursor, current: metadata.Page) Error!usize {
-    var guard: Guard = .{};
-    const inner = try guard.enter(ctx, batch);
-    return startDataPageInner(inner, cursor, current) catch |err| return guard.map(err);
-}
-
-fn decodeEntries(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usize, previous: ?u16) Error!void {
-    if (n > cursor.left) return error.CorruptPage;
-    if (n == 0) return;
-    var guard: Guard = .{};
-    const inner = try guard.enter(ctx, batch);
-    decodeEntriesInner(inner, batch, cursor, n, previous) catch |err| return guard.map(err);
-}
-
 const fastparquet_padding: [8]u8 = @splat(0);
 
-fn finishDataPage(ctx: Context, batch: *ColumnChunk, cursor: *Cursor) Error!void {
-    if (cursor.window == null) return checkEnd(cursor);
-    var guard: Guard = .{};
-    const inner = try guard.enter(ctx, batch);
-    finishWindow(.{ .ctx = inner, .batch = batch, .cursor = cursor }) catch |err| return guard.map(err);
-}
-
-fn finishWindow(step: Step) Error!void {
-    const window = &step.cursor.window.?;
-    if (window.end < window.size) try keepLent(step);
-    if (step.cursor.encoding == .plain) try moveWindow(step, step.cursor.pos, fastparquet_padding.len + 1);
-    try checkEnd(step.cursor);
-    try window.finish(step.ctx.scratch_allocator, &step.ctx.scratch.decompressed, step.ctx.stored.?);
+fn finishDataPage(step: Step) Error!void {
+    const cursor = step.cursor;
+    if (cursor.window) |*window| {
+        if (window.end < window.size) try keepLent(step);
+        const one_more = fastparquet_padding.len + 1;
+        if (cursor.encoding == .plain) try moveWindow(step, cursor.pos, one_more);
+    }
+    try checkEnd(cursor);
+    if (cursor.window) |*window| try window.finish(step.ctx.scratch_allocator, &step.ctx.scratch.decompressed, step.ctx.stored.?);
 }
 
 fn checkEnd(cursor: *Cursor) Error!void {
@@ -307,101 +266,79 @@ fn checkEnd(cursor: *Cursor) Error!void {
     }
 }
 
-fn decodeDictionaryInner(ctx: Context, header: metadata.PageHeader, payload: []const u8, dictionary_output: bool) Error!void {
+fn decodeDictionary(ctx: Context, header: metadata.PageHeader, payload: []const u8, dictionary_output: bool) Error!void {
     const info = header.dictionary orelse return error.CorruptPage;
-    if (info.encoding != .plain and info.encoding != .plain_dictionary) return error.UnsupportedEncoding;
+    const physical = ctx.column.physical_type;
+    if ((info.encoding != .plain and info.encoding != .plain_dictionary) or physical == .boolean) return error.UnsupportedEncoding;
     const count: usize = info.num_values;
+    if (physical == .byte_array and count > header.uncompressed_size / 4) return error.CorruptPage;
     const scratch = ctx.scratch;
+    const values = &scratch.dict_values;
     scratch.dict_count = 0;
-    scratch.dict_values.clearRetainingCapacity();
-    const body = try decompress(ctx, payload, header.uncompressed_size, &scratch.dict_values, encodings.copy_window);
-    switch (ctx.column.physical_type) {
-        .boolean => return error.UnsupportedEncoding,
-        .byte_array => {
-            if (count > body.len / 4) return error.CorruptPage;
-            try takeRoom(ctx.scratch_allocator, &scratch.dict_ends, count);
-            scratch.dict_ends.items.len = count;
-            if (ctx.compression == .uncompressed) {
-                try decodeDictionaryByteArrays(ctx.scratch_allocator, body, scratch);
-            } else {
-                scratch.dict_values.items.len = try compactByteArrays(scratch.dict_values.items, scratch.dict_ends.items);
-            }
-            if (dictionary_output) {
-                try scratch.dict_map.resize(ctx.scratch_allocator, count);
-                @memset(scratch.dict_map.items, .{});
-                scratch.dict_generation = 1;
-            }
-        },
-        .int32, .int64, .int96, .float, .double, .fixed_len_byte_array => {
-            const width = columnWidth(ctx.column);
-            const len = std.math.mul(usize, count, width) catch return error.CorruptPage;
-            if (len > body.len) return error.CorruptPage;
-            if (ctx.compression == .uncompressed) {
-                try takeRoom(ctx.scratch_allocator, &scratch.dict_values, len + encodings.copy_window);
-                scratch.dict_values.appendSliceAssumeCapacity(body[0..len]);
-            } else scratch.dict_values.items.len = len;
-        },
-        _ => return error.UnsupportedPhysicalType,
+    values.clearRetainingCapacity();
+    const body = try decompress(ctx, payload, header.uncompressed_size, values, encodings.copy_window);
+    if (ctx.compression == .uncompressed) {
+        try takeRoom(ctx.scratch_allocator, values, body.len + encodings.copy_window);
+        values.appendSliceAssumeCapacity(body);
+    }
+    if (physical == .byte_array) {
+        try takeRoom(ctx.scratch_allocator, &scratch.dict_ends, count);
+        scratch.dict_ends.items.len = count;
+        values.items.len = try compactByteArrays(values.items, scratch.dict_ends.items);
+        if (dictionary_output) {
+            try scratch.dict_map.resize(ctx.scratch_allocator, count);
+            @memset(scratch.dict_map.items, .{});
+            scratch.dict_generation = 1;
+        }
+    } else {
+        const width = widthOf(ctx.column) orelse return error.UnsupportedPhysicalType;
+        const len = std.math.mul(usize, count, width) catch return error.CorruptPage;
+        if (len > values.items.len) return error.CorruptPage;
+        values.items.len = len;
     }
     scratch.dict_count = count;
 }
 
-fn startDataPageInner(ctx: Context, cursor: *Cursor, current: metadata.Page) Error!usize {
-    const header = current.header;
+fn startDataPage(ctx: Context, cursor: *Cursor, header: metadata.PageHeader, payload: []const u8) Error!void {
     const column = ctx.column;
+    const buffer = &ctx.scratch.decompressed;
     cursor.* = .{};
     ctx.scratch.previous.clearRetainingCapacity();
-    var count: usize = 0;
     switch (header.page_type) {
         .data_page => {
             const info = header.data orelse return error.CorruptPage;
             const n: usize = info.num_values;
-            count = n;
             try checkEncoding(column.physical_type, info.encoding);
-            const body = if (ctx.stored != null) try startWindow(ctx, cursor, header) else try decompress(ctx, current.payload, header.uncompressed_size, &ctx.scratch.decompressed, 0);
+            const body = if (ctx.reading == .windowed) try startWindow(ctx, cursor, header) else try decompress(ctx, payload, header.uncompressed_size, buffer, 0);
             var pos: usize = 0;
             if (column.max_repetition_level > 0) cursor.rep = try levelsSection(body, &pos, info.repetition_level_encoding, column.max_repetition_level, n);
             if (column.max_definition_level > 0) cursor.def = try levelsSection(body, &pos, info.definition_level_encoding, column.max_definition_level, n);
+            cursor.left = n;
             if (cursor.window) |*window| {
                 cursor.values_at = pos;
-                try window.reach(ctx.scratch_allocator, &ctx.scratch.decompressed, ctx.stored.?, pos, 1);
-                try beginValues(ctx, cursor, window.held(&ctx.scratch.decompressed, pos), info.encoding, n);
-            } else try beginValues(ctx, cursor, body[pos..], info.encoding, n);
+                try window.reach(ctx.scratch_allocator, buffer, ctx.stored.?, pos, 1);
+                try beginValues(ctx, cursor, window.held(buffer, pos), info.encoding);
+            } else try beginValues(ctx, cursor, body[pos..], info.encoding);
         },
         .data_page_v2 => {
             const info = header.data_v2 orelse return error.CorruptPage;
             const n: usize = info.num_values;
-            count = n;
             try checkEncoding(column.physical_type, info.encoding);
-            const payload = current.payload;
             const rep_len: usize = info.repetition_levels_byte_length;
             const def_len: usize = info.definition_levels_byte_length;
-            if (rep_len + def_len > payload.len) return error.CorruptPage;
-            if (column.max_repetition_level > 0) {
-                try encodings.checkCount(payload[0..rep_len], encodings.bitWidth(column.max_repetition_level), n);
-                cursor.rep = .{ .rle = try encodings.RleDecoder.init(payload[0..rep_len], encodings.bitWidth(column.max_repetition_level)) };
-            }
-            if (column.max_definition_level > 0) {
-                try encodings.checkCount(payload[rep_len..][0..def_len], encodings.bitWidth(column.max_definition_level), n);
-                cursor.def = .{ .rle = try encodings.RleDecoder.init(payload[rep_len..][0..def_len], encodings.bitWidth(column.max_definition_level)) };
-            }
-            const stored = payload[rep_len + def_len ..];
-            const levels_size = rep_len + def_len;
-            const values_size = std.math.sub(usize, header.uncompressed_size, levels_size) catch return error.CorruptPage;
-            const body: []const u8 = if (values_size == 0)
-                &.{}
-            else if (info.is_compressed)
-                try decompress(ctx, stored, values_size, &ctx.scratch.decompressed, 0)
-            else if (stored.len == values_size)
-                stored
-            else
-                return error.CorruptPage;
-            try beginValues(ctx, cursor, body, info.encoding, n);
+            const levels_len = rep_len + def_len;
+            if (levels_len > payload.len or levels_len > header.uncompressed_size) return error.CorruptPage;
+            if (column.max_repetition_level > 0) cursor.rep = try .ofRuns(payload[0..rep_len], column.max_repetition_level, n);
+            if (column.max_definition_level > 0) cursor.def = try .ofRuns(payload[rep_len..][0..def_len], column.max_definition_level, n);
+            cursor.left = n;
+            const stored = payload[levels_len..];
+            const values_size = header.uncompressed_size - levels_len;
+            const body: []const u8 = if (values_size == 0) &.{} else if (info.is_compressed) try decompress(ctx, stored, values_size, buffer, 0) else stored;
+            if (body.len != values_size) return error.CorruptPage;
+            try beginValues(ctx, cursor, body, info.encoding);
         },
         else => return error.UnsupportedPage,
     }
-    cursor.left = count;
-    return count;
 }
 
 fn startWindow(ctx: Context, cursor: *Cursor, header: metadata.PageHeader) Error![]const u8 {
@@ -409,7 +346,7 @@ fn startWindow(ctx: Context, cursor: *Cursor, header: metadata.PageHeader) Error
     const source = ctx.stored.?;
     const allocator = ctx.scratch_allocator;
     try takeRoom(allocator, buffer, snappy.window_capacity);
-    var window: snappy.Window = try .init(source, header.compressed_size, header.uncompressed_size, ctx.scratch.slides);
+    var window: snappy.Window = try .init(source, header.uncompressed_size, ctx.scratch.slides);
     var levels: usize = 0;
     for ([_]u16{ ctx.column.max_repetition_level, ctx.column.max_definition_level }) |max_level| {
         if (max_level == 0) continue;
@@ -430,7 +367,7 @@ noinline fn reachValues(step: Step, present: usize) Error!void {
     const cursor = step.cursor;
     try keepLent(step);
     if (cursor.encoding == .plain) {
-        const width = step.batch.physical_type.fixedWidth(step.batch.type_length) orelse return;
+        const width = widthOf(step.ctx.column) orelse return;
         return moveWindow(step, cursor.pos, std.math.mul(usize, present, width) catch return error.CorruptPage);
     }
     if (present == 0) return;
@@ -473,6 +410,15 @@ fn plainArrays(step: Step, ends: []u32, bytes: *std.ArrayList(u8)) Error!void {
     }
 }
 
+fn storedArrays(step: Step, ends: []u32, bytes: *std.ArrayList(u8)) Error!void {
+    switch (step.cursor.encoding) {
+        .plain => try plainArrays(step, ends, bytes),
+        .delta_length_byte_array => try deltaLengthArrays(step, bytes, ends),
+        .delta_byte_array => try deltaArrays(step, bytes, ends),
+        else => return error.UnsupportedEncoding,
+    }
+}
+
 fn checkEncoding(physical: metadata.PhysicalType, encoding: metadata.Encoding) Error!void {
     const supported = switch (physical) {
         .boolean => encoding == .plain or encoding == .rle,
@@ -491,11 +437,7 @@ fn decompress(ctx: Context, payload: []const u8, uncompressed_size: usize, buffe
     if (!codec.isSupported(ctx.compression)) return error.UnsupportedCompression;
     try takeRoom(ctx.scratch_allocator, buffer, uncompressed_size + spare);
     buffer.items.len = uncompressed_size;
-    if (ctx.pieces) |pieces| {
-        try codec.decompressPieces(ctx.compression, pieces, buffer.items);
-    } else {
-        try codec.decompress(&ctx.scratch.codec, ctx.compression, payload, buffer.items);
-    }
+    if (ctx.reading == .streamed) try snappy.decodeFrom(ctx.stored.?, buffer.items) else try codec.decompress(&ctx.shared.codec, ctx.compression, payload, buffer.items);
     return buffer.items;
 }
 
@@ -507,115 +449,82 @@ fn takeRoom(allocator: std.mem.Allocator, buffer: anytype, count: usize) Error!v
     memory.adviseHugePages(allocator, std.mem.sliceAsBytes(buffer.allocatedSlice()));
 }
 
-fn columnWidth(column: Column) usize {
-    return column.physical_type.fixedWidth(std.math.cast(usize, column.type_length) orelse 0) orelse 0;
-}
-
-fn valueWidth(batch: *const ColumnChunk) Error!usize {
-    return batch.physical_type.fixedWidth(batch.type_length) orelse switch (batch.physical_type) {
-        .boolean, .byte_array => 0,
-        else => error.UnsupportedPhysicalType,
-    };
+fn widthOf(column: Column) ?usize {
+    return column.physical_type.fixedWidth(std.math.cast(usize, column.type_length) orelse 0);
 }
 
 fn levelsSection(body: []const u8, pos: *usize, encoding: metadata.Encoding, max_level: u16, n: usize) Error!Levels {
-    const width = encodings.bitWidth(max_level);
+    const rest = body[pos.*..];
     switch (encoding) {
         .rle => {
-            if (body.len - pos.* < 4) return error.CorruptPage;
-            const len = std.mem.readInt(u32, body[pos.*..][0..4], .little);
-            if (len > body.len - pos.* - 4) return error.CorruptPage;
-            const section = body[pos.* + 4 ..][0..len];
-            try encodings.checkCount(section, width, n);
-            pos.* += 4 + @as(usize, len);
-            return .{ .rle = try encodings.RleDecoder.init(section, width) };
+            const section = try lengthPrefixed(rest);
+            pos.* += 4 + section.len;
+            return .ofRuns(section, max_level, n);
         },
         .bit_packed => {
-            const rest = body[pos.*..];
-            const decoder = try encodings.MsbDecoder.init(rest, width);
+            const width = encodings.bitWidth(max_level);
             const total_bits = std.math.mul(usize, n, width) catch return error.CorruptPage;
             const bytes = (total_bits + 7) / 8;
             if (bytes > rest.len) return error.CorruptPage;
             pos.* += bytes;
-            return .{ .msb = decoder };
+            return .{ .msb = try .init(rest, width) };
         },
         else => return error.UnsupportedEncoding,
     }
 }
 
-fn beginValues(ctx: Context, cursor: *Cursor, body: []const u8, encoding: metadata.Encoding, n: usize) Error!void {
+fn lengthPrefixed(bytes: []const u8) Error![]const u8 {
+    if (bytes.len < 4) return error.CorruptPage;
+    const len = std.mem.readInt(u32, bytes[0..4], .little);
+    if (len > bytes.len - 4) return error.CorruptPage;
+    return bytes[4..][0..len];
+}
+
+fn beginValues(ctx: Context, cursor: *Cursor, body: []const u8, encoding: metadata.Encoding) Error!void {
     const column = ctx.column;
     cursor.body = body;
     cursor.encoding = encoding;
     switch (encoding) {
-        .rle => {
-            if (body.len < 4) return error.CorruptPage;
-            const len = std.mem.readInt(u32, body[0..4], .little);
-            if (len > body.len - 4) return error.CorruptPage;
-            cursor.indices = try encodings.RleDecoder.init(body[4..][0..len], 1);
-        },
-        .delta_binary_packed => cursor.values = .init(body),
+        .rle => cursor.indices = try .init(try lengthPrefixed(body), 1),
+        .delta_binary_packed => cursor.values = .{ .src = body },
         .delta_length_byte_array => {
-            var probe: encodings.DeltaDecoder = .init(body);
-            cursor.data_pos = try probe.skipAll(i32);
-            cursor.lengths = .init(body);
+            cursor.lengths = .{ .src = body };
+            var lengths = cursor.lengths;
+            cursor.data_pos = try lengths.skipAll(i32);
         },
         .delta_byte_array => {
-            var prefix_probe: encodings.DeltaDecoder = .init(body);
-            const prefix_end = try prefix_probe.skipAll(i32);
-            var suffix_probe: encodings.DeltaDecoder = .init(body[prefix_end..]);
-            const suffix_bytes = try suffix_probe.skipAll(i32);
-            cursor.data_pos = prefix_end + suffix_bytes;
-            cursor.prefixes = .init(body);
-            cursor.lengths = .init(body[prefix_end..]);
+            cursor.prefixes = .{ .src = body };
+            var prefixes = cursor.prefixes;
+            const prefix_end = try prefixes.skipAll(i32);
+            cursor.lengths = .{ .src = body[prefix_end..] };
+            var suffixes = cursor.lengths;
+            cursor.data_pos = prefix_end + try suffixes.skipAll(i32);
         },
         .plain => cursor.plain_bits = column.physical_type == .boolean,
-        .plain_dictionary, .rle_dictionary => {
-            if (body.len > 0 and body[0] > encodings.max_bit_width) return error.CorruptPage;
-        },
+        .plain_dictionary, .rle_dictionary => if (body.len > 0 and body[0] > encodings.max_bit_width) return error.CorruptPage,
         .byte_stream_split => {
-            if (column.max_definition_level == 0) {
-                cursor.present_total = n;
-            } else {
-                var def_copy = cursor.def;
-                cursor.present_total = try countLevels(ctx, &def_copy, n, column.max_definition_level, column.max_definition_level);
-            }
-            const width = columnWidth(column);
-            const total_bytes = std.math.mul(usize, cursor.present_total, width) catch return error.CorruptPage;
+            cursor.present_total = cursor.left;
+            if (column.max_definition_level > 0) cursor.present_total = try countLevels(ctx, cursor.def, cursor.left, column.max_definition_level, column.max_definition_level);
+            const total_bytes = std.math.mul(usize, cursor.present_total, widthOf(column) orelse 0) catch return error.CorruptPage;
             if (total_bytes != body.len) return error.CorruptPage;
         },
         else => {},
     }
 }
 
-fn checkRecords(ctx: Context, batch: *const ColumnChunk, cursor: *const Cursor, n: u64, records: u64) Error!void {
-    const entries = std.math.cast(usize, n) orelse return error.CorruptPage;
-    var guard: Guard = .{};
-    const inner = try guard.enter(ctx, batch);
-    var rep_copy = cursor.rep;
-    const starts = countLevels(inner, &rep_copy, entries, ctx.column.max_repetition_level, 0) catch |err| return guard.map(err);
-    if (starts != records) return error.CorruptPage;
-}
-
-fn countLevels(ctx: Context, levels: *Levels, n: usize, max_level: u16, value: u16) Error!usize {
+fn countLevels(ctx: Context, levels: Levels, n: usize, max_level: u16, value: u16) Error!usize {
+    var ahead = levels;
     var total: usize = 0;
     var left = n;
     while (left > 0) {
         const m = @min(left, count_step);
-        try ctx.scratch.levels.resize(ctx.scratch_allocator, m);
-        const out = ctx.scratch.levels.items;
-        try levels.decode(out, max_level);
+        try ctx.shared.levels.resize(ctx.scratch_allocator, m);
+        const out = ctx.shared.levels.items;
+        try ahead.decode(out, max_level);
         for (out) |level| total += @intFromBool(level == value);
         left -= m;
     }
     return total;
-}
-
-fn bitmapDecoder(levels: *Levels) ?*encodings.RleDecoder {
-    return switch (levels.*) {
-        .rle => |*decoder| decoder,
-        else => null,
-    };
 }
 
 fn record(batch: *ColumnChunk, n: usize, counts: Counts) Counts {
@@ -624,17 +533,19 @@ fn record(batch: *ColumnChunk, n: usize, counts: Counts) Counts {
     return counts;
 }
 
-fn trim(batch: *ColumnChunk) void {
-    const bitmap_len = (batch.value_count + 7) / 8;
-    if (batch.validity_bits.items.len > bitmap_len) batch.validity_bits.shrinkRetainingCapacity(bitmap_len);
-    if (batch.validity_bits.items.len == bitmap_len and batch.value_count % 8 != 0) {
-        const keep: u16 = (@as(u16, 1) << @intCast(batch.value_count % 8)) - 1;
-        batch.validity_bits.items[bitmap_len - 1] &= @truncate(keep);
-    }
-    if (batch.physical_type == .boolean and batch.value_bytes.items.len > bitmap_len) batch.value_bytes.shrinkRetainingCapacity(bitmap_len);
+fn clearPastLastSlot(batch: *ColumnChunk) void {
+    const bitmap = batch.validity_bits.items;
+    std.debug.assert(bitmap.len == 0 or bitmap.len == (batch.value_count + 7) / 8);
+    const used: u3 = @truncate(batch.value_count);
+    if (bitmap.len > 0 and used > 0) bitmap[bitmap.len - 1] &= (@as(u8, 1) << used) - 1;
 }
 
-fn decodeEntriesInner(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usize, previous: ?u16) Error!void {
+fn decodeEntries(step: Step, n: usize, previous: ?u16) Error!void {
+    const ctx = step.ctx;
+    const batch = step.batch;
+    const cursor = step.cursor;
+    if (n > cursor.left) return error.CorruptPage;
+    if (n == 0) return;
     if (batch.physical_type == .byte_array and batch.offsets.items.len == 0) try batch.offsets.append(ctx.allocator, 0);
     if (batch.dictionary and batch.dict_offsets.items.len == 0) try batch.dict_offsets.append(ctx.allocator, 0);
     const max_rep = ctx.column.max_repetition_level;
@@ -642,10 +553,7 @@ fn decodeEntriesInner(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usi
         const out = try addSlice(ctx.allocator, &batch.rep_levels, n);
         try cursor.rep.decode(out, max_rep);
         batch.row_count += bits.countZeroLevels(out);
-    } else {
-        batch.row_count += n;
-    }
-    const step: Step = .{ .ctx = ctx, .batch = batch, .cursor = cursor };
+    } else batch.row_count += n;
     const counts = try levelStep(step, n);
     if (max_rep > 0 and !reader_mod.levelsFormLists(ctx.column.list_definition_levels, batch.rep_levels.items[batch.len..], batch.def_levels.items[batch.len..], previous)) return error.CorruptPage;
     if (cursor.window != null) try reachValues(step, counts.present);
@@ -654,7 +562,7 @@ fn decodeEntriesInner(ctx: Context, batch: *ColumnChunk, cursor: *Cursor, n: usi
     cursor.present_done += counts.present;
     batch.len += n;
     batch.value_count += counts.slots;
-    trim(batch);
+    clearPastLastSlot(batch);
 }
 
 fn expandDense(region: []u8, width: usize, present: usize, slots: usize, valid: BitRange) void {
@@ -682,17 +590,6 @@ fn indexDecoder(step: Step) Error!*encodings.RleDecoder {
     return &cursor.indices.?;
 }
 
-fn dictionaryIndices(step: Step, present: usize) Error![]const u32 {
-    const ctx = step.ctx;
-    if (present == 0) return ctx.scratch.indices.items[0..0];
-    if (ctx.scratch.dict_count == 0) return error.CorruptPage;
-    const decoder = try indexDecoder(step);
-    try ctx.scratch.indices.resize(ctx.scratch_allocator, present);
-    const indices = ctx.scratch.indices.items;
-    try decoder.decode(u32, indices);
-    return indices;
-}
-
 fn deltaLengthArrays(step: Step, bytes: *std.ArrayList(u8), ends: []u32) Error!void {
     const cursor = step.cursor;
     try cursor.lengths.next(i32, signed(ends));
@@ -715,8 +612,8 @@ fn deltaArrays(step: Step, bytes: *std.ArrayList(u8), ends: []u32) Error!void {
     const ctx = step.ctx;
     const cursor = step.cursor;
     const previous = &ctx.scratch.previous;
-    try ctx.scratch.indices.resize(ctx.scratch_allocator, ends.len);
-    const prefixes = ctx.scratch.indices.items;
+    try ctx.shared.indices.resize(ctx.scratch_allocator, ends.len);
+    const prefixes = ctx.shared.indices.items;
     try cursor.prefixes.next(i32, signed(prefixes));
     try cursor.lengths.next(i32, signed(ends));
     const rest = cursor.body[cursor.data_pos..];
@@ -762,25 +659,20 @@ fn levelStep(step: Step, n: usize) Error!Counts {
     if (max_def == 0) return .{ .present = n, .slots = n };
     const keep = max_def > 1 or column.max_repetition_level > 0;
     const spaced = batch.layout == .spaced;
-    if (!keep) {
-        if (bitmapDecoder(&step.cursor.def)) |decoder| {
-            var target: []u8 = undefined;
-            var start: usize = 0;
-            if (spaced) {
-                try growBitmap(ctx.allocator, &batch.validity_bits, batch.value_count + n);
-                target = batch.validity_bits.items;
-                start = batch.value_count;
-            } else {
-                try ctx.scratch.bitmap.resize(ctx.scratch_allocator, n / 8 + 1);
-                target = ctx.scratch.bitmap.items;
-            }
-            const present = try encodings.decodeBitsFrom(decoder, target, start, n);
-            return record(batch, n, .{ .present = present, .slots = if (spaced) n else present });
+    if (!keep and step.cursor.def == .rle) {
+        const decoder = &step.cursor.def.rle;
+        if (spaced) {
+            try growBitmap(ctx.allocator, &batch.validity_bits, batch.value_count + n);
+            const present = try encodings.decodeBitsFrom(decoder, batch.validity_bits.items, batch.value_count, n);
+            return record(batch, n, .{ .present = present, .slots = n });
         }
+        try ctx.shared.bitmap.resize(ctx.scratch_allocator, n / 8 + 1);
+        const present = try encodings.decodeBitsFrom(decoder, ctx.shared.bitmap.items, 0, n);
+        return record(batch, n, .{ .present = present, .slots = present });
     }
     const out: []u16 = if (keep) try addSlice(ctx.allocator, &batch.def_levels, n) else blk: {
-        try ctx.scratch.levels.resize(ctx.scratch_allocator, n);
-        break :blk ctx.scratch.levels.items;
+        try ctx.shared.levels.resize(ctx.scratch_allocator, n);
+        break :blk ctx.shared.levels.items;
     };
     try step.cursor.def.decode(out, max_def);
     const present = bits.countAtLeast(out, max_def);
@@ -804,8 +696,8 @@ noinline fn lendValues(step: Step, counts: Counts) Error!bool {
     const batch = step.batch;
     const cursor = step.cursor;
     try keepLent(step);
-    if (!step.ctx.options.borrow_values or cursor.encoding != .plain or counts.slots != counts.present or batch.value_count != 0) return false;
-    const width = batch.physical_type.fixedWidth(batch.type_length) orelse return false;
+    if (!step.ctx.borrow_values or cursor.encoding != .plain or counts.slots != counts.present or batch.value_count != 0) return false;
+    const width = widthOf(step.ctx.column) orelse return false;
     const len = std.math.mul(usize, counts.present, width) catch return error.CorruptPage;
     if (len > cursor.body.len - cursor.pos) return error.CorruptPage;
     batch.borrowed_values = cursor.body[cursor.pos..][0..len];
@@ -847,8 +739,8 @@ fn booleanStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRange
         },
         .rle => {
             const decoder = if (cursor.indices) |*value| value else return error.CorruptPage;
-            try step.ctx.scratch.indices.resize(step.ctx.scratch_allocator, present);
-            const indices = step.ctx.scratch.indices.items;
+            try step.ctx.shared.indices.resize(step.ctx.scratch_allocator, present);
+            const indices = step.ctx.shared.indices.items;
             try decoder.decode(u32, indices);
             for (indices, 0..) |value, i| bits.set(values_bits, slot_base + i, value & 1 == 1);
         },
@@ -874,17 +766,10 @@ fn dictionaryStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRa
             try decoder.decode(u32, dense);
             try mapChunkIndices(step, dense);
         },
-        .plain => {
-            const ends = try addSlice(ctx.allocator, &batch.dict_offsets, present);
-            try plainArrays(step, ends, &batch.bytes);
-            for (dense, 0..) |*index, k| index.* = @intCast(first_entry + k);
+        else => {
+            try storedArrays(step, try addSlice(ctx.allocator, &batch.dict_offsets, present), &batch.bytes);
+            for (dense, first_entry..) |*index, entry| index.* = @intCast(entry);
         },
-        .delta_length_byte_array, .delta_byte_array => {
-            const ends = try addSlice(ctx.allocator, &batch.dict_offsets, present);
-            if (cursor.encoding == .delta_byte_array) try deltaArrays(step, &batch.bytes, ends) else try deltaLengthArrays(step, &batch.bytes, ends);
-            for (dense, 0..) |*index, k| index.* = @intCast(first_entry + k);
-        },
-        else => return error.UnsupportedEncoding,
     }
     const previous_end = batch.offsets.items[slot_base];
     const ends = try addSlice(ctx.allocator, &batch.offsets, slots);
@@ -942,18 +827,14 @@ fn byteArrayStep(step: Step, slot_base: usize, counts: Counts, validity: ?BitRan
     const present = counts.present;
     const previous_end = batch.offsets.items[slot_base];
     const ends = try addSlice(ctx.allocator, &batch.offsets, slots);
-    const dense_ends = ends[0..present];
     switch (cursor.encoding) {
-        .plain => try plainArrays(step, dense_ends, &batch.bytes),
-        .delta_length_byte_array => try deltaLengthArrays(step, &batch.bytes, dense_ends),
-        .delta_byte_array => try deltaArrays(step, &batch.bytes, dense_ends),
         .plain_dictionary, .rle_dictionary => if (present > 0) {
             if (ctx.scratch.dict_count == 0) return error.CorruptPage;
             const decoder = try indexDecoder(step);
             try ctx.scratch.dict_values.ensureUnusedCapacity(ctx.scratch_allocator, encodings.copy_window);
-            try encodings.gatherByteArrays(ctx.allocator, ctx.scratch.dict_ends.items, ctx.scratch.dict_values.allocatedSlice(), decoder, dense_ends, &batch.bytes);
+            try encodings.gatherByteArrays(ctx.allocator, ctx.scratch.dict_ends.items, ctx.scratch.dict_values.allocatedSlice(), decoder, ends[0..present], &batch.bytes);
         },
-        else => return error.UnsupportedEncoding,
+        else => try storedArrays(step, ends[0..present], &batch.bytes),
     }
     if (validity) |range| expandEnds(ends, present, previous_end, range);
 }
@@ -964,7 +845,7 @@ fn fixedStep(step: Step, counts: Counts, validity: ?BitRange) Error!void {
     const cursor = step.cursor;
     const slots = counts.slots;
     const present = counts.present;
-    const width = try valueWidth(batch);
+    const width = widthOf(ctx.column) orelse return error.UnsupportedPhysicalType;
     const region = try addSlice(ctx.allocator, &batch.value_bytes, slots * width);
     switch (cursor.encoding) {
         .plain => {
@@ -982,61 +863,25 @@ fn fixedStep(step: Step, counts: Counts, validity: ?BitRange) Error!void {
             if (validity) |valid| expandDense(region, width, present, slots, valid);
         },
         .byte_stream_split => {
-            const base = cursor.present_done;
-            const total = cursor.present_total;
             switch (width) {
-                4 => splitStreams(4, region, cursor.body, total, base, present, validity),
-                8 => splitStreams(8, region, cursor.body, total, base, present, validity),
-                else => splitStreamsAny(width, region, cursor.body, total, base, present, validity),
+                inline 4, 8 => |known| splitStreams(known, region, cursor.body, cursor.present_total, cursor.present_done, present, validity),
+                else => splitStreamsAny(width, region, cursor.body, cursor.present_total, cursor.present_done, present, validity),
             }
         },
         .plain_dictionary, .rle_dictionary => try gatherDictionary(step, region, width, present, validity),
         .delta_byte_array => {
             if (batch.physical_type != .fixed_len_byte_array) return error.UnsupportedEncoding;
-            const temp = &ctx.scratch.temp_bytes;
+            const temp = &ctx.shared.temp_bytes;
             temp.clearRetainingCapacity();
-            try ctx.scratch.temp_ends.resize(ctx.scratch_allocator, present);
-            try deltaArrays(step, temp, ctx.scratch.temp_ends.items);
-            const ends = ctx.scratch.temp_ends.items;
-            var dense: usize = 0;
-            for (0..slots) |i| {
-                const dest = region[i * width ..][0..width];
-                if (validity == null or validity.?.get(i)) {
-                    const start: usize = if (dense == 0) 0 else ends[dense - 1];
-                    const end = ends[dense];
-                    if (end - start != width) return error.CorruptPage;
-                    @memcpy(dest, temp.items[start..end]);
-                    dense += 1;
-                } else {
-                    @memset(dest, 0);
-                }
-            }
+            try ctx.shared.temp_ends.resize(ctx.scratch_allocator, present);
+            try deltaArrays(step, temp, ctx.shared.temp_ends.items);
+            for (ctx.shared.temp_ends.items, 1..) |end, count| if (end != count * width) return error.CorruptPage;
+            @memcpy(region[0..temp.items.len], temp.items);
+            if (validity) |range| expandDense(region, width, present, slots, range);
         },
         else => return error.UnsupportedEncoding,
     }
 }
-
-const Guard = struct {
-    budget: memory.Budget = .{ .used = 0, .limit = 0 },
-    output: memory.BudgetAllocator = undefined,
-    work: memory.BudgetAllocator = undefined,
-
-    fn enter(guard: *Guard, ctx: Context, batch: *const ColumnChunk) Error!Context {
-        const used = retainedBytes(batch, ctx.scratch);
-        if (used > ctx.options.max_decode_bytes) return error.DecodeTooLarge;
-        guard.budget = .{ .used = @intCast(used), .limit = ctx.options.max_decode_bytes };
-        guard.output = .{ .backing = ctx.allocator, .budget = &guard.budget };
-        guard.work = .{ .backing = ctx.scratch_allocator, .budget = &guard.budget };
-        var inner = ctx;
-        inner.allocator = guard.output.allocator();
-        inner.scratch_allocator = guard.work.allocator();
-        return inner;
-    }
-
-    fn map(guard: *const Guard, err: Error) Error {
-        return if (err == error.OutOfMemory and guard.budget.denied) error.DecodeTooLarge else err;
-    }
-};
 
 fn addSlice(allocator: std.mem.Allocator, list: anytype, count: usize) Error![]std.meta.Elem(@TypeOf(list.items)) {
     const needed = list.items.len + count;
@@ -1052,73 +897,21 @@ fn growBitmap(allocator: std.mem.Allocator, bitmap: anytype, len: usize) Error!v
 fn gatherDictionary(step: Step, region: []u8, width: usize, present: usize, validity: ?BitRange) Error!void {
     const ctx = step.ctx;
     if (present == 0) return bits.fillBytes(region, 0);
-    if (ctx.scratch.dict_count == 0) return error.CorruptPage;
+    const count = ctx.scratch.dict_count;
+    if (count == 0) return error.CorruptPage;
+    const decoder = try indexDecoder(step);
     try ctx.scratch.dict_values.ensureUnusedCapacity(ctx.scratch_allocator, encodings.copy_window);
     const dict = ctx.scratch.dict_values.allocatedSlice();
-    const count = ctx.scratch.dict_count;
     switch (width) {
-        4 => try gatherFixed(4, step, region, dict, count, present, validity),
-        7 => try gatherFixed(7, step, region, dict, count, present, validity),
-        8 => try gatherFixed(8, step, region, dict, count, present, validity),
-        12 => try gatherFixed(12, step, region, dict, count, present, validity),
-        else => {
-            const indices = try dictionaryIndices(step, present);
-            if (encodings.maxIndex(indices) >= count) return error.CorruptPage;
-            var k: usize = 0;
-            const slots = region.len / width;
-            for (0..slots) |i| {
-                const slot = region[i * width ..][0..width];
-                const valid = if (validity) |range| range.get(i) else true;
-                if (valid) {
-                    @memcpy(slot, dict[indices[k] * width ..][0..width]);
-                    k += 1;
-                } else {
-                    @memset(slot, 0);
-                }
-            }
-        },
+        inline 4, 7, 8, 12 => |known| return if (validity) |range| gatherChunks(known, region, dict, count, decoder, present, range) else gatherDense(known, region, dict, count, decoder, present),
+        else => {},
     }
-}
-
-fn gatherFixed(comptime width: usize, step: Step, region: []u8, dict: []const u8, count: usize, present: usize, validity: ?BitRange) Error!void {
-    const decoder = try indexDecoder(step);
-    if (validity == null) return gatherDense(width, region, dict, count, decoder, present);
-    return gatherChunks(width, region, dict, count, decoder, present, validity);
-}
-
-fn checkLevels(levels: []const u16, max_level: u16) Error!void {
-    const lanes = 32;
-    var highest: @Vector(lanes, u16) = @splat(0);
-    var i: usize = 0;
-    while (i + lanes <= levels.len) : (i += lanes) highest = @max(highest, @as(@Vector(lanes, u16), levels[i..][0..lanes].*));
-    var most = @reduce(.Max, highest);
-    for (levels[i..]) |level| most = @max(most, level);
-    if (most > max_level) return error.CorruptPage;
-}
-
-fn decodeDictionaryByteArrays(allocator: std.mem.Allocator, body: []const u8, scratch: *Scratch) Error!void {
-    const ends = scratch.dict_ends.items;
-    var total: usize = 0;
-    var scan: usize = 0;
-    for (ends) |_| {
-        if (body.len - scan < 4) return error.CorruptPage;
-        const len = std.mem.readInt(u32, body[scan..][0..4], .little);
-        scan += 4;
-        if (len > body.len - scan) return error.CorruptPage;
-        total += len;
-        scan += len;
-    }
-    try takeRoom(allocator, &scratch.dict_values, total + encodings.copy_window);
-    var pos: usize = 0;
-    for (ends) |*end| {
-        if (body.len - pos < 4) return error.CorruptPage;
-        const len = std.mem.readInt(u32, body[pos..][0..4], .little);
-        pos += 4;
-        if (len > body.len - pos) return error.CorruptPage;
-        scratch.dict_values.appendSliceAssumeCapacity(body[pos..][0..len]);
-        pos += len;
-        end.* = @intCast(scratch.dict_values.items.len);
-    }
+    try ctx.shared.indices.resize(ctx.scratch_allocator, present);
+    const indices = ctx.shared.indices.items;
+    try decoder.decode(u32, indices);
+    if (bits.largest(u32, indices) >= count) return error.CorruptPage;
+    for (indices, 0..) |index, k| @memcpy(region[k * width ..][0..width], dict[index * width ..][0..width]);
+    if (validity) |range| expandDense(region, width, present, region.len / width, range);
 }
 
 fn compactByteArrays(buffer: []u8, ends: []u32) Error!usize {
@@ -1225,10 +1018,11 @@ fn splitStreamsAny(width: usize, region: []u8, body: []const u8, total: usize, b
 fn scatterFixed(width: usize, region: []u8, dense: []const u8, validity: ?BitRange) void {
     const range = validity orelse return @memcpy(region, dense);
     switch (width) {
-        4 => scatterWidth(4, region, dense, range),
-        8 => scatterWidth(8, region, dense, range),
-        12 => scatterWidth(12, region, dense, range),
-        else => scatterAny(width, region, dense, range),
+        inline 4, 8, 12 => |known| scatterWidth(known, region, dense, range),
+        else => {
+            @memcpy(region[0..dense.len], dense);
+            expandDense(region, width, dense.len / width, range.len, range);
+        },
     }
 }
 
@@ -1267,20 +1061,7 @@ inline fn masked(comptime width: usize, entry: [width]u8, bit: u8) [width]u8 {
     return @as(@Vector(width, u8), entry) & @as(@Vector(width, u8), @splat(@as(u8, 0) -% bit));
 }
 
-fn scatterAny(width: usize, region: []u8, dense: []const u8, validity: BitRange) void {
-    var k: usize = 0;
-    for (0..validity.len) |i| {
-        const slot = region[i * width ..][0..width];
-        if (validity.get(i)) {
-            @memcpy(slot, dense[k * width ..][0..width]);
-            k += 1;
-        } else {
-            @memset(slot, 0);
-        }
-    }
-}
-
-fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_count: usize, decoder: *encodings.RleDecoder, present: usize, validity: ?BitRange) Error!void {
+fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_count: usize, decoder: *encodings.RleDecoder, present: usize, validity: BitRange) Error!void {
     const Slot = [width]u8;
     const out: []Slot = @as([*]Slot, @ptrCast(region.ptr))[0 .. region.len / width];
     const entries: [*]const Slot = @ptrCast(dict.ptr);
@@ -1293,7 +1074,7 @@ fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_coun
     while (i < out.len) {
         const take = @min(64, out.len - i);
         const full = lowMask(take);
-        const mask = if (validity) |range| bits.load64(range.bits, range.start + i) & full else full;
+        const mask = bits.load64(validity.bits, validity.start + i) & full;
         const n: usize = @popCount(mask);
         if (have - pos < n) {
             std.mem.copyForwards(u32, buf[0 .. have - pos], buf[pos..have]);
@@ -1301,7 +1082,7 @@ fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_coun
             pos = 0;
             const block = @min(index_block - have, undecoded);
             try decoder.decode(u32, buf[have..][0..block]);
-            if (encodings.maxIndex(buf[have..][0..block]) >= dict_count) return error.CorruptPage;
+            if (bits.largest(u32, buf[have..][0..block]) >= dict_count) return error.CorruptPage;
             have += block;
             buf[have] = 0;
             undecoded -= block;
@@ -1358,7 +1139,7 @@ fn gatherDense(comptime width: usize, region: []u8, dict: []const u8, dict_count
         } else {
             const take = @min(index_block, present - i);
             try decoder.decode(u32, buf[0..take]);
-            if (encodings.maxIndex(buf[0..take]) >= dict_count) return error.CorruptPage;
+            if (bits.largest(u32, buf[0..take]) >= dict_count) return error.CorruptPage;
             const moves = if (word_moves) (if (i + take == present) take - 1 else take) else 0;
             for (buf[0..moves], i..) |index, slot| {
                 const word = std.mem.readInt(u64, dict[@as(usize, index) * width ..][0..8], .little);
@@ -1418,47 +1199,33 @@ pub const Limits = struct {
     max_stored_page_bytes: usize,
     max_header_bytes: usize,
     max_decode_bytes: usize,
-    payloads: ?*std.ArrayList(u8) = null,
-    ahead: ?*ReadAhead = null,
-};
-
-pub const ReadAhead = struct {
-    bytes: std.ArrayList(u8) = .empty,
-    start: u64 = 0,
-
-    const size = 16 * 1024;
-
-    pub fn deinit(ahead: *ReadAhead, allocator: std.mem.Allocator) void {
-        ahead.bytes.deinit(allocator);
-        ahead.* = undefined;
-    }
-
-    fn at(ahead: *const ReadAhead, offset: u64) []const u8 {
-        if (offset < ahead.start or offset - ahead.start >= ahead.bytes.items.len) return &.{};
-        return ahead.bytes.items[@intCast(offset - ahead.start)..];
-    }
+    shared: *Shared,
 };
 
 pub const ReadError = reader_mod.ReadError;
 
+const Chunk = struct {
+    column: metadata.Column = .{ .node = 0, .path = &.{}, .physical_type = .boolean, .type_length = 0, .max_definition_level = 0, .max_repetition_level = 0, .element_definition_level = 0 },
+    compression: metadata.Codec = .uncompressed,
+    start: u64 = 0,
+    declared: u64 = 0,
+    end: u64 = 0,
+    total: u64 = 0,
+};
+
 pub const PageReader = struct {
     reader: *const reader_mod.Reader,
     allocator: std.mem.Allocator,
-    column: metadata.Column,
-    compression: metadata.Codec,
-    pos: u64,
-    start: u64,
-    declared: u64,
-    end: u64,
-    ahead_end: u64,
-    remaining: u64,
-    total: u64,
+    chunk: Chunk = .{},
+    pos: u64 = 0,
+    ahead_end: u64 = 0,
+    remaining: u64 = 0,
     scratch: Scratch = .{},
     cursor: Cursor = .{},
     batch: reader_mod.ColumnChunk = .{},
     stored: std.ArrayList(u8) = .empty,
-    header_bytes: std.ArrayList(u8) = .empty,
     stored_at: u64 = 0,
+    stored_size: usize = 0,
     seen_dictionary: bool = false,
     seen_data: bool = false,
     held_dictionary: ?struct { start: u64, data: u64, count: usize } = null,
@@ -1472,51 +1239,45 @@ pub const PageReader = struct {
     last_definition: ?u16 = null,
     borrow_values: bool = false,
 
-    pub fn detached(reader: *const reader_mod.Reader, column_index: usize) PageReader {
-        return .{
-            .reader = reader,
-            .allocator = reader.gpa,
-            .column = reader.metadata.columns[column_index],
-            .compression = .uncompressed,
-            .pos = 0,
-            .start = 0,
-            .declared = 0,
-            .end = 0,
-            .ahead_end = 0,
-            .remaining = 0,
-            .total = 0,
-        };
-    }
-
-    pub fn init(reader: *const reader_mod.Reader, row_group: usize, column_index: usize) reader_mod.ReadError!PageReader {
-        const span = try reader.chunkSpan(row_group, column_index);
-        var pages: PageReader = .{
-            .reader = reader,
-            .allocator = reader.gpa,
-            .column = reader.metadata.columns[column_index],
-            .compression = span.chunk.codec,
-            .pos = span.start,
-            .start = span.start,
-            .declared = span.declared,
-            .end = span.end,
-            .ahead_end = span.end,
-            .remaining = @intCast(span.chunk.num_values),
-            .total = @intCast(span.chunk.num_values),
-        };
+    pub fn init(reader: *const reader_mod.Reader, row_group: usize, column_index: usize) ReadError!PageReader {
+        var pages: PageReader = .{ .reader = reader, .allocator = reader.gpa };
         errdefer pages.deinit();
-        if (reader.metadata.row_groups[row_group].num_rows == 0) try pages.checkNoValues();
+        try pages.open(row_group, column_index);
         return pages;
     }
 
+    pub fn open(pages: *PageReader, row_group: usize, column_index: usize) ReadError!void {
+        const reader = pages.reader;
+        const span = try reader.chunkSpan(row_group, column_index);
+        const chunk: Chunk = .{
+            .column = reader.metadata.columns[column_index],
+            .compression = span.chunk.codec,
+            .start = span.start,
+            .declared = span.declared,
+            .end = span.end,
+            .total = @intCast(span.chunk.num_values),
+        };
+        if (reader.metadata.row_groups[row_group].num_rows == 0) {
+            var probe: PageReader = .{ .reader = reader, .allocator = reader.gpa, .chunk = chunk };
+            defer probe.deinit();
+            probe.rewind();
+            try probe.checkNoValues();
+        }
+        pages.chunk = chunk;
+        pages.rewind();
+    }
+
     fn checkNoValues(pages: *PageReader) reader_mod.ReadError!void {
-        if (pages.total != 0) return error.InvalidMetadata;
-        const limits: Limits = .{ .max_stored_page_bytes = 0, .max_header_bytes = pages.reader.options.max_header_bytes, .max_decode_bytes = 0 };
-        while (pages.pos < pages.declared) {
+        if (pages.chunk.total != 0) return error.InvalidMetadata;
+        var shared: Shared = .{};
+        defer shared.deinit(pages.reader.gpa);
+        const limits: Limits = .{ .max_stored_page_bytes = 0, .max_header_bytes = pages.reader.options.max_header_bytes, .max_decode_bytes = 0, .shared = &shared };
+        while (pages.pos < pages.chunk.declared) {
             const header = pages.readHeader(limits) catch |err| return switch (err) {
                 error.HeaderTooLarge => error.CorruptPage,
                 else => |other| other,
             };
-            if (header.compressed_size > pages.end - pages.pos) return error.Truncated;
+            if (header.compressed_size > pages.chunk.end - pages.pos) return error.Truncated;
             if (header.valueCount() != 0) return error.InvalidMetadata;
             pages.pos += header.compressed_size;
         }
@@ -1527,14 +1288,18 @@ pub const PageReader = struct {
         pages.scratch.deinit(allocator);
         pages.batch.deinit(pages.allocator);
         pages.stored.deinit(allocator);
-        pages.header_bytes.deinit(allocator);
         pages.* = undefined;
     }
 
+    pub fn heldBytes(pages: *const PageReader) usize {
+        const scratch = &pages.scratch;
+        return batchBytes(&pages.batch) + capacityOf(.{ scratch.decompressed, scratch.level_bytes, scratch.dict_values, scratch.dict_ends, scratch.dict_map, scratch.previous });
+    }
+
     pub fn rewind(pages: *PageReader) void {
-        pages.pos = pages.start;
-        pages.ahead_end = pages.end;
-        pages.remaining = pages.total;
+        pages.pos = pages.chunk.start;
+        pages.ahead_end = pages.chunk.end;
+        pages.remaining = pages.chunk.total;
         pages.batch.clear();
         pages.cursor = .{};
         pages.scratch.dict_count = 0;
@@ -1552,20 +1317,20 @@ pub const PageReader = struct {
         pages.rewind();
         const first_offset: u64 = @intCast(locations[0].offset);
         const held = pages.held_dictionary;
-        if (held != null and held.?.start == pages.start and held.?.data == first_offset) {
+        if (held != null and held.?.start == pages.chunk.start and held.?.data == first_offset) {
             pages.scratch.dict_count = held.?.count;
             pages.seen_dictionary = true;
-        } else if (pages.start < first_offset) {
-            setColumn(&pages.batch, pages.column, pages.layout);
+        } else if (pages.chunk.start < first_offset) {
+            setColumn(&pages.batch, pages.chunk.column, pages.layout);
             pages.batch.dictionary = pages.dictionary;
-            pages.pos = pages.start;
-            pages.ahead_end = @min(pages.end, first_offset);
+            pages.pos = pages.chunk.start;
+            pages.ahead_end = @min(pages.chunk.end, first_offset);
             while (pages.pos < first_offset) {
                 try pages.readPage(limits);
                 if (pages.seen_data) return error.CorruptPage;
             }
             if (pages.pos != first_offset) return error.CorruptPage;
-            if (pages.seen_dictionary and !pages.dictionary) pages.held_dictionary = .{ .start = pages.start, .data = first_offset, .count = pages.scratch.dict_count };
+            if (pages.seen_dictionary and !pages.dictionary) pages.held_dictionary = .{ .start = pages.chunk.start, .data = first_offset, .count = pages.scratch.dict_count };
         }
         pages.locations = locations;
         pages.rows = rows;
@@ -1574,7 +1339,7 @@ pub const PageReader = struct {
         const first_row: u64 = @intCast(locations[first].first_row);
         pages.next_page = first;
         pages.stop_page = stop;
-        if (pages.column.max_repetition_level == 0) pages.remaining = pages.total - first_row;
+        if (pages.chunk.column.max_repetition_level == 0) pages.remaining = pages.chunk.total - first_row;
         return row - first_row;
     }
 
@@ -1588,7 +1353,7 @@ pub const PageReader = struct {
         const first_row: u64 = @intCast(pages.locations[pages.next_page].first_row);
         pages.cursor = .{};
         pages.last_definition = null;
-        if (pages.column.max_repetition_level == 0) pages.remaining = pages.total - first_row;
+        if (pages.chunk.column.max_repetition_level == 0) pages.remaining = pages.chunk.total - first_row;
         return first_row;
     }
 
@@ -1621,56 +1386,42 @@ pub const PageReader = struct {
     }
 
     pub fn fill(pages: *PageReader, limits: Limits, max_entries: usize) ReadError!usize {
-        setColumn(&pages.batch, pages.column, pages.layout);
+        setColumn(&pages.batch, pages.chunk.column, pages.layout);
         pages.batch.dictionary = pages.dictionary;
         while (pages.cursor.left == 0) {
             if (!pages.pagesLeft()) return 0;
             if (pages.locations.len > 0) {
                 const location = pages.locations[pages.next_page];
                 pages.pos = @intCast(location.offset);
-                pages.ahead_end = @min(pages.end, pages.pos +| (std.math.cast(u64, location.compressed_size) orelse 0));
+                pages.ahead_end = @min(pages.chunk.end, pages.pos +| (std.math.cast(u64, location.compressed_size) orelse 0));
                 pages.next_page += 1;
             }
             try pages.readPage(limits);
         }
-        var ctx = pages.context(limits);
-        var stored: StoredReader = .{ .pages = pages, .buffer = limits.payloads orelse &pages.stored };
-        const windowed = pages.cursor.window != null;
-        if (windowed) ctx.stored = stored.source();
-        const most: usize = if (windowed) window_step else std.math.maxInt(usize);
+        var call: Call = undefined;
+        try call.begin(pages, limits);
+        return pages.decodeNext(call.ctx, max_entries) catch |err| return call.explain(err);
+    }
+
+    fn decodeNext(pages: *PageReader, ctx: Context, max_entries: usize) Error!usize {
+        const most: usize = if (pages.cursor.window != null) window_step else std.math.maxInt(usize);
         const n = @min(max_entries, pages.cursor.left, most);
-        decodeEntries(ctx, &pages.batch, &pages.cursor, n, pages.last_definition) catch |err| return stored.failure orelse err;
-        if (pages.column.max_repetition_level != 0) pages.last_definition = pages.batch.def_levels.getLastOrNull() orelse pages.last_definition;
-        if (pages.cursor.left == 0) finishDataPage(ctx, &pages.batch, &pages.cursor) catch |err| return stored.failure orelse err;
+        const step: Step = .{ .ctx = ctx, .batch = &pages.batch, .cursor = &pages.cursor };
+        try decodeEntries(step, n, pages.last_definition);
+        if (pages.chunk.column.max_repetition_level != 0) pages.last_definition = pages.batch.def_levels.getLastOrNull() orelse pages.last_definition;
+        if (pages.cursor.left == 0) try finishDataPage(step);
         return n;
     }
 
-    fn context(pages: *PageReader, limits: Limits) Context {
-        const options = pages.reader.options;
-        return .{
-            .allocator = pages.allocator,
-            .scratch_allocator = pages.reader.gpa,
-            .scratch = &pages.scratch,
-            .column = pages.column,
-            .compression = pages.compression,
-            .options = .{
-                .verify_checksums = options.verify_checksums,
-                .max_page_bytes = options.max_uncompressed_page_bytes,
-                .max_decode_bytes = @min(options.max_decode_bytes orelse reader_mod.default_column_decode_bytes, limits.max_decode_bytes),
-                .borrow_values = pages.borrow_values,
-            },
-        };
-    }
-
     fn readHeader(pages: *PageReader, limits: Limits) ReadError!metadata.PageHeader {
-        const allocator = pages.reader.gpa;
-        const limit: usize = @intCast(@min(pages.end - pages.pos, limits.max_header_bytes));
+        const bytes = &limits.shared.header;
+        const limit: usize = @intCast(@min(pages.chunk.end - pages.pos, limits.max_header_bytes));
         var size: usize = @min(limit, 128);
         const parsed = while (true) {
-            try pages.header_bytes.ensureTotalCapacityPrecise(allocator, size);
-            pages.header_bytes.items.len = size;
-            try pages.readAhead(limits, pages.header_bytes.items, pages.pos);
-            const result = metadata.parsePageHeader(pages.header_bytes.items) catch |err| {
+            try bytes.ensureTotalCapacityPrecise(pages.reader.gpa, size);
+            bytes.items.len = size;
+            try pages.readAhead(limits, bytes.items, pages.pos);
+            const result = metadata.parsePageHeader(bytes.items) catch |err| {
                 if (err != error.InvalidThrift or size == limit) return if (size == limits.max_header_bytes) error.HeaderTooLarge else err;
                 size = @min(limit, size *| 2);
                 continue;
@@ -1684,106 +1435,92 @@ pub const PageReader = struct {
     fn checkTail(pages: *PageReader, limits: Limits) ReadError!void {
         if (pages.tail_checked or pages.locations.len > 0) return;
         pages.tail_checked = true;
-        while (pages.pos < pages.declared) {
+        while (pages.pos < pages.chunk.declared) {
             const header = try pages.readHeader(limits);
-            if (header.compressed_size > pages.end - pages.pos) return error.Truncated;
+            if (header.compressed_size > pages.chunk.end - pages.pos) return error.Truncated;
             try checkTrailingPage(header);
             pages.pos += header.compressed_size;
         }
     }
 
     fn readPage(pages: *PageReader, limits: Limits) ReadError!void {
-        const allocator = pages.reader.gpa;
-        if (pages.pos == pages.end or pages.pos >= pages.declared) return error.Truncated;
+        if (pages.pos == pages.chunk.end or pages.pos >= pages.chunk.declared) return error.Truncated;
         const header = try pages.readHeader(limits);
         if (header.compressed_size > limits.max_stored_page_bytes or header.uncompressed_size > pages.reader.options.max_uncompressed_page_bytes) return error.PageTooLarge;
-        if (header.compressed_size > pages.end - pages.pos) return error.Truncated;
-        var pieces: ?PieceReader = null;
-        const windowed = !pages.dictionary and readsWindow(pages.compression, pages.column, header);
-        pages.stored_at = pages.pos;
-        const payload: []const u8 = switch (pages.reader.source) {
-            .buffer => |bytes| bytes[@intCast(pages.pos)..][0..header.compressed_size],
-            .file => blk: {
-                const buffer = pages.payloadBuffer(header, limits);
-                if (windowed) {
-                    if (pages.reader.options.verify_checksums and header.crc != null) {
-                        try buffer.ensureTotalCapacityPrecise(allocator, piece_bytes);
-                        var whole: PieceReader = .init(pages, header, buffer.allocatedSlice()[0..piece_bytes]);
-                        try whole.check(header);
-                    }
-                    break :blk &.{};
-                }
-                if (pages.inPieces(header)) {
-                    try buffer.ensureTotalCapacityPrecise(allocator, piece_bytes);
-                    pieces = .init(pages, header, buffer.allocatedSlice()[0..piece_bytes]);
-                    break :blk &.{};
-                }
-                try buffer.ensureTotalCapacityPrecise(allocator, header.compressed_size);
-                buffer.items.len = header.compressed_size;
-                try pages.readAhead(limits, buffer.items, pages.pos);
-                break :blk buffer.items;
-            },
-        };
-        pages.pos += header.compressed_size;
-        const count: u64 = header.valueCount();
+        if (header.compressed_size > pages.chunk.end - pages.pos) return error.Truncated;
+        const count = header.valueCount();
         if (count > pages.remaining) return error.CorruptPage;
-        var ctx = pages.context(limits);
-        if (pieces) |*source| ctx.pieces = source.interface();
-        var stored: StoredReader = .{ .pages = pages, .buffer = limits.payloads orelse &pages.stored };
-        if (windowed) ctx.stored = stored.source();
+        pages.stored_at = pages.pos;
+        pages.stored_size = header.compressed_size;
+        pages.pos += header.compressed_size;
         switch (header.page_type) {
             .dictionary_page => {
                 if (pages.seen_dictionary or pages.seen_data) return error.CorruptPage;
                 pages.seen_dictionary = true;
                 pages.held_dictionary = null;
-                if (pieces == null) try checkPage(ctx.options, header, payload);
-                const decoded = decodeDictionary(ctx, &pages.batch, header, payload);
-                if (pieces) |*source| try source.check(header);
-                try decoded;
             },
-            .data_page, .data_page_v2 => {
-                var records: ?u64 = null;
-                if (pages.locations.len > 0) {
-                    const page_index = pages.next_page - 1;
-                    const first_row: u64 = @intCast(pages.locations[page_index].first_row);
-                    const next_row: u64 = if (page_index + 1 < pages.locations.len) @intCast(pages.locations[page_index + 1].first_row) else pages.rows;
-                    if (next_row < first_row) return error.CorruptPage;
-                    if (pages.column.max_repetition_level == 0) {
-                        if (count != next_row - first_row) return error.CorruptPage;
-                    } else {
-                        records = next_row - first_row;
-                    }
-                }
-                pages.seen_data = true;
-                const current: metadata.Page = .{ .header = header, .payload = payload, .offset = 0 };
-                if (pieces == null and !(windowed and pages.reader.source == .file)) try checkPage(ctx.options, header, payload);
-                const started = startDataPage(ctx, &pages.batch, &pages.cursor, current);
-                if (pieces) |*source| try source.check(header);
-                _ = started catch |err| return stored.failure orelse err;
-                if (records) |expected| try checkRecords(pages.context(limits), &pages.batch, &pages.cursor, count, expected);
-                pages.remaining -= count;
-                if (count == 0) finishDataPage(ctx, &pages.batch, &pages.cursor) catch |err| return stored.failure orelse err;
-            },
-            .index_page => {},
+            .data_page, .data_page_v2 => pages.seen_data = true,
+            .index_page => return,
             _ => return error.UnsupportedPage,
         }
+        const reading = pages.readingOf(header);
+        const payload: ?[]const u8 = if (reading == .held) try pages.readPayload(limits, header) else null;
+        var call: Call = undefined;
+        try call.begin(pages, limits);
+        call.ctx.reading = reading;
+        try call.stored.checkSum(header, payload);
+        pages.startPage(call.ctx, header, payload orelse &.{}) catch |err| return call.explain(err);
         if (count > 0 and pages.remaining == 0) try pages.checkTail(limits);
     }
 
-    fn inPieces(pages: *const PageReader, header: metadata.PageHeader) bool {
-        if (!codec.readsPieces(pages.compression) or header.compressed_size <= piece_bytes) return false;
-        return header.page_type == .data_page or header.page_type == .dictionary_page;
+    fn readingOf(pages: *const PageReader, header: metadata.PageHeader) Reading {
+        if (pages.chunk.compression != .snappy) return .held;
+        if (!pages.dictionary and readsWindow(pages.chunk.column, header)) return .windowed;
+        const levels_lie_apart = header.page_type == .data_page_v2;
+        return if (pages.reader.source == .file and header.compressed_size > piece_bytes and !levels_lie_apart) .streamed else .held;
+    }
+
+    fn readPayload(pages: *PageReader, limits: Limits, header: metadata.PageHeader) ReadError![]const u8 {
+        switch (pages.reader.source) {
+            .buffer => |bytes| return bytes[@intCast(pages.stored_at)..][0..pages.stored_size],
+            .file => {
+                const buffer = pages.payloadBuffer(header, limits);
+                try buffer.ensureTotalCapacityPrecise(pages.reader.gpa, pages.stored_size);
+                buffer.items.len = pages.stored_size;
+                try pages.readAhead(limits, buffer.items, pages.stored_at);
+                return buffer.items;
+            },
+        }
+    }
+
+    fn startPage(pages: *PageReader, ctx: Context, header: metadata.PageHeader, payload: []const u8) Error!void {
+        if (header.page_type == .dictionary_page) return decodeDictionary(ctx, header, payload, pages.dictionary);
+        try startDataPage(ctx, &pages.cursor, header, payload);
+        const entries = pages.cursor.left;
+        if (try pages.indexedRows()) |rows| {
+            const repeats = pages.chunk.column.max_repetition_level;
+            const records = if (repeats == 0) entries else try countLevels(ctx, pages.cursor.rep, entries, repeats, 0);
+            if (records != rows) return error.CorruptPage;
+        }
+        pages.remaining -= entries;
+        if (entries == 0) try finishDataPage(.{ .ctx = ctx, .batch = &pages.batch, .cursor = &pages.cursor });
+    }
+
+    fn indexedRows(pages: *const PageReader) error{CorruptPage}!?u64 {
+        if (pages.locations.len == 0) return null;
+        const first_row: u64 = @intCast(pages.locations[pages.next_page - 1].first_row);
+        const next_row: u64 = if (pages.next_page < pages.locations.len) @intCast(pages.locations[pages.next_page].first_row) else pages.rows;
+        return std.math.sub(u64, next_row, first_row) catch error.CorruptPage;
     }
 
     fn payloadBuffer(pages: *PageReader, header: metadata.PageHeader, limits: Limits) *std.ArrayList(u8) {
-        const shared = limits.payloads orelse return &pages.stored;
-        const transient = header.page_type == .dictionary_page or (header.page_type == .data_page and pages.compression != .uncompressed);
-        return if (transient) shared else &pages.stored;
+        const transient = header.page_type == .dictionary_page or (header.page_type == .data_page and pages.chunk.compression != .uncompressed);
+        return if (transient) &limits.shared.stored else &pages.stored;
     }
 
     fn readAhead(pages: *PageReader, limits: Limits, destination: []u8, offset: u64) reader_mod.ReadError!void {
-        const ahead = limits.ahead orelse return pages.readAt(destination, offset);
         if (pages.reader.source != .file) return pages.readAt(destination, offset);
+        const ahead = &limits.shared.ahead;
         const held = ahead.at(offset);
         const taken = @min(held.len, destination.len);
         @memcpy(destination[0..taken], held[0..taken]);
@@ -1811,72 +1548,78 @@ pub const PageReader = struct {
 
 const piece_bytes = 256 * 1024;
 
-const StoredReader = struct {
+const StoredPage = struct {
     pages: *PageReader,
     buffer: *std.ArrayList(u8),
-    failure: ?reader_mod.ReadError = null,
+    failure: ?ReadError = null,
 
-    fn source(stored: *StoredReader) snappy.WindowSource {
-        return .{ .context = stored, .read = read };
+    fn source(stored: *StoredPage) snappy.Source {
+        return .{ .size = stored.pages.stored_size, .context = stored, .read = read };
     }
 
     fn read(context: *anyopaque, offset: usize, size: usize) ?[]const u8 {
-        const stored: *StoredReader = @ptrCast(@alignCast(context));
+        const stored: *StoredPage = @ptrCast(@alignCast(context));
+        return stored.piece(offset, size) catch |err| {
+            stored.failure = err;
+            return null;
+        };
+    }
+
+    fn piece(stored: *StoredPage, offset: usize, size: usize) ReadError![]const u8 {
         const pages = stored.pages;
         const at = pages.stored_at + offset;
         if (pages.reader.source == .buffer) return pages.reader.source.buffer[@intCast(at)..][0..size];
-        const buffer = stored.buffer;
-        buffer.ensureTotalCapacityPrecise(pages.reader.gpa, @min(size, piece_bytes)) catch |err| {
-            stored.failure = err;
-            return null;
-        };
-        const bytes = buffer.allocatedSlice()[0..@min(size, piece_bytes)];
-        pages.readAt(bytes, at) catch |err| {
-            stored.failure = err;
-            return null;
-        };
+        const taken = @min(size, piece_bytes);
+        try stored.buffer.ensureTotalCapacityPrecise(pages.reader.gpa, taken);
+        const bytes = stored.buffer.allocatedSlice()[0..taken];
+        try pages.readAt(bytes, at);
         return bytes;
+    }
+
+    fn checkSum(stored: *StoredPage, header: metadata.PageHeader, payload: ?[]const u8) ReadError!void {
+        const expected = header.crc orelse return;
+        if (!stored.pages.reader.options.verify_checksums) return;
+        var sum = codec.crc32(payload orelse &.{});
+        var at: usize = if (payload) |bytes| bytes.len else 0;
+        while (at < header.compressed_size) {
+            const bytes = try stored.piece(at, header.compressed_size - at);
+            sum = codec.updateCrc32(sum, bytes);
+            at += bytes.len;
+        }
+        if (sum != expected) return error.PageChecksumMismatch;
     }
 };
 
-const PieceReader = struct {
-    pages: *PageReader,
-    buffer: []u8,
-    pos: u64,
-    left: usize,
-    held: usize = 0,
-    crc: ?u32,
-    failure: ?reader_mod.ReadError = null,
+const Call = struct {
+    budget: memory.Budget,
+    output: memory.BudgetAllocator,
+    work: memory.BudgetAllocator,
+    stored: StoredPage,
+    ctx: Context,
 
-    fn init(pages: *PageReader, header: metadata.PageHeader, buffer: []u8) PieceReader {
-        const checked = pages.reader.options.verify_checksums and header.crc != null;
-        return .{ .pages = pages, .buffer = buffer, .pos = pages.pos, .left = header.compressed_size, .crc = if (checked) codec.crc32_of_nothing else null };
-    }
-
-    fn interface(source: *PieceReader) codec.Pieces {
-        return .{ .context = source, .next = next, .len = source.left };
-    }
-
-    fn next(context: *anyopaque, unread: usize) ?[]const u8 {
-        const source: *PieceReader = @ptrCast(@alignCast(context));
-        @memmove(source.buffer[0..unread], source.buffer[source.held - unread ..][0..unread]);
-        const new = source.buffer[unread..][0..@min(source.buffer.len - unread, source.left)];
-        source.pages.readAt(new, source.pos) catch |err| {
-            source.failure = err;
-            return null;
+    fn begin(call: *Call, pages: *PageReader, limits: Limits) error{DecodeTooLarge}!void {
+        const used = pages.heldBytes() + limits.shared.heldBytes();
+        const limit = @min(pages.reader.options.max_decode_bytes orelse reader_mod.default_column_decode_bytes, limits.max_decode_bytes);
+        if (used > limit) return error.DecodeTooLarge;
+        call.budget = .{ .used = used, .limit = limit };
+        call.output = .{ .backing = pages.allocator, .budget = &call.budget };
+        call.work = .{ .backing = pages.reader.gpa, .budget = &call.budget };
+        call.stored = .{ .pages = pages, .buffer = &limits.shared.stored };
+        call.ctx = .{
+            .allocator = call.output.allocator(),
+            .scratch_allocator = call.work.allocator(),
+            .scratch = &pages.scratch,
+            .shared = limits.shared,
+            .column = pages.chunk.column,
+            .compression = pages.chunk.compression,
+            .borrow_values = pages.borrow_values,
+            .stored = call.stored.source(),
         };
-        source.pos += new.len;
-        source.left -= new.len;
-        if (source.crc) |crc| source.crc = codec.updateCrc32(crc, new);
-        source.held = unread + new.len;
-        return source.buffer[0..source.held];
     }
 
-    fn check(source: *PieceReader, header: metadata.PageHeader) ReadError!void {
-        if (source.failure) |failure| return failure;
-        if (source.crc == null) return;
-        while (source.left > 0) _ = next(source, 0) orelse return source.failure.?;
-        if (source.crc.? != header.crc.?) return error.PageChecksumMismatch;
+    fn explain(call: *const Call, err: Error) ReadError {
+        if (call.stored.failure) |failure| return failure;
+        return if (err == error.OutOfMemory and call.budget.denied) error.DecodeTooLarge else err;
     }
 };
 
@@ -1888,104 +1631,128 @@ pub fn readWhole(
     layout: reader_mod.Layout,
     batch: *reader_mod.ColumnChunk,
 ) ReadError!void {
-    var pages = try PageReader.init(reader, row_group, column_index);
-    defer pages.deinit();
-    pages.allocator = allocator;
-    pages.layout = layout;
-    std.mem.swap(Scratch, &pages.scratch, &reader.scratch);
-    std.mem.swap(reader_mod.ColumnChunk, &pages.batch, batch);
+    var pages: PageReader = .{ .reader = reader, .allocator = allocator, .layout = layout, .scratch = reader.scratch, .batch = batch.* };
     defer {
-        std.mem.swap(reader_mod.ColumnChunk, &pages.batch, batch);
-        std.mem.swap(Scratch, &pages.scratch, &reader.scratch);
+        reader.scratch = pages.scratch;
+        batch.* = pages.batch;
+        pages.stored.deinit(reader.gpa);
     }
-    pages.rewind();
-    if (pages.total > std.math.maxInt(u32)) return error.ChunkTooLarge;
-    switch (pages.column.physical_type) {
+    try pages.open(row_group, column_index);
+    reader.shared.ahead.bytes.clearRetainingCapacity();
+    if (pages.chunk.total > std.math.maxInt(u32)) return error.ChunkTooLarge;
+    switch (pages.chunk.column.physical_type) {
         .boolean, .int32, .int64, .int96, .float, .double, .byte_array, .fixed_len_byte_array => {},
         _ => return error.UnsupportedPhysicalType,
     }
-    const limits = wholeLimits(reader);
-    setColumn(&pages.batch, pages.column, layout);
-    try reserveChunk(pages.context(limits), &pages.batch, @intCast(pages.total));
-    while (try pages.fill(limits, std.math.maxInt(usize)) != 0) {}
-}
-
-fn wholeLimits(reader: *const reader_mod.Reader) Limits {
-    return .{
+    const limits: Limits = .{
         .max_stored_page_bytes = reader.options.max_uncompressed_page_bytes,
         .max_header_bytes = reader.options.max_header_bytes,
-        .max_decode_bytes = reader.options.max_decode_bytes orelse reader_mod.default_column_decode_bytes,
+        .max_decode_bytes = std.math.maxInt(usize),
+        .shared = &reader.shared,
     };
+    setColumn(&pages.batch, pages.chunk.column, layout);
+    var call: Call = undefined;
+    try call.begin(&pages, limits);
+    reserveChunk(call.ctx, &pages.batch, @intCast(pages.chunk.total)) catch |err| return call.explain(err);
+    while (try pages.fill(limits, std.math.maxInt(usize)) != 0) {}
 }
 
 // --- Tests ---
 
+const gpa = std.testing.allocator;
+
+const TestPages = struct {
+    scratch: Scratch = .{},
+    shared: Shared = .{},
+    batch: ColumnChunk = .{},
+    cursor: Cursor = .{},
+    column: Column,
+    compression: metadata.Codec = .uncompressed,
+    borrow_values: bool = false,
+
+    fn of(physical: metadata.PhysicalType, nullable: bool, dictionary: bool) TestPages {
+        const column: Column = .{ .node = 0, .path = &.{"x"}, .physical_type = physical, .type_length = 0, .max_definition_level = @intFromBool(nullable), .max_repetition_level = 0, .element_definition_level = 0 };
+        var pages: TestPages = .{ .column = column, .batch = .{ .dictionary = dictionary } };
+        setColumn(&pages.batch, column, .spaced);
+        return pages;
+    }
+
+    fn deinit(pages: *TestPages, allocator: std.mem.Allocator) void {
+        pages.scratch.deinit(allocator);
+        pages.shared.deinit(allocator);
+        pages.batch.deinit(allocator);
+    }
+
+    fn context(pages: *TestPages, allocator: std.mem.Allocator) Context {
+        return .{ .allocator = allocator, .scratch_allocator = allocator, .scratch = &pages.scratch, .shared = &pages.shared, .column = pages.column, .compression = pages.compression, .borrow_values = pages.borrow_values };
+    }
+
+    fn readDictionary(pages: *TestPages, allocator: std.mem.Allocator, header: metadata.PageHeader, body: []const u8) Error!void {
+        return decodeDictionary(pages.context(allocator), header, body, pages.batch.dictionary);
+    }
+
+    fn start(pages: *TestPages, allocator: std.mem.Allocator, header: metadata.PageHeader, body: []const u8) Error!void {
+        return startDataPage(pages.context(allocator), &pages.cursor, header, body);
+    }
+
+    fn take(pages: *TestPages, allocator: std.mem.Allocator, entries: usize) Error!void {
+        return decodeEntries(.{ .ctx = pages.context(allocator), .batch = &pages.batch, .cursor = &pages.cursor }, entries, null);
+    }
+
+    fn read(pages: *TestPages, allocator: std.mem.Allocator, header: metadata.PageHeader, body: []const u8, step: usize) Error!void {
+        try pages.start(allocator, header, body);
+        while (pages.cursor.left > 0) try pages.take(allocator, @min(step, pages.cursor.left));
+        try checkEnd(&pages.cursor);
+    }
+};
+
+fn dataHeader(values: u32, encoding: metadata.Encoding, size: usize) metadata.PageHeader {
+    return .{ .page_type = .data_page, .uncompressed_size = @intCast(size), .compressed_size = @intCast(size), .data = .{ .num_values = values, .encoding = encoding, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
+}
+
+fn dictionaryHeader(values: u32, encoding: metadata.Encoding, size: usize) metadata.PageHeader {
+    return .{ .page_type = .dictionary_page, .uncompressed_size = @intCast(size), .compressed_size = @intCast(size), .dictionary = .{ .num_values = values, .encoding = encoding } };
+}
+
+fn levelRun(comptime level: u8, comptime entries: u8) [2]u8 {
+    return .{ entries << 1, level };
+}
+
+fn sizedLevels(comptime runs: []const u8) [4 + runs.len]u8 {
+    return .{ runs.len, 0, 0, 0 } ++ runs[0..runs.len].*;
+}
+
 test "[failure] - [dictionary page]: rejects impossible entry counts before allocating offsets" {
-    const header: metadata.PageHeader = .{ .page_type = .dictionary_page, .uncompressed_size = 0, .compressed_size = 0, .dictionary = .{ .num_values = 3, .encoding = .plain } };
-    var batch: ColumnChunk = .{};
-    defer batch.deinit(std.testing.allocator);
-    var scratch: Scratch = .{};
-    defer scratch.deinit(std.testing.allocator);
-    const ctx: Context = .{
-        .allocator = std.testing.allocator,
-        .scratch_allocator = std.testing.failing_allocator,
-        .scratch = &scratch,
-        .column = .{ .node = 0, .path = &.{"x"}, .physical_type = .byte_array, .type_length = 0, .max_definition_level = 0, .max_repetition_level = 0, .element_definition_level = 0 },
-        .compression = .uncompressed,
-        .options = .{},
-    };
-    try std.testing.expectError(error.CorruptPage, decodeDictionary(ctx, &batch, header, &.{}));
+    var pages: TestPages = .of(.byte_array, false, false);
+    defer pages.deinit(gpa);
+    try std.testing.expectError(error.CorruptPage, pages.readDictionary(std.testing.failing_allocator, dictionaryHeader(3, .plain, 0), &.{}));
 }
 
 test "[failure] - [encodings]: refuses ALP pages and Boolean dictionaries by name" {
-    var scratch: Scratch = .{};
-    defer scratch.deinit(std.testing.allocator);
-    var batch: ColumnChunk = .{};
-    defer batch.deinit(std.testing.allocator);
-    const ctx: Context = .{
-        .allocator = std.testing.allocator,
-        .scratch_allocator = std.testing.allocator,
-        .scratch = &scratch,
-        .column = .{ .node = 0, .path = &.{"b"}, .physical_type = .boolean, .type_length = 0, .max_definition_level = 0, .max_repetition_level = 0, .element_definition_level = 0 },
-        .compression = .uncompressed,
-        .options = .{},
-    };
-    const alp: metadata.PageHeader = .{ .page_type = .data_page, .uncompressed_size = 1, .compressed_size = 1, .data = .{ .num_values = 1, .encoding = .alp, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
-    const dictionary_data: metadata.PageHeader = .{ .page_type = .data_page, .uncompressed_size = 1, .compressed_size = 1, .data = .{ .num_values = 1, .encoding = .rle_dictionary, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
-    var cursor: Cursor = .{};
-    try std.testing.expectError(error.UnsupportedEncoding, startDataPage(ctx, &batch, &cursor, .{ .header = alp, .payload = &.{0}, .offset = 0 }));
-    try std.testing.expectError(error.UnsupportedEncoding, startDataPage(ctx, &batch, &cursor, .{ .header = dictionary_data, .payload = &.{0}, .offset = 0 }));
+    var pages: TestPages = .of(.boolean, false, false);
+    defer pages.deinit(gpa);
+    for ([_]metadata.Encoding{ .alp, .rle_dictionary }) |encoding| {
+        try std.testing.expectError(error.UnsupportedEncoding, pages.start(gpa, dataHeader(1, encoding, 1), &.{0}));
+    }
     for ([_]metadata.Encoding{ .plain, .plain_dictionary }) |encoding| {
-        const page_header: metadata.PageHeader = .{ .page_type = .dictionary_page, .uncompressed_size = 1, .compressed_size = 1, .dictionary = .{ .num_values = 8, .encoding = encoding } };
-        try std.testing.expectError(error.UnsupportedEncoding, decodeDictionary(ctx, &batch, page_header, &.{0}));
+        try std.testing.expectError(error.UnsupportedEncoding, pages.readDictionary(gpa, dictionaryHeader(8, encoding, 1), &.{0}));
     }
 }
 
 test "[failure] - [compression]: rejects unavailable codecs before allocating page output" {
-    const header: metadata.PageHeader = .{ .page_type = .data_page, .uncompressed_size = 4, .compressed_size = 0, .data = .{ .num_values = 1, .encoding = .plain, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
-    var batch: ColumnChunk = .{};
-    defer batch.deinit(std.testing.allocator);
-    var scratch: Scratch = .{};
-    defer scratch.deinit(std.testing.allocator);
-    const ctx: Context = .{
-        .allocator = std.testing.allocator,
-        .scratch_allocator = std.testing.failing_allocator,
-        .scratch = &scratch,
-        .column = .{ .node = 0, .path = &.{"x"}, .physical_type = .int32, .type_length = 0, .max_definition_level = 0, .max_repetition_level = 0, .element_definition_level = 0 },
-        .compression = .lzo,
-        .options = .{},
-    };
-    var cursor: Cursor = .{};
-    try std.testing.expectError(error.UnsupportedCompression, startDataPage(ctx, &batch, &cursor, .{ .header = header, .payload = &.{}, .offset = 0 }));
+    var pages: TestPages = .of(.int32, false, false);
+    defer pages.deinit(gpa);
+    pages.compression = .lzo;
+    try std.testing.expectError(error.UnsupportedCompression, pages.start(std.testing.failing_allocator, dataHeader(1, .plain, 4), &.{}));
 }
 
 test "[unit] - [decode]: window growth keeps an eighth of slack" {
     var list: std.array_list.Aligned(u8, .@"16") = .empty;
-    defer list.deinit(std.testing.allocator);
-    _ = try addSlice(std.testing.allocator, &list, 625);
+    defer list.deinit(gpa);
+    _ = try addSlice(gpa, &list, 625);
     try std.testing.expectEqual(@as(usize, 625 + 625 / 8), list.capacity);
     const before = list.items.ptr;
-    _ = try addSlice(std.testing.allocator, &list, 78);
+    _ = try addSlice(gpa, &list, 78);
     try std.testing.expectEqual(before, list.items.ptr);
     try std.testing.expectEqual(@as(usize, 703), list.items.len);
 }
@@ -2028,470 +1795,306 @@ test "[property] - [Boolean expansion]: preserves nullable values, tails, and su
 }
 
 test "[unit] - [validity]: a grown bitmap keeps no bits past its last slot" {
-    const gpa = std.testing.allocator;
     var batch: ColumnChunk = .{};
     defer batch.deinit(gpa);
     try batch.validity_bits.ensureTotalCapacity(gpa, 4);
-    @memset(batch.validity_bits.unusedCapacitySlice(), 0xff);
+    const stale = batch.validity_bits.unusedCapacitySlice();
+    @memset(stale, 0xff);
     try growBitmap(gpa, &batch.validity_bits, 10);
     for (0..10) |i| bits.set(batch.validity_bits.items, i, i % 3 == 0);
     batch.value_count = 10;
-    trim(&batch);
-    try std.testing.expectEqual(@as(usize, 2), batch.validity_bits.items.len);
-    try std.testing.expectEqual(@as(u8, 0), batch.validity_bits.items[1] & 0xfc);
-    try std.testing.expectEqual(@as(u8, 0x49), batch.validity_bits.items[0]);
+    clearPastLastSlot(&batch);
+    try std.testing.expectEqualSlices(u8, &.{ 0b0100_1001, 0b10 }, batch.validity_bits.items);
 }
 
-test "[property] - [dictionary gather]: block gather matches a per-slot reference" {
-    const gpa = std.testing.allocator;
+test "[property] - [dictionary gather]: every width gives each slot its entry, or zeros for a null" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
-    var dict: [2048 * 12]u8 = undefined;
-    random.bytes(&dict);
-    for (0..120) |_| {
-        const widths = [_]usize{ 4, 7, 8, 12 };
-        const width: usize = widths[random.uintLessThan(usize, widths.len)];
+    for (0..160) |round| {
+        const width = ([_]usize{ 4, 7, 8, 12, 5, 16, 1, 20 })[round % 8];
+        var pages: TestPages = .of(.fixed_len_byte_array, true, false);
+        defer pages.deinit(gpa);
         const offset = random.uintAtMost(usize, 9);
         const slots = random.uintAtMost(usize, 3000);
-        const null_percent = random.uintAtMost(u8, 100);
+        const null_percent = if (round % 5 == 0) 0 else random.uintAtMost(u8, 100);
         const validity = try gpa.alloc(u8, (offset + slots) / 8 + 9);
         defer gpa.free(validity);
         random.bytes(validity);
         var present: usize = 0;
-        for (0..slots) |i| {
+        for (offset..offset + slots) |at| {
             const valid = random.uintLessThan(u8, 100) >= null_percent;
-            bits.set(validity, offset + i, valid);
+            bits.set(validity, at, valid);
             present += @intFromBool(valid);
         }
         const index_width: u8 = random.intRangeAtMost(u8, 1, encodings.max_bit_width);
-        const dict_count = random.intRangeAtMost(usize, 1, @min(2048, @as(usize, 1) << @intCast(index_width)));
+        const entries: u32 = random.intRangeAtMost(u32, 1, @intCast(@min(2048, @as(usize, 1) << @intCast(index_width))));
+        random.bytes(try pages.scratch.dict_values.addManyAsSlice(gpa, entries * width));
+        pages.scratch.dict_count = entries;
         const indices = try gpa.alloc(u32, present);
         defer gpa.free(indices);
-        const runs = random.boolean();
-        var run_value: u32 = 0;
-        var run_left: usize = 0;
-        for (indices) |*index| {
-            if (runs) {
-                if (run_left == 0) {
-                    run_value = random.uintLessThan(u32, @intCast(dict_count));
-                    run_left = 1 + random.uintAtMost(usize, 40);
-                }
-                run_left -= 1;
-                index.* = run_value;
-            } else {
-                index.* = random.uintLessThan(u32, @intCast(dict_count));
-            }
+        const longest_run = if (random.boolean()) @as(usize, 40) else 1;
+        var i: usize = 0;
+        while (i < present) {
+            const run = @min(present - i, random.intRangeAtMost(usize, 1, longest_run));
+            @memset(indices[i..][0..run], random.uintLessThan(u32, entries));
+            i += run;
         }
-        var encoded: std.Io.Writer.Allocating = .init(gpa);
-        defer encoded.deinit();
-        try encodings.encodeHybrid(u32, &encoded.writer, indices, index_width);
+        var body: std.Io.Writer.Allocating = .init(gpa);
+        defer body.deinit();
+        try body.writer.writeByte(index_width);
+        try encodings.encodeHybrid(u32, &body.writer, indices, index_width);
 
-        const want = try gpa.alloc(u8, slots * width);
-        defer gpa.free(want);
+        const expected = try gpa.alloc(u8, slots * width);
+        defer gpa.free(expected);
         var k: usize = 0;
-        for (0..slots) |i| {
-            const slot = want[i * width ..][0..width];
-            if (bits.get(validity, offset + i)) {
-                @memcpy(slot, dict[indices[k] * width ..][0..width]);
+        for (0..slots) |at| {
+            const slot = expected[at * width ..][0..width];
+            if (bits.get(validity, offset + at)) {
+                @memcpy(slot, pages.scratch.dict_values.items[indices[k] * width ..][0..width]);
                 k += 1;
-            } else {
-                @memset(slot, 0);
-            }
+            } else @memset(slot, 0);
         }
-        const got = try gpa.alloc(u8, slots * width);
-        defer gpa.free(got);
-        var decoder = try encodings.RleDecoder.init(encoded.written(), index_width);
-        const range: BitRange = .{ .bits = validity, .start = offset, .len = slots };
-        const validity_range: ?BitRange = if (slots == present) null else range;
-        switch (width) {
-            4 => try gatherChunks(4, got, &dict, dict_count, &decoder, present, validity_range),
-            7 => try gatherChunks(7, got, &dict, dict_count, &decoder, present, validity_range),
-            8 => try gatherChunks(8, got, &dict, dict_count, &decoder, present, validity_range),
-            12 => try gatherChunks(12, got, &dict, dict_count, &decoder, present, validity_range),
-            else => unreachable,
-        }
-        try std.testing.expectEqualSlices(u8, want, got);
+        const region = try gpa.alloc(u8, slots * width);
+        defer gpa.free(region);
+        pages.cursor.body = body.written();
+        const range: ?BitRange = if (slots == present) null else .{ .bits = validity, .start = offset, .len = slots };
+        try gatherDictionary(.{ .ctx = pages.context(gpa), .batch = &pages.batch, .cursor = &pages.cursor }, region, width, present, range);
+        try std.testing.expectEqualSlices(u8, expected, region);
     }
 }
 
 test "[property] - [BYTE_STREAM_SPLIT]: lane expansion matches the per-slot reference" {
-    const gpa = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     for (0..300) |_| {
-        const width: usize = if (random.boolean()) 4 else 8;
         const slots = random.uintAtMost(usize, 700);
-        const with_validity = random.boolean();
+        const nullable = random.boolean();
         const validity = try gpa.alloc(u8, slots / 8 + 9);
         defer gpa.free(validity);
         random.bytes(validity);
-        var present = slots;
-        if (with_validity) {
-            present = 0;
-            for (0..slots) |i| {
-                bits.set(validity, i, random.boolean());
-                present += @intFromBool(bits.get(validity, i));
-            }
-        }
+        const present = if (nullable) bits.count(validity, 0, slots) else slots;
         const total = present + random.uintAtMost(usize, 300);
         const base = random.uintAtMost(usize, total - present);
-        const body = try gpa.alloc(u8, width * total);
-        defer gpa.free(body);
-        random.bytes(body);
-        const range: ?BitRange = if (with_validity) .{ .bits = validity, .start = 0, .len = slots } else null;
-        const want = try gpa.alloc(u8, slots * width);
-        defer gpa.free(want);
-        const got = try gpa.alloc(u8, slots * width);
-        defer gpa.free(got);
-        splitStreamsAny(width, want, body, total, base, present, range);
-        if (width == 4) {
-            splitStreams(4, got, body, total, base, present, range);
-        } else {
-            splitStreams(8, got, body, total, base, present, range);
+        const range: ?BitRange = if (nullable) .{ .bits = validity, .start = 0, .len = slots } else null;
+        inline for (.{ 4, 8 }) |width| {
+            const body = try gpa.alloc(u8, width * total);
+            defer gpa.free(body);
+            random.bytes(body);
+            const expected = try gpa.alloc(u8, slots * width);
+            defer gpa.free(expected);
+            const region = try gpa.alloc(u8, slots * width);
+            defer gpa.free(region);
+            splitStreamsAny(width, expected, body, total, base, present, range);
+            splitStreams(width, region, body, total, base, present, range);
+            try std.testing.expectEqualSlices(u8, expected, region);
         }
-        try std.testing.expectEqualSlices(u8, want, got);
     }
-}
-
-test "[unit] - [decode]: dense dictionary gather fills runs and decodes packed blocks" {
-    const body = [_]u8{ 20, 2, 3, 0x24, 0x49 };
-    const dict = [_]u32{ 10, 20, 30 };
-    const expected = @as([10]u32, @splat(30)) ++ [_]u32{ 10, 20 };
-    var region: [48]u8 align(4) = undefined;
-    var decoder = try encodings.RleDecoder.init(&body, 2);
-    try gatherDense(4, &region, std.mem.sliceAsBytes(&dict), dict.len, &decoder, expected.len);
-    try std.testing.expectEqualSlices(u32, &expected, std.mem.bytesAsSlice(u32, &region));
-
-    const wide = [_]u64{ 7, 8, 9 };
-    const wide_expected = @as([10]u64, @splat(9)) ++ [_]u64{ 7, 8 };
-    var wide_region: [96]u8 align(8) = undefined;
-    var wide_decoder = try encodings.RleDecoder.init(&body, 2);
-    try gatherDense(8, &wide_region, std.mem.sliceAsBytes(&wide), wide.len, &wide_decoder, wide_expected.len);
-    try std.testing.expectEqualSlices(u64, &wide_expected, std.mem.bytesAsSlice(u64, &wide_region));
-
-    var short = try encodings.RleDecoder.init(&body, 2);
-    try std.testing.expectError(error.CorruptPage, gatherDense(4, &region, std.mem.sliceAsBytes(dict[0..2]), 2, &short, expected.len));
 }
 
 test "[failure] - [decode]: an index equal to the dictionary's size is corrupt in a run and in a packed group" {
     const dict = [_]i32{ 10, 20, 30 };
     var out: [8]i32 = undefined;
-    for ([_]struct { bytes: []const u8, valid: bool }{
-        .{ .bytes = &.{ 16, 2 }, .valid = true },
-        .{ .bytes = &.{ 16, 3 }, .valid = false },
-        .{ .bytes = &.{ 3, 0b10_01_00_10, 0b00_10_01_00 }, .valid = true },
-        .{ .bytes = &.{ 3, 0b10_01_00_10, 0b11_10_01_00 }, .valid = false },
-    }) |case| {
-        var decoder = try encodings.RleDecoder.init(case.bytes, 2);
+    const run_of_last = [_]u8{ 16, 2 };
+    const run_past_the_end = [_]u8{ 16, 3 };
+    const group_to_last = [_]u8{ 3, 0b10_01_00_10, 0b00_10_01_00 };
+    const group_past_the_end = [_]u8{ 3, 0b10_01_00_10, 0b11_10_01_00 };
+    for ([_][]const u8{ &run_of_last, &group_to_last, &run_past_the_end, &group_past_the_end }, 0..) |indices, i| {
+        var decoder = try encodings.RleDecoder.init(indices, 2);
         const result = gatherDense(4, std.mem.sliceAsBytes(&out), std.mem.sliceAsBytes(&dict), dict.len, &decoder, out.len);
-        if (case.valid) try result else try std.testing.expectError(error.CorruptPage, result);
+        if (i < 2) try result else try std.testing.expectError(error.CorruptPage, result);
     }
 }
 
-test "[unit] - [decode]: seven-byte dictionary gather moves whole entries" {
+test "[edge] - [decode]: entries of seven bytes move as words only where a byte follows the last" {
     const entries = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 };
-    var padded: [32]u8 = @splat(0);
-    @memcpy(padded[0..entries.len], &entries);
-    const packed_indices = [_]u8{ 0x03, 2, 0, 1, 1, 0, 2, 2, 1 };
-    const packed_values = [_]usize{ 2, 0, 1, 1, 0, 2, 2, 1 };
-    const run = [_]u8{ 20, 2 };
-    for ([_][]const u8{ padded[0 .. entries.len + 1], &entries }) |dict| {
-        var region: [7 * 10]u8 = undefined;
-        var packed_decoder = try encodings.RleDecoder.init(&packed_indices, 8);
-        try gatherDense(7, &region, dict, 3, &packed_decoder, packed_values.len);
-        for (packed_values, 0..) |index, slot| try std.testing.expectEqualSlices(u8, entries[index * 7 ..][0..7], region[slot * 7 ..][0..7]);
-
-        var run_decoder = try encodings.RleDecoder.init(&run, 8);
-        try gatherDense(7, &region, dict, 3, &run_decoder, 10);
-        for (0..10) |slot| try std.testing.expectEqualSlices(u8, entries[14..21], region[slot * 7 ..][0..7]);
+    const padded = entries ++ [_]u8{0};
+    const values = [_]u8{ 2, 0, 1, 1, 0, 2, 2, 1 };
+    const packed_group = [_]u8{0x03} ++ values;
+    for ([_][]const u8{ &padded, &entries }) |dict| {
+        var region: [7 * values.len]u8 = undefined;
+        var decoder = try encodings.RleDecoder.init(&packed_group, 8);
+        try gatherDense(7, &region, dict, 3, &decoder, values.len);
+        for (values, 0..) |index, slot| try std.testing.expectEqualSlices(u8, entries[@as(usize, index) * 7 ..][0..7], region[slot * 7 ..][0..7]);
     }
-}
-
-const dictionary_test_column: metadata.Column = .{ .node = 0, .path = &.{"s"}, .physical_type = .byte_array, .type_length = 0, .max_definition_level = 1, .max_repetition_level = 0, .element_definition_level = 0 };
-const dictionary_test_required: metadata.Column = .{ .node = 0, .path = &.{"s"}, .physical_type = .byte_array, .type_length = 0, .max_definition_level = 0, .max_repetition_level = 0, .element_definition_level = 0 };
-
-const dictionary_test_dict_body = [_]u8{ 2, 0, 0, 0, 'a', 'b', 0, 0, 0, 0, 3, 0, 0, 0, 'c', 'd', 'e' };
-const dictionary_test_dict_header: metadata.PageHeader = .{ .page_type = .dictionary_page, .uncompressed_size = 17, .compressed_size = 17, .dictionary = .{ .num_values = 3, .encoding = .plain } };
-const dictionary_test_rle_body = [_]u8{ 6, 0, 0, 0, 4, 1, 2, 0, 2, 1, 2, 3, 24, 0 };
-const dictionary_test_rle_header: metadata.PageHeader = .{ .page_type = .data_page, .uncompressed_size = 14, .compressed_size = 14, .data = .{ .num_values = 4, .encoding = .rle_dictionary, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
-const dictionary_test_plain_body = [_]u8{ 2, 0, 0, 0, 4, 1, 1, 0, 0, 0, 'x', 2, 0, 0, 0, 'y', 'z' };
-const dictionary_test_plain_header: metadata.PageHeader = .{ .page_type = .data_page, .uncompressed_size = 17, .compressed_size = 17, .data = .{ .num_values = 2, .encoding = .plain, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
-
-fn decodeDictionaryTestPages(allocator: std.mem.Allocator, scratch: *Scratch, batch: *ColumnChunk, step: usize) Error!void {
-    setColumn(batch, dictionary_test_column, .spaced);
-    const ctx: Context = .{ .allocator = allocator, .scratch_allocator = allocator, .scratch = scratch, .column = dictionary_test_column, .compression = .uncompressed, .options = .{} };
-    try decodeDictionary(ctx, batch, dictionary_test_dict_header, &dictionary_test_dict_body);
-    try decodeDictionaryTestPage(ctx, batch, dictionary_test_rle_header, &dictionary_test_rle_body, step);
-    try decodeDictionaryTestPage(ctx, batch, dictionary_test_plain_header, &dictionary_test_plain_body, step);
-}
-
-fn decodeDictionaryTestPage(ctx: Context, batch: *ColumnChunk, header: metadata.PageHeader, body: []const u8, step: usize) Error!void {
-    var cursor: Cursor = .{};
-    const count = try startDataPage(ctx, batch, &cursor, .{ .header = header, .payload = body, .offset = 0 });
-    var left = count;
-    while (left > 0) {
-        const n = @min(step, left);
-        try decodeEntries(ctx, batch, &cursor, n, null);
-        left -= n;
-    }
-    try checkEnd(&cursor);
-}
-
-fn expectDictionaryTestWindow(batch: *const ColumnChunk) !void {
-    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 0, 2, 3, 4 }, batch.dictionaryIndices());
-    try std.testing.expectEqualSlices(u32, &.{ 0, 6, 13, 17, 21, 26, 32 }, batch.offsets.items);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 5, 5, 6, 8 }, batch.dict_offsets.items);
-    try std.testing.expectEqualStrings("abcdexyz", batch.bytes.items);
-    try std.testing.expect(batch.isNull(2) and !batch.isNull(3));
-    try std.testing.expectEqual(@as(usize, 5), batch.dictionaryLen(6));
-    try std.testing.expectEqual(@as(usize, 2), batch.dictionaryLen(3));
-    try std.testing.expectEqual(@as(usize, 2), batch.dictionaryLen(2));
-    try std.testing.expectEqual(@as(usize, 1), batch.dictionaryLen(1));
 }
 
 test "[unit] - [borrowed values]: a PLAIN step lends the page's values and a later step copies them" {
-    const gpa = std.testing.allocator;
-    var scratch: Scratch = .{};
-    defer scratch.deinit(gpa);
-    var batch: ColumnChunk = .{};
-    defer batch.deinit(gpa);
-    const column: Column = .{ .node = 0, .path = &.{"v"}, .physical_type = .int32, .type_length = 0, .max_definition_level = 0, .max_repetition_level = 0, .element_definition_level = 0 };
-    setColumn(&batch, column, .spaced);
-    const body = [_]u8{ 7, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0x2c, 0x01, 0, 0, 9, 0, 0, 0 };
-    const header: metadata.PageHeader = .{ .page_type = .data_page, .uncompressed_size = body.len, .compressed_size = body.len, .data = .{ .num_values = 4, .encoding = .plain, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
+    var pages: TestPages = .of(.int32, false, false);
+    defer pages.deinit(gpa);
+    const values = [_]i32{ 7, -1, 300, 9 };
+    const body = std.mem.sliceAsBytes(&values);
     for ([_]bool{ true, false }) |borrow| {
-        batch.clear();
-        const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = column, .compression = .uncompressed, .options = .{ .borrow_values = borrow } };
-        var cursor: Cursor = .{};
-        _ = try startDataPage(ctx, &batch, &cursor, .{ .header = header, .payload = &body, .offset = 0 });
-        try decodeEntries(ctx, &batch, &cursor, 3, null);
+        pages.batch.clear();
+        pages.borrow_values = borrow;
+        try pages.start(gpa, dataHeader(values.len, .plain, body.len), body);
+        try pages.take(gpa, 3);
         if (borrow) {
-            try std.testing.expectEqual(@as([*]const u8, &body), batch.borrowed_values.?.ptr);
-            try std.testing.expectEqual(@as(usize, 12), batch.borrowed_values.?.len);
-            try std.testing.expectEqual(@as(usize, 0), batch.value_bytes.items.len);
-        } else {
-            try std.testing.expectEqual(@as(?[]const u8, null), batch.borrowed_values);
-        }
-        try decodeEntries(ctx, &batch, &cursor, 1, null);
-        try checkEnd(&cursor);
-        try std.testing.expectEqual(@as(?[]const u8, null), batch.borrowed_values);
-        const values = try batch.values(i32);
-        try std.testing.expectEqual(@as(usize, 4), values.len);
-        for ([_]i32{ 7, -1, 300, 9 }, values) |expected, actual| try std.testing.expectEqual(expected, actual);
+            try std.testing.expectEqual(body[0..12], pages.batch.borrowed_values.?);
+            try std.testing.expectEqual(@as(usize, 0), pages.batch.value_bytes.items.len);
+        } else try std.testing.expectEqual(@as(?[]const u8, null), pages.batch.borrowed_values);
+        try pages.take(gpa, 1);
+        try checkEnd(&pages.cursor);
+        try std.testing.expectEqual(@as(?[]const u8, null), pages.batch.borrowed_values);
+        try std.testing.expectEqualSlices(u8, body, pages.batch.valueBytes());
     }
 }
 
-test "[unit] - [dictionary output]: one window dictionary holds dictionary and PLAIN pages" {
-    const gpa = std.testing.allocator;
-    var scratch: Scratch = .{};
-    defer scratch.deinit(gpa);
-    var batch: ColumnChunk = .{ .dictionary = true };
-    defer batch.deinit(gpa);
-    try decodeDictionaryTestPages(gpa, &scratch, &batch, 6);
-    try expectDictionaryTestWindow(&batch);
+const three_entries = [_]u8{ 2, 0, 0, 0, 'a', 'b', 0, 0, 0, 0, 3, 0, 0, 0, 'c', 'd', 'e' };
+const three_entries_header = dictionaryHeader(3, .plain, three_entries.len);
+
+fn readWindow(pages: *TestPages, allocator: std.mem.Allocator, step: usize) Error!void {
+    const indices_0_2_1 = [_]u8{ 2, 3, 24, 0 };
+    const third_is_null = sizedLevels(&(levelRun(1, 2) ++ levelRun(0, 1) ++ levelRun(1, 1))) ++ indices_0_2_1;
+    const plain_x_and_yz = sizedLevels(&levelRun(1, 2)) ++ [_]u8{ 1, 0, 0, 0, 'x', 2, 0, 0, 0, 'y', 'z' };
+    try pages.readDictionary(allocator, three_entries_header, &three_entries);
+    try pages.read(allocator, dataHeader(4, .rle_dictionary, third_is_null.len), &third_is_null, step);
+    try pages.read(allocator, dataHeader(2, .plain, plain_x_and_yz.len), &plain_x_and_yz, step);
 }
 
-test "[unit] - [dictionary output]: batch boundaries inside a page decode the same window" {
-    const gpa = std.testing.allocator;
-    var scratch: Scratch = .{};
-    defer scratch.deinit(gpa);
-    var batch: ColumnChunk = .{ .dictionary = true };
-    defer batch.deinit(gpa);
-    try decodeDictionaryTestPages(gpa, &scratch, &batch, 1);
-    try expectDictionaryTestWindow(&batch);
+test "[unit] - [dictionary output]: one window dictionary holds dictionary and PLAIN pages, whatever the steps" {
+    for ([_]usize{ 6, 1 }) |step| {
+        var pages: TestPages = .of(.byte_array, true, true);
+        defer pages.deinit(gpa);
+        try readWindow(&pages, gpa, step);
+        const batch = &pages.batch;
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 0, 2, 3, 4 }, batch.dictionaryIndices());
+        const lengths_and_indices = [_]u32{ 0, 2 + 4, 5 + 8, 5 + 12, 5 + 16, 6 + 20, 8 + 24 };
+        try std.testing.expectEqualSlices(u32, &lengths_and_indices, batch.offsets.items);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 2, 5, 5, 6, 8 }, batch.dict_offsets.items);
+        try std.testing.expectEqualStrings("abcdexyz", batch.bytes.items);
+        try std.testing.expect(batch.isNull(2) and !batch.isNull(3));
+        for ([_]usize{ 1, 2, 3, 6 }, [_]usize{ 1, 2, 2, 5 }) |rows, entries| try std.testing.expectEqual(entries, batch.dictionaryLen(rows));
+    }
 }
 
 test "[unit] - [dictionary output]: an all-null page references no entry" {
-    const gpa = std.testing.allocator;
-    var scratch: Scratch = .{};
-    defer scratch.deinit(gpa);
-    var batch: ColumnChunk = .{ .dictionary = true };
-    defer batch.deinit(gpa);
-    setColumn(&batch, dictionary_test_column, .spaced);
-    const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_column, .compression = .uncompressed, .options = .{} };
-    try decodeDictionary(ctx, &batch, dictionary_test_dict_header, &dictionary_test_dict_body);
-    const body = [_]u8{ 2, 0, 0, 0, 6, 0 };
-    const header: metadata.PageHeader = .{ .page_type = .data_page, .uncompressed_size = body.len, .compressed_size = body.len, .data = .{ .num_values = 3, .encoding = .rle_dictionary, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
-    try decodeDictionaryTestPage(ctx, &batch, header, &body, 3);
-    try std.testing.expectEqual(@as(usize, 3), batch.value_count);
-    try std.testing.expectEqual(@as(usize, 0), batch.dictionaryLen(3));
-    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0 }, batch.dictionaryIndices());
-    try std.testing.expectEqual(@as(usize, 1), batch.dict_offsets.items.len);
+    var pages: TestPages = .of(.byte_array, true, true);
+    defer pages.deinit(gpa);
+    try pages.readDictionary(gpa, three_entries_header, &three_entries);
+    const nulls = sizedLevels(&levelRun(0, 3));
+    try pages.read(gpa, dataHeader(3, .rle_dictionary, nulls.len), &nulls, 3);
+    try std.testing.expectEqual(@as(usize, 3), pages.batch.value_count);
+    try std.testing.expectEqual(@as(usize, 0), pages.batch.dictionaryLen(3));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0 }, pages.batch.dictionaryIndices());
+    try std.testing.expectEqual(@as(usize, 1), pages.batch.dict_offsets.items.len);
 }
 
 test "[failure] - [dictionary output]: an index bit width past 32 is corrupt even when every value is null" {
-    const gpa = std.testing.allocator;
-    var scratch: Scratch = .{};
-    defer scratch.deinit(gpa);
-    var batch: ColumnChunk = .{ .dictionary = true };
-    defer batch.deinit(gpa);
-    setColumn(&batch, dictionary_test_column, .spaced);
-    const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_column, .compression = .uncompressed, .options = .{} };
-    try decodeDictionary(ctx, &batch, dictionary_test_dict_header, &dictionary_test_dict_body);
-    const body = [_]u8{ 2, 0, 0, 0, 6, 0, 204 };
-    const header: metadata.PageHeader = .{ .page_type = .data_page, .uncompressed_size = body.len, .compressed_size = body.len, .data = .{ .num_values = 3, .encoding = .rle_dictionary, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
-    try std.testing.expectError(error.CorruptPage, decodeDictionaryTestPage(ctx, &batch, header, &body, 3));
+    var pages: TestPages = .of(.byte_array, true, true);
+    defer pages.deinit(gpa);
+    try pages.readDictionary(gpa, three_entries_header, &three_entries);
+    const index_width = 204;
+    const nulls = sizedLevels(&levelRun(0, 3)) ++ [_]u8{index_width};
+    try std.testing.expectError(error.CorruptPage, pages.read(gpa, dataHeader(3, .rle_dictionary, nulls.len), &nulls, 3));
 }
 
 test "[failure] - [pages]: an uncompressed page whose header gives another size is corrupt" {
-    const gpa = std.testing.allocator;
-    var scratch: Scratch = .{};
-    defer scratch.deinit(gpa);
-    var batch: ColumnChunk = .{ .dictionary = true };
-    defer batch.deinit(gpa);
-    setColumn(&batch, dictionary_test_column, .spaced);
-    const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_column, .compression = .uncompressed, .options = .{} };
-    try decodeDictionary(ctx, &batch, dictionary_test_dict_header, &dictionary_test_dict_body);
-    const body = [_]u8{ 2, 0, 0, 0, 6, 0 };
-    const v1: metadata.PageHeader = .{ .page_type = .data_page, .uncompressed_size = body.len + 1, .compressed_size = body.len, .data = .{ .num_values = 3, .encoding = .rle_dictionary, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
-    try std.testing.expectError(error.CorruptPage, decodeDictionaryTestPage(ctx, &batch, v1, &body, 3));
-    const levels = [_]u8{ 6, 0 };
+    var pages: TestPages = .of(.byte_array, true, true);
+    defer pages.deinit(gpa);
+    try pages.readDictionary(gpa, three_entries_header, &three_entries);
+    const nulls = sizedLevels(&levelRun(0, 3));
+    try std.testing.expectError(error.CorruptPage, pages.read(gpa, dataHeader(3, .rle_dictionary, nulls.len + 1), &nulls, 3));
+    const levels = levelRun(0, 3);
     const v2: metadata.PageHeader = .{ .page_type = .data_page_v2, .uncompressed_size = levels.len + 1, .compressed_size = levels.len, .data_v2 = .{ .num_values = 3, .num_nulls = 3, .num_rows = 3, .encoding = .rle_dictionary, .definition_levels_byte_length = levels.len, .repetition_levels_byte_length = 0, .is_compressed = false } };
-    try std.testing.expectError(error.CorruptPage, decodeDictionaryTestPage(ctx, &batch, v2, &levels, 3));
+    try std.testing.expectError(error.CorruptPage, pages.read(gpa, v2, &levels, 3));
 }
 
 test "[unit] - [dictionary output]: a new chunk dictionary replaces the previous mapping" {
-    const gpa = std.testing.allocator;
-    var scratch: Scratch = .{};
-    defer scratch.deinit(gpa);
-    var batch: ColumnChunk = .{ .dictionary = true };
-    defer batch.deinit(gpa);
-    try decodeDictionaryTestPages(gpa, &scratch, &batch, 6);
-    batch.clear();
-    scratch.dict_count = 0;
-    const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_required, .compression = .uncompressed, .options = .{} };
-    const dict_body = [_]u8{ 1, 0, 0, 0, 'q' };
-    const dict_header: metadata.PageHeader = .{ .page_type = .dictionary_page, .uncompressed_size = 5, .compressed_size = 5, .dictionary = .{ .num_values = 1, .encoding = .plain } };
-    try decodeDictionary(ctx, &batch, dict_header, &dict_body);
-    const body = [_]u8{ 1, 4, 0 };
-    const header: metadata.PageHeader = .{ .page_type = .data_page, .uncompressed_size = 3, .compressed_size = 3, .data = .{ .num_values = 2, .encoding = .rle_dictionary, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
-    try decodeDictionaryTestPage(ctx, &batch, header, &body, 2);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 0 }, batch.dictionaryIndices());
-    try std.testing.expectEqualStrings("q", batch.bytes.items);
+    var pages: TestPages = .of(.byte_array, true, true);
+    defer pages.deinit(gpa);
+    try readWindow(&pages, gpa, 6);
+    pages.batch.clear();
+    pages.column.max_definition_level = 0;
+    const only_q = [_]u8{ 1, 0, 0, 0, 'q' };
+    try pages.readDictionary(gpa, dictionaryHeader(1, .plain, only_q.len), &only_q);
+    const two_of_index_0 = [_]u8{1} ++ levelRun(0, 2);
+    try pages.read(gpa, dataHeader(2, .rle_dictionary, two_of_index_0.len), &two_of_index_0, 2);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0 }, pages.batch.dictionaryIndices());
+    try std.testing.expectEqualStrings("q", pages.batch.bytes.items);
 }
 
 test "[failure] - [dictionary output]: an index past the chunk dictionary is corrupt" {
-    const gpa = std.testing.allocator;
-    var scratch: Scratch = .{};
-    defer scratch.deinit(gpa);
-    var batch: ColumnChunk = .{ .dictionary = true };
-    defer batch.deinit(gpa);
-    setColumn(&batch, dictionary_test_required, .spaced);
-    const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_required, .compression = .uncompressed, .options = .{} };
-    const dict_body = [_]u8{ 2, 0, 0, 0, 'a', 'b' };
-    const dict_header: metadata.PageHeader = .{ .page_type = .dictionary_page, .uncompressed_size = 6, .compressed_size = 6, .dictionary = .{ .num_values = 1, .encoding = .plain } };
-    try decodeDictionary(ctx, &batch, dict_header, &dict_body);
-    const body = [_]u8{ 2, 2, 3 };
-    const header: metadata.PageHeader = .{ .page_type = .data_page, .uncompressed_size = 3, .compressed_size = 3, .data = .{ .num_values = 1, .encoding = .rle_dictionary, .definition_level_encoding = .rle, .repetition_level_encoding = .rle } };
-    try std.testing.expectError(error.CorruptPage, decodeDictionaryTestPage(ctx, &batch, header, &body, 1));
-}
-
-fn decodeDictionaryWindowFixture(allocator: std.mem.Allocator) !void {
-    var scratch: Scratch = .{};
-    defer scratch.deinit(allocator);
-    var batch: ColumnChunk = .{ .dictionary = true };
-    defer batch.deinit(allocator);
-    try decodeDictionaryTestPages(allocator, &scratch, &batch, 3);
+    var pages: TestPages = .of(.byte_array, false, true);
+    defer pages.deinit(gpa);
+    try pages.readDictionary(gpa, three_entries_header, &three_entries);
+    const index_3 = [_]u8{2} ++ levelRun(3, 1);
+    try std.testing.expectError(error.CorruptPage, pages.read(gpa, dataHeader(1, .rle_dictionary, index_3.len), &index_3, 1));
 }
 
 test "[failure] - [dictionary output]: the window survives every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, decodeDictionaryWindowFixture, .{});
+    const window = struct {
+        fn read(allocator: std.mem.Allocator) !void {
+            var pages: TestPages = .of(.byte_array, true, true);
+            defer pages.deinit(allocator);
+            try readWindow(&pages, allocator, 3);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, window.read, .{});
 }
 
-test "[unit] - [dictionary page]: a compressed dictionary is decompressed where it stays, not in the page body" {
-    const gpa = std.testing.allocator;
-    var scratch: Scratch = .{};
-    defer scratch.deinit(gpa);
-    var batch: ColumnChunk = .{};
-    defer batch.deinit(gpa);
-    setColumn(&batch, dictionary_test_required, .spaced);
-    const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_required, .compression = .snappy, .options = .{} };
-    const stream = [_]u8{ 17, 16 << 2 } ++ dictionary_test_dict_body;
-    try decodeDictionary(ctx, &batch, dictionary_test_dict_header, &stream);
-    try std.testing.expectEqualStrings("abcde", scratch.dict_values.items);
-    try std.testing.expectEqualSlices(u32, &.{ 2, 2, 5 }, scratch.dict_ends.items);
-    try std.testing.expectEqual(dictionary_test_dict_body.len + encodings.copy_window, scratch.dict_values.capacity);
-    try std.testing.expectEqual(@as(usize, 0), scratch.decompressed.capacity);
+test "[unit] - [dictionary page]: a dictionary stays in one buffer, stored or compressed" {
+    const as_one_literal = [_]u8{ three_entries.len, (three_entries.len - 1) << 2 } ++ three_entries;
+    for ([_]metadata.Codec{ .snappy, .uncompressed }, [_][]const u8{ &as_one_literal, &three_entries }) |compression, body| {
+        var pages: TestPages = .of(.byte_array, false, false);
+        defer pages.deinit(gpa);
+        pages.compression = compression;
+        try pages.readDictionary(gpa, three_entries_header, body);
+        try std.testing.expectEqualStrings("abcde", pages.scratch.dict_values.items);
+        try std.testing.expectEqualSlices(u32, &.{ 2, 2, 5 }, pages.scratch.dict_ends.items);
+        try std.testing.expectEqual(three_entries.len + encodings.copy_window, pages.scratch.dict_values.capacity);
+        try std.testing.expectEqual(@as(usize, 0), pages.scratch.decompressed.capacity);
+    }
 }
 
-test "[unit] - [dictionary page]: an uncompressed byte-array dictionary is copied to its own size and a gather's window" {
-    const gpa = std.testing.allocator;
-    var scratch: Scratch = .{};
-    defer scratch.deinit(gpa);
-    var batch: ColumnChunk = .{};
-    defer batch.deinit(gpa);
-    setColumn(&batch, dictionary_test_required, .spaced);
-    const ctx: Context = .{ .allocator = gpa, .scratch_allocator = gpa, .scratch = &scratch, .column = dictionary_test_required, .compression = .uncompressed, .options = .{} };
-    try decodeDictionary(ctx, &batch, dictionary_test_dict_header, &dictionary_test_dict_body);
-    try std.testing.expectEqualStrings("abcde", scratch.dict_values.items);
-    try std.testing.expectEqual(@as(usize, 5 + encodings.copy_window), scratch.dict_values.capacity);
+fn testLimits(shared: *Shared) Limits {
+    return .{ .max_stored_page_bytes = 1 << 20, .max_header_bytes = 1 << 10, .max_decode_bytes = 1 << 20, .shared = shared };
 }
-
-const test_index_page = [_]u8{
-    0x15, 0x02,
-    0x15, 0x08,
-    0x15, 0x08,
-    0x3c, 0x00,
-    0x00, 0xde,
-    0xad, 0xbe,
-    0xef,
-};
 
 test "[unit] - [page reader]: a seek reads the index and dictionary pages before the first location" {
-    const gpa = std.testing.allocator;
     const writer_mod = @import("writer.zig");
+    const index_page_header = [_]u8{ 0x15, 0x02, 0x15, 0x08, 0x15, 0x08, 0x3c, 0x00, 0x00 };
+    const index_page = index_page_header ++ [_]u8{ 0xde, 0xad, 0xbe, 0xef };
     var values: reader_mod.ColumnChunk = .{ .physical_type = .int32, .len = 8, .value_count = 8, .row_count = 8 };
     defer values.deinit(gpa);
     try values.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&[_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 }));
-    const limits: Limits = .{ .max_stored_page_bytes = 1 << 20, .max_header_bytes = 1 << 10, .max_decode_bytes = 1 << 20 };
     for ([_]writer_mod.DictionaryPolicy{ .off, .all }) |dictionary| {
         var out: std.Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        {
-            var writer = try writer_mod.Writer.init(gpa, &out.writer, &.{.{ .name = "v", .physical_type = .int32, .nullable = false }}, .{ .dictionary = dictionary, .page_index = false });
-            defer writer.deinit();
-            try writer.beginRowGroup(8);
-            try writer.appendColumn(.{ .batch = &values, .offset = 0, .len = 8 });
-            try writer.endColumn();
-            try writer.finish();
-        }
+        var writer = try writer_mod.Writer.init(gpa, &out.writer, &.{.{ .name = "v", .physical_type = .int32, .nullable = false }}, .{ .dictionary = dictionary, .page_index = false });
+        defer writer.deinit();
+        try writer.writeBatch(&.{.{ .batch = &values, .offset = 0, .len = 8 }});
+        try writer.finish();
         const file = out.written();
         var original = try reader_mod.openBuffer(gpa, file, .{});
         defer original.deinit();
         const chunk = original.metadata.row_groups[0].columns[0];
         try std.testing.expectEqual(dictionary == .all, chunk.dictionary_page_offset != null);
         const start: usize = @intCast(chunk.dictionary_page_offset orelse chunk.data_page_offset);
-        var spliced: std.ArrayList(u8) = .empty;
-        defer spliced.deinit(gpa);
-        try spliced.appendSlice(gpa, file[0..start]);
-        try spliced.appendSlice(gpa, &test_index_page);
-        try spliced.appendSlice(gpa, file[start..]);
-        var reader = try reader_mod.openBuffer(gpa, spliced.items, .{});
+        const with_index_page = try std.mem.concat(gpa, u8, &.{ file[0..start], &index_page, file[start..] });
+        defer gpa.free(with_index_page);
+        var reader = try reader_mod.openBuffer(gpa, with_index_page, .{});
         defer reader.deinit();
-        const spliced_chunk = &reader.metadata.row_groups[0].columns[0];
-        spliced_chunk.total_compressed_size += test_index_page.len;
-        if (spliced_chunk.dictionary_page_offset != null) spliced_chunk.data_page_offset += test_index_page.len;
-        const first_data = chunk.data_page_offset + test_index_page.len;
+        const moved = &reader.metadata.row_groups[0].columns[0];
+        moved.total_compressed_size += index_page.len;
+        if (moved.dictionary_page_offset != null) moved.data_page_offset += index_page.len;
 
         var pages = try PageReader.init(&reader, 0, 0);
         defer pages.deinit();
-        const locations = [_]metadata.PageLocation{.{ .offset = first_data, .compressed_size = 0, .first_row = 0 }};
+        const limits = testLimits(&reader.shared);
+        const locations = [_]metadata.PageLocation{.{ .offset = chunk.data_page_offset + index_page.len, .compressed_size = 0, .first_row = 0 }};
         try std.testing.expectEqual(@as(u64, 3), try pages.seek(limits, &locations, 8, 3, 8));
         try pages.readWindow(limits, 8);
-        const read = try pages.batch.values(i32);
-        try std.testing.expectEqual(@as(usize, 8), read.len);
-        for (read, 1..) |value, expected| try std.testing.expectEqual(@as(i32, @intCast(expected)), value);
+        try std.testing.expectEqualSlices(u8, values.valueBytes(), pages.batch.valueBytes());
 
         pages.rewind();
-        const late = [_]metadata.PageLocation{.{ .offset = @intCast(spliced.items.len), .compressed_size = 0, .first_row = 0 }};
-        try std.testing.expectError(error.CorruptPage, pages.seek(limits, &late, 8, 3, 8));
+        const after_the_data_page = [_]metadata.PageLocation{.{ .offset = @intCast(with_index_page.len), .compressed_size = 0, .first_row = 0 }};
+        try std.testing.expectError(error.CorruptPage, pages.seek(limits, &after_the_data_page, 8, 3, 8));
     }
 }
 
 test "[unit] - [page reader]: a large Snappy page is never held whole, stored or decompressed" {
-    const gpa = std.testing.allocator;
     const writer_mod = @import("writer.zig");
     const rows = 40_000;
     var values: reader_mod.ColumnChunk = .{ .physical_type = .int64, .len = rows, .value_count = rows, .row_count = rows };
@@ -2514,12 +2117,11 @@ test "[unit] - [page reader]: a large Snappy page is never held whole, stored or
 
     var pages = try PageReader.init(&reader, 0, 0);
     defer pages.deinit();
-    const limits: Limits = .{ .max_stored_page_bytes = 1 << 20, .max_header_bytes = 1 << 10, .max_decode_bytes = 1 << 20 };
     var read: usize = 0;
     while (pages.pending() > 0) {
-        try pages.readWindow(limits, rows);
+        try pages.readWindow(testLimits(&reader.shared), rows);
         read += pages.batch.len;
-        try std.testing.expect(pages.scratch.decompressed.capacity <= snappy.window_capacity and pages.stored.capacity <= piece_bytes);
+        try std.testing.expect(pages.scratch.decompressed.capacity <= snappy.window_capacity and reader.shared.stored.capacity <= piece_bytes);
     }
     try std.testing.expectEqual(@as(usize, rows), read);
 }

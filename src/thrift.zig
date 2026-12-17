@@ -4,11 +4,11 @@
 //! The reader borrows its input and never allocates. Every length and count is checked against the
 //! bytes that remain, so a caller may size an allocation by it, and malformed or truncated input
 //! fails with `InvalidThrift`. Nesting ends at `max_depth`, so skipping an unknown field cannot
-//! exhaust the stack. Whoever calls `enter` lowers `depth` again when the struct or the collection
-//! ends.
+//! exhaust the stack.
 //!
-//! `skipField` passes a field that the caller does not know or use. One that it uses must have the
-//! type that it expects.
+//! `readStruct` gives the fields of a struct one by one, and `saw` tells which ids it had. Each
+//! field has to be read or skipped before the next one: `value` fails when it has another type than
+//! the one asked for, and `optional` skips it and gives null.
 
 const std = @import("std");
 
@@ -18,7 +18,7 @@ pub const Error = error{InvalidThrift};
 
 const max_depth = 64;
 
-const Type = enum(u4) {
+pub const Type = enum(u4) {
     stop = 0,
     bool_true = 1,
     bool_false = 2,
@@ -34,22 +34,52 @@ const Type = enum(u4) {
     @"struct" = 12,
     uuid = 13,
     _,
+
+    fn of(header: u8) Type {
+        return compat.enumFromInt(Type, @as(u4, @truncate(header)));
+    }
 };
 
 const Field = struct {
     id: i16,
     type: Type,
 
-    pub fn isBool(field: Field) bool {
-        return field.type == .bool_true or field.type == .bool_false;
-    }
-
-    pub fn boolValue(field: Field) bool {
-        return field.type == .bool_true;
+    fn holds(field: Field, comptime T: type) bool {
+        return switch (T) {
+            bool => field.type == .bool_true or field.type == .bool_false,
+            []const u8 => field.type == .binary,
+            else => field.type == @field(Type, @typeName(T)),
+        };
     }
 };
 
-const ListHeader = struct {
+const Fields = struct {
+    reader: *Reader,
+    last: i16 = 0,
+    seen: u64 = 0,
+
+    pub fn next(fields: *Fields) Error!?Field {
+        const r = fields.reader;
+        const header = try r.readByte();
+        if (header == 0) {
+            r.depth -= 1;
+            return null;
+        }
+        const step = header >> 4;
+        const id = if (step == 0) try r.readInt(i16) else std.math.add(i16, fields.last, step) catch return error.InvalidThrift;
+        fields.last = id;
+        if (id >= 0 and id < 64) fields.seen |= @as(u64, 1) << @intCast(id);
+        return .{ .id = id, .type = .of(header) };
+    }
+
+    pub fn saw(fields: *const Fields, comptime ids: []const u6) bool {
+        comptime var wanted: u64 = 0;
+        inline for (ids) |id| wanted |= 1 << id;
+        return fields.seen & wanted == wanted;
+    }
+};
+
+const List = struct {
     elem: Type,
     len: u32,
 };
@@ -59,12 +89,43 @@ pub const Reader = struct {
     pos: usize = 0,
     depth: u8 = 0,
 
-    pub fn init(bytes: []const u8) Reader {
-        return .{ .bytes = bytes };
-    }
-
     pub fn remaining(r: *const Reader) usize {
         return r.bytes.len - r.pos;
+    }
+
+    pub fn readStruct(r: *Reader, given: Type) Error!Fields {
+        if (given != .@"struct") return error.InvalidThrift;
+        try r.enter();
+        return .{ .reader = r };
+    }
+
+    pub fn readList(r: *Reader, given: Type) Error!List {
+        if (given != .list) return error.InvalidThrift;
+        const header = try r.readByte();
+        const len: u64 = if (header >> 4 == 15) try r.readVarint() else header >> 4;
+        if (len > r.remaining() or len > std.math.maxInt(u32)) return error.InvalidThrift;
+        return .{ .elem = .of(header), .len = @intCast(len) };
+    }
+
+    pub fn value(r: *Reader, comptime T: type, field: Field) Error!T {
+        if (@typeInfo(T) == .@"enum") return compat.enumFromInt(T, try r.value(i32, field));
+        return try r.optional(T, field) orelse error.InvalidThrift;
+    }
+
+    pub fn size(r: *Reader, field: Field) Error!u32 {
+        return std.math.cast(u32, try r.value(i32, field)) orelse error.InvalidThrift;
+    }
+
+    pub fn optional(r: *Reader, comptime T: type, field: Field) Error!?T {
+        if (!field.holds(T)) {
+            try r.skipField(field.type);
+            return null;
+        }
+        return switch (T) {
+            bool => field.type == .bool_true,
+            []const u8 => try r.readBinary(),
+            else => try r.readInt(T),
+        };
     }
 
     pub fn readByte(r: *Reader) Error!u8 {
@@ -86,24 +147,11 @@ pub const Reader = struct {
         return error.InvalidThrift;
     }
 
-    pub fn readI64(r: *Reader) Error!i64 {
-        return unzigzag(i64, try r.readVarint());
-    }
-
-    pub fn readI32(r: *Reader) Error!i32 {
-        const raw = try r.readVarint();
-        if (raw > std.math.maxInt(u32)) return error.InvalidThrift;
-        return unzigzag(i32, @intCast(raw));
-    }
-
-    pub fn readI16(r: *Reader) Error!i16 {
-        const raw = try r.readVarint();
-        if (raw > std.math.maxInt(u16)) return error.InvalidThrift;
-        return unzigzag(i16, @intCast(raw));
-    }
-
-    pub fn readI8(r: *Reader) Error!i8 {
-        return @bitCast(try r.readByte());
+    pub fn readInt(r: *Reader, comptime T: type) Error!T {
+        if (T == i8) return @bitCast(try r.readByte());
+        const Bits = @Int(.unsigned, @bitSizeOf(T));
+        const raw = std.math.cast(Bits, try r.readVarint()) orelse return error.InvalidThrift;
+        return @bitCast((raw >> 1) ^ (0 -% (raw & 1)));
     }
 
     pub fn readBinary(r: *Reader) Error![]const u8 {
@@ -112,26 +160,11 @@ pub const Reader = struct {
         return r.readFixed(@intCast(len));
     }
 
-    pub fn readListBegin(r: *Reader) Error!ListHeader {
-        const header = try r.readByte();
-        const elem: Type = compat.enumFromInt(Type, @as(u4, @truncate(header)));
-        var len: u64 = header >> 4;
-        if (len == 15) len = try r.readVarint();
-        if (len > r.remaining() or len > std.math.maxInt(u32)) return error.InvalidThrift;
-        return .{ .elem = elem, .len = @intCast(len) };
-    }
-
-    pub fn readFieldBegin(r: *Reader, last_id: *i16) Error!?Field {
-        const header = try r.readByte();
-        if (header == 0) return null;
-        const field_type: Type = compat.enumFromInt(Type, @as(u4, @truncate(header)));
-        const delta: u4 = @intCast(header >> 4);
-        const id: i16 = if (delta != 0)
-            std.math.add(i16, last_id.*, delta) catch return error.InvalidThrift
-        else
-            try r.readI16();
-        last_id.* = id;
-        return .{ .id = id, .type = field_type };
+    fn readFixed(r: *Reader, len: usize) Error![]const u8 {
+        if (len > r.remaining()) return error.InvalidThrift;
+        const out = r.bytes[r.pos..][0..len];
+        r.pos += len;
+        return out;
     }
 
     pub fn skipField(r: *Reader, field_type: Type) Error!void {
@@ -148,18 +181,6 @@ pub const Reader = struct {
         }
     }
 
-    pub fn skipStruct(r: *Reader) Error!void {
-        try r.enter();
-        defer r.depth -= 1;
-        var last: i16 = 0;
-        while (try r.readFieldBegin(&last)) |field| try r.skipField(field.type);
-    }
-
-    pub fn enter(r: *Reader) Error!void {
-        if (r.depth >= max_depth) return error.InvalidThrift;
-        r.depth += 1;
-    }
-
     fn skipValue(r: *Reader, value_type: Type) Error!void {
         switch (value_type) {
             .i8 => _ = try r.readByte(),
@@ -168,7 +189,7 @@ pub const Reader = struct {
             .uuid => _ = try r.readFixed(16),
             .binary => _ = try r.readBinary(),
             .list, .set => {
-                const list = try r.readListBegin();
+                const list = try r.readList(.list);
                 try r.enter();
                 defer r.depth -= 1;
                 for (0..list.len) |_| try r.skipElement(list.elem);
@@ -178,32 +199,26 @@ pub const Reader = struct {
                 if (len == 0) return;
                 if (len > r.remaining() / 2) return error.InvalidThrift;
                 const kinds = try r.readByte();
-                const key: Type = compat.enumFromInt(Type, @as(u4, @truncate(kinds >> 4)));
-                const value: Type = compat.enumFromInt(Type, @as(u4, @truncate(kinds)));
                 try r.enter();
                 defer r.depth -= 1;
                 for (0..@intCast(len)) |_| {
-                    try r.skipElement(key);
-                    try r.skipElement(value);
+                    try r.skipElement(.of(kinds >> 4));
+                    try r.skipElement(.of(kinds));
                 }
             },
-            .@"struct" => try r.skipStruct(),
+            .@"struct" => {
+                var fields = try r.readStruct(value_type);
+                while (try fields.next()) |field| try r.skipField(field.type);
+            },
             .stop, .bool_true, .bool_false, _ => return error.InvalidThrift,
         }
     }
 
-    fn readFixed(r: *Reader, len: usize) Error![]const u8 {
-        if (len > r.remaining()) return error.InvalidThrift;
-        const out = r.bytes[r.pos..][0..len];
-        r.pos += len;
-        return out;
+    fn enter(r: *Reader) Error!void {
+        if (r.depth >= max_depth) return error.InvalidThrift;
+        r.depth += 1;
     }
 };
-
-fn unzigzag(comptime T: type, raw: @Int(.unsigned, @bitSizeOf(T))) T {
-    const U = @TypeOf(raw);
-    return @bitCast((raw >> 1) ^ (@as(U, 0) -% (raw & 1)));
-}
 
 pub fn writeUleb(out: *std.Io.Writer, value: u64) std.Io.Writer.Error!void {
     var rest = value;
@@ -218,39 +233,58 @@ pub fn writeZigzag(out: *std.Io.Writer, value: i64) std.Io.Writer.Error!void {
 pub const Writer = struct {
     out: *std.Io.Writer,
 
-    pub fn unsigned(c: *Writer, value: u64) std.Io.Writer.Error!void {
-        try writeUleb(c.out, value);
+    const WriteError = std.Io.Writer.Error;
+
+    pub fn field(c: *Writer, id: i16, kind: Type) WriteError!void {
+        try c.out.writeByte(compat.enumToInt(kind));
+        try writeZigzag(c.out, id);
     }
-    pub fn signed(c: *Writer, value: i64) std.Io.Writer.Error!void {
-        try writeZigzag(c.out, value);
-    }
-    pub fn field(c: *Writer, id: i16, kind: u8) std.Io.Writer.Error!void {
-        try c.out.writeByte(kind);
-        try c.signed(id);
-    }
-    pub fn integer(c: *Writer, id: i16, value: i32) std.Io.Writer.Error!void {
-        try c.field(id, 5);
-        try c.signed(value);
-    }
-    pub fn long(c: *Writer, id: i16, value: i64) std.Io.Writer.Error!void {
-        try c.field(id, 6);
-        try c.signed(value);
-    }
-    pub fn string(c: *Writer, value: []const u8) std.Io.Writer.Error!void {
-        try c.unsigned(value.len);
-        try c.out.writeAll(value);
-    }
-    pub fn binary(c: *Writer, id: i16, value: []const u8) std.Io.Writer.Error!void {
-        try c.field(id, 8);
-        try c.string(value);
-    }
-    pub fn list(c: *Writer, length: usize, kind: u8) std.Io.Writer.Error!void {
-        if (length < 15) try c.out.writeByte((@as(u8, @intCast(length)) << 4) | kind) else {
-            try c.out.writeByte(0xf0 | kind);
-            try c.unsigned(length);
+
+    pub fn put(c: *Writer, id: i16, value: anytype) WriteError!void {
+        const T = @TypeOf(value);
+        switch (@typeInfo(T)) {
+            .optional => if (value) |known| try c.put(id, known),
+            .@"enum" => try c.put(id, @as(i32, compat.enumToInt(value))),
+            .bool => try c.field(id, if (value) .bool_true else .bool_false),
+            .int => switch (T) {
+                i8 => {
+                    try c.field(id, .i8);
+                    try c.out.writeByte(@bitCast(value));
+                },
+                i32 => {
+                    try c.field(id, .i32);
+                    try writeZigzag(c.out, value);
+                },
+                else => {
+                    try c.field(id, .i64);
+                    try writeZigzag(c.out, @intCast(value));
+                },
+            },
+            else => {
+                try c.field(id, .binary);
+                try c.string(value);
+            },
         }
     }
-    pub fn stop(c: *Writer) std.Io.Writer.Error!void {
+
+    pub fn list(c: *Writer, id: i16, length: usize, kind: Type) WriteError!void {
+        try c.field(id, .list);
+        const nibble: u8 = compat.enumToInt(kind);
+        if (length < 15) return c.out.writeByte(@as(u8, @intCast(length)) << 4 | nibble);
+        try c.out.writeByte(0xf0 | nibble);
+        try writeUleb(c.out, length);
+    }
+
+    pub fn string(c: *Writer, value: []const u8) WriteError!void {
+        try writeUleb(c.out, value.len);
+        try c.out.writeAll(value);
+    }
+
+    pub fn number(c: *Writer, value: i64) WriteError!void {
+        try writeZigzag(c.out, value);
+    }
+
+    pub fn stop(c: *Writer) WriteError!void {
         try c.out.writeByte(0);
     }
 };
@@ -258,43 +292,44 @@ pub const Writer = struct {
 // --- Tests ---
 
 test "[edge] - [thrift]: decodes zigzag varints at the i32 and i64 limits" {
-    var r = Reader.init(&.{ 0x00, 0x01, 0x02, 0xfe, 0xff, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0xff, 0x0f });
-    try std.testing.expectEqual(@as(i32, 0), try r.readI32());
-    try std.testing.expectEqual(@as(i32, -1), try r.readI32());
-    try std.testing.expectEqual(@as(i32, 1), try r.readI32());
-    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), try r.readI32());
-    try std.testing.expectEqual(@as(i32, std.math.minInt(i32)), try r.readI32());
+    var r: Reader = .{ .bytes = &.{ 0x00, 0x01, 0x02, 0xfe, 0xff, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0xff, 0x0f } };
+    try std.testing.expectEqual(@as(i32, 0), try r.readInt(i32));
+    try std.testing.expectEqual(@as(i32, -1), try r.readInt(i32));
+    try std.testing.expectEqual(@as(i32, 1), try r.readInt(i32));
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), try r.readInt(i32));
+    try std.testing.expectEqual(@as(i32, std.math.minInt(i32)), try r.readInt(i32));
     try std.testing.expectEqual(@as(usize, 0), r.remaining());
 
-    var wide = Reader.init(&.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 });
-    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), try wide.readI64());
+    var wide: Reader = .{ .bytes = &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 } };
+    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), try wide.readInt(i64));
 }
 
 test "[failure] - [thrift]: rejects overlong, overflowing, and truncated varints" {
-    var overlong = Reader.init(&.{ 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00 });
+    var overlong: Reader = .{ .bytes = &.{ 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00 } };
     try std.testing.expectError(error.InvalidThrift, overlong.readVarint());
-    var tenth_byte_too_big = Reader.init(&.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02 });
+    var tenth_byte_too_big: Reader = .{ .bytes = &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02 } };
     try std.testing.expectError(error.InvalidThrift, tenth_byte_too_big.readVarint());
-    var i32_too_big = Reader.init(&.{ 0x80, 0x80, 0x80, 0x80, 0x10 });
-    try std.testing.expectError(error.InvalidThrift, i32_too_big.readI32());
-    var truncated = Reader.init(&.{0x80});
+    var i32_too_big: Reader = .{ .bytes = &.{ 0x80, 0x80, 0x80, 0x80, 0x10 } };
+    try std.testing.expectError(error.InvalidThrift, i32_too_big.readInt(i32));
+    var truncated: Reader = .{ .bytes = &.{0x80} };
     try std.testing.expectError(error.InvalidThrift, truncated.readVarint());
 }
 
 test "[unit] - [thrift]: reads field headers with short deltas and long ids" {
-    var r = Reader.init(&.{ 0x15, 0x0a, 0x21, 0x08, 0xd8, 0x04, 0x02, 'a', 'b', 0x00 });
-    var last: i16 = 0;
-    const first = (try r.readFieldBegin(&last)).?;
+    var r: Reader = .{ .bytes = &.{ 0x15, 0x0a, 0x21, 0x08, 0xd8, 0x04, 0x02, 'a', 'b', 0x00 } };
+    var fields = try r.readStruct(.@"struct");
+    const first = (try fields.next()).?;
     try std.testing.expectEqual(@as(i16, 1), first.id);
     try std.testing.expectEqual(Type.i32, first.type);
-    try std.testing.expectEqual(@as(i32, 5), try r.readI32());
-    const flag = (try r.readFieldBegin(&last)).?;
+    try std.testing.expectEqual(@as(i32, 5), try r.readInt(i32));
+    const flag = (try fields.next()).?;
     try std.testing.expectEqual(@as(i16, 3), flag.id);
-    try std.testing.expect(flag.isBool() and flag.boolValue());
-    const long = (try r.readFieldBegin(&last)).?;
+    try std.testing.expect(try r.value(bool, flag));
+    const long = (try fields.next()).?;
     try std.testing.expectEqual(@as(i16, 300), long.id);
     try std.testing.expectEqualStrings("ab", try r.readBinary());
-    try std.testing.expectEqual(@as(?Field, null), try r.readFieldBegin(&last));
+    try std.testing.expectEqual(@as(?Field, null), try fields.next());
+    try std.testing.expect(fields.saw(&.{ 1, 3 }) and !fields.saw(&.{ 1, 2 }));
 }
 
 test "[unit] - [thrift]: skips nested structs, lists, maps, and bool list elements" {
@@ -305,27 +340,27 @@ test "[unit] - [thrift]: skips nested structs, lists, maps, and bool list elemen
     } ++ @as([16]u8, @splat(0xaa)) ++ [_]u8{
         0x13, 0x7f, 0x00, 0xee,
     };
-    var r = Reader.init(&bytes);
-    try r.skipStruct();
+    var r: Reader = .{ .bytes = &bytes };
+    try r.skipField(.@"struct");
     try std.testing.expectEqual(@as(usize, 1), r.remaining());
     try std.testing.expectEqual(@as(u8, 0), r.depth);
 }
 
 test "[failure] - [thrift]: rejects lengths and counts past the end of input" {
-    var binary = Reader.init(&.{ 0x05, 'a', 'b' });
+    var binary: Reader = .{ .bytes = &.{ 0x05, 'a', 'b' } };
     try std.testing.expectError(error.InvalidThrift, binary.readBinary());
-    var list = Reader.init(&.{ 0xf5, 0x7f, 0x00 });
-    try std.testing.expectError(error.InvalidThrift, list.readListBegin());
-    var map = Reader.init(&.{ 0x1b, 0x7f, 0x55, 0x00 });
-    try std.testing.expectError(error.InvalidThrift, map.skipStruct());
-    var unknown_type = Reader.init(&.{ 0x1e, 0x00 });
-    try std.testing.expectError(error.InvalidThrift, unknown_type.skipStruct());
-    var missing_stop = Reader.init(&.{ 0x15, 0x02 });
-    try std.testing.expectError(error.InvalidThrift, missing_stop.skipStruct());
+    var list: Reader = .{ .bytes = &.{ 0xf5, 0x7f, 0x00 } };
+    try std.testing.expectError(error.InvalidThrift, list.readList(.list));
+    var map: Reader = .{ .bytes = &.{ 0x1b, 0x7f, 0x55, 0x00 } };
+    try std.testing.expectError(error.InvalidThrift, map.skipField(.@"struct"));
+    var unknown_type: Reader = .{ .bytes = &.{ 0x1e, 0x00 } };
+    try std.testing.expectError(error.InvalidThrift, unknown_type.skipField(.@"struct"));
+    var missing_stop: Reader = .{ .bytes = &.{ 0x15, 0x02 } };
+    try std.testing.expectError(error.InvalidThrift, missing_stop.skipField(.@"struct"));
 }
 
 test "[failure] - [thrift]: bounds nesting depth while skipping" {
     const bytes = @as([max_depth + 1]u8, @splat(0x1c)) ++ @as([max_depth + 2]u8, @splat(0x00));
-    var r = Reader.init(&bytes);
-    try std.testing.expectError(error.InvalidThrift, r.skipStruct());
+    var r: Reader = .{ .bytes = &bytes };
+    try std.testing.expectError(error.InvalidThrift, r.skipField(.@"struct"));
 }

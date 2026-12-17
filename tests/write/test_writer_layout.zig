@@ -1,4 +1,5 @@
-//! What a caller decides about a written file beside its rows.
+//! What a caller decides about a written file beside its rows: key-value metadata, sorting, the
+//! codec and the encoding of each column, and where pages end.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -8,7 +9,6 @@ const gpa = std.testing.allocator;
 const Writer = zparq.writer.Writer;
 const Options = zparq.writer.WriterOptions;
 
-/// Two required flat columns of `rows` rows: `id` counts up, and `half` is half of it.
 const Pair = struct {
     id: zparq.ColumnChunk,
     half: zparq.ColumnChunk,
@@ -62,7 +62,6 @@ test "[unit] - [writer metadata]: pairs are written in the order they were first
     defer output.deinit();
     var writer = try Writer.init(gpa, &output.writer, &Pair.fields, .{});
     defer writer.deinit();
-    // The text is copied, so the caller's buffer may change afterwards.
     var text = "one".*;
     try writer.setKeyValue("first", &text);
     text = "???".*;
@@ -106,7 +105,6 @@ test "[failure] - [writer metadata]: text that is not UTF-8 and text past the fo
     try std.testing.expectError(error.InvalidOptions, writer.setKeyValue("k", "\xff"));
     try std.testing.expectError(error.InvalidOptions, writer.setKeyValue("\xc3", "v"));
     try std.testing.expectError(error.FooterTooLarge, writer.setKeyValue("k", comptime support.repeat("v", 2048)));
-    // A refused pair leaves the writer usable, and pairs that fit one by one count together.
     try writer.setKeyValue("k", comptime support.repeat("v", 1200));
     try writer.setKeyValue("l", comptime support.repeat("v", 1200));
     try std.testing.expectError(error.FooterTooLarge, writer.finish());
@@ -183,11 +181,9 @@ test "[unit] - [writer columns]: a column's own encoding is used, with its dicti
     defer pair.deinit();
     const Case = struct { columns: []const zparq.writer.ColumnOptions, id: []const zparq.Encoding, half: []const zparq.Encoding };
     const cases = [_]Case{
-        // The file asks for dictionaries everywhere.
         .{ .columns = &.{}, .id = &.{.rle_dictionary}, .half = &.{.rle_dictionary} },
         .{ .columns = &.{.{ .path = "id", .encoding = .delta_binary_packed }}, .id = &.{.delta_binary_packed}, .half = &.{.rle_dictionary} },
         .{ .columns = &.{ .{ .path = "half", .encoding = .byte_stream_split }, .{ .path = "id", .dictionary = false } }, .id = &.{.plain}, .half = &.{.byte_stream_split} },
-        // The dictionary's bound is passed by the first page of eight values.
         .{ .columns = &.{.{ .path = "id", .encoding = .delta_binary_packed, .dictionary = true }}, .id = &.{ .rle_dictionary, .delta_binary_packed }, .half = &.{.rle_dictionary} },
     };
     for (cases) |case| {
@@ -214,7 +210,6 @@ test "[unit] - [writer columns]: a column's own encoding is used, with its dicti
     }
 }
 
-/// Writes `pair` in pages of 1,000 rows without dictionaries.
 fn writePair(pair: *const Pair, options: Options) !std.Io.Writer.Allocating {
     var output: std.Io.Writer.Allocating = .init(gpa);
     errdefer output.deinit();
@@ -254,7 +249,6 @@ test "[unit] - [writer columns]: a column is compressed with its own codec" {
     }
 }
 
-/// What the two columns of `pair` take in the file.
 fn chunkSizes(pair: *const Pair, options: Options) ![2]i64 {
     var file = try writePair(pair, options);
     defer file.deinit();
@@ -270,7 +264,6 @@ test "[unit] - [writer columns]: a column's level is its own, the file's, or the
     const low = try chunkSizes(&pair, .{ .compression_level = 1 });
     const usual = try chunkSizes(&pair, .{});
     const high = try chunkSizes(&pair, .{ .compression_level = 19 });
-    // The levels tell the files apart.
     for (0..2) |column| try std.testing.expect(high[column] < usual[column] and usual[column] != low[column]);
     for ([_]struct { level: ?i32, column: zparq.writer.ColumnOptions, expected: [2]i64 }{
         .{ .level = 1, .column = .{ .path = "id", .compression_level = 19 }, .expected = .{ high[0], low[1] } },
@@ -300,7 +293,6 @@ test "[failure] - [writer columns]: settings that name no column or do not fit i
         &.{.{ .path = "b", .dictionary = true }},
     };
     for (refused) |columns| try std.testing.expectError(error.InvalidOptions, Writer.init(gpa, &output.writer, &fields, .{ .columns = columns }));
-    // A level that the codec does not have, a codec that has none, and one that is not written.
     try std.testing.expectError(error.InvalidOptions, Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{.{ .path = "n", .compression_level = 23 }} }));
     try std.testing.expectError(error.InvalidOptions, Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{.{ .path = "n", .compression = .brotli, .compression_level = 12 }} }));
     try std.testing.expectError(error.InvalidOptions, Writer.init(gpa, &output.writer, &fields, .{ .columns = &.{.{ .path = "n", .compression = .snappy, .compression_level = 1 }} }));
@@ -311,7 +303,6 @@ test "[failure] - [writer columns]: settings that name no column or do not fit i
     writer.deinit();
 }
 
-/// `list`, an optional list of optional INT32 elements.
 const list_schema = [_]zparq.metadata.SchemaNode{
     .{ .name = "schema", .num_children = 1 },
     .{ .name = "list", .repetition = .optional, .num_children = 1, .logical_type = .list },
@@ -319,8 +310,6 @@ const list_schema = [_]zparq.metadata.SchemaNode{
     .{ .name = "element", .repetition = .optional, .physical_type = .int32 },
 };
 
-/// The rows of `list_schema` whose lengths are given, null for a null list. The elements
-/// count up over the rows.
 fn listBatch(lengths: []const ?usize) !zparq.ColumnChunk {
     var batch: zparq.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = 3, .max_repetition_level = 1, .element_definition_level = 2 };
     errdefer batch.deinit(gpa);
@@ -342,9 +331,6 @@ fn listBatch(lengths: []const ?usize) !zparq.ColumnChunk {
     return batch;
 }
 
-/// Writes `batch` as one row group and returns the first row of each page, or none
-/// without a page index. The rows must read back as they were, in one piece and from
-/// each row on.
 fn listPages(batch: *const zparq.ColumnChunk, options: Options, starts: *[64]i64) ![]const i64 {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
@@ -374,7 +360,6 @@ test "[unit] - [writer pages]: a page of lists starts at a row, and a long row h
     var batch = try listBatch(&.{ 1, 5, 2, 9, 0, null, 3 });
     defer batch.deinit(gpa);
     var starts: [64]i64 = undefined;
-    // Up to four entries: row 0 | row 1, five entries | row 2 | row 3, nine | rows 4 and 5 | row 6.
     const expected = [_]i64{ 0, 1, 2, 3, 4, 6 };
     for ([_]Options{
         .{ .max_page_rows = 4 },
@@ -382,14 +367,14 @@ test "[unit] - [writer pages]: a page of lists starts at a row, and a long row h
         .{ .max_page_rows = 4, .dictionary = .all },
         .{ .max_page_rows = 4, .dictionary = .off, .encodings = .{ .integer = .delta_binary_packed }, .compression = .zstd },
     }) |options| try std.testing.expectEqualSlices(i64, &expected, try listPages(&batch, options, &starts));
-    // An entry costs 10 bytes over the page's 8, so 48 bytes hold four entries too.
-    try std.testing.expectEqualSlices(i64, &expected, try listPages(&batch, .{ .max_page_bytes = 48, .dictionary = .off }, &starts));
+    const level_sections = 8;
+    const levels_and_value = 6 + @sizeOf(i32);
+    const four_entries = level_sections + 4 * levels_and_value;
+    try std.testing.expectEqualSlices(i64, &expected, try listPages(&batch, .{ .max_page_bytes = four_entries, .dictionary = .off }, &starts));
     try std.testing.expectEqualSlices(i64, &.{0}, try listPages(&batch, .{}, &starts));
     try std.testing.expectEqual(@as(usize, 0), (try listPages(&batch, .{ .max_page_rows = 4, .page_index = false }, &starts)).len);
 }
 
-/// The entries and rows of each version 2 page of the only chunk of `bytes`, whose pages
-/// are uncompressed. A header is: page type, sizes, checksum, then a struct of the counts.
 fn countVersion2Rows(bytes: []const u8) !struct { pages: usize, rows: u64 } {
     var reader = try zparq.openBuffer(gpa, bytes, .{});
     defer reader.deinit();
@@ -398,7 +383,6 @@ fn countVersion2Rows(bytes: []const u8) !struct { pages: usize, rows: u64 } {
     var rows: u64 = 0;
     var at: usize = @intCast(span.start);
     while (at < span.declared) {
-        // Fields are written in long form: a type byte, the zigzag id, and the value.
         var counts: [9]i64 = @splat(0);
         var inner = false;
         var size: usize = 0;
@@ -447,7 +431,6 @@ test "[regression] - [writer pages]: a version 2 page never splits a row, with o
         try writer.endColumn();
         try writer.finish();
         const found = try countVersion2Rows(output.written());
-        // A page that starts inside a row would count none, and the rows would not add up.
         try std.testing.expectEqual(@as(usize, 6), found.pages);
         try std.testing.expectEqual(@as(u64, 7), found.rows);
     }
@@ -477,9 +460,10 @@ test "[edge] - [writer pages]: a value larger than a page is refused inside a lo
 
 test "[edge] - [writer pages]: a value that fills a page to its last byte fits, inside a long row too" {
     const schema = [_]zparq.metadata.SchemaNode{ list_schema[0], list_schema[1], list_schema[2], .{ .name = "element", .repetition = .optional, .physical_type = .byte_array } };
-    // A page of 64 bytes has eight for its two level sections, and an entry takes six for its
-    // levels and four for its length, which leaves 46.
-    for ([_]usize{ 46, 47 }) |longest| {
+    const level_sections = 8;
+    const levels_and_length = 6 + 4;
+    const fits = 64 - level_sections - levels_and_length;
+    for ([_]usize{ fits, fits + 1 }) |longest| {
         var batch: zparq.ColumnChunk = .{ .physical_type = .byte_array, .max_definition_level = 3, .max_repetition_level = 1, .element_definition_level = 2 };
         defer batch.deinit(gpa);
         try batch.offsets.append(gpa, 0);
@@ -497,7 +481,7 @@ test "[edge] - [writer pages]: a value that fills a page to its last byte fits, 
         var writer = try Writer.initSchema(gpa, &output.writer, &schema, .{ .max_page_bytes = 64, .dictionary = .off });
         defer writer.deinit();
         try writer.beginRowGroup(1);
-        if (longest == 47) {
+        if (longest > fits) {
             try std.testing.expectError(error.PageTooLarge, writer.appendLeaf(&batch));
             continue;
         }
@@ -524,7 +508,6 @@ test "[property] - [writer pages]: lists of any lengths read back, and each page
         var starts: [64]i64 = undefined;
         const limit = random.intRangeAtMost(usize, 1, 30);
         const found = try listPages(&batch, .{ .max_page_rows = limit, .page_version = if (random.boolean()) .v1 else .v2, .dictionary = if (random.boolean()) .off else .all }, &starts);
-        // Each page holds the rows that fit, or one row that does not.
         for (found, 0..) |start, i| {
             const end: usize = if (i + 1 < found.len) @intCast(found[i + 1]) else rows;
             var entries: usize = 0;

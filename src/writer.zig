@@ -12,12 +12,10 @@
 const std = @import("std");
 
 const arrow = @import("arrow.zig");
-const bits_mod = @import("bits.zig");
+const bits = @import("bits.zig");
 const codec = @import("codec.zig");
 const compat = @import("compat.zig");
-const encodings_mod = @import("encodings.zig");
-const loadAs = @import("bits.zig").loadAs;
-const loadBytes = @import("bits.zig").loadBytes;
+const encodings = @import("encodings.zig");
 const metadata = @import("metadata.zig");
 const reader = @import("reader.zig");
 const thrift = @import("thrift.zig");
@@ -88,13 +86,11 @@ pub const WriterOptions = struct {
 pub const WriteError = ChunkError || error{ InvalidSchema, InvalidOptions, InvalidBatch, InvalidState, RowCountMismatch, UnsupportedType, UnsupportedNesting };
 
 pub const Writer = struct {
-    allocator: std.mem.Allocator,
-    fields: []const Field,
-    schema: ?[]const metadata.SchemaNode = null,
-    leaves: ?[]const metadata.Column = null,
-    schema_arena: ?std.heap.ArenaAllocator = null,
-    output: FileOutput,
+    arena: std.heap.ArenaAllocator,
+    schema: []const metadata.SchemaNode,
+    leaves: []const metadata.Column,
     columns: []Leaf,
+    output: FileOutput,
     state: enum { ready, group, failed, finished } = .ready,
     group_rows: u64 = 0,
     column: usize = 0,
@@ -103,98 +99,100 @@ pub const Writer = struct {
     key_values: std.ArrayList(metadata.KeyValue) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, options: WriterOptions) WriteError!Writer {
-        return open(allocator, sink, fields, null, options);
-    }
-
-    fn open(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, leaves: ?[]const metadata.Column, options: WriterOptions) WriteError!Writer {
-        _ = try checked(.{ .codec = options.compression, .level = options.compression_level });
-        if (options.max_page_rows == 0 or options.max_page_rows > std.math.maxInt(i32) or options.max_page_bytes > std.math.maxInt(i32)) return error.InvalidOptions;
-        if (options.truncate_bounds == 0) return error.InvalidOptions;
-        if (options.max_dictionary_page_bytes == 0 or options.max_dictionary_page_bytes > std.math.maxInt(i32)) return error.InvalidOptions;
-        if (fields.len == 0 or fields.len > std.math.maxInt(i32)) return error.InvalidSchema;
-        for (fields, 0..) |field, i| {
-            if (field.name.len == 0 or field.name.len > std.math.maxInt(i32)) return error.InvalidSchema;
-            for (fields[0..i]) |other| if (std.mem.eql(u8, field.name, other.name)) return error.InvalidSchema;
-            switch (field.physical_type) {
-                .boolean, .int32, .int64, .float, .double, .int96, .byte_array => {},
-                .fixed_len_byte_array => if (field.type_length == 0 or field.type_length > std.math.maxInt(i32)) return error.InvalidSchema,
-                else => return error.UnsupportedType,
-            }
-            if (field.utf8 and field.physical_type != .byte_array) return error.InvalidSchema;
-            if (options.max_page_bytes < 14 + @max(4, field.physical_type.fixedWidth(field.type_length) orelse 4)) return error.InvalidOptions;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        if (fields.len > std.math.maxInt(i32)) return error.InvalidSchema;
+        const schema = try arena.allocator().alloc(metadata.SchemaNode, fields.len + 1);
+        schema[0] = .{ .name = "schema", .num_children = @intCast(fields.len) };
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        defer names.deinit(allocator);
+        for (fields, schema[1..]) |field, *node| {
+            const again = (try names.getOrPut(allocator, field.name)).found_existing;
+            if (again or field.name.len == 0 or (field.utf8 and field.physical_type != .byte_array)) return error.InvalidSchema;
+            node.* = .{ .name = field.name, .physical_type = field.physical_type, .repetition = if (field.nullable) .optional else .required };
+            if (field.utf8) node.converted_type = .utf8;
+            if (field.physical_type == .fixed_len_byte_array) node.type_length = std.math.cast(i32, field.type_length) orelse return error.InvalidSchema;
         }
-        for (options.sorting_columns) |sorting| if (sorting.column >= fields.len) return error.InvalidOptions;
-        const columns = try describeLeaves(allocator, fields, leaves, options);
-        errdefer allocator.free(columns);
-        var output: FileOutput = try .init(allocator, sink, options, columns);
-        errdefer output.deinit();
-        try output.write(&.{"PAR1"});
-        return .{ .allocator = allocator, .fields = fields, .output = output, .columns = columns };
-    }
-
-    pub fn deinit(writer: *Writer) void {
-        writer.output.deinit();
-        writer.chunk.deinit(writer.allocator);
-        writer.plain.deinit(writer.allocator);
-        writer.allocator.free(writer.columns);
-        if (writer.schema_arena) |*arena| arena.deinit();
-        for (writer.key_values.items) |pair| {
-            writer.allocator.free(pair.key);
-            if (pair.value) |value| writer.allocator.free(value);
-        }
-        writer.key_values.deinit(writer.allocator);
-        writer.* = undefined;
+        return open(&arena, sink, schema, options);
     }
 
     pub fn initSchema(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: []const metadata.SchemaNode, options: WriterOptions) WriteError!Writer {
         if (schema.len == 0 or !schema[0].isGroup()) return error.InvalidSchema;
-        for (schema) |node| if (node.logical_type) |annotation| switch (annotation) {
-            .string, .map, .list, .date, .unknown, .decimal, .integer, .time, .timestamp => {},
-            .float16 => if (node.physical_type != .fixed_len_byte_array or node.type_length != 2) return error.InvalidSchema,
-            .uuid => if (node.physical_type != .fixed_len_byte_array or node.type_length != 16) return error.InvalidSchema,
-            .@"enum", .json, .bson => if (node.physical_type != .byte_array) return error.InvalidSchema,
-            else => return error.UnsupportedType,
+        for (schema) |node| if (node.logical_type) |logical| {
+            const fits = switch (logical) {
+                .float16 => node.physical_type == .fixed_len_byte_array and node.type_length == 2,
+                .uuid => node.physical_type == .fixed_len_byte_array and node.type_length == 16,
+                .@"enum", .json, .bson => node.physical_type == .byte_array,
+                else => true,
+            };
+            _ = try logicalId(logical);
+            if (!fits) return error.InvalidSchema;
         };
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
+        return open(&arena, sink, schema, options);
+    }
+
+    fn open(arena: *std.heap.ArenaAllocator, sink: *std.Io.Writer, schema: []const metadata.SchemaNode, options: WriterOptions) WriteError!Writer {
+        const most = std.math.maxInt(i32);
+        if (options.max_page_rows == 0 or options.max_page_rows > most or options.max_page_bytes > most) return error.InvalidOptions;
+        if (options.max_dictionary_page_bytes == 0 or options.max_dictionary_page_bytes > most or options.truncate_bounds == 0) return error.InvalidOptions;
         const leaves = metadata.buildColumns(arena.allocator(), schema, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSchema;
-        const fields = try arena.allocator().alloc(Field, leaves.len);
-        for (fields, leaves) |*field, leaf| field.* = .{ .name = leaf.path[leaf.path.len - 1], .physical_type = leaf.physical_type, .type_length = @intCast(@max(0, leaf.type_length)), .nullable = leaf.max_definition_level > 0, .utf8 = holdsUtf8(schema[leaf.node]) };
-        const names = try arena.allocator().alloc(Field, leaves.len);
-        for (names, fields, 0..) |*field, actual, i| {
-            field.* = actual;
-            field.name = try std.fmt.allocPrint(arena.allocator(), "{d}", .{i});
+        if (leaves.len == 0) return error.InvalidSchema;
+        const columns = try arena.allocator().alloc(Leaf, leaves.len);
+        for (columns, leaves) |*column, leaf| {
+            column.* = try .of(schema[leaf.node], leaf, options);
+            if (options.max_page_bytes < 14 + @max(4, column.width() orelse 4)) return error.InvalidOptions;
         }
-        var writer = try open(allocator, sink, names, leaves, options);
-        for (writer.columns, leaves) |*column, leaf| column.order = leafOrder(schema[leaf.node], leaf.physical_type);
-        writer.fields = fields;
-        writer.schema = schema;
-        writer.leaves = leaves;
-        writer.schema_arena = arena;
-        return writer;
+        for (options.columns, 0..) |column, i| {
+            for (options.columns[0..i]) |earlier| if (std.mem.eql(u8, earlier.path, column.path)) return error.InvalidOptions;
+            const index = metadata.findColumn(leaves, column.path) orelse return error.InvalidOptions;
+            if (metadata.findColumn(leaves[index + 1 ..], column.path) != null) return error.InvalidOptions;
+            try columns[index].set(column, options);
+        }
+        for (options.sorting_columns) |sorting| if (sorting.column >= leaves.len) return error.InvalidOptions;
+        var output: FileOutput = try .init(arena.child_allocator, sink, options, columns);
+        errdefer output.deinit();
+        try output.write(&.{"PAR1"});
+        return .{ .arena = arena.*, .schema = schema, .leaves = leaves, .columns = columns, .output = output };
+    }
+
+    pub fn deinit(writer: *Writer) void {
+        const allocator = writer.output.allocator;
+        for (writer.key_values.items) |pair| {
+            allocator.free(pair.key);
+            if (pair.value) |value| allocator.free(value);
+        }
+        writer.key_values.deinit(allocator);
+        writer.plain.deinit(allocator);
+        writer.chunk.deinit(allocator);
+        writer.output.deinit();
+        writer.arena.deinit();
+        writer.* = undefined;
     }
 
     pub fn setKeyValue(writer: *Writer, key: []const u8, value: ?[]const u8) WriteError!void {
+        const allocator = writer.output.allocator;
         if (writer.state != .ready and writer.state != .group) return error.InvalidState;
-        const text: []const u8 = value orelse "";
-        if (!bits_mod.isUtf8(key) or !bits_mod.isUtf8(text)) return error.InvalidOptions;
+        const text = value orelse "";
+        if (!bits.isUtf8(key) or !bits.isUtf8(text)) return error.InvalidOptions;
         if (key.len +| text.len > writer.output.options.max_footer_bytes) return error.FooterTooLarge;
-        const copied: ?[]const u8 = if (value != null) try writer.allocator.dupe(u8, text) else null;
-        errdefer if (copied) |bytes| writer.allocator.free(bytes);
+        const copied = if (value != null) try allocator.dupe(u8, text) else null;
+        errdefer if (copied) |bytes| allocator.free(bytes);
         for (writer.key_values.items) |*pair| if (std.mem.eql(u8, pair.key, key)) {
-            if (pair.value) |old| writer.allocator.free(old);
+            if (pair.value) |old| allocator.free(old);
             pair.value = copied;
             return;
         };
-        const name = try writer.allocator.dupe(u8, key);
-        errdefer writer.allocator.free(name);
-        try writer.key_values.append(writer.allocator, .{ .key = name, .value = copied });
+        const name = try allocator.dupe(u8, key);
+        errdefer allocator.free(name);
+        try writer.key_values.append(allocator, .{ .key = name, .value = copied });
     }
 
     pub fn beginRowGroup(writer: *Writer, rows: u64) WriteError!void {
         if (writer.state != .ready) return error.InvalidState;
         if (rows == 0 or rows > std.math.maxInt(i64)) return error.RowCountMismatch;
-        try writer.output.reserveGroup(writer.fields.len);
+        try writer.output.reserveGroup(writer.columns.len);
         writer.group_rows = rows;
         writer.column = 0;
         writer.chunk.begin(&writer.output, writer.columns[0], true, rows);
@@ -203,17 +201,8 @@ pub const Writer = struct {
 
     pub fn appendColumn(writer: *Writer, view: reader.ColumnView) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
-        const batch = view.batch;
-        const field = writer.fields[writer.column];
-        const leaf = writer.columns[writer.column];
-        if (leaf.isNested() or (writer.leaves != null and leaf.max_definition_level != batch.max_definition_level)) return error.UnsupportedNesting;
-        if (batch.max_repetition_level != 0 or batch.max_definition_level > 1) return error.UnsupportedNesting;
-        if (batch.layout != .spaced or batch.physical_type != field.physical_type or view.offset > batch.value_count or view.len > batch.value_count - view.offset) return error.InvalidBatch;
-        if (field.physical_type == .fixed_len_byte_array and field.type_length != batch.type_length) return error.InvalidBatch;
+        try checkView(writer.columns[writer.column], view);
         if (view.len > writer.group_rows - writer.chunk.rows) return error.RowCountMismatch;
-        if (!holdsCounts(batch)) return error.InvalidBatch;
-        if (!field.nullable and view.nullCount() != 0) return error.InvalidBatch;
-        if (field.utf8 and !isText(view)) return error.InvalidBatch;
         errdefer writer.state = .failed;
         try writer.chunk.addView(&writer.output, view);
         if (!writer.output.options.coalesce_pages) try writer.chunk.endPage(&writer.output);
@@ -221,57 +210,57 @@ pub const Writer = struct {
 
     pub fn appendLeaf(writer: *Writer, batch: *const reader.ColumnChunk) WriteError!void {
         if (writer.state != .group) return error.InvalidState;
-        const leaves = writer.leaves orelse return error.InvalidState;
-        const leaf = leaves[writer.column];
-        if (batch.layout != .spaced or batch.dictionary or batch.physical_type != leaf.physical_type or batch.max_definition_level != leaf.max_definition_level or batch.max_repetition_level != leaf.max_repetition_level or batch.element_definition_level != leaf.element_definition_level) return error.InvalidBatch;
-        if (batch.physical_type == .fixed_len_byte_array and batch.type_length != leaf.type_length) return error.InvalidBatch;
-        if (batch.rowCount() > writer.group_rows - writer.chunk.rows) return error.RowCountMismatch;
-        if (batch.len == 0) return;
+        const leaf = writer.leaves[writer.column];
         const repetition = batch.rep_levels.items;
         const definition = batch.def_levels.items;
-        if (!holdsCounts(batch) or batch.row_count != (if (leaf.max_repetition_level > 0) bits_mod.countZeroLevels(repetition) else batch.len)) return error.InvalidBatch;
-        if (leaf.max_repetition_level > 0 and !reader.levelsFormLists(leaf.list_definition_levels, repetition, definition, null)) return error.InvalidBatch;
-        if (bits_mod.countAtLeast(definition, leaf.max_definition_level + 1) + bits_mod.countAtLeast(repetition, leaf.max_repetition_level + 1) != 0) return error.InvalidBatch;
-        if (writer.fields[writer.column].utf8 and !isText(.{ .batch = batch, .offset = 0, .len = batch.value_count })) return error.InvalidBatch;
+        const repeats = leaf.max_repetition_level > 0;
+        inline for (.{ "physical_type", "max_definition_level", "max_repetition_level", "element_definition_level" }) |name| {
+            if (@field(batch, name) != @field(leaf, name)) return error.InvalidBatch;
+        }
+        if (batch.dictionary or batch.type_length != writer.columns[writer.column].type_length or !holdsCounts(batch)) return error.InvalidBatch;
+        if (batch.rowCount() > writer.group_rows - writer.chunk.rows) return error.RowCountMismatch;
+        if (batch.len == 0) return;
+        if (batch.row_count != if (repeats) bits.countZeroLevels(repetition) else batch.len) return error.InvalidBatch;
+        if (repeats and !reader.levelsFormLists(leaf.list_definition_levels, repetition, definition, null)) return error.InvalidBatch;
+        if (bits.countAtLeast(definition, leaf.max_definition_level + 1) + bits.countAtLeast(repetition, leaf.max_repetition_level + 1) != 0) return error.InvalidBatch;
+        if (writer.columns[writer.column].text and !isText(.{ .batch = batch, .offset = 0, .len = batch.value_count })) return error.InvalidBatch;
         errdefer writer.state = .failed;
-        if (writer.columns[writer.column].isNested()) {
-            try writer.addNested(batch);
-        } else try writer.chunk.addRows(&writer.output, .of(batch, 0, batch.len));
+        if (writer.columns[writer.column].isNested()) try writer.addNested(batch) else try writer.chunk.addRows(&writer.output, .of(batch, 0, batch.len));
         if (!writer.output.options.coalesce_pages) try writer.chunk.endPage(&writer.output);
     }
 
     fn addNested(writer: *Writer, batch: *const reader.ColumnChunk) WriteError!void {
+        const allocator = writer.output.allocator;
         const repeats = batch.max_repetition_level > 0;
-        const width: ?usize = if (batch.physical_type == .boolean) null else batch.physical_type.fixedWidth(batch.type_length);
         var from: usize = 0;
         var slot: usize = 0;
         while (from < batch.len) {
             var to = @min(batch.len, from + 8192);
             if (repeats) to = std.mem.indexOfScalarPos(u16, batch.rep_levels.items, to, 0) orelse batch.len;
             const definition = batch.def_levels.items[from..to];
-            const slots = bits_mod.countAtLeast(definition, batch.element_definition_level);
-            const values = bits_mod.countAtLeast(definition, batch.max_definition_level);
-            writer.plain.clearRetainingCapacity();
-            const plain = if (width != null and slots == values) batch.valueBytes()[slot * width.? ..][0 .. values * width.?] else blk: {
-                var at = slot;
-                for (definition) |level| {
-                    if (level == batch.max_definition_level) switch (batch.physical_type) {
-                        .boolean => try writer.plain.append(writer.allocator, @intFromBool(batch.boolean(at))),
-                        .byte_array => {
-                            const value = batch.byteArray(at);
-                            if (value.len > std.math.maxInt(i32)) return error.PageTooLarge;
-                            try writer.plain.ensureUnusedCapacity(writer.allocator, 4 + value.len);
-                            std.mem.writeInt(u32, writer.plain.addManyAsArrayAssumeCapacity(4), @intCast(value.len), .little);
-                            writer.plain.appendSliceAssumeCapacity(value);
-                        },
-                        else => try writer.plain.appendSlice(writer.allocator, batch.valueBytes()[at * width.? ..][0..width.?]),
-                    };
-                    at += @intFromBool(level >= batch.element_definition_level);
-                }
-                break :blk writer.plain.items;
-            };
             const repetition: []const u16 = if (repeats) batch.rep_levels.items[from..to] else &.{};
-            try writer.chunk.addRecords(&writer.output, .{ .definition = definition, .repetition = repetition, .rows = if (repeats) bits_mod.countZeroLevels(repetition) else definition.len, .values = values, .plain = plain });
+            const slots = bits.countAtLeast(definition, batch.element_definition_level);
+            const values = bits.countAtLeast(definition, batch.max_definition_level);
+            writer.plain.clearRetainingCapacity();
+            switch (batch.physical_type) {
+                .boolean => for (slot..slot + slots) |i| {
+                    if (!batch.isNull(i)) try writer.plain.append(allocator, @intFromBool(batch.boolean(i)));
+                },
+                .byte_array => for (slot..slot + slots) |i| if (!batch.isNull(i)) {
+                    const value = batch.byteArray(i);
+                    if (value.len > std.math.maxInt(i32)) return error.PageTooLarge;
+                    const out = try writer.plain.addManyAsSlice(allocator, 4 + value.len);
+                    std.mem.writeInt(u32, out[0..4], @intCast(value.len), .little);
+                    @memcpy(out[4..], value);
+                },
+                else => |physical| {
+                    const width = physical.fixedWidth(batch.type_length).?;
+                    const out = try writer.plain.addManyAsSlice(allocator, values * width);
+                    const run = batch.valueBytes()[slot * width ..][0 .. slots * width];
+                    if (slots == values) @memcpy(out, run) else packPresent(out, run, width, batch.validity_bits.items, slot, slots);
+                },
+            }
+            try writer.chunk.addRecords(&writer.output, .{ .definition = definition, .repetition = repetition, .rows = if (repeats) bits.countZeroLevels(repetition) else definition.len, .values = values, .plain = writer.plain.items });
             slot += slots;
             from = to;
         }
@@ -285,15 +274,15 @@ pub const Writer = struct {
         writer.columns[writer.column].learned = writer.chunk.leaf.learned;
         writer.output.emptyStore();
         writer.column += 1;
-        if (writer.column == writer.fields.len) {
-            try writer.output.endGroup(writer.group_rows, writer.fields.len);
+        if (writer.column == writer.columns.len) {
+            try writer.output.endGroup(writer.group_rows, writer.columns.len);
             writer.state = .ready;
         } else writer.chunk.begin(&writer.output, writer.columns[writer.column], true, writer.group_rows);
     }
 
     pub fn writeBatch(writer: *Writer, columns: []const reader.ColumnView) WriteError!void {
         if (writer.state != .ready) return error.InvalidState;
-        if (columns.len != writer.fields.len) return error.InvalidBatch;
+        if (columns.len != writer.columns.len) return error.InvalidBatch;
         for (columns) |column| if (column.len != columns[0].len) return error.RowCountMismatch;
         if (columns[0].len == 0) return;
         try writer.beginRowGroup(columns[0].len);
@@ -309,214 +298,155 @@ pub const Writer = struct {
         errdefer writer.state = .failed;
         const out = &writer.output;
         try writer.writeIndexes();
-        var schema_bytes: usize = 128;
-        var group_bytes: usize = 64;
-        for (writer.fields) |field| {
-            schema_bytes = std.math.add(usize, schema_bytes, field.name.len + 64) catch return error.FooterTooLarge;
-            group_bytes = std.math.add(usize, group_bytes, field.name.len + 128) catch return error.FooterTooLarge;
-        }
-        if (writer.schema) |schema| for (schema) |node| {
-            schema_bytes = std.math.add(usize, schema_bytes, node.name.len + 128) catch return error.FooterTooLarge;
-        };
-        if (writer.leaves) |leaves| for (leaves) |leaf| {
-            for (leaf.path) |name| group_bytes = std.math.add(usize, group_bytes, name.len + 16) catch return error.FooterTooLarge;
-        };
-        for (writer.key_values.items) |pair| {
-            schema_bytes = std.math.add(usize, schema_bytes, pair.key.len + (if (pair.value) |value| value.len else 0) + 32) catch return error.FooterTooLarge;
-        }
-        group_bytes = std.math.add(usize, group_bytes, std.math.mul(usize, out.options.sorting_columns.len, 16) catch return error.FooterTooLarge) catch return error.FooterTooLarge;
-        const groups_bytes = std.math.mul(usize, group_bytes, out.groups.items.len) catch return error.FooterTooLarge;
-        const footer_capacity = std.math.add(usize, schema_bytes, groups_bytes) catch return error.FooterTooLarge;
-        if (footer_capacity > out.options.max_footer_bytes) return error.FooterTooLarge;
-        try out.header.ensureTotalCapacityPrecise(footer_capacity);
-        out.header.clearRetainingCapacity();
-        var compact: Compact = .{ .out = &out.header.writer };
-        try compact.integer(1, 1);
-        try compact.field(2, 9);
-        if (writer.schema) |schema| {
-            try compact.list(schema.len, 12);
-            for (schema) |node| try writeSchemaNode(&compact, node);
-        } else {
-            try compact.list(writer.fields.len + 1, 12);
-            try compact.binary(4, "schema");
-            try compact.integer(5, @intCast(writer.fields.len));
-            try compact.stop();
-            for (writer.fields) |field| {
-                try compact.integer(1, compat.enumToInt(field.physical_type));
-                if (field.physical_type == .fixed_len_byte_array) try compact.integer(2, @intCast(field.type_length));
-                try compact.integer(3, @intFromBool(field.nullable));
-                try compact.binary(4, field.name);
-                if (field.utf8) try compact.integer(6, 0);
-                try compact.stop();
-            }
-        }
         var rows: u64 = 0;
-        for (out.groups.items) |group| rows = std.math.add(u64, rows, group.rows) catch return error.FooterTooLarge;
+        for (out.groups.items) |group| rows +|= group.rows;
         if (rows > std.math.maxInt(i64)) return error.FooterTooLarge;
-        try compact.long(3, @intCast(rows));
-        try compact.field(4, 9);
-        try compact.list(out.groups.items.len, 12);
-        for (out.groups.items, 0..) |group, g| {
-            try compact.field(1, 9);
-            try compact.list(writer.fields.len, 12);
-            for (writer.fields, out.chunks.items[g * writer.fields.len ..][0..writer.fields.len], 0..) |field, chunk, column| {
-                try compact.long(2, @intCast(chunk.offset));
-                try compact.field(3, 12);
-                try compact.integer(1, compat.enumToInt(field.physical_type));
-                try compact.field(2, 9);
-                try compact.list(@popCount(chunk.encodings.bits), 5);
-                for (0..32) |id| if ((chunk.encodings.bits >> @intCast(id)) & 1 != 0) try compact.signed(@intCast(id));
-                try compact.field(3, 9);
-                const path = if (writer.leaves) |leaves| leaves[column].path else &.{field.name};
-                try compact.list(path.len, 8);
-                for (path) |name| try compact.string(name);
-                try compact.integer(4, compat.enumToInt(writer.columns[column].compression.codec));
-                try compact.long(5, @intCast(chunk.values));
-                try compact.long(6, @intCast(chunk.raw_size));
-                try compact.long(7, @intCast(chunk.size));
-                try compact.long(9, @intCast(chunk.data_offset));
-                if (chunk.dictionary_offset) |offset| try compact.long(11, @intCast(offset));
-                if (chunk.stats) |stats| {
-                    try compact.field(12, 12);
-                    try writer.writeStatistics(&compact, stats, writer.columns[column].order);
-                    try compact.stop();
-                }
-                try compact.stop();
-                if (chunk.offset_index) |location| {
-                    try compact.long(4, @intCast(location.offset));
-                    try compact.integer(5, @intCast(location.length));
-                }
-                if (chunk.column_index) |location| {
-                    try compact.long(6, @intCast(location.offset));
-                    try compact.integer(7, @intCast(location.length));
-                }
-                try compact.stop();
-            }
-            try compact.long(2, @intCast(group.bytes));
-            try compact.long(3, @intCast(group.rows));
-            if (out.options.sorting_columns.len > 0) {
-                try compact.field(4, 9);
-                try compact.list(out.options.sorting_columns.len, 12);
-                for (out.options.sorting_columns) |sorting| {
-                    try compact.integer(1, @intCast(sorting.column));
-                    try compact.field(2, if (sorting.descending) 1 else 2);
-                    try compact.field(3, if (sorting.nulls_first) 1 else 2);
-                    try compact.stop();
-                }
-            }
-            try compact.stop();
-            if (out.header.written().len > out.options.max_footer_bytes) return error.FooterTooLarge;
-        }
-        if (writer.key_values.items.len > 0) {
-            try compact.field(5, 9);
-            try compact.list(writer.key_values.items.len, 12);
-            for (writer.key_values.items) |pair| {
-                try compact.binary(1, pair.key);
-                if (pair.value) |value| try compact.binary(2, value);
-                try compact.stop();
-            }
-        }
-        try compact.binary(6, "zparq version " ++ @import("build_options").version);
-        if (out.options.statistics and writer.ordersDefined()) {
-            try compact.field(7, 9);
-            try compact.list(writer.columns.len, 12);
-            for (writer.columns) |leaf| {
-                try compact.field(if (leaf.order == .ieee) 2 else 1, 12);
-                try compact.stop();
-                try compact.stop();
-            }
-        }
-        try compact.stop();
-        const footer = out.header.written();
-        if (footer.len > out.options.max_footer_bytes or footer.len > std.math.maxInt(u32)) return error.FooterTooLarge;
-        var length: [4]u8 = undefined;
-        std.mem.writeInt(u32, &length, @intCast(footer.len), .little);
-        try out.write(&.{ footer, &length, "PAR1" });
+        var buffer: [256]u8 = undefined;
+        var counted: std.Io.Writer.Discarding = .init(&buffer);
+        try writer.writeFooter(&counted.writer, rows);
+        const size = std.math.cast(u32, counted.fullCount()) orelse return error.FooterTooLarge;
+        if (size > out.options.max_footer_bytes) return error.FooterTooLarge;
+        out.header.clearRetainingCapacity();
+        try out.header.ensureTotalCapacityPrecise(size);
+        try writer.writeFooter(&out.header.writer, rows);
+        try out.write(&.{ out.header.written(), &std.mem.toBytes(std.mem.nativeToLittle(u32, size)), "PAR1" });
         try out.sink.flush();
         writer.state = .finished;
     }
 
-    fn writeStatistics(writer: *const Writer, compact: *Compact, stats: ChunkStats, order: Order) WriteError!void {
-        try compact.long(3, @intCast(stats.nulls));
-        if (stats.max) |max| try compact.binary(5, writer.output.bound_bytes.items[max.start..][0..max.len]);
-        if (stats.min) |min| try compact.binary(6, writer.output.bound_bytes.items[min.start..][0..min.len]);
-        if (stats.max) |max| try compact.field(7, if (max.exact) 1 else 2);
-        if (stats.min) |min| try compact.field(8, if (min.exact) 1 else 2);
-        if (order == .ieee) try compact.long(9, @intCast(stats.nans));
+    fn writeFooter(writer: *const Writer, sink: *std.Io.Writer, rows: u64) WriteError!void {
+        const out = &writer.output;
+        var compact: Compact = .{ .out = sink };
+        const c = &compact;
+        try c.put(1, @as(i32, 1));
+        try c.list(2, writer.schema.len, .@"struct");
+        for (writer.schema) |node| try writeSchemaNode(c, node);
+        try c.put(3, rows);
+        try c.list(4, out.groups.items.len, .@"struct");
+        for (out.groups.items, 0..) |group, g| {
+            const count = writer.columns.len;
+            try c.list(1, count, .@"struct");
+            for (writer.columns, writer.leaves, out.chunks.items[g * count ..][0..count]) |leaf, column, chunk| try writer.writeChunk(c, leaf, column, chunk);
+            try c.put(2, group.bytes);
+            try c.put(3, group.rows);
+            if (out.options.sorting_columns.len > 0) try c.list(4, out.options.sorting_columns.len, .@"struct");
+            for (out.options.sorting_columns) |sorting| {
+                try c.put(1, @as(i32, @intCast(sorting.column)));
+                try c.put(2, sorting.descending);
+                try c.put(3, sorting.nulls_first);
+                try c.stop();
+            }
+            try c.stop();
+        }
+        if (writer.key_values.items.len > 0) try c.list(5, writer.key_values.items.len, .@"struct");
+        for (writer.key_values.items) |pair| {
+            try c.put(1, pair.key);
+            try c.put(2, pair.value);
+            try c.stop();
+        }
+        try c.put(6, "zparq version " ++ @import("build_options").version);
+        if (out.options.statistics and writer.hasOrders()) {
+            try c.list(7, writer.columns.len, .@"struct");
+            for (writer.columns) |leaf| {
+                try c.field(if (leaf.order == .ieee) 2 else 1, .@"struct");
+                try c.stop();
+                try c.stop();
+            }
+        }
+        try c.stop();
     }
 
-    fn ordersDefined(writer: *const Writer) bool {
+    fn writeChunk(writer: *const Writer, c: *Compact, leaf: Leaf, column: metadata.Column, chunk: Chunk) WriteError!void {
+        try c.put(2, chunk.offset);
+        try c.field(3, .@"struct");
+        try c.put(1, leaf.physical_type);
+        try c.list(2, @popCount(chunk.encodings.bits), .i32);
+        for (0..32) |id| if ((chunk.encodings.bits >> @intCast(id)) & 1 != 0) try c.number(@intCast(id));
+        try c.list(3, column.path.len, .binary);
+        for (column.path) |name| try c.string(name);
+        try c.put(4, leaf.compression.codec);
+        try c.put(5, chunk.values);
+        try c.put(6, chunk.raw_size);
+        try c.put(7, chunk.size);
+        try c.put(9, chunk.data_offset);
+        try c.put(11, chunk.dictionary_offset);
+        if (chunk.stats) |stats| {
+            try c.field(12, .@"struct");
+            try c.put(3, stats.nulls);
+            if (stats.max) |max| try c.put(5, writer.output.boundBytes(max));
+            if (stats.min) |min| try c.put(6, writer.output.boundBytes(min));
+            if (stats.max) |max| try c.put(7, max.exact);
+            if (stats.min) |min| try c.put(8, min.exact);
+            if (leaf.order == .ieee) try c.put(9, stats.nans);
+            try c.stop();
+        }
+        try c.stop();
+        for ([_]?Location{ chunk.offset_index, chunk.column_index }, [_]i16{ 4, 6 }) |index, id| if (index) |location| {
+            try c.put(id, location.offset);
+            try c.put(id + 1, location.length);
+        };
+        try c.stop();
+    }
+
+    fn hasOrders(writer: *const Writer) bool {
         for (writer.columns) |leaf| if (leaf.order == .none) return false;
         return true;
     }
 
     fn writeIndexes(writer: *Writer) WriteError!void {
-        for (writer.output.chunks.items, 0..) |*chunk, index| {
-            if (chunk.page_count == 0) continue;
-            const order = writer.columns[index % writer.columns.len].order;
-            const pages = writer.output.pages.items[chunk.first_page..][0..chunk.page_count];
-            chunk.offset_index = try writer.writeOffsetIndex(pages);
-            if (columnIndexValid(pages)) chunk.column_index = try writer.writeColumnIndex(pages, order);
+        const out = &writer.output;
+        for (out.chunks.items, 0..) |*chunk, i| {
+            const pages = out.pages.items[chunk.first_page..][0..chunk.page_count];
+            if (pages.len == 0) continue;
+            chunk.offset_index = try out.place(try out.describe(writeOffsetIndex, .{pages}));
+            const complete = for (pages) |page| {
+                if (!page.valid) break false;
+            } else true;
+            if (complete) chunk.column_index = try out.place(try out.describe(writeColumnIndex, .{ out, pages, writer.columns[i % writer.columns.len].order }));
         }
-    }
-
-    fn writeOffsetIndex(writer: *Writer, pages: []const PageEntry) WriteError!Location {
-        var compact = try writer.beginIndex(pages.len *| 29);
-        try compact.field(1, 9);
-        try compact.list(pages.len, 12);
-        for (pages) |page| {
-            try compact.long(1, @intCast(page.offset));
-            try compact.integer(2, try pageSize(page.size));
-            try compact.long(3, @intCast(page.first_row));
-            try compact.stop();
-        }
-        try compact.stop();
-        return writer.emitIndex();
-    }
-
-    fn writeColumnIndex(writer: *Writer, pages: []const PageEntry, order: Order) WriteError!Location {
-        var room = pages.len *| 21;
-        for (pages) |page| room +|= page.lo.len + page.hi.len;
-        var compact = try writer.beginIndex(room);
-        try compact.field(1, 9);
-        try compact.list(pages.len, 1);
-        for (pages) |page| try compact.out.writeByte(if (page.null_page) 1 else 2);
-        try compact.field(2, 9);
-        try compact.list(pages.len, 8);
-        for (pages) |page| try compact.string(if (page.null_page) "" else writer.output.bound_bytes.items[page.lo.start..][0..page.lo.len]);
-        try compact.field(3, 9);
-        try compact.list(pages.len, 8);
-        for (pages) |page| try compact.string(if (page.null_page) "" else writer.output.bound_bytes.items[page.hi.start..][0..page.hi.len]);
-        try compact.integer(4, boundaryOrder(writer, pages, order));
-        try compact.field(5, 9);
-        try compact.list(pages.len, 6);
-        for (pages) |page| try compact.signed(@intCast(page.nulls));
-        try compact.stop();
-        return writer.emitIndex();
-    }
-
-    fn beginIndex(writer: *Writer, room: usize) WriteError!Compact {
-        writer.output.header.clearRetainingCapacity();
-        try writer.output.header.ensureTotalCapacityPrecise(room +| 64);
-        return .{ .out = &writer.output.header.writer };
-    }
-
-    fn emitIndex(writer: *Writer) WriteError!Location {
-        const bytes = writer.output.header.written();
-        if (bytes.len > std.math.maxInt(i32)) return error.FooterTooLarge;
-        const location: Location = .{ .offset = writer.output.position, .length = bytes.len };
-        try writer.output.write(&.{bytes});
-        return location;
     }
 };
+
+fn writeOffsetIndex(c: *Compact, pages: []const PageEntry) std.Io.Writer.Error!void {
+    try c.list(1, pages.len, .@"struct");
+    for (pages) |page| {
+        try c.put(1, page.offset);
+        try c.put(2, page.size);
+        try c.put(3, page.first_row);
+        try c.stop();
+    }
+    try c.stop();
+}
+
+fn writeColumnIndex(c: *Compact, out: *const FileOutput, pages: []const PageEntry, order: Order) std.Io.Writer.Error!void {
+    try c.list(1, pages.len, .bool_true);
+    for (pages) |page| try c.out.writeByte(if (page.null_page) 1 else 2);
+    try c.list(2, pages.len, .binary);
+    for (pages) |page| try c.string(out.boundBytes(page.lo));
+    try c.list(3, pages.len, .binary);
+    for (pages) |page| try c.string(out.boundBytes(page.hi));
+    try c.put(4, boundaryOrder(out, pages, order));
+    try c.list(5, pages.len, .i64);
+    for (pages) |page| try c.number(@intCast(page.nulls));
+    try c.stop();
+}
+
+fn checkView(leaf: Leaf, view: reader.ColumnView) error{ UnsupportedNesting, InvalidBatch }!void {
+    const batch = view.batch;
+    if (leaf.isNested() or batch.max_repetition_level != 0 or batch.max_definition_level > 1) return error.UnsupportedNesting;
+    if (batch.physical_type != leaf.physical_type or view.offset > batch.value_count or view.len > batch.value_count - view.offset) return error.InvalidBatch;
+    if (leaf.physical_type == .fixed_len_byte_array and leaf.type_length != batch.type_length) return error.InvalidBatch;
+    if (!holdsCounts(batch) or (leaf.max_definition_level == 0 and view.nullCount() != 0)) return error.InvalidBatch;
+    if (leaf.text and !isText(view)) return error.InvalidBatch;
+}
 
 fn isText(view: reader.ColumnView) bool {
     const batch = view.batch;
     if (!batch.dictionary and view.len > 0) {
         const ends = batch.offsets.items[view.offset..][0 .. view.len + 1];
-        if (bits_mod.isAscii(batch.byteArrayData()[ends[0]..ends[view.len]])) return true;
+        if (bits.isAscii(batch.byteArrayData()[ends[0]..ends[view.len]])) return true;
     }
-    for (0..view.len) |i| if (!view.isNull(i) and !bits_mod.isUtf8(view.byteArray(i))) return false;
+    for (0..view.len) |i| if (!view.isNull(i) and !bits.isUtf8(view.byteArray(i))) return false;
     return true;
 }
 
@@ -525,7 +455,7 @@ fn holdsCounts(batch: *const reader.ColumnChunk) bool {
     if (batch.layout != .spaced or batch.null_slots > slots) return false;
     if (batch.null_slots > 0 and batch.validity_bits.items.len < (slots +| 7) / 8) return false;
     if (batch.definitionLevels()) |levels| {
-        if (levels.len != batch.len or bits_mod.countAtLeast(levels, batch.element_definition_level) != slots) return false;
+        if (levels.len != batch.len or bits.countAtLeast(levels, batch.element_definition_level) != slots) return false;
     } else if (batch.len != slots) return false;
     if (batch.repetitionLevels()) |levels| if (levels.len != batch.len) return false;
     if (batch.dictionary) {
@@ -535,235 +465,90 @@ fn holdsCounts(batch: *const reader.ColumnChunk) bool {
     }
     return slots == 0 or switch (batch.physical_type) {
         .boolean => batch.value_bytes.items.len >= (slots +| 7) / 8,
-        .byte_array => batch.offsets.items.len > slots and batch.offsets.items[slots] <= batch.bytes.items.len and reader.ascends(batch.offsets.items[0 .. slots + 1]),
+        .byte_array => batch.offsets.items.len > slots and batch.offsets.items[slots] <= batch.bytes.items.len and bits.ascends(u32, batch.offsets.items[0 .. slots + 1]),
         else => |physical| batch.valueBytes().len / @max(1, physical.fixedWidth(batch.type_length) orelse return false) >= slots,
     };
 }
 
-fn describeLeaves(allocator: std.mem.Allocator, fields: []const Field, leaves: ?[]const metadata.Column, options: WriterOptions) WriteError![]Leaf {
-    const result = try allocator.alloc(Leaf, fields.len);
-    errdefer allocator.free(result);
-    for (result, fields, 0..) |*leaf, field, i| leaf.* = .{
-        .physical_type = field.physical_type,
-        .type_length = field.type_length,
-        .max_definition_level = if (leaves) |known| known[i].max_definition_level else @intFromBool(field.nullable),
-        .max_repetition_level = if (leaves) |known| known[i].max_repetition_level else 0,
-        .order = fieldOrder(field.physical_type),
-        .text = field.utf8,
-        .encoding = valueEncoding(options, field),
-        .dictionary = dictionaryEnabled(options.dictionary, field),
-        .weighs = options.dictionary == .auto,
-        .compression = .{ .codec = options.compression, .level = options.compression_level },
-    };
-    for (options.columns, 0..) |column, k| {
-        for (options.columns[0..k]) |earlier| if (std.mem.eql(u8, earlier.path, column.path)) return error.InvalidOptions;
-        var found: ?usize = null;
-        for (fields, 0..) |field, i| {
-            const path: []const []const u8 = if (leaves) |known| known[i].path else &.{field.name};
-            if (!metadata.pathEquals(path, column.path)) continue;
-            if (found != null) return error.InvalidOptions;
-            found = i;
-        }
-        const index = found orelse return error.InvalidOptions;
-        const leaf = &result[index];
-        if (column.encoding) |encoding| {
-            if (!hasEncoding(fields[index].physical_type, encoding)) return error.InvalidOptions;
-            leaf.encoding = encoding;
-            leaf.dictionary = false;
-        }
-        if (column.dictionary) |wanted| {
-            if (wanted and !dictionaryEnabled(.all, fields[index])) return error.InvalidOptions;
-            leaf.dictionary = wanted;
-            leaf.weighs = false;
-        }
-        if (column.compression) |wanted| {
-            leaf.compression = try checked(.{ .codec = wanted, .level = column.compression_level });
-        } else if (column.compression_level) |level| {
-            leaf.compression = try checked(.{ .codec = options.compression, .level = level });
-        }
-    }
-    return result;
-}
-
-fn checked(compression: codec.Compression) error{ UnsupportedCompression, InvalidOptions }!codec.Compression {
-    try compression.check();
-    return compression;
-}
-
-fn hasEncoding(physical: metadata.PhysicalType, encoding: metadata.Encoding) bool {
-    return switch (encoding) {
-        .plain => true,
-        .delta_binary_packed => physical == .int32 or physical == .int64,
-        .delta_length_byte_array => physical == .byte_array,
-        .delta_byte_array => physical == .byte_array or physical == .fixed_len_byte_array,
-        .byte_stream_split => switch (physical) {
-            .int32, .int64, .float, .double, .fixed_len_byte_array => true,
-            else => false,
-        },
-        .rle => physical == .boolean,
-        else => false,
-    };
-}
-
-fn dictionaryEnabled(policy: DictionaryPolicy, field: Field) bool {
-    return switch (policy) {
-        .off => false,
-        .byte_arrays => field.physical_type == .byte_array,
-        .all, .auto => switch (field.physical_type) {
-            .int32, .int64, .float, .double, .fixed_len_byte_array, .byte_array => true,
-            else => false,
-        },
-    };
-}
-
-fn valueEncoding(options: WriterOptions, field: Field) ?metadata.Encoding {
-    return switch (field.physical_type) {
-        .int32, .int64 => switch (options.encodings.integer) {
-            .plain => .plain,
-            .delta_binary_packed => .delta_binary_packed,
-            .byte_stream_split => .byte_stream_split,
-            .auto => null,
-        },
-        .byte_array => switch (options.encodings.byte_array) {
-            .plain => .plain,
-            .delta_length_byte_array => .delta_length_byte_array,
-            .delta_byte_array => .delta_byte_array,
-            .auto => null,
-        },
-        .float, .double => switch (options.encodings.float) {
-            .plain => .plain,
-            .byte_stream_split => .byte_stream_split,
-            .auto => null,
-        },
-        .fixed_len_byte_array => switch (options.encodings.fixed_len_byte_array) {
-            .plain => .plain,
-            .delta_byte_array => .delta_byte_array,
-            .byte_stream_split => .byte_stream_split,
-            .auto => null,
-        },
-        .boolean => switch (options.encodings.boolean) {
-            .plain => .plain,
-            .rle => .rle,
-            .auto => null,
-        },
-        else => .plain,
-    };
-}
-
-fn holdsUtf8(node: metadata.SchemaNode) bool {
-    if (node.logical_type) |annotation| return switch (annotation) {
-        .string, .@"enum", .json => true,
-        else => false,
-    };
-    return switch (node.converted_type orelse return false) {
-        .utf8, .@"enum", .json => true,
-        else => false,
-    };
-}
-
-fn compareBounds(writer: *const Writer, order: Order, a_key: u64, a: Bound, b_key: u64, b: Bound) std.math.Order {
-    return switch (order) {
-        .bytes, .decimal_bytes => compareBytes(order, writer.output.bound_bytes.items[a.start..][0..a.len], writer.output.bound_bytes.items[b.start..][0..b.len]),
-        else => std.math.order(a_key, b_key),
-    };
-}
-
-fn boundaryOrder(writer: *const Writer, pages: []const PageEntry, order: Order) i32 {
-    var ascending = true;
-    var descending = true;
-    var previous: ?*const PageEntry = null;
-    var non_null: usize = 0;
-    for (pages) |*page| {
-        if (page.null_page) continue;
-        non_null += 1;
-        if (previous) |prev| {
-            const low = compareBounds(writer, order, prev.lo_key, prev.lo, page.lo_key, page.lo);
-            const high = compareBounds(writer, order, prev.hi_key, prev.hi, page.hi_key, page.hi);
-            if (low == .gt or high == .gt) ascending = false;
-            if (low == .lt or high == .lt) descending = false;
+fn boundaryOrder(out: *const FileOutput, pages: []const PageEntry, order: Order) i32 {
+    var ascends = true;
+    var descends = true;
+    var previous: ?PageEntry = null;
+    for (pages) |page| if (!page.null_page) {
+        if (previous) |last| {
+            const low = out.compareBounds(order, last.lo, page.lo);
+            const high = out.compareBounds(order, last.hi, page.hi);
+            ascends = ascends and low != .gt and high != .gt;
+            descends = descends and low != .lt and high != .lt;
         }
         previous = page;
-    }
-    if (non_null == 0) return 0;
-    if (ascending) return 1;
-    if (descending) return 2;
-    return 0;
-}
-
-fn columnIndexValid(pages: []const PageEntry) bool {
-    for (pages) |page| if (!page.valid) return false;
-    return true;
+    };
+    return if (previous == null) 0 else if (ascends) 1 else if (descends) 2 else 0;
 }
 
 fn writeSchemaNode(c: *Compact, node: metadata.SchemaNode) WriteError!void {
-    if (node.physical_type) |physical| try c.integer(1, compat.enumToInt(physical));
-    if (node.type_length) |length| try c.integer(2, length);
-    if (node.repetition) |repetition| try c.integer(3, compat.enumToInt(repetition));
-    try c.binary(4, node.name);
-    if (node.isGroup()) try c.integer(5, @intCast(node.num_children));
-    const converted = node.converted_type orelse if (node.logical_type) |logical| metadata.convertedOf(logical) else null;
-    if (converted) |value| try c.integer(6, compat.enumToInt(value));
-    const logical_decimal: ?metadata.Decimal = if (node.logical_type) |logical| switch (logical) {
-        .decimal => |value| value,
-        else => null,
-    } else null;
-    if (node.scale orelse if (logical_decimal) |value| value.scale else null) |scale| try c.integer(7, scale);
-    if (node.precision orelse if (logical_decimal) |value| value.precision else null) |precision| try c.integer(8, precision);
-    if (node.field_id) |id| try c.integer(9, id);
-    if (node.logical_type) |logical_type| {
-        try c.field(10, 12);
-        switch (logical_type) {
-            .string, .map, .list, .@"enum", .date, .unknown, .json, .bson, .float16, .uuid => {
-                const id: i16 = switch (logical_type) {
-                    .string => 1,
-                    .map => 2,
-                    .list => 3,
-                    .@"enum" => 4,
-                    .date => 6,
-                    .unknown => 11,
-                    .json => 12,
-                    .bson => 13,
-                    .uuid => 14,
-                    .float16 => 15,
-                    else => unreachable,
-                };
-                try c.field(id, 12);
-                try c.stop();
+    const decimal: ?metadata.Decimal = if (node.logical_type) |logical| (if (logical == .decimal) logical.decimal else null) else null;
+    try c.put(1, node.physical_type);
+    try c.put(2, node.type_length);
+    try c.put(3, node.repetition);
+    try c.put(4, node.name);
+    if (node.isGroup()) try c.put(5, @as(i32, @intCast(node.num_children)));
+    try c.put(6, node.converted_type orelse if (node.logical_type) |logical| metadata.convertedOf(logical) else null);
+    try c.put(7, node.scale orelse if (decimal) |known| known.scale else null);
+    try c.put(8, node.precision orelse if (decimal) |known| known.precision else null);
+    try c.put(9, node.field_id);
+    if (node.logical_type) |logical| {
+        try c.field(10, .@"struct");
+        try c.field(try logicalId(logical), .@"struct");
+        switch (logical) {
+            .decimal => |known| {
+                try c.put(1, known.scale);
+                try c.put(2, known.precision);
             },
-            .decimal => |decimal| {
-                try c.field(5, 12);
-                try c.integer(1, decimal.scale);
-                try c.integer(2, decimal.precision);
-                try c.stop();
+            .integer => |known| {
+                try c.put(1, @as(i8, @bitCast(known.bit_width)));
+                try c.put(2, known.signed);
             },
-            .integer => |integer_value| {
-                try c.field(10, 12);
-                try c.field(1, 3);
-                try c.out.writeByte(integer_value.bit_width);
-                try c.field(2, if (integer_value.signed) 1 else 2);
-                try c.stop();
-            },
-            .time, .timestamp => |time| {
-                try c.field(if (logical_type == .time) 7 else 8, 12);
-                try c.field(1, if (time.adjusted_to_utc) 1 else 2);
-                try c.field(2, 12);
-                try c.field(switch (time.unit) {
+            .time, .timestamp => |known| {
+                try c.put(1, known.adjusted_to_utc);
+                try c.field(2, .@"struct");
+                try c.field(switch (known.unit) {
                     .millis => 1,
                     .micros => 2,
                     .nanos => 3,
-                }, 12);
-                try c.stop();
+                }, .@"struct");
                 try c.stop();
                 try c.stop();
             },
-            else => return error.UnsupportedType,
+            else => {},
         }
+        try c.stop();
         try c.stop();
     }
     try c.stop();
 }
 
-// --- Buffered writer ---
+fn logicalId(logical: metadata.LogicalType) error{UnsupportedType}!i16 {
+    return switch (logical) {
+        .string => 1,
+        .map => 2,
+        .list => 3,
+        .@"enum" => 4,
+        .decimal => 5,
+        .date => 6,
+        .time => 7,
+        .timestamp => 8,
+        .integer => 10,
+        .unknown => 11,
+        .json => 12,
+        .bson => 13,
+        .uuid => 14,
+        .float16 => 15,
+        else => error.UnsupportedType,
+    };
+}
+
+// --- Row groups ---
 
 pub const BufferedWriterOptions = struct {
     max_group_rows: usize = 65_536,
@@ -773,115 +558,6 @@ pub const BufferedWriterOptions = struct {
 
 pub const BufferedWriteError = WriteError || error{GroupTooLarge};
 
-pub const BufferedWriter = struct {
-    writer: Writer,
-    group: OpenGroup,
-    options: BufferedWriterOptions,
-    logical_bytes: usize,
-    base_bytes: usize,
-    state: enum { open, failed, finished } = .open,
-
-    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, options: BufferedWriterOptions) BufferedWriteError!BufferedWriter {
-        if (options.max_group_rows == 0 or options.max_group_rows > std.math.maxInt(i64) or options.max_group_bytes == 0) return error.InvalidOptions;
-        var minimum: usize = 0;
-        var base: usize = 0;
-        for (fields) |field| {
-            const width: usize = field.physical_type.fixedWidth(field.type_length) orelse switch (field.physical_type) {
-                .boolean => 1,
-                .byte_array => 4,
-                else => return error.UnsupportedType,
-            };
-            minimum = std.math.add(usize, minimum, width + 1) catch return error.InvalidSchema;
-            if (field.physical_type == .byte_array) base = std.math.add(usize, base, 4) catch return error.InvalidSchema;
-        }
-        if (base >= options.max_group_bytes or minimum > options.max_group_bytes - base) return error.InvalidOptions;
-        var writer = try Writer.init(allocator, sink, fields, options.writer);
-        errdefer writer.deinit();
-        const group: OpenGroup = try .init(&writer.output, writer.columns);
-        return .{ .writer = writer, .group = group, .options = options, .base_bytes = base, .logical_bytes = base };
-    }
-
-    pub fn deinit(buffered: *BufferedWriter) void {
-        buffered.group.deinit(buffered.writer.allocator);
-        buffered.writer.deinit();
-        buffered.* = undefined;
-    }
-
-    pub fn writeBatch(buffered: *BufferedWriter, views: []const reader.ColumnView) BufferedWriteError!void {
-        if (buffered.state != .open) return error.InvalidState;
-        if (views.len != buffered.group.chunks.len) return error.InvalidBatch;
-        const rows = views[0].len;
-        for (views, buffered.writer.fields) |view, field| {
-            const batch = view.batch;
-            if (view.len != rows) return error.RowCountMismatch;
-            if (batch.max_repetition_level != 0 or batch.max_definition_level > 1) return error.UnsupportedNesting;
-            if (batch.layout != .spaced or batch.physical_type != field.physical_type or view.offset > batch.value_count or view.len > batch.value_count - view.offset) return error.InvalidBatch;
-            if (field.physical_type == .fixed_len_byte_array and field.type_length != batch.type_length) return error.InvalidBatch;
-            if (!holdsCounts(batch)) return error.InvalidBatch;
-            if (!field.nullable and view.nullCount() != 0) return error.InvalidBatch;
-            if (field.utf8 and !isText(view)) return error.InvalidBatch;
-        }
-        errdefer buffered.state = .failed;
-        var row: usize = 0;
-        while (row < rows) {
-            const fit = try buffered.fitRows(views, row, rows - row);
-            if (fit.rows == 0) {
-                try buffered.flush();
-                continue;
-            }
-            for (views, buffered.group.chunks) |view, *chunk| {
-                try chunk.addView(&buffered.writer.output, .{ .batch = view.batch, .offset = view.offset + row, .len = fit.rows });
-            }
-            buffered.group.rows += fit.rows;
-            buffered.logical_bytes += fit.bytes;
-            row += fit.rows;
-        }
-    }
-
-    fn fitRows(buffered: *const BufferedWriter, views: []const reader.ColumnView, from: usize, most: usize) BufferedWriteError!struct { rows: usize, bytes: usize } {
-        const limit = @min(most, buffered.options.max_group_rows - buffered.group.rows);
-        const room = buffered.options.max_group_bytes - buffered.logical_bytes;
-        var bytes: usize = 0;
-        for (0..limit) |i| {
-            var cost: usize = 0;
-            for (views, buffered.writer.fields) |view, field| {
-                const width: usize = field.physical_type.fixedWidth(field.type_length) orelse switch (field.physical_type) {
-                    .boolean => 1,
-                    else => 4 + if (view.isNull(from + i)) 0 else view.byteArray(from + i).len,
-                };
-                cost +|= width + 1;
-            }
-            if (cost > buffered.options.max_group_bytes - buffered.base_bytes) return error.GroupTooLarge;
-            if (cost > room - bytes) return .{ .rows = i, .bytes = bytes };
-            bytes += cost;
-        }
-        return .{ .rows = limit, .bytes = bytes };
-    }
-
-    pub fn setKeyValue(buffered: *BufferedWriter, key: []const u8, value: ?[]const u8) BufferedWriteError!void {
-        if (buffered.state != .open) return error.InvalidState;
-        try buffered.writer.setKeyValue(key, value);
-    }
-
-    pub fn flush(buffered: *BufferedWriter) BufferedWriteError!void {
-        if (buffered.state != .open) return error.InvalidState;
-        if (buffered.group.rows == 0) return;
-        errdefer buffered.state = .failed;
-        try buffered.group.finish(&buffered.writer.output);
-        buffered.logical_bytes = buffered.base_bytes;
-    }
-
-    pub fn finish(buffered: *BufferedWriter) BufferedWriteError!void {
-        if (buffered.state != .open) return error.InvalidState;
-        errdefer buffered.state = .failed;
-        try buffered.flush();
-        try buffered.writer.finish();
-        buffered.state = .finished;
-    }
-};
-
-// --- Record writer ---
-
 pub const RecordWriterOptions = struct {
     writer: WriterOptions = .{},
     max_group_rows: usize = 1 << 20,
@@ -890,195 +566,227 @@ pub const RecordWriterOptions = struct {
 
 pub const RecordWriteError = WriteError || arrow.Error || error{ GroupTooLarge, StreamFailed };
 
-const converted_rows = 8192;
-
-pub const RecordWriter = struct {
-    allocator: std.mem.Allocator,
-    records: arrow.Records,
+const Groups = struct {
     writer: Writer,
-    group: OpenGroup,
-    leaves: []reader.ColumnChunk,
-    lent: []?reader.FlatRows,
-    entries: []reader.LeafEntries,
-    lanes: std.ArrayList(arrow.LaneBuffers) = .empty,
-    by_block: bool = true,
-    block_rows: usize = arrow.block_rows,
-    converted: reader.ColumnChunk = .{},
-    options: RecordWriterOptions,
-    bytes: usize = 0,
+    chunks: []ChunkWriter,
+    max_rows: usize,
+    max_bytes: usize,
+    base_bytes: usize,
+    rows: usize = 0,
+    bytes: usize,
     state: enum { open, failed, finished } = .open,
 
-    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: RecordWriterOptions) RecordWriteError!RecordWriter {
-        if (options.max_group_rows == 0 or options.max_group_rows > std.math.maxInt(i64) or options.max_group_bytes == 0) return error.InvalidOptions;
-        var records = try arrow.Records.init(allocator, schema);
-        errdefer records.deinit();
-        var writer = try Writer.initSchema(allocator, sink, records.nodes, options.writer);
+    fn init(given: Writer, options: anytype, base_bytes: usize) error{OutOfMemory}!Groups {
+        var writer = given;
         errdefer writer.deinit();
-        const leaves = try allocator.alloc(reader.ColumnChunk, records.columns.len);
-        errdefer allocator.free(leaves);
-        for (leaves, records.columns) |*leaf, column| leaf.* = .{ .physical_type = column.physical_type, .type_length = @intCast(column.type_length), .max_definition_level = column.max_definition_level };
-        const lent = try allocator.alloc(?reader.FlatRows, leaves.len);
-        errdefer allocator.free(lent);
-        @memset(lent, null);
-        const entries = try allocator.alloc(reader.LeafEntries, leaves.len);
-        errdefer allocator.free(entries);
-        @memset(entries, .{});
-        const group: OpenGroup = try .init(&writer.output, writer.columns);
-        return .{ .allocator = allocator, .records = records, .writer = writer, .group = group, .leaves = leaves, .lent = lent, .entries = entries, .options = options };
+        const chunks = try writer.output.allocator.alloc(ChunkWriter, writer.columns.len);
+        for (chunks, writer.columns, 0..) |*chunk, leaf, i| {
+            chunk.* = .{};
+            chunk.begin(&writer.output, leaf, i == 0, 0);
+        }
+        return .{ .writer = writer, .chunks = chunks, .max_rows = options.max_group_rows, .max_bytes = options.max_group_bytes, .base_bytes = base_bytes, .bytes = base_bytes };
+    }
+
+    fn deinit(groups: *Groups) void {
+        const allocator = groups.writer.output.allocator;
+        for (groups.chunks) |*chunk| chunk.deinit(allocator);
+        allocator.free(groups.chunks);
+        groups.writer.deinit();
+    }
+
+    fn check(options: anytype) error{InvalidOptions}!void {
+        if (options.max_group_rows == 0 or options.max_group_rows > std.math.maxInt(i64) or options.max_group_bytes == 0) return error.InvalidOptions;
+    }
+
+    fn fill(groups: *Groups, rows: usize, source: anytype) !void {
+        errdefer groups.state = .failed;
+        var row: usize = 0;
+        var step = rows;
+        while (row < rows) {
+            const most = @min(step, rows - row, groups.max_rows - groups.rows);
+            const block: [2]usize = if (most == 0) .{ 0, 0 } else try source.take(row, most);
+            const taken, const cost = block;
+            if (taken > 0 and cost <= groups.max_bytes - groups.bytes) {
+                for (groups.chunks, 0..) |*chunk, leaf| try source.give(chunk, &groups.writer.output, leaf, row, taken);
+                groups.rows += taken;
+                groups.bytes += cost;
+                row += taken;
+                continue;
+            }
+            step = taken / 2;
+            if (step > 0) continue;
+            if (groups.rows == 0) return error.GroupTooLarge;
+            step = 2 * groups.rows;
+            try groups.flush();
+        }
+    }
+
+    fn setKeyValue(groups: *Groups, key: []const u8, value: ?[]const u8) WriteError!void {
+        if (groups.state != .open) return error.InvalidState;
+        try groups.writer.setKeyValue(key, value);
+    }
+
+    fn flush(groups: *Groups) WriteError!void {
+        if (groups.state != .open) return error.InvalidState;
+        if (groups.rows == 0) return;
+        errdefer groups.state = .failed;
+        const out = &groups.writer.output;
+        try out.reserveGroup(groups.chunks.len);
+        for (groups.chunks) |*chunk| {
+            try chunk.finish(out);
+            chunk.release(out.allocator);
+        }
+        try out.endGroup(groups.rows, groups.chunks.len);
+        for (groups.chunks, 0..) |*chunk, i| chunk.begin(out, chunk.leaf, i == 0, groups.rows);
+        groups.rows = 0;
+        groups.bytes = groups.base_bytes;
+    }
+
+    fn finish(groups: *Groups) WriteError!void {
+        try groups.flush();
+        errdefer groups.state = .failed;
+        try groups.writer.finish();
+        groups.state = .finished;
+    }
+};
+
+pub const BufferedWriter = struct {
+    groups: Groups,
+
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, options: BufferedWriterOptions) BufferedWriteError!BufferedWriter {
+        try Groups.check(options);
+        var base: usize = 0;
+        var row: usize = 0;
+        for (fields) |field| {
+            const variable = field.physical_type == .byte_array;
+            if (variable) base +|= 4;
+            row +|= 1 + (field.physical_type.fixedWidth(field.type_length) orelse if (variable) @as(usize, 4) else 1);
+        }
+        if (row +| base > options.max_group_bytes) return error.InvalidOptions;
+        return .{ .groups = try .init(try .init(allocator, sink, fields, options.writer), options, base) };
+    }
+
+    pub fn deinit(buffered: *BufferedWriter) void {
+        buffered.groups.deinit();
+        buffered.* = undefined;
+    }
+
+    pub fn writeBatch(buffered: *BufferedWriter, views: []const reader.ColumnView) BufferedWriteError!void {
+        const groups = &buffered.groups;
+        if (groups.state != .open) return error.InvalidState;
+        if (views.len != groups.chunks.len) return error.InvalidBatch;
+        for (views, groups.writer.columns) |view, leaf| {
+            if (view.len != views[0].len) return error.RowCountMismatch;
+            try checkView(leaf, view);
+        }
+        try groups.fill(views[0].len, Views{ .views = views });
+    }
+
+    pub fn setKeyValue(buffered: *BufferedWriter, key: []const u8, value: ?[]const u8) BufferedWriteError!void {
+        try buffered.groups.setKeyValue(key, value);
+    }
+
+    pub fn flush(buffered: *BufferedWriter) BufferedWriteError!void {
+        try buffered.groups.flush();
+    }
+
+    pub fn finish(buffered: *BufferedWriter) BufferedWriteError!void {
+        try buffered.groups.finish();
+    }
+};
+
+const Views = struct {
+    views: []const reader.ColumnView,
+
+    fn take(source: Views, row: usize, most: usize) error{}![2]usize {
+        var cost = most *| source.views.len;
+        for (source.views) |view| if (view.batch.dictionary) {
+            for (row..row + most) |i| cost +|= 4 + if (view.isNull(i)) 0 else view.byteArray(i).len;
+        } else {
+            cost +|= FlatRows.of(view.batch, view.offset + row, most).logicalBytes(false);
+        };
+        return .{ most, cost };
+    }
+
+    fn give(source: Views, chunk: *ChunkWriter, out: *FileOutput, leaf: usize, row: usize, count: usize) ChunkError!void {
+        const view = source.views[leaf];
+        try chunk.addView(out, .{ .batch = view.batch, .offset = view.offset + row, .len = count });
+    }
+};
+
+pub const RecordWriter = struct {
+    groups: Groups,
+    shredder: arrow.Shredder,
+
+    pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, schema: *const arrow.Schema, options: RecordWriterOptions) RecordWriteError!RecordWriter {
+        try Groups.check(options);
+        var shredder: arrow.Shredder = try .init(allocator, schema);
+        errdefer shredder.deinit();
+        return .{ .groups = try .init(try .initSchema(allocator, sink, shredder.records.schema, options.writer), options, 0), .shredder = shredder };
     }
 
     pub fn deinit(self: *RecordWriter) void {
-        for (self.leaves) |*leaf| leaf.deinit(self.allocator);
-        for (self.entries) |*entries| entries.deinit(self.allocator);
-        self.allocator.free(self.leaves);
-        self.allocator.free(self.lent);
-        self.allocator.free(self.entries);
-        for (self.lanes.items) |*lanes| lanes.deinit(self.allocator);
-        self.lanes.deinit(self.allocator);
-        self.converted.deinit(self.allocator);
-        self.group.deinit(self.allocator);
-        self.writer.deinit();
-        self.records.deinit();
+        self.groups.deinit();
+        self.shredder.deinit();
         self.* = undefined;
     }
 
     pub fn writeArray(self: *RecordWriter, array: *const arrow.Array) RecordWriteError!void {
-        if (self.state != .open) return error.InvalidState;
-        errdefer self.state = .failed;
-        try arrow.checkArray(&self.records, array);
-        if (arrow.isFlat(&self.records, array)) return self.addFlat(array);
-        const total: usize = @intCast(array.length);
-        var row: usize = 0;
-        while (row < total) {
-            const count = @min(total - row, self.block_rows, self.options.max_group_rows - self.group.rows);
-            if (self.by_block and count > 1) switch (try self.addBlock(array, row, count)) {
-                .done => {
-                    row += count;
-                    continue;
-                },
-                .too_large => {
-                    self.block_rows = count / 2;
-                    continue;
-                },
-                .by_row => {},
-            };
-            const stop = row + @max(count, 1);
-            while (row < stop) : (row += 1) try self.addRow(array, row);
-        }
+        if (self.groups.state != .open) return error.InvalidState;
+        errdefer self.groups.state = .failed;
+        try self.groups.fill(try self.shredder.check(array), Rows{ .shredder = &self.shredder, .array = array });
     }
 
     pub fn writeStream(self: *RecordWriter, stream: *arrow.Stream) RecordWriteError!void {
-        if (self.state != .open) return error.InvalidState;
-        errdefer self.state = .failed;
-        const get_schema = stream.get_schema orelse return error.StreamFailed;
-        const get_next = stream.get_next orelse return error.StreamFailed;
-        var schema: arrow.Schema = .{};
-        const schema_status = get_schema(stream, &schema);
-        if (schema_status != 0) return arrow.streamFailure(schema_status);
-        defer if (schema.release) |release| release(&schema);
-        var records = try arrow.Records.init(self.allocator, &schema);
+        if (self.groups.state != .open) return error.InvalidState;
+        errdefer self.groups.state = .failed;
+        var schema = try arrow.schemaOf(stream);
+        defer arrow.release(&schema);
+        var records: arrow.Records = try .init(self.shredder.allocator, &schema);
         defer records.deinit();
-        if (!arrow.sameShape(&records, &self.records)) return error.InvalidSchema;
-        while (true) {
-            var array: arrow.Array = .{};
-            const next_status = get_next(stream, &array);
-            if (next_status != 0) return arrow.streamFailure(next_status);
-            if (array.release == null) break;
-            defer if (array.release) |release| release(&array);
+        if (!records.sameShape(&self.shredder.records)) return error.InvalidSchema;
+        while (try arrow.nextOf(stream)) |next| {
+            var array = next;
+            defer arrow.release(&array);
             try self.writeArray(&array);
         }
     }
 
     pub fn setKeyValue(self: *RecordWriter, key: []const u8, value: ?[]const u8) RecordWriteError!void {
-        if (self.state != .open) return error.InvalidState;
-        try self.writer.setKeyValue(key, value);
+        try self.groups.setKeyValue(key, value);
     }
 
     pub fn flush(self: *RecordWriter) RecordWriteError!void {
-        if (self.state != .open) return error.InvalidState;
-        if (self.group.rows == 0) return;
-        errdefer self.state = .failed;
-        try self.group.finish(&self.writer.output);
-        self.bytes = 0;
+        try self.groups.flush();
     }
 
     pub fn finish(self: *RecordWriter) RecordWriteError!void {
-        if (self.state != .open) return error.InvalidState;
-        errdefer self.state = .failed;
-        try self.flush();
-        try self.writer.finish();
-        self.state = .finished;
+        try self.groups.finish();
+    }
+};
+
+const Rows = struct {
+    shredder: *arrow.Shredder,
+    array: *const arrow.Array,
+
+    fn take(source: Rows, row: usize, most: usize) arrow.Error![2]usize {
+        return source.shredder.take(source.array, row, most);
     }
 
-    fn addFlat(self: *RecordWriter, array: *const arrow.Array) RecordWriteError!void {
-        const total: usize = @intCast(array.length);
-        var row: usize = 0;
-        while (row < total) {
-            const fit = try arrow.flatFit(&self.records, array, row, total - row, self.options.max_group_rows - self.group.rows, self.options.max_group_bytes - self.bytes);
-            if (fit.count == 0) {
-                if (self.group.rows == 0) return error.GroupTooLarge;
-                try self.flush();
-                continue;
-            }
-            for (self.group.chunks, 0..) |*chunk, leaf| {
-                const most = if (arrow.lendsRows(&self.records, leaf)) fit.count else converted_rows;
-                var done: usize = 0;
-                while (done < fit.count) {
-                    const count = @min(most, fit.count - done);
-                    try chunk.addRows(&self.writer.output, try arrow.flatRows(&self.records, self.allocator, &self.converted, leaf, array, row + done, count));
-                    done += count;
-                }
-            }
-            self.group.rows += fit.count;
-            self.bytes += fit.cost;
-            row += fit.count;
-        }
-    }
-
-    fn addBlock(self: *RecordWriter, array: *const arrow.Array, row: usize, count: usize) RecordWriteError!enum { done, too_large, by_row } {
-        defer self.clearBlock();
-        const cost = arrow.shredBlock(&self.records, self.allocator, self.leaves, self.lent, self.entries, &self.lanes, array, row, count) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.BlockTooLarge => return .too_large,
-            else => return .by_row,
-        };
-        if (cost > self.options.max_group_bytes - self.bytes) return .by_row;
-        try self.addShredded(count, cost);
-        var most: usize = 0;
-        for (self.lanes.items) |lanes| most = @max(most, lanes.index.items.len);
-        if (count == self.block_rows and most <= arrow.block_entries / 4) self.block_rows = @min(2 * count, arrow.block_rows);
-        return .done;
-    }
-
-    fn addRow(self: *RecordWriter, array: *const arrow.Array, row: usize) RecordWriteError!void {
-        defer self.clearBlock();
-        const cost = try self.records.shredRow(self.allocator, self.leaves, self.entries, array, row);
-        if (self.group.rows == self.options.max_group_rows or cost > self.options.max_group_bytes - self.bytes) try self.flush();
-        if (cost > self.options.max_group_bytes) return error.GroupTooLarge;
-        try self.addShredded(1, cost);
-    }
-
-    fn addShredded(self: *RecordWriter, rows: usize, cost: usize) RecordWriteError!void {
-        const out = &self.writer.output;
-        for (self.group.chunks, self.leaves, self.lent, self.entries, self.records.nested) |*chunk, *leaf, lent, *entries, nested| {
-            if (nested) try chunk.addRecords(out, entries.rows()) else try chunk.addRows(out, lent orelse .of(leaf, 0, leaf.len));
-        }
-        self.group.rows += rows;
-        self.bytes += cost;
-    }
-
-    fn clearBlock(self: *RecordWriter) void {
-        @memset(self.lent, null);
-        for (self.leaves, self.entries) |*leaf, *entries| {
-            leaf.clear();
-            entries.clear();
+    fn give(source: Rows, chunk: *ChunkWriter, out: *FileOutput, leaf: usize, row: usize, count: usize) (ChunkError || arrow.Error)!void {
+        if (chunk.leaf.isNested()) return chunk.addRecords(out, source.shredder.entries[leaf].rows());
+        var done: usize = 0;
+        while (done < count) {
+            const rows = try source.shredder.flatRows(leaf, source.array, row + done, count - done);
+            try chunk.addRows(out, rows);
+            done += rows.len;
         }
     }
 };
 
 // --- Column chunks and pages ---
 
-const Builder = encodings_mod.DictionaryBuilder;
+const Builder = encodings.DictionaryBuilder;
 const FlatRows = reader.FlatRows;
 const NestedRows = reader.NestedRows;
 
@@ -1105,6 +813,41 @@ const Leaf = struct {
     compression: codec.Compression = .{},
     learned: Learned = .{},
 
+    fn of(node: metadata.SchemaNode, column: metadata.Column, options: WriterOptions) error{ InvalidSchema, UnsupportedType, UnsupportedCompression, InvalidOptions }!Leaf {
+        const physical = column.physical_type;
+        const leaf: Leaf = .{
+            .physical_type = physical,
+            .type_length = if (physical == .fixed_len_byte_array) @intCast(@max(0, column.type_length)) else 0,
+            .max_definition_level = column.max_definition_level,
+            .max_repetition_level = column.max_repetition_level,
+            .order = orderOf(node, physical),
+            .text = holdsUtf8(node),
+            .encoding = try valueEncoding(options.encodings, physical),
+            .dictionary = takesDictionary(options.dictionary, physical),
+            .weighs = options.dictionary == .auto,
+            .compression = .{ .codec = options.compression, .level = options.compression_level },
+        };
+        if (physical == .fixed_len_byte_array and leaf.type_length == 0) return error.InvalidSchema;
+        try leaf.compression.check();
+        return leaf;
+    }
+
+    fn set(leaf: *Leaf, column: ColumnOptions, options: WriterOptions) error{ UnsupportedCompression, InvalidOptions }!void {
+        if (column.encoding) |encoding| {
+            if (!hasEncoding(leaf.physical_type, encoding)) return error.InvalidOptions;
+            leaf.encoding = encoding;
+            leaf.dictionary = false;
+        }
+        if (column.dictionary) |wanted| {
+            if (wanted and !takesDictionary(.all, leaf.physical_type)) return error.InvalidOptions;
+            leaf.dictionary = wanted;
+            leaf.weighs = false;
+        }
+        if (column.compression == null and column.compression_level == null) return;
+        leaf.compression = .{ .codec = column.compression orelse options.compression, .level = column.compression_level };
+        try leaf.compression.check();
+    }
+
     fn knownEncoding(leaf: Leaf) ?metadata.Encoding {
         return leaf.encoding orelse if (leaf.learned.chunks > 0) leaf.learned.encoding else null;
     }
@@ -1118,20 +861,66 @@ const Leaf = struct {
     }
 };
 
+fn hasEncoding(physical: metadata.PhysicalType, encoding: metadata.Encoding) bool {
+    return switch (encoding) {
+        .plain => true,
+        .delta_binary_packed => physical == .int32 or physical == .int64,
+        .delta_length_byte_array => physical == .byte_array,
+        .delta_byte_array => physical == .byte_array or physical == .fixed_len_byte_array,
+        .byte_stream_split => switch (physical) {
+            .int32, .int64, .float, .double, .fixed_len_byte_array => true,
+            else => false,
+        },
+        .rle => physical == .boolean,
+        else => false,
+    };
+}
+
+fn takesDictionary(policy: DictionaryPolicy, physical: metadata.PhysicalType) bool {
+    return switch (policy) {
+        .off => false,
+        .byte_arrays => physical == .byte_array,
+        .all, .auto => physical != .boolean and physical != .int96,
+    };
+}
+
+fn valueEncoding(given: Encodings, physical: metadata.PhysicalType) error{UnsupportedType}!?metadata.Encoding {
+    return switch (physical) {
+        .int32, .int64 => named(given.integer),
+        .byte_array => named(given.byte_array),
+        .float, .double => named(given.float),
+        .fixed_len_byte_array => named(given.fixed_len_byte_array),
+        .boolean => named(given.boolean),
+        .int96 => .plain,
+        else => error.UnsupportedType,
+    };
+}
+
+fn named(encoding: anytype) ?metadata.Encoding {
+    return switch (encoding) {
+        .auto => null,
+        inline else => |known| @field(metadata.Encoding, @tagName(known)),
+    };
+}
+
+fn holdsUtf8(node: metadata.SchemaNode) bool {
+    if (node.logical_type) |logical| return logical == .string or logical == .@"enum" or logical == .json;
+    const converted = node.converted_type orelse return false;
+    return converted == .utf8 or converted == .@"enum" or converted == .json;
+}
+
 const PageEntry = struct {
     offset: u64,
-    size: u64,
+    size: i32,
     first_row: u64,
     nulls: u64,
     null_page: bool,
     valid: bool,
     lo: Bound = .{},
     hi: Bound = .{},
-    lo_key: u64 = 0,
-    hi_key: u64 = 0,
 };
 
-const Location = struct { offset: u64, length: u64 };
+const Location = struct { offset: u64, length: i32 };
 
 const Chunk = struct {
     offset: u64,
@@ -1254,7 +1043,6 @@ const FileOutput = struct {
     compressed: std.Io.Writer.Allocating,
     kept: Kept = .{},
     encoder: codec.Encoder,
-    levels: std.ArrayList(u8) = .empty,
     indices: std.ArrayList(u32) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, options: WriterOptions, leaves: []const Leaf) error{OutOfMemory}!FileOutput {
@@ -1284,31 +1072,38 @@ const FileOutput = struct {
         out.compressed.deinit();
         out.kept.deinit(allocator);
         out.encoder.deinit(allocator);
-        out.levels.deinit(allocator);
         out.indices.deinit(allocator);
         out.* = undefined;
     }
 
     pub fn write(out: *FileOutput, parts: []const []const u8) ChunkError!void {
         for (parts) |part| {
-            out.position = std.math.add(u64, out.position, part.len) catch return error.FooterTooLarge;
-            if (out.position > std.math.maxInt(i64)) return error.FooterTooLarge;
+            try addSize(&out.position, part.len);
             try out.sink.writeAll(part);
         }
     }
 
+    fn storeParts(out: *FileOutput, parts: []const []const u8) error{OutOfMemory}!PageStore.Span {
+        const at = out.store.len;
+        for (parts) |part| try out.store.append(out.allocator, part);
+        return .{ .at = at, .len = out.store.len - at };
+    }
+
+    fn takeStored(out: *FileOutput, span: PageStore.Span) ChunkError!void {
+        try addSize(&out.position, span.len);
+        try out.store.write(out.sink, span);
+    }
+
     pub fn reserveGroup(out: *FileOutput, leaves: usize) ChunkError!void {
-        const needed = std.math.add(usize, out.chunks.items.len, leaves) catch return error.FooterTooLarge;
-        const bytes = std.math.mul(usize, needed, @sizeOf(Chunk)) catch return error.FooterTooLarge;
-        if (out.groups.items.len >= out.options.max_row_groups or bytes > out.options.max_footer_bytes) return error.FooterTooLarge;
+        const needed = out.chunks.items.len + leaves;
+        if (out.groups.items.len >= out.options.max_row_groups or needed *| @sizeOf(Chunk) > out.options.max_footer_bytes) return error.FooterTooLarge;
         try out.chunks.ensureTotalCapacity(out.allocator, needed);
         try out.groups.ensureUnusedCapacity(out.allocator, 1);
     }
 
     pub fn endGroup(out: *FileOutput, rows: u64, leaves: usize) ChunkError!void {
         var bytes: u64 = 0;
-        for (out.chunks.items[out.chunks.items.len - leaves ..]) |chunk| bytes = std.math.add(u64, bytes, chunk.raw_size) catch return error.FooterTooLarge;
-        if (bytes > std.math.maxInt(i64)) return error.FooterTooLarge;
+        for (out.chunks.items[out.chunks.items.len - leaves ..]) |chunk| try addSize(&bytes, chunk.raw_size);
         out.groups.appendAssumeCapacity(.{ .rows = rows, .bytes = bytes });
         out.emptyStore();
     }
@@ -1340,48 +1135,34 @@ const FileOutput = struct {
         return out.compressed.written();
     }
 
-    const PageShape = struct { entries: usize, rows: u64 = 0, nulls: u64 = 0, encoding: metadata.Encoding = .plain, sections: Sections = .{}, compressed: bool = false };
-
-    fn pageHeader(out: *FileOutput, kind: enum { data, dictionary }, shape: PageShape, uncompressed: usize, stored: [2][]const u8) ChunkError![]const u8 {
-        try out.header.ensureTotalCapacityPrecise(128);
+    fn describe(out: *FileOutput, comptime write_fields: anytype, args: anytype) error{OutOfMemory}![]const u8 {
         out.header.clearRetainingCapacity();
-        var compact: Compact = .{ .out = &out.header.writer };
-        const v2 = kind == .data and out.options.page_version == .v2;
-        try compact.integer(1, switch (kind) {
-            .dictionary => 2,
-            .data => if (v2) 3 else 0,
-        });
-        try compact.integer(2, try pageSize(uncompressed));
-        try compact.integer(3, try pageSize(stored[0].len + stored[1].len));
-        if (out.options.checksums) try compact.integer(4, @as(i32, @bitCast(codec.updateCrc32(codec.crc32(stored[0]), stored[1]))));
-        switch (kind) {
-            .data => if (v2) {
-                try compact.field(8, 12);
-                try compact.integer(1, try pageSize(shape.entries));
-                try compact.integer(2, try pageSize(shape.nulls));
-                try compact.integer(3, try pageSize(shape.rows));
-                try compact.integer(4, compat.enumToInt(shape.encoding));
-                try compact.integer(5, try pageSize(shape.sections.definition));
-                try compact.integer(6, try pageSize(shape.sections.repetition));
-                try compact.field(7, if (shape.compressed) 1 else 2);
-                try compact.stop();
-            } else {
-                try compact.field(5, 12);
-                try compact.integer(1, try pageSize(shape.entries));
-                try compact.integer(2, compat.enumToInt(shape.encoding));
-                try compact.integer(3, 3);
-                try compact.integer(4, 3);
-                try compact.stop();
-            },
-            .dictionary => {
-                try compact.field(7, 12);
-                try compact.integer(1, try pageSize(shape.entries));
-                try compact.integer(2, compat.enumToInt(metadata.Encoding.plain));
-                try compact.stop();
-            },
-        }
-        try compact.stop();
+        var c: Compact = .{ .out = &out.header.writer };
+        @call(.auto, write_fields, .{&c} ++ args) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
         return out.header.written();
+    }
+
+    fn place(out: *FileOutput, index: []const u8) ChunkError!Location {
+        const location: Location = .{ .offset = out.position, .length = std.math.cast(i32, index.len) orelse return error.FooterTooLarge };
+        try out.write(&.{index});
+        return location;
+    }
+
+    fn boundBytes(out: *const FileOutput, bound: Bound) []const u8 {
+        return out.bound_bytes.items[bound.start..][0..bound.len];
+    }
+
+    fn compareBounds(out: *const FileOutput, order: Order, a: Bound, b: Bound) std.math.Order {
+        return switch (order) {
+            .bytes, .decimal_bytes => compareBytes(order, out.boundBytes(a), out.boundBytes(b)),
+            else => std.math.order(a.key, b.key),
+        };
+    }
+
+    fn checksum(out: *const FileOutput, stored: [2][]const u8) ?i32 {
+        return if (out.options.checksums) @bitCast(codec.updateCrc32(codec.crc32(stored[0]), stored[1])) else null;
     }
 
     fn storeBoundOf(out: *FileOutput, leaf: Leaf, bounds: *const Bounds, is_max: bool) ChunkError!?Bound {
@@ -1397,7 +1178,10 @@ const FileOutput = struct {
             },
             .signed, .unsigned, .ieee => {
                 var buffer: [8]u8 = undefined;
-                return out.storeBound(.{ encodeKey(leaf.physical_type, leaf.order, boundKey(bounds, is_max), &buffer), &.{} }, true);
+                const key = boundKey(bounds, is_max);
+                var bound = try out.storeBound(.{ encodeKey(leaf.physical_type, leaf.order, key, &buffer), &.{} }, true) orelse return null;
+                bound.key = key;
+                return bound;
             },
         }
     }
@@ -1551,33 +1335,31 @@ const ChunkWriter = struct {
 
     pub fn begin(chunk: *ChunkWriter, out: *const FileOutput, leaf: Leaf, next: bool, rows: u64) void {
         std.debug.assert(leaf.max_definition_level <= std.math.maxInt(u8) and leaf.max_repetition_level <= std.math.maxInt(u8));
-        chunk.leaf = leaf;
-        chunk.rows = 0;
-        chunk.values = 0;
-        chunk.paged_rows = 0;
-        chunk.raw = 0;
-        chunk.encodings = .{};
+        const known = leaf.learned.chunks > 0;
+        const indexed = leaf.dictionary and !(leaf.weighs and known and leaf.learned.plain);
+        chunk.* = .{
+            .leaf = leaf,
+            .encoding = leaf.knownEncoding(),
+            .indexed = indexed,
+            .clear = known,
+            .likely_rows = rows,
+            .waits = indexed or !next,
+            .offset = if (next) out.position else null,
+            .data_offset = out.position,
+            .bounds = chunk.bounds,
+            .pages = chunk.pages,
+            .page = chunk.page,
+            .dictionary = chunk.dictionary,
+            .dictionary_bytes = chunk.dictionary_bytes,
+            .waiting = chunk.waiting,
+        };
         chunk.encodings.add(.plain);
         chunk.encodings.add(.rle);
-        chunk.encoding = leaf.knownEncoding();
         chunk.bounds.reset();
         chunk.pages.clearRetainingCapacity();
         chunk.page.clear(leaf);
         chunk.dictionary.reset(leaf.physical_type == .byte_array, leaf.width() orelse 0);
-        const learned = leaf.learned;
-        chunk.indexed = leaf.dictionary and !(leaf.weighs and learned.chunks > 0 and learned.plain);
-        chunk.clear = learned.chunks > 0;
-        chunk.weigh_at = 0;
-        chunk.tried = false;
-        chunk.dropped = false;
-        chunk.likely_rows = rows;
-        chunk.waits = chunk.indexed or !next;
-        chunk.offset = if (next) out.position else null;
-        chunk.data_offset = out.position;
-        chunk.has_dictionary = false;
         chunk.waiting.clearRetainingCapacity();
-        chunk.waiting_bytes = 0;
-        chunk.waiting_dictionary = null;
     }
 
     pub fn addRows(chunk: *ChunkWriter, out: *FileOutput, rows: FlatRows) ChunkError!void {
@@ -1637,12 +1419,12 @@ const ChunkWriter = struct {
     }
 
     fn passesBound(chunk: *const ChunkWriter, out: *const FileOutput) bool {
-        return chunk.indexed and chunk.dictionary.bytes() > out.options.max_dictionary_page_bytes;
+        return chunk.indexed and chunk.dictionary.plain.items.len > out.options.max_dictionary_page_bytes;
     }
 
     fn dictionaryRoom(chunk: *const ChunkWriter, out: *const FileOutput) usize {
         if (!chunk.indexed or chunk.leaf.width() != null) return std.math.maxInt(usize);
-        return out.options.max_dictionary_page_bytes -| chunk.dictionary.bytes();
+        return out.options.max_dictionary_page_bytes -| chunk.dictionary.plain.items.len;
     }
 
     fn leastWidth(chunk: *const ChunkWriter) usize {
@@ -1675,7 +1457,7 @@ const ChunkWriter = struct {
     }
 
     fn costOf(chunk: *const ChunkWriter, rows: FlatRows, from: usize, len: usize) Fit {
-        const nulls = if (rows.nulls == 0) 0 else len - bits_mod.count(rows.validity, rows.validity_start + from, len);
+        const nulls = if (rows.nulls == 0) 0 else len - bits.count(rows.validity, rows.validity_start + from, len);
         const present = len - nulls;
         const level: usize = @intFromBool(chunk.leaf.max_definition_level > 0);
         const least = chunk.leastWidth();
@@ -1696,7 +1478,7 @@ const ChunkWriter = struct {
             try grow(u8, &page.validity, allocator, bytes, (out.options.max_page_rows +| 7) / 8);
             page.validity.items.len = bytes;
             @memset(page.validity.items[known..], 0);
-            if (rows.nulls == 0) bits_mod.fill(page.validity.items, page.entries, rows.len, true) else bits_mod.copy(page.validity.items, page.entries, rows.validity, rows.validity_start, rows.len);
+            if (rows.nulls == 0) bits.fill(page.validity.items, page.entries, rows.len, true) else bits.copy(page.validity.items, page.entries, rows.validity, rows.validity_start, rows.len);
             page.bounds.nulls += rows.nulls;
         }
         if (present == 0) return;
@@ -1721,7 +1503,7 @@ const ChunkWriter = struct {
                     }
                     if (value.len > std.math.maxInt(i32)) return error.PageTooLarge;
                     std.mem.writeInt(u32, values[at..][0..4], @intCast(value.len), .little);
-                    encodings_mod.copyBytes(values[at + 4 ..][0..value.len], value);
+                    encodings.copyBytes(values[at + 4 ..][0..value.len], value);
                     at += 4 + value.len;
                     try chunk.observe(out, value);
                 }
@@ -1737,25 +1519,26 @@ const ChunkWriter = struct {
         const present = rows.len - rows.nulls;
         const packed_bits = try chunk.moreBits(out, present);
         if (rows.nulls == 0) {
-            bits_mod.copy(packed_bits, before, bitmap, start, present);
+            bits.copy(packed_bits, before, bitmap, start, present);
         } else {
             var to = before;
             var at: usize = 0;
             while (at < rows.len) : (at += 64) {
-                var marked = bits_mod.load64(rows.validity, rows.validity_start + at);
+                var marked = bits.load64(rows.validity, rows.validity_start + at);
                 if (rows.len - at < 64) marked &= (@as(u64, 1) << @intCast(rows.len - at)) - 1;
-                const word = bits_mod.load64(bitmap, start + at);
+                const word = bits.load64(bitmap, start + at);
                 var kept: u64 = 0;
                 var taken: u7 = 0;
                 while (marked != 0) : (marked &= marked - 1) {
                     kept |= (word >> @intCast(@ctz(marked)) & 1) << @intCast(taken);
                     taken += 1;
                 }
-                bits_mod.store(packed_bits, to, kept, taken);
+                bits.store(packed_bits, to, kept, taken);
                 to += taken;
             }
         }
-        page.bounds.addBooleans(bits_mod.count(packed_bits, before, present), present);
+        const ones = bits.count(packed_bits, before, present);
+        page.bounds.values.add(@intFromBool(ones == present), @intFromBool(ones > 0), present);
     }
 
     fn moreBits(chunk: *ChunkWriter, out: *FileOutput, more: usize) ChunkError![]u8 {
@@ -1809,7 +1592,7 @@ const ChunkWriter = struct {
     fn reach(chunk: *const ChunkWriter, records: NestedRows, from: Fit, len: usize) Fit {
         const leaf = chunk.leaf;
         const all = len == records.definition.len - from.entries;
-        const values = if (all) records.values - from.values else bits_mod.countAtLeast(records.definition[from.entries..][0..len], leaf.max_definition_level);
+        const values = if (all) records.values - from.values else bits.countAtLeast(records.definition[from.entries..][0..len], leaf.max_definition_level);
         var plain: usize = if (all) records.plain.len - from.plain else 0;
         var cost = 6 * len;
         if (leaf.width()) |width| {
@@ -1821,7 +1604,7 @@ const ChunkWriter = struct {
             };
             cost += plain;
         }
-        const rows = if (all) records.rows - from.rows else if (leaf.max_repetition_level > 0) bits_mod.countZeroLevels(records.repetition[from.entries..][0..len]) else len;
+        const rows = if (all) records.rows - from.rows else if (leaf.max_repetition_level > 0) bits.countZeroLevels(records.repetition[from.entries..][0..len]) else len;
         return .{ .entries = len, .rows = rows, .values = values, .plain = plain, .cost = cost };
     }
 
@@ -1861,7 +1644,7 @@ const ChunkWriter = struct {
         for ([_]*std.ArrayList(u8){ &page.definition, &page.repetition }, [_][]const u16{ records.definition, records.repetition }) |list, levels| {
             if (levels.len == 0) continue;
             try grow(u8, list, allocator, list.items.len + fit.entries, most);
-            bits_mod.narrowLevels(list.addManyAsSliceAssumeCapacity(fit.entries), levels[from.entries..][0..fit.entries]);
+            bits.narrowLevels(list.addManyAsSliceAssumeCapacity(fit.entries), levels[from.entries..][0..fit.entries]);
         }
         page.bounds.nulls += fit.entries - fit.values;
         if (fit.values == 0) return;
@@ -1873,7 +1656,7 @@ const ChunkWriter = struct {
                 ones += value;
                 packed_bits[i / 8] |= value << @intCast(i % 8);
             }
-            return page.bounds.addBooleans(ones, run.len);
+            return page.bounds.values.add(@intFromBool(ones == run.len), @intFromBool(ones > 0), run.len);
         }
         const fixed = chunk.leaf.width() != null;
         if (fixed or !chunk.indexed) @memcpy(try page.plain.add(allocator, run.len, chunk.mostPlain(out)), run);
@@ -1939,7 +1722,7 @@ const ChunkWriter = struct {
             const counts = out.tracksBounds() and (order == .bytes or order == .decimal_bytes);
             for (values, found[0..values.len], indices) |value, one, *index| {
                 index.* = one.index;
-                if (one.on_page and counts) page.bounds.count += 1 else try chunk.observe(out, value);
+                if (one.on_page and counts) page.bounds.values.count += 1 else try chunk.observe(out, value);
             }
         }
     };
@@ -1954,7 +1737,7 @@ const ChunkWriter = struct {
                 const width = floatWidth(chunk.leaf.physical_type).?;
                 const raw = floatBits(chunk.leaf.physical_type, value);
                 const key = totalKey(raw, width);
-                if (isNanBits(raw, width)) bounds.addNan(key) else bounds.addKey(key);
+                (if (isNanBits(raw, width)) &bounds.nans else &bounds.values).add(key, key, 1);
             },
             .signed, .unsigned => unreachable,
         }
@@ -2005,7 +1788,7 @@ const ChunkWriter = struct {
     fn weigh(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32, ahead: usize) ChunkError!enum { keep, end, drop } {
         if (!chunk.leaf.weighs or indices.len == 0) return .keep;
         const first = chunk.dictionary.earlier.count == 0;
-        const new = chunk.dictionary.len() - chunk.dictionary.earlier.count;
+        const new = chunk.dictionary.count - chunk.dictionary.earlier.count;
         const asked = if (chunk.clear) new > indices.len / 2 else chunk.values >= chunk.weigh_at;
         if (!asked) return .keep;
         if (if (ahead == 0) !first else indices.len < least_weighed) return .keep;
@@ -2023,14 +1806,14 @@ const ChunkWriter = struct {
         return if (share <= 1) .keep else if (first) .drop else .end;
     }
 
-    fn trial(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32) ChunkError!encodings_mod.DictionaryTrial {
+    fn trial(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32) ChunkError!encodings.DictionaryTrial {
         const dictionary = &chunk.dictionary;
         const earlier = dictionary.earlier;
-        const half = @max(earlier.count, encodings_mod.maxIndex(indices[0 .. (indices.len + 1) / 2]) + 1);
+        const half = @max(earlier.count, bits.largest(u32, indices[0 .. (indices.len + 1) / 2]) + 1);
         const with = try chunk.sizeAs(out, indices, .rle_dictionary, std.math.maxInt(usize));
         return .{
             .values = indices.len,
-            .new = .{ half - earlier.count, dictionary.len() - half },
+            .new = .{ half - earlier.count, dictionary.count - half },
             .plain = try chunk.sizeWithout(out),
             .indices = with,
             .added = try chunk.sizeOfAdded(out),
@@ -2087,13 +1870,19 @@ const ChunkWriter = struct {
         try out.payload.ensureTotalCapacityPrecise(6 * page.entries + 4 * indices.len + 64);
         const prefixed = out.options.page_version == .v1;
         var body: Body = .{ .encoding = encoding };
-        if (leaf.max_repetition_level > 0) body.sections.repetition = try writeLevels(&out.payload, page.repetition.items, leaf.max_repetition_level, prefixed);
+        if (leaf.max_repetition_level > 0) body.sections.repetition = try writeLevels(&out.payload, .{ .each = page.repetition.items }, leaf.max_repetition_level, prefixed);
         if (leaf.isNested()) {
-            body.sections.definition = try writeLevels(&out.payload, page.definition.items, leaf.max_definition_level, prefixed);
-        } else if (leaf.max_definition_level > 0) body.sections.definition = try chunk.writeValidity(out, prefixed);
+            body.sections.definition = try writeLevels(&out.payload, .{ .each = page.definition.items }, leaf.max_definition_level, prefixed);
+        } else if (leaf.max_definition_level > 0 and page.values == page.entries) {
+            body.sections.definition = try writeLevels(&out.payload, .{ .present = page.entries }, 1, prefixed);
+        } else if (leaf.max_definition_level > 0) {
+            try page.definition.resize(out.allocator, page.entries);
+            bits.spread(page.definition.items, page.validity.items, 0);
+            body.sections.definition = try writeLevels(&out.payload, .{ .each = page.definition.items }, 1, prefixed);
+        }
         if (!prefixed) body.prefix = body.sections.repetition + body.sections.definition;
         if (indices.len > 0) {
-            try encodings_mod.encodeIndices(&out.payload.writer, indices, chunk.dictionary.len());
+            try encodings.encodeIndices(&out.payload.writer, indices, chunk.dictionary.count);
         } else if (encoding != .plain) try chunk.encodeValues(out, encoding);
         body.size = out.payload.written().len + if (encoding == .plain) page.plain.len() else 0;
         return body;
@@ -2110,7 +1899,7 @@ const ChunkWriter = struct {
         var at: usize = 0;
         for (indices) |index| {
             const value = chunk.dictionary.plainOf(index);
-            encodings_mod.copyBytes(values[at..][0..value.len], value);
+            encodings.copyBytes(values[at..][0..value.len], value);
             at += value.len;
         }
     }
@@ -2132,14 +1921,26 @@ const ChunkWriter = struct {
         if (indices.len > 0 and leaf.width() == null) page.plain.list.clearAndFree(out.allocator) else if (encoding != .plain) page.plain.list.clearRetainingCapacity();
         const compresses = leaf.compression.codec != .uncompressed;
         const stored: [2][]const u8 = if (kept) .{ form.stored.items, &.{} } else if (compresses) .{ try chunk.compressed(out, body), &.{} } else .{ out.payload.written(), page.plain.bytes() };
-        const header = try out.pageHeader(.data, .{ .entries = page.entries, .rows = page.rows, .nulls = page.bounds.nulls, .encoding = encoding, .sections = body.sections, .compressed = compresses }, body.size, stored);
-        try chunk.addRaw(header.len + body.size);
+        const header = try out.describe(PageHeader.write, .{PageHeader{
+            .kind = if (out.options.page_version == .v2) .data_page_v2 else .data_page,
+            .uncompressed = try pageSize(body.size),
+            .stored = try pageSize(stored[0].len + stored[1].len),
+            .checksum = out.checksum(stored),
+            .entries = try pageSize(page.entries),
+            .rows = try pageSize(page.rows),
+            .nulls = try pageSize(page.bounds.nulls),
+            .encoding = encoding,
+            .definition = try pageSize(body.sections.definition),
+            .repetition = try pageSize(body.sections.repetition),
+            .compressed = compresses,
+        }});
+        try addSize(&chunk.raw, header.len + body.size);
         chunk.encodings.add(encoding);
         const size = header.len + stored[0].len + stored[1].len;
         try chunk.recordPage(out, if (chunk.waits) chunk.waiting_bytes else out.position, size);
         const parts = [_][]const u8{ header, stored[0], stored[1] };
         if (chunk.waits) {
-            const span = try storeParts(out, &parts);
+            const span = try out.storeParts(&parts);
             const last = chunk.waiting.items.len -% 1;
             if (chunk.waiting.items.len > 0 and chunk.waiting.items[last].at + chunk.waiting.items[last].len == span.at) {
                 chunk.waiting.items[last].len += span.len;
@@ -2154,7 +1955,7 @@ const ChunkWriter = struct {
     fn endDictionary(chunk: *ChunkWriter, out: *FileOutput) ChunkError!void {
         chunk.indexed = false;
         chunk.encoding = chunk.leaf.knownEncoding();
-        if (chunk.offset != null) try chunk.place(out) else chunk.waiting_dictionary = try storeParts(out, &try chunk.dictionaryPage(out));
+        if (chunk.offset != null) try chunk.place(out) else chunk.waiting_dictionary = try out.storeParts(&try chunk.dictionaryPage(out));
         chunk.freeDictionary(out.allocator);
     }
 
@@ -2162,30 +1963,17 @@ const ChunkWriter = struct {
         std.debug.assert(chunk.waits);
         chunk.offset = out.position;
         if (chunk.waiting_dictionary) |span| {
-            try chunk.copyWaiting(out, span);
+            try out.takeStored(span);
             chunk.has_dictionary = true;
-        } else if (chunk.dictionary.len() > 0) {
+        } else if (chunk.dictionary.count > 0) {
             try out.write(&try chunk.dictionaryPage(out));
             chunk.has_dictionary = true;
         }
         chunk.data_offset = out.position;
-        for (chunk.pages.items) |*entry| entry.offset = std.math.add(u64, entry.offset, out.position) catch return error.FooterTooLarge;
-        for (chunk.waiting.items) |span| try chunk.copyWaiting(out, span);
+        for (chunk.pages.items) |*entry| entry.offset += out.position;
+        for (chunk.waiting.items) |span| try out.takeStored(span);
         chunk.waiting.clearRetainingCapacity();
         chunk.waits = false;
-    }
-
-    fn copyWaiting(chunk: *const ChunkWriter, out: *FileOutput, span: PageStore.Span) ChunkError!void {
-        _ = chunk;
-        out.position = std.math.add(u64, out.position, span.len) catch return error.FooterTooLarge;
-        if (out.position > std.math.maxInt(i64)) return error.FooterTooLarge;
-        try out.store.write(out.sink, span);
-    }
-
-    fn storeParts(out: *FileOutput, parts: []const []const u8) ChunkError!PageStore.Span {
-        const at = out.store.len;
-        for (parts) |part| try out.store.append(out.allocator, part);
-        return .{ .at = at, .len = out.store.len - at };
     }
 
     fn dictionaryPage(chunk: *ChunkWriter, out: *FileOutput) ChunkError![2][]const u8 {
@@ -2194,8 +1982,8 @@ const ChunkWriter = struct {
         const kept = &out.kept.dictionary;
         const is_kept = if (kept.body) |body| body.size == values.len else false;
         const stored = if (is_kept) kept.stored.items else if (compression.codec == .uncompressed) values else try out.compress(compression, values, .{}, 0);
-        const header = try out.pageHeader(.dictionary, .{ .entries = chunk.dictionary.len() }, values.len, .{ stored, &.{} });
-        try chunk.addRaw(header.len + values.len);
+        const header = try out.describe(PageHeader.write, .{PageHeader{ .kind = .dictionary_page, .uncompressed = try pageSize(values.len), .stored = try pageSize(stored.len), .checksum = out.checksum(.{ stored, &.{} }), .entries = try pageSize(chunk.dictionary.count) }});
+        try addSize(&chunk.raw, header.len + values.len);
         return .{ header, stored };
     }
 
@@ -2210,9 +1998,9 @@ const ChunkWriter = struct {
         const learned = &chunk.leaf.learned;
         if (chunk.tried) learned.* = .{ .chunks = Learned.most_chunks, .plain = chunk.dropped, .encoding = chunk.encoding } else learned.chunks -|= 1;
         const bounds = &chunk.bounds;
-        const stats: ?ChunkStats = if (!out.options.statistics) null else if (bounds.count == 0 and bounds.nans == 0) .{ .nulls = bounds.nulls, .nans = 0, .min = null, .max = null } else .{
+        const stats: ?ChunkStats = if (!out.options.statistics) null else if (bounds.isEmpty()) .{ .nulls = bounds.nulls, .nans = 0, .min = null, .max = null } else .{
             .nulls = bounds.nulls,
-            .nans = bounds.nans,
+            .nans = bounds.nans.count,
             .min = try out.storeBoundOf(chunk.leaf, bounds, false),
             .max = try out.storeBoundOf(chunk.leaf, bounds, true),
         };
@@ -2232,25 +2020,18 @@ const ChunkWriter = struct {
         });
     }
 
-    fn addRaw(chunk: *ChunkWriter, bytes: usize) ChunkError!void {
-        chunk.raw = std.math.add(u64, chunk.raw, bytes) catch return error.FooterTooLarge;
-        if (chunk.raw > std.math.maxInt(i64)) return error.FooterTooLarge;
-    }
-
     fn recordPage(chunk: *ChunkWriter, out: *FileOutput, offset: u64, size: u64) ChunkError!void {
         const page = &chunk.page;
         const leaf = chunk.leaf;
         if (out.options.page_index and leaf.order != .none) {
             const bounds = &page.bounds;
-            var entry: PageEntry = .{ .offset = offset, .size = size, .first_row = chunk.paged_rows, .nulls = bounds.nulls, .null_page = bounds.count == 0 and bounds.nans == 0, .valid = true };
+            var entry: PageEntry = .{ .offset = offset, .size = try pageSize(size), .first_row = chunk.paged_rows, .nulls = bounds.nulls, .null_page = bounds.isEmpty(), .valid = true };
             if (!entry.null_page) {
                 const lo = try out.storeBoundOf(leaf, bounds, false);
                 const hi = if (lo != null) try out.storeBoundOf(leaf, bounds, true) else null;
                 entry.valid = hi != null;
                 entry.lo = lo orelse .{};
                 entry.hi = hi orelse .{};
-                entry.lo_key = boundKey(bounds, false);
-                entry.hi_key = boundKey(bounds, true);
             }
             if (out.indexed_pages * @sizeOf(PageEntry) + out.bound_bytes.items.len >= out.options.max_footer_bytes) return error.FooterTooLarge;
             try chunk.pages.append(out.allocator, entry);
@@ -2258,15 +2039,6 @@ const ChunkWriter = struct {
         }
         chunk.paged_rows += page.rows;
         try chunk.bounds.merge(out.allocator, leaf.order, &page.bounds);
-    }
-
-    fn writeValidity(chunk: *ChunkWriter, out: *FileOutput, prefixed: bool) ChunkError!usize {
-        const page = &chunk.page;
-        if (page.values == page.entries) return writeLevelRun(&out.payload, 1, page.entries, 1, prefixed);
-        out.levels.clearRetainingCapacity();
-        try out.levels.ensureTotalCapacityPrecise(out.allocator, page.entries);
-        for (0..page.entries) |i| out.levels.appendAssumeCapacity(@intFromBool(bits_mod.get(page.validity.items, i)));
-        return writeLevels(&out.payload, out.levels.items, 1, prefixed);
     }
 
     fn encodeValues(chunk: *ChunkWriter, out: *FileOutput, encoding: metadata.Encoding) ChunkError!void {
@@ -2282,83 +2054,87 @@ const ChunkWriter = struct {
                     const values = try allocator.alloc(Value, count_of);
                     defer allocator.free(values);
                     for (values, 0..) |*value, i| value.* = std.mem.readInt(Value, plain[i * @sizeOf(Value) ..][0..@sizeOf(Value)], .little);
-                    try encodings_mod.encodeBinaryPacked(Value, writer, values);
+                    try encodings.encodeBinaryPacked(Value, writer, values);
                 },
                 else => unreachable,
             },
-            .delta_length_byte_array => try encodings_mod.encodeLengthByteArray(allocator, writer, plain, count_of),
-            .delta_byte_array => if (chunk.leaf.physical_type == .fixed_len_byte_array)
-                try encodings_mod.encodeFixedByteArray(allocator, writer, plain, chunk.leaf.type_length, count_of)
-            else
-                try encodings_mod.encodeByteArray(allocator, writer, plain, count_of),
-            .byte_stream_split => try encodings_mod.encodeByteStreamSplit(allocator, writer, plain, chunk.leaf.width().?),
-            .rle => try encodings_mod.encodeBooleans(allocator, &out.payload, plain, count_of),
+            .delta_length_byte_array => try encodings.encodeLengthByteArray(allocator, writer, plain, count_of),
+            .delta_byte_array => try encodings.encodeByteArray(allocator, writer, plain, count_of, chunk.leaf.width()),
+            .byte_stream_split => try encodings.encodeByteStreamSplit(allocator, writer, plain, chunk.leaf.width().?),
+            .rle => try encodings.encodeBooleans(allocator, &out.payload, plain, count_of),
             else => unreachable,
         }
     }
 };
 
-const OpenGroup = struct {
-    chunks: []ChunkWriter,
-    rows: u64 = 0,
+const PageHeader = struct {
+    kind: metadata.PageType,
+    uncompressed: i32,
+    stored: i32,
+    checksum: ?i32,
+    entries: i32,
+    rows: i32 = 0,
+    nulls: i32 = 0,
+    encoding: metadata.Encoding = .plain,
+    definition: i32 = 0,
+    repetition: i32 = 0,
+    compressed: bool = false,
 
-    pub fn init(out: *const FileOutput, leaves: []const Leaf) error{OutOfMemory}!OpenGroup {
-        const group: OpenGroup = .{ .chunks = try out.allocator.alloc(ChunkWriter, leaves.len) };
-        for (group.chunks, leaves, 0..) |*chunk, leaf, i| {
-            chunk.* = .{};
-            chunk.begin(out, leaf, i == 0, 0);
+    fn write(c: *Compact, header: PageHeader) std.Io.Writer.Error!void {
+        try c.put(1, header.kind);
+        try c.put(2, header.uncompressed);
+        try c.put(3, header.stored);
+        try c.put(4, header.checksum);
+        switch (header.kind) {
+            .data_page => {
+                try c.field(5, .@"struct");
+                try c.put(1, header.entries);
+                try c.put(2, header.encoding);
+                try c.put(3, metadata.Encoding.rle);
+                try c.put(4, metadata.Encoding.rle);
+            },
+            .dictionary_page => {
+                try c.field(7, .@"struct");
+                try c.put(1, header.entries);
+                try c.put(2, header.encoding);
+            },
+            else => {
+                try c.field(8, .@"struct");
+                try c.put(1, header.entries);
+                try c.put(2, header.nulls);
+                try c.put(3, header.rows);
+                try c.put(4, header.encoding);
+                try c.put(5, header.definition);
+                try c.put(6, header.repetition);
+                try c.put(7, header.compressed);
+            },
         }
-        return group;
-    }
-
-    pub fn deinit(group: *OpenGroup, allocator: std.mem.Allocator) void {
-        for (group.chunks) |*chunk| chunk.deinit(allocator);
-        allocator.free(group.chunks);
-        group.* = undefined;
-    }
-
-    pub fn finish(group: *OpenGroup, out: *FileOutput) ChunkError!void {
-        try out.reserveGroup(group.chunks.len);
-        for (group.chunks) |*chunk| {
-            try chunk.finish(out);
-            chunk.release(out.allocator);
-        }
-        try out.endGroup(group.rows, group.chunks.len);
-        for (group.chunks, 0..) |*chunk, i| chunk.begin(out, chunk.leaf, i == 0, group.rows);
-        group.rows = 0;
+        try c.stop();
+        try c.stop();
     }
 };
+
+fn addSize(total: *u64, more: u64) error{FooterTooLarge}!void {
+    if (more > std.math.maxInt(i64) - total.*) return error.FooterTooLarge;
+    total.* += more;
+}
 
 fn pageSize(value: anytype) error{PageTooLarge}!i32 {
     return std.math.cast(i32, value) orelse error.PageTooLarge;
 }
 
-fn writeLevels(payload: *std.Io.Writer.Allocating, levels: []const u8, maximum: u16, prefixed: bool) ChunkError!usize {
-    const section = try beginLevels(payload, prefixed);
-    try encodings_mod.encodeHybrid(u8, &payload.writer, levels, encodings_mod.bitWidth(maximum));
-    return finishLevels(payload, section, prefixed);
-}
-
-fn writeLevelRun(payload: *std.Io.Writer.Allocating, level: u16, count: usize, maximum: u16, prefixed: bool) ChunkError!usize {
-    const section = try beginLevels(payload, prefixed);
-    try encodings_mod.encodeHybridRun(&payload.writer, level, count, encodings_mod.bitWidth(maximum));
-    return finishLevels(payload, section, prefixed);
-}
-
-const LevelSection = struct { start: usize, body: usize };
-
-fn beginLevels(payload: *std.Io.Writer.Allocating, prefixed: bool) ChunkError!LevelSection {
+fn writeLevels(payload: *std.Io.Writer.Allocating, levels: union(enum) { each: []const u8, present: usize }, maximum: u16, prefixed: bool) ChunkError!usize {
     const start = payload.written().len;
     if (prefixed) try payload.writer.writeInt(u32, 0, .little);
-    return .{ .start = start, .body = payload.written().len };
-}
-
-fn finishLevels(payload: *std.Io.Writer.Allocating, section: LevelSection, prefixed: bool) ChunkError!usize {
-    if (prefixed) {
-        const length = std.math.cast(u32, payload.written().len - section.body) orelse return error.PageTooLarge;
-        std.mem.writeInt(u32, payload.written()[section.start..][0..4], length, .little);
+    const body = payload.written().len;
+    const width = encodings.bitWidth(maximum);
+    switch (levels) {
+        .each => |list| try encodings.encodeHybrid(u8, &payload.writer, list, width),
+        .present => |count| try encodings.encodeHybridRun(&payload.writer, maximum, count, width),
     }
-    return payload.written().len - section.start;
+    const end = payload.written().len;
+    if (prefixed) std.mem.writeInt(u32, payload.written()[start..][0..4], std.math.cast(u32, end - body) orelse return error.PageTooLarge, .little);
+    return end - start;
 }
 
 fn packPresent(dst: []u8, slots: []const u8, width: usize, validity: []const u8, start: usize, len: usize) void {
@@ -2373,7 +2149,7 @@ inline fn packWidth(dst: []u8, slots: []const u8, width: usize, validity: []cons
     var from: usize = 0;
     while (from < len) : (from += 64) {
         const count = @min(64, len - from);
-        var marked = bits_mod.load64(validity, start + from);
+        var marked = bits.load64(validity, start + from);
         if (count < 64) marked &= (@as(u64, 1) << @intCast(count)) - 1;
         if (marked == std.math.maxInt(u64)) {
             @memcpy(dst[to..][0 .. 64 * width], slots[from * width ..][0 .. 64 * width]);
@@ -2394,25 +2170,32 @@ const Order = enum { signed, unsigned, ieee, bytes, decimal_bytes, none };
 
 const sign_bit: u64 = 1 << 63;
 
-const Bound = struct { start: usize = 0, len: usize = 0, exact: bool = true };
+const Bound = struct { start: usize = 0, len: usize = 0, exact: bool = true, key: u64 = 0 };
 
-const Bounds = struct {
-    nulls: u64 = 0,
-    nans: u64 = 0,
+const Range = struct {
     count: u64 = 0,
     lo: u64 = 0,
     hi: u64 = 0,
-    nan_lo: u64 = 0,
-    nan_hi: u64 = 0,
+
+    inline fn add(range: *Range, lo: u64, hi: u64, count: u64) void {
+        if (count == 0) return;
+        range.lo = if (range.count == 0) lo else @min(range.lo, lo);
+        range.hi = if (range.count == 0) hi else @max(range.hi, hi);
+        range.count += count;
+    }
+};
+
+const Bounds = struct {
+    nulls: u64 = 0,
+    values: Range = .{},
+    nans: Range = .{},
     lo_bytes: std.ArrayList(u8) = .empty,
     hi_bytes: std.ArrayList(u8) = .empty,
     lo_key: u128 = 0,
     hi_key: u128 = 0,
 
     pub fn reset(bounds: *Bounds) void {
-        bounds.nulls = 0;
-        bounds.nans = 0;
-        bounds.count = 0;
+        bounds.* = .{ .lo_bytes = bounds.lo_bytes, .hi_bytes = bounds.hi_bytes };
         bounds.lo_bytes.clearRetainingCapacity();
         bounds.hi_bytes.clearRetainingCapacity();
     }
@@ -2422,77 +2205,44 @@ const Bounds = struct {
         bounds.hi_bytes.deinit(allocator);
     }
 
-    pub inline fn addKey(bounds: *Bounds, key: u64) void {
-        if (bounds.count == 0) {
-            bounds.lo = key;
-            bounds.hi = key;
-        } else {
-            bounds.lo = @min(bounds.lo, key);
-            bounds.hi = @max(bounds.hi, key);
-        }
-        bounds.count += 1;
-    }
-
-    pub inline fn addNan(bounds: *Bounds, key: u64) void {
-        if (bounds.nans == 0) {
-            bounds.nan_lo = key;
-            bounds.nan_hi = key;
-        } else {
-            bounds.nan_lo = @min(bounds.nan_lo, key);
-            bounds.nan_hi = @max(bounds.nan_hi, key);
-        }
-        bounds.nans += 1;
+    fn isEmpty(bounds: *const Bounds) bool {
+        return bounds.values.count == 0 and bounds.nans.count == 0;
     }
 
     pub fn addRun(bounds: *Bounds, physical: metadata.PhysicalType, order: Order, bytes: []const u8) void {
         switch (physical) {
-            .int32 => {
-                const flip: u32 = if (order == .signed) 1 << 31 else 0;
-                const run = integerRange(u32, bytes, flip) orelse return;
-                const signed = order == .signed;
-                bounds.addRange(if (signed) signedKey(@as(i32, @bitCast(run.lo ^ flip))) else run.lo, if (signed) signedKey(@as(i32, @bitCast(run.hi ^ flip))) else run.hi, bytes.len / 4);
-            },
-            .int64 => {
-                const run = integerRange(u64, bytes, if (order == .signed) sign_bit else 0) orelse return;
-                bounds.addRange(run.lo, run.hi, bytes.len / 8);
-            },
+            .int32 => bounds.addIntegers(u32, order, bytes),
+            .int64 => bounds.addIntegers(u64, order, bytes),
             .float => bounds.addFloats(u32, bytes),
             .double => bounds.addFloats(u64, bytes),
             else => unreachable,
         }
     }
 
-    pub fn addBooleans(bounds: *Bounds, ones: usize, count: usize) void {
-        if (count > 0) bounds.addRange(@intFromBool(ones == count), @intFromBool(ones > 0), count);
-    }
-
-    fn addRange(bounds: *Bounds, lo: u64, hi: u64, count: u64) void {
-        bounds.lo = if (bounds.count == 0) lo else @min(bounds.lo, lo);
-        bounds.hi = if (bounds.count == 0) hi else @max(bounds.hi, hi);
-        bounds.count += count;
+    fn addIntegers(bounds: *Bounds, comptime Bits: type, order: Order, bytes: []const u8) void {
+        const range = integerRange(Bits, bytes, signOf(Bits, order));
+        bounds.values.add(range.lo, range.hi, bytes.len / @sizeOf(Bits));
     }
 
     fn addFloats(bounds: *Bounds, comptime Bits: type, bytes: []const u8) void {
-        const run = floatRange(Bits, bytes);
-        const total = bytes.len / @sizeOf(Bits);
-        if (run.nans < total) bounds.addRange(run.lo, run.hi, total - run.nans);
-        if (run.nans == 0) return;
-        bounds.nan_lo = if (bounds.nans == 0) run.nan_lo else @min(bounds.nan_lo, run.nan_lo);
-        bounds.nan_hi = if (bounds.nans == 0) run.nan_hi else @max(bounds.nan_hi, run.nan_hi);
-        bounds.nans += run.nans;
+        const range = floatRange(Bits, bytes);
+        bounds.values.add(range.lo, range.hi, bytes.len / @sizeOf(Bits) - range.nans);
+        bounds.nans.add(range.nan_lo, range.nan_hi, range.nans);
     }
 
     pub fn addBytes(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, value: []const u8) error{OutOfMemory}!void {
-        defer bounds.count += 1;
-        const first = bounds.count == 0;
+        defer bounds.values.count += 1;
+        const first = bounds.values.count == 0;
         const key = leadingKey(order, value);
         const keyed = !first and (order == .bytes or (value.len == bounds.lo_bytes.items.len and value.len == bounds.hi_bytes.items.len));
         if (keyed and key > bounds.lo_key and key < bounds.hi_key) return;
         if (first or (if (keyed and key != bounds.lo_key) key < bounds.lo_key else compareBytes(order, value, bounds.lo_bytes.items) == .lt)) {
-            try bounds.setLow(allocator, order, value);
+            try replace(allocator, &bounds.lo_bytes, value);
+            bounds.lo_key = key;
         }
         if (first or (if (keyed and key != bounds.hi_key) key > bounds.hi_key else compareBytes(order, value, bounds.hi_bytes.items) == .gt)) {
-            try bounds.setHigh(allocator, order, value);
+            try replace(allocator, &bounds.hi_bytes, value);
+            bounds.hi_key = key;
         }
     }
 
@@ -2503,84 +2253,55 @@ const Bounds = struct {
         var hi: u64 = 0;
         var at: usize = 0;
         while (at < values.len) : (at += width) {
-            const key = @byteSwap(loadBytes(values, at, width)) ^ flip;
+            const key = @byteSwap(bits.loadBytes(values, at, width)) ^ flip;
             lo = @min(lo, key);
             hi = @max(hi, key);
         }
-        const count = bounds.count + values.len / width;
+        const count = bounds.values.count + values.len / width;
         for ([_]u64{ lo, hi }) |key| {
-            var value: [8]u8 = undefined;
-            std.mem.writeInt(u64, &value, key ^ flip, .big);
+            const value = std.mem.toBytes(std.mem.nativeToBig(u64, key ^ flip));
             try bounds.addBytes(allocator, order, value[0..width]);
         }
-        bounds.count = count;
-    }
-
-    fn setLow(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, value: []const u8) error{OutOfMemory}!void {
-        bounds.lo_bytes.clearRetainingCapacity();
-        try bounds.lo_bytes.appendSlice(allocator, value);
-        bounds.lo_key = leadingKey(order, value);
-    }
-
-    fn setHigh(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, value: []const u8) error{OutOfMemory}!void {
-        bounds.hi_bytes.clearRetainingCapacity();
-        try bounds.hi_bytes.appendSlice(allocator, value);
-        bounds.hi_key = leadingKey(order, value);
+        bounds.values.count = count;
     }
 
     pub fn merge(bounds: *Bounds, allocator: std.mem.Allocator, order: Order, page: *const Bounds) error{OutOfMemory}!void {
         bounds.nulls += page.nulls;
-        if (page.nans > 0) {
-            if (bounds.nans == 0) {
-                bounds.nan_lo = page.nan_lo;
-                bounds.nan_hi = page.nan_hi;
-            } else {
-                bounds.nan_lo = @min(bounds.nan_lo, page.nan_lo);
-                bounds.nan_hi = @max(bounds.nan_hi, page.nan_hi);
-            }
-        }
-        bounds.nans += page.nans;
-        if (page.count == 0) return;
-        switch (order) {
-            .bytes, .decimal_bytes => {
-                if (bounds.count == 0 or compareBytes(order, page.lo_bytes.items, bounds.lo_bytes.items) == .lt) {
-                    try bounds.setLow(allocator, order, page.lo_bytes.items);
-                }
-                if (bounds.count == 0 or compareBytes(order, page.hi_bytes.items, bounds.hi_bytes.items) == .gt) {
-                    try bounds.setHigh(allocator, order, page.hi_bytes.items);
-                }
-            },
-            else => {
-                if (bounds.count == 0) {
-                    bounds.lo = page.lo;
-                    bounds.hi = page.hi;
-                } else {
-                    bounds.lo = @min(bounds.lo, page.lo);
-                    bounds.hi = @max(bounds.hi, page.hi);
-                }
-            },
-        }
-        bounds.count += page.count;
+        bounds.nans.add(page.nans.lo, page.nans.hi, page.nans.count);
+        if (page.values.count == 0) return;
+        if (order != .bytes and order != .decimal_bytes) return bounds.values.add(page.values.lo, page.values.hi, page.values.count);
+        const count = bounds.values.count + page.values.count;
+        try bounds.addBytes(allocator, order, page.lo_bytes.items);
+        try bounds.addBytes(allocator, order, page.hi_bytes.items);
+        bounds.values.count = count;
     }
 };
 
+fn replace(allocator: std.mem.Allocator, list: *std.ArrayList(u8), value: []const u8) error{OutOfMemory}!void {
+    list.clearRetainingCapacity();
+    try list.appendSlice(allocator, value);
+}
+
+fn signOf(comptime Bits: type, order: Order) Bits {
+    return if (order == .signed) 1 << (@bitSizeOf(Bits) - 1) else 0;
+}
+
 fn leadingKey(order: Order, value: []const u8) u128 {
-    const key = bits_mod.shortKey(value);
+    const key = bits.shortKey(value);
     return if (order == .decimal_bytes) key ^ (1 << 127) else key;
 }
 
 const run_step = 64;
 
-fn integerRange(comptime Bits: type, bytes: []const u8, flip: Bits) ?struct { lo: Bits, hi: Bits } {
+fn integerRange(comptime Bits: type, bytes: []const u8, flip: Bits) struct { lo: Bits, hi: Bits } {
     const width = @sizeOf(Bits);
-    if (bytes.len < width) return null;
     const lanes = run_step / width;
     const Keys = @Vector(lanes, Bits);
     var lows: Keys = @splat(std.math.maxInt(Bits));
     var highs: Keys = @splat(0);
     var at: usize = 0;
     while (at + run_step <= bytes.len) : (at += run_step) {
-        const keys = loadAs(Keys, bytes[at..][0..run_step]) ^ @as(Keys, @splat(flip));
+        const keys = bits.loadAs(Keys, bytes[at..][0..run_step]) ^ @as(Keys, @splat(flip));
         lows = @min(lows, keys);
         highs = @max(highs, keys);
     }
@@ -2616,7 +2337,7 @@ fn floatRange(comptime Bits: type, bytes: []const u8) struct { lo: Bits, hi: Bit
             while (filled < run_step) : (filled += width) @memcpy(padded[filled..][0..width], rest[rest.len - width ..]);
             break :blk &padded;
         };
-        const raw = loadAs(Keys, step);
+        const raw = bits.loadAs(Keys, step);
         const negative = raw >= @as(Keys, @splat(sign));
         const keys = @select(Bits, negative, ~raw, raw | @as(Keys, @splat(sign)));
         const nan = (raw & @as(Keys, @splat(sign - 1))) > @as(Keys, @splat(infinity));
@@ -2635,8 +2356,8 @@ fn floatRange(comptime Bits: type, bytes: []const u8) struct { lo: Bits, hi: Bit
 }
 
 fn boundKey(bounds: *const Bounds, is_max: bool) u64 {
-    if (bounds.count == 0) return if (is_max) bounds.nan_hi else bounds.nan_lo;
-    return if (is_max) bounds.hi else bounds.lo;
+    const range = if (bounds.values.count > 0) bounds.values else bounds.nans;
+    return if (is_max) range.hi else range.lo;
 }
 
 fn shorten(value: []const u8, limit: usize, text: bool, is_max: bool, raised: *[4]u8) ?[2][]const u8 {
@@ -2662,7 +2383,7 @@ fn raise(last: []const u8, text: bool, buffer: *[4]u8) ?[]const u8 {
     var i = last.len - 1;
     while (i > 0 and next[i] == 0xbf) : (i -= 1) next[i] = 0x80;
     next[i] +%= 1;
-    return if (if (text) bits_mod.isUtf8(next) else next[0] != 0) next else null;
+    return if (if (text) bits.isUtf8(next) else next[0] != 0) next else null;
 }
 
 const ChunkStats = struct {
@@ -2672,7 +2393,22 @@ const ChunkStats = struct {
     max: ?Bound,
 };
 
-fn fieldOrder(physical: metadata.PhysicalType) Order {
+fn orderOf(node: metadata.SchemaNode, physical: metadata.PhysicalType) Order {
+    const integer = physical == .int32 or physical == .int64;
+    const bytes = physical == .byte_array or physical == .fixed_len_byte_array;
+    const decimal: Order = if (integer) .signed else if (bytes) .decimal_bytes else .none;
+    if (node.logical_type) |logical| switch (logical) {
+        .integer => |known| if (integer and !known.signed) return .unsigned,
+        .decimal => return decimal,
+        .float16 => if (physical == .fixed_len_byte_array) return .ieee,
+        .unknown => return .none,
+        else => {},
+    } else if (node.converted_type) |converted| switch (converted) {
+        .uint_8, .uint_16, .uint_32, .uint_64 => if (integer) return .unsigned,
+        .decimal => return decimal,
+        .interval => return .none,
+        else => {},
+    };
     return switch (physical) {
         .boolean => .unsigned,
         .int32, .int64 => .signed,
@@ -2680,44 +2416,6 @@ fn fieldOrder(physical: metadata.PhysicalType) Order {
         .byte_array, .fixed_len_byte_array => .bytes,
         else => .none,
     };
-}
-
-fn leafOrder(node: metadata.SchemaNode, physical: metadata.PhysicalType) Order {
-    const base = fieldOrder(physical);
-    if (node.logical_type) |logical| return switch (logical) {
-        .integer => |integer| integerOrder(integer.signed, physical),
-        .decimal => decimalOrder(physical),
-        .float16 => if (physical == .fixed_len_byte_array) .ieee else base,
-        .unknown => .none,
-        else => base,
-    };
-    if (node.converted_type) |converted| return switch (converted) {
-        .uint_8, .uint_16, .uint_32, .uint_64 => integerOrder(false, physical),
-        .int_8, .int_16, .int_32, .int_64 => integerOrder(true, physical),
-        .decimal => decimalOrder(physical),
-        .interval => .none,
-        else => base,
-    };
-    return base;
-}
-
-fn integerOrder(signed: bool, physical: metadata.PhysicalType) Order {
-    return switch (physical) {
-        .int32, .int64 => if (signed) .signed else .unsigned,
-        else => fieldOrder(physical),
-    };
-}
-
-fn decimalOrder(physical: metadata.PhysicalType) Order {
-    return switch (physical) {
-        .int32, .int64 => .signed,
-        .byte_array, .fixed_len_byte_array => .decimal_bytes,
-        else => .none,
-    };
-}
-
-fn signedKey(value: i64) u64 {
-    return @as(u64, @bitCast(value)) ^ sign_bit;
 }
 
 fn floatWidth(physical: metadata.PhysicalType) ?u7 {
@@ -2767,11 +2465,11 @@ fn encodeKey(physical: metadata.PhysicalType, order: Order, key: u64, out: *[8]u
             return out[0..1];
         },
         .int32 => {
-            std.mem.writeInt(u32, out[0..4], @truncate(key), .little);
+            std.mem.writeInt(u32, out[0..4], @as(u32, @truncate(key)) ^ signOf(u32, order), .little);
             return out[0..4];
         },
         .int64 => {
-            std.mem.writeInt(u64, out, if (order == .signed) key ^ sign_bit else key, .little);
+            std.mem.writeInt(u64, out, key ^ signOf(u64, order), .little);
             return out[0..8];
         },
         .float => {
@@ -2817,7 +2515,7 @@ fn compareSignedBigEndian(a: []const u8, b: []const u8) std.math.Order {
 // --- Tests ---
 
 fn testIntPage(low: i64, high: i64) PageEntry {
-    return .{ .offset = 0, .size = 0, .first_row = 0, .nulls = 0, .null_page = false, .valid = true, .lo_key = signedKey(low), .hi_key = signedKey(high) };
+    return .{ .offset = 0, .size = 0, .first_row = 0, .nulls = 0, .null_page = false, .valid = true, .lo = .{ .key = @as(u64, @bitCast(low)) ^ sign_bit }, .hi = .{ .key = @as(u64, @bitCast(high)) ^ sign_bit } };
 }
 
 test "[unit] - [page index]: boundary order is ascending, descending, or unordered" {
@@ -2827,11 +2525,11 @@ test "[unit] - [page index]: boundary order is ascending, descending, or unorder
     defer writer.deinit();
     const null_page: PageEntry = .{ .offset = 0, .size = 0, .first_row = 0, .nulls = 2, .null_page = true, .valid = true };
 
-    try std.testing.expectEqual(@as(i32, 1), boundaryOrder(&writer, &.{ testIntPage(1, 2), testIntPage(2, 5), testIntPage(5, 9) }, .signed));
-    try std.testing.expectEqual(@as(i32, 2), boundaryOrder(&writer, &.{ testIntPage(5, 9), testIntPage(2, 5), testIntPage(1, 2) }, .signed));
-    try std.testing.expectEqual(@as(i32, 0), boundaryOrder(&writer, &.{ testIntPage(1, 9), testIntPage(2, 3) }, .signed));
-    try std.testing.expectEqual(@as(i32, 1), boundaryOrder(&writer, &.{ testIntPage(1, 2), null_page, testIntPage(2, 5) }, .signed));
-    try std.testing.expectEqual(@as(i32, 0), boundaryOrder(&writer, &.{null_page}, .signed));
+    try std.testing.expectEqual(@as(i32, 1), boundaryOrder(&writer.output, &.{ testIntPage(1, 2), testIntPage(2, 5), testIntPage(5, 9) }, .signed));
+    try std.testing.expectEqual(@as(i32, 2), boundaryOrder(&writer.output, &.{ testIntPage(5, 9), testIntPage(2, 5), testIntPage(1, 2) }, .signed));
+    try std.testing.expectEqual(@as(i32, 0), boundaryOrder(&writer.output, &.{ testIntPage(1, 9), testIntPage(2, 3) }, .signed));
+    try std.testing.expectEqual(@as(i32, 1), boundaryOrder(&writer.output, &.{ testIntPage(1, 2), null_page, testIntPage(2, 5) }, .signed));
+    try std.testing.expectEqual(@as(i32, 0), boundaryOrder(&writer.output, &.{null_page}, .signed));
 }
 
 test "[failure] - [page header]: a size past the i32 header field is refused" {
@@ -2867,9 +2565,9 @@ test "[unit] - [page store]: blocks that no page is in make room for a dictionar
 fn expectHybrid(levels: []const u16, bit_width: u8, expected: []const u8) !void {
     var buf: [256]u8 = undefined;
     var out = std.Io.Writer.fixed(&buf);
-    try encodings_mod.encodeHybrid(u16, &out, levels, bit_width);
+    try encodings.encodeHybrid(u16, &out, levels, bit_width);
     try std.testing.expectEqualSlices(u8, expected, out.buffered());
-    var decoder = try encodings_mod.RleDecoder.init(out.buffered(), bit_width);
+    var decoder = try encodings.RleDecoder.init(out.buffered(), bit_width);
     var decoded: [256]u16 = undefined;
     try decoder.decode(u16, decoded[0..levels.len]);
     try std.testing.expectEqualSlices(u16, levels, decoded[0..levels.len]);
@@ -2920,7 +2618,7 @@ test "[unit] - [level encoder]: bit width 9 packs a group into nine bytes" {
 test "[unit] - [level encoder]: a level section starts with its byte length" {
     var payload: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer payload.deinit();
-    _ = try writeLevels(&payload, &@as([30]u8, @splat(1)), 1, true);
+    _ = try writeLevels(&payload, .{ .each = &@as([30]u8, @splat(1)) }, 1, true);
     try std.testing.expectEqualSlices(u8, &.{ 0x02, 0x00, 0x00, 0x00, 0x3c, 0x01 }, payload.written());
 }
 
@@ -2942,8 +2640,8 @@ test "[property] - [level encoder]: levels decode to the input through the reade
             i += run;
         }
         var out = std.Io.Writer.fixed(&encoded);
-        try encodings_mod.encodeHybrid(u16, &out, levels[0..count], encodings_mod.bitWidth(maximum));
-        var decoder = try encodings_mod.RleDecoder.init(out.buffered(), encodings_mod.bitWidth(maximum));
+        try encodings.encodeHybrid(u16, &out, levels[0..count], encodings.bitWidth(maximum));
+        var decoder = try encodings.RleDecoder.init(out.buffered(), encodings.bitWidth(maximum));
         var decoded: [200]u16 = undefined;
         try decoder.decode(u16, decoded[0..count]);
         try std.testing.expectEqualSlices(u16, levels[0..count], decoded[0..count]);
@@ -3031,12 +2729,9 @@ fn addEach(bounds: *Bounds, physical: metadata.PhysicalType, order: Order, bytes
     var at: usize = 0;
     while (at < bytes.len) : (at += width) {
         const raw: u64 = if (width == 4) std.mem.readInt(u32, bytes[at..][0..4], .little) else std.mem.readInt(u64, bytes[at..][0..8], .little);
-        if (floatWidth(physical)) |float_width| {
-            const key = totalKey(raw, float_width);
-            if (isNanBits(raw, float_width)) bounds.addNan(key) else bounds.addKey(key);
-        } else if (width == 4) {
-            bounds.addKey(if (order == .signed) signedKey(@as(i32, @bitCast(@as(u32, @truncate(raw))))) else raw);
-        } else bounds.addKey(if (order == .signed) raw ^ sign_bit else raw);
+        const key = if (floatWidth(physical)) |float_width| totalKey(raw, float_width) else raw ^ if (width == 4) signOf(u32, order) else signOf(u64, order);
+        const is_nan = if (floatWidth(physical)) |float_width| isNanBits(raw, float_width) else false;
+        (if (is_nan) &bounds.nans else &bounds.values).add(key, key, 1);
     }
 }
 
@@ -3076,10 +2771,8 @@ test "[property] - [bounds]: a run of numbers has the bounds of its values added
                 run.addRun(case.physical, case.order, values);
                 addEach(&each, case.physical, case.order, values);
             }
-            try std.testing.expectEqual(each.count, run.count);
+            try std.testing.expectEqual(each.values, run.values);
             try std.testing.expectEqual(each.nans, run.nans);
-            if (each.count > 0) try std.testing.expectEqual([2]u64{ each.lo, each.hi }, [2]u64{ run.lo, run.hi });
-            if (each.nans > 0) try std.testing.expectEqual([2]u64{ each.nan_lo, each.nan_hi }, [2]u64{ run.nan_lo, run.nan_hi });
         }
     }
 }
@@ -3103,7 +2796,7 @@ test "[property] - [bounds]: a run of short byte values has the bounds of its va
             var at: usize = 0;
             while (at < values.len) : (at += width) try each.addBytes(gpa, order, values[at..][0..width]);
         }
-        try std.testing.expectEqual(each.count, run.count);
+        try std.testing.expectEqual(each.values.count, run.values.count);
         try std.testing.expectEqualSlices(u8, each.lo_bytes.items, run.lo_bytes.items);
         try std.testing.expectEqualSlices(u8, each.hi_bytes.items, run.hi_bytes.items);
     };
@@ -3134,6 +2827,6 @@ test "[property] - [bounds]: byte bounds are the least and greatest values, what
         }
         try std.testing.expectEqualSlices(u8, values[lo][0..lens[lo]], bounds.lo_bytes.items);
         try std.testing.expectEqualSlices(u8, values[hi][0..lens[hi]], bounds.hi_bytes.items);
-        try std.testing.expectEqual(@as(u64, values.len), bounds.count);
+        try std.testing.expectEqual(@as(u64, values.len), bounds.values.count);
     };
 }

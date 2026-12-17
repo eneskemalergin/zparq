@@ -1,4 +1,5 @@
 //! The value encodings `auto`: a column chunk has the encoding of its type that makes it smallest.
+//! Each column of the table is named after the encoding that suits its values.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -10,7 +11,6 @@ const Encoding = zparq.Encoding;
 const rows = 3000;
 const page_rows = 1000;
 
-/// Columns of `rows` required values, each named after the encoding that suits it.
 const Table = struct {
     columns: [fields.len]zparq.ColumnChunk,
 
@@ -25,7 +25,6 @@ const Table = struct {
         .{ .name = "runs", .physical_type = .boolean, .nullable = false },
         .{ .name = "coins", .physical_type = .boolean, .nullable = false },
     };
-    /// What `auto` chooses without a dictionary, and with the dictionary policy `auto`.
     const chosen = [fields.len]Encoding{ .delta_binary_packed, .plain, .plain, .byte_stream_split, .delta_byte_array, .delta_length_byte_array, .delta_byte_array, .rle, .plain };
     const with_dictionaries = blk: {
         var encodings = chosen;
@@ -71,14 +70,17 @@ const Table = struct {
         errdefer output.deinit();
         var writer = try zparq.writer.Writer.init(allocator, &output.writer, &fields, options);
         defer writer.deinit();
-        var views: [fields.len]zparq.ColumnView = undefined;
-        for (&views, &table.columns) |*view, *column| view.* = .{ .batch = column, .offset = 0, .len = column.len };
-        try writer.writeBatch(&views);
+        try writer.writeBatch(&table.views());
         try writer.finish();
         return output;
     }
 
-    /// Checks the values of a file and which encodings its chunks have.
+    fn views(table: *const Table) [fields.len]zparq.ColumnView {
+        var all: [fields.len]zparq.ColumnView = undefined;
+        for (&all, &table.columns) |*view, *column| view.* = .{ .batch = column, .offset = 0, .len = column.len };
+        return all;
+    }
+
     fn expectFile(table: *const Table, bytes: []const u8, encodings: []const Encoding) !void {
         var reader = try zparq.openBuffer(gpa, bytes, .{});
         defer reader.deinit();
@@ -105,7 +107,6 @@ test "[unit] - [auto encodings]: a chunk has the encoding that suits its values,
         defer without.deinit();
         try table.expectFile(without.written(), &Table.chosen);
     }
-    // Without a codec, BYTE_STREAM_SPLIT saves nothing.
     var file = try table.write(gpa, .{ .compression = .uncompressed, .encodings = .auto, .max_page_rows = page_rows });
     defer file.deinit();
     var expected = Table.with_dictionaries;
@@ -119,7 +120,6 @@ test "[unit] - [auto encodings]: only the types that are asked for are tried" {
     var file = try table.write(gpa, .{ .dictionary = .off, .max_page_rows = page_rows, .encodings = .{ .integer = .auto, .float = .byte_stream_split }, .columns = &.{.{ .path = "keys", .encoding = .byte_stream_split }} });
     defer file.deinit();
     try table.expectFile(file.written(), &.{ .delta_binary_packed, .plain, .plain, .byte_stream_split, .plain, .plain, .byte_stream_split, .plain, .plain });
-    // A column that names PLAIN keeps it.
     var named = try table.write(gpa, .{ .dictionary = .off, .max_page_rows = page_rows, .encodings = .auto, .columns = &.{ .{ .path = "rising", .encoding = .plain }, .{ .path = "runs", .encoding = .plain } } });
     defer named.deinit();
     var expected = Table.chosen;
@@ -129,7 +129,6 @@ test "[unit] - [auto encodings]: only the types that are asked for are tried" {
 }
 
 test "[unit] - [auto encodings]: the page after a dictionary's end settles the encoding" {
-    // One page of values from 100, and then rising ones.
     var values: zparq.ColumnChunk = .{ .physical_type = .int64, .len = rows, .value_count = rows, .row_count = rows };
     defer values.deinit(gpa);
     var prng = std.Random.DefaultPrng.init(2);
@@ -155,20 +154,26 @@ test "[unit] - [auto encodings]: the page after a dictionary's end settles the e
 }
 
 test "[edge] - [auto encodings]: small pages are PLAIN until one tells enough, or the chunk ends" {
-    // A chunk of one page is tried whatever its size.
     var small = try Table.init(120);
     defer small.deinit();
+    var expected = Table.chosen;
+    expected[3] = .plain;
     for ([_]usize{ 1000, 50 }) |few| {
         var file = try small.write(gpa, .{ .compression = .uncompressed, .dictionary = .off, .encodings = .auto, .max_page_rows = few });
         defer file.deinit();
-        var expected = Table.chosen;
-        expected[3] = .plain;
         try small.expectFile(file.written(), &expected);
         var fixed = try small.write(gpa, .{ .compression = .uncompressed, .dictionary = .off, .max_page_rows = few });
         defer fixed.deinit();
         try std.testing.expect(file.written().len < fixed.written().len);
     }
-    // Rows without a value have nothing to try.
+    var of_unknown_length: std.Io.Writer.Allocating = .init(gpa);
+    defer of_unknown_length.deinit();
+    var buffered: zparq.writer.BufferedWriter = try .init(gpa, &of_unknown_length.writer, &Table.fields, .{ .writer = .{ .compression = .uncompressed, .dictionary = .off, .encodings = .auto } });
+    defer buffered.deinit();
+    try buffered.writeBatch(&small.views());
+    try buffered.finish();
+    try small.expectFile(of_unknown_length.written(), &expected);
+
     var nulls: zparq.ColumnChunk = .{ .physical_type = .int64, .max_definition_level = 1, .len = 300, .value_count = 300, .row_count = 300, .null_slots = 300, .null_entries = 300 };
     defer nulls.deinit(gpa);
     try nulls.value_bytes.appendNTimes(gpa, 0, 300 * 8);
@@ -189,9 +194,6 @@ test "[edge] - [auto encodings]: small pages are PLAIN until one tells enough, o
 
 const Kind = enum { random, drawn, rising };
 
-/// Writes an INT64 column of ten row groups with 1,000 rows each, the first of one kind of
-/// values and the others of another. Gives which groups have a dictionary, and which are
-/// DELTA_BINARY_PACKED.
 fn writeGroups(comptime buffered: bool, first: Kind, others: Kind) !struct { dictionaries: [10]bool, deltas: [10]bool } {
     const count = 1000;
     var output: std.Io.Writer.Allocating = .init(gpa);
@@ -235,14 +237,12 @@ test "[unit] - [auto encodings]: seven row groups go by what one before them sho
     const none: [10]bool = @splat(false);
     const late = @as([8]bool, @splat(false)) ++ @as([2]bool, @splat(true));
     inline for (.{ false, true }) |buffered| {
-        // Values that follow random ones get their encoding or their dictionary late.
         const rising = try writeGroups(buffered, .random, .rising);
         try std.testing.expectEqual(none, rising.dictionaries);
         try std.testing.expectEqual(late, rising.deltas);
         const drawn = try writeGroups(buffered, .random, .drawn);
         try std.testing.expectEqual(late, drawn.dictionaries);
         try std.testing.expectEqual(none, drawn.deltas);
-        // A dictionary ends as soon as most values of a page are new.
         const random = try writeGroups(buffered, .drawn, .random);
         try std.testing.expectEqual(@as([1]bool, @splat(true)) ++ @as([9]bool, @splat(false)), random.dictionaries);
     }

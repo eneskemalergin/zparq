@@ -1,7 +1,8 @@
-//! View output of byte-array fields: the same values as plain output, the view
-//! layout of each exported array (inline and referenced values, nulls, the data
-//! buffer and its size), the schema formats, the lifetimes, and the options that
-//! refuse a field.
+//! Byte-array fields read as view arrays: the same values as plain output, the layout of each
+//! array, its type and lifetime, and the fields that are refused.
+//!
+//! A view has 16 bytes. A value of up to 12 bytes lies in the view itself. A longer one is named by
+//! its first four bytes, a data buffer, and an offset into that.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -10,13 +11,9 @@ const gpa = std.testing.allocator;
 
 const Arrow = zparq.arrow;
 
-/// Bytes of one view, and the longest value a view holds inline: the layout the module documents.
 const view_bytes = 16;
 const view_inline_max = 12;
 
-/// Column `s` of the test file: a nullable UTF-8 column. Its values cover the
-/// empty string, the inline limit (12 bytes) and one byte past it, multi-byte
-/// characters, and a null group of rows 8 to 11.
 const strings = [_]?[]const u8{
     "",
     null,
@@ -32,7 +29,6 @@ const strings = [_]?[]const u8{
     null,
 };
 
-/// Column `b` of the test file: a required binary column of lengths 0 to 16.
 const blob = [_]u8{ 0, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
 const rows = strings.len;
 
@@ -67,7 +63,6 @@ fn binaryColumn(allocator: std.mem.Allocator) !zparq.ColumnChunk {
     return batch;
 }
 
-/// Writes the test file in row groups of four rows.
 fn writeFile(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating) !void {
     var text = try stringColumn(allocator);
     defer text.deinit(allocator);
@@ -84,10 +79,6 @@ fn writeFile(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating) !v
     try writer.finish();
 }
 
-/// The bytes of row `row` of a view array, read as the layout says: an inline
-/// value, or a reference to data buffer 0 at its offset. A referenced value
-/// lies in the data buffer, whose size the sizes buffer gives, and repeats its
-/// first four bytes in the view.
 fn viewValue(array: *const Arrow.Array, row: usize) ![]const u8 {
     const buffers = array.buffers.?;
     const views: [*]const u8 = @ptrCast(buffers[1].?);
@@ -104,9 +95,6 @@ fn viewValue(array: *const Arrow.Array, row: usize) ![]const u8 {
     return value;
 }
 
-/// Appends the canonical form of every row of one exported child: a 0 byte for
-/// a null, or a 1 byte, the u32 length, and the bytes of the value. A view
-/// child has four buffers and a `vu` or `vz` format; a plain child has three.
 fn appendExported(list: *std.ArrayList(u8), allocator: std.mem.Allocator, array: *const Arrow.Array, schema: *const Arrow.Schema) !void {
     const format = std.mem.span(schema.format.?);
     const is_view = std.mem.eql(u8, format, "vu") or std.mem.eql(u8, format, "vz");
@@ -134,8 +122,6 @@ fn appendExported(list: *std.ArrayList(u8), allocator: std.mem.Allocator, array:
     }
 }
 
-/// Exports every batch of `reader` under `options` and appends the canonical
-/// rows of each of the two fields to `lists`.
 fn collect(allocator: std.mem.Allocator, reader: *zparq.Reader, options: zparq.RecordBatchReaderOptions, lists: *[2]std.ArrayList(u8)) !void {
     var stream = try zparq.RecordBatchReader.init(allocator, reader, options);
     defer stream.deinit();
@@ -195,7 +181,6 @@ test "[unit] - [view output]: a field refused by the options is a named error" {
     try std.testing.expectError(error.ColumnOutOfRange, zparq.RecordBatchReader.init(gpa, &reader, .{ .view_fields = &.{9} }));
     try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{1}, .view_fields = &.{0} }));
     try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{0}, .view_fields = &.{0} }));
-    // An int32 field and a nested field are not view-capable.
     try std.testing.expectError(error.ViewUnsupported, zparq.RecordBatchReader.init(gpa, &reader, .{ .view_fields = &.{3} }));
     var nested = try zparq.openBuffer(gpa, support.fixtures.nested_strings, .{});
     defer nested.deinit();
@@ -259,8 +244,6 @@ test "[unit] - [view output]: held arrays keep their views after the stream and 
     for (expected, actual) |want, got| try std.testing.expectEqualSlices(u8, want.items, got.items);
 }
 
-/// Streams the fixture in view form through `allocator`: one batch of each
-/// selected field, released after export.
 fn streamViewFixture(allocator: std.mem.Allocator) !void {
     var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();

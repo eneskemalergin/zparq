@@ -32,7 +32,6 @@ pub const RleDecoder = struct {
     bit_packed: bool = false,
     rle_value: u32 = 0,
     bit_pos: usize = 0,
-    phase: u3 = 0,
     more: usize = 0,
 
     pub fn init(bytes: []const u8, bit_width: u8) Error!RleDecoder {
@@ -82,46 +81,39 @@ pub const RleDecoder = struct {
         while (left > 0) {
             if (d.run_left == 0) try d.nextRun();
             const n: usize = @intCast(@min(d.run_left, left));
-            if (d.bit_packed) {
-                d.bit_pos += n * d.bit_width;
-                d.phase +%= @truncate(n);
-            }
+            if (d.bit_packed) d.bit_pos += n * d.bit_width;
             d.run_left -= n;
             left -= n;
         }
     }
 
-    fn nextRun(d: *RleDecoder) Error!void {
+    inline fn nextRun(d: *RleDecoder) Error!void {
         const header = try readUleb32(d.bytes, &d.pos);
-        if (header <= 1) return error.CorruptPage;
         const count: u64 = header >> 1;
-        if (header & 1 == 1) {
-            const present = d.bytes.len - d.pos + d.more;
-            if ((count - 1) * d.bit_width > present) return error.CorruptPage;
-            const bytes: usize = @intCast(@min(count * d.bit_width, present));
-            const values = if (d.bit_width == 0) count * 8 else @min(count * 8, @as(u64, bytes) * 8 / d.bit_width);
-            d.bit_packed = true;
-            d.bit_pos = d.pos * 8;
-            d.phase = 0;
-            d.pos += bytes;
-            d.run_left = values;
+        if (count == 0) return error.CorruptPage;
+        d.bit_packed = header & 1 == 1;
+        if (d.bit_packed) {
+            const size = count * d.bit_width;
+            const present: u64 = d.bytes.len - d.pos + d.more;
+            if (size > present + d.bit_width) return error.CorruptPage;
+            d.run_left = if (size <= present) 8 * count else 8 * present / d.bit_width;
+            d.bit_pos = 8 * d.pos;
+            d.pos += @intCast(@min(size, present));
         } else {
             const value_bytes = (@as(usize, d.bit_width) + 7) / 8;
             if (value_bytes > d.bytes.len - d.pos) return error.CorruptPage;
-            var value: u32 = 0;
-            for (d.bytes[d.pos..][0..value_bytes], 0..) |byte, i| value |= @as(u32, byte) << @intCast(i * 8);
-            if (@as(u64, value) >> d.bit_width != 0) return error.CorruptPage;
-            d.pos += value_bytes;
-            d.bit_packed = false;
-            d.rle_value = value;
+            const value = bits.load64(d.bytes, 8 * d.pos) & ((@as(u64, 1) << @intCast(8 * value_bytes)) - 1);
+            if (value >> d.bit_width != 0) return error.CorruptPage;
+            d.rle_value = @intCast(value);
             d.run_left = count;
+            d.pos += value_bytes;
         }
     }
 
     fn readPackedRun(d: *RleDecoder, comptime T: type, dest: []T) void {
         if (d.bit_width == 0) return bits.fillBytes(std.mem.sliceAsBytes(dest), 0);
         var i: usize = 0;
-        while (i < dest.len and d.phase != 0) : (i += 1) dest[i] = @truncate(d.readPacked());
+        while (i < dest.len and d.bit_pos % 8 != 0) : (i += 1) dest[i] = @truncate(d.readPacked());
         switch (d.bit_width) {
             inline 1...max_bit_width => |width| {
                 const rest = d.bytes[d.bit_pos >> 3 ..];
@@ -136,20 +128,9 @@ pub const RleDecoder = struct {
     }
 
     fn readPacked(d: *RleDecoder) u32 {
-        if (d.bit_width == 0) return 0;
-        const first = d.bit_pos >> 3;
-        const shift: u6 = @intCast(d.bit_pos & 7);
-        var word: u64 = 0;
-        if (first + 8 <= d.bytes.len) {
-            word = std.mem.readInt(u64, d.bytes[first..][0..8], .little);
-        } else {
-            const end = @min(first + 8, d.bytes.len);
-            for (d.bytes[first..end], 0..) |byte, i| word |= @as(u64, byte) << @intCast(i * 8);
-        }
-        d.bit_pos += d.bit_width;
-        d.phase +%= 1;
+        defer d.bit_pos += d.bit_width;
         const mask = (@as(u64, 1) << d.bit_width) - 1;
-        return @intCast((word >> shift) & mask);
+        return @intCast(bits.load64(d.bytes, d.bit_pos) & mask);
     }
 };
 
@@ -206,7 +187,6 @@ pub fn decodeBitsFrom(d: *RleDecoder, out: []u8, start: usize, count: usize) Err
             bits.copy(out, start + done, d.bytes, d.bit_pos, n);
             ones += bits.count(d.bytes, d.bit_pos, n);
             d.bit_pos += n;
-            d.phase +%= @truncate(n);
         } else {
             bits.fill(out, start + done, n, d.rle_value == 1);
             if (d.rle_value == 1) ones += n;
@@ -245,39 +225,11 @@ pub const MsbDecoder = struct {
 };
 
 pub fn checkCount(bytes: []const u8, bit_width: u8, count: usize) Error!void {
-    const width: u64 = bit_width;
-    const want: u64 = count;
-    var pos: usize = 0;
+    var runs: RleDecoder = try .init(bytes, bit_width);
     var total: u64 = 0;
-    var last_packed = false;
-    while (pos < bytes.len) {
-        if (total >= want) {
-            if (!std.mem.allEqual(u8, bytes[pos..], 0)) return error.CorruptPage;
-            break;
-        }
-        const header = try readUleb32(bytes, &pos);
-        if (header <= 1) return error.CorruptPage;
-        const runs: u64 = header >> 1;
-        if (header & 1 == 1) {
-            const avail: u64 = bytes.len - pos;
-            const whole = (runs - 1) * width;
-            if (avail < whole) return error.CorruptPage;
-            const last = @min(width, avail - whole);
-            const present = if (width == 0) 8 else @min(8, last * 8 / width);
-            total += (runs - 1) * 8 + present;
-            pos += @intCast(whole + last);
-            last_packed = true;
-        } else {
-            const value_bytes = (@as(usize, bit_width) + 7) / 8;
-            if (value_bytes > bytes.len - pos) return error.CorruptPage;
-            pos += value_bytes;
-            total += runs;
-            last_packed = false;
-        }
-    }
-    if (total == want) return;
-    if (last_packed and total > want) return;
-    return error.CorruptPage;
+    while (runs.pos < bytes.len and total < count) : (total += runs.run_left) try runs.nextRun();
+    const padded = runs.bit_packed and total > count;
+    if ((total != count and !padded) or !std.mem.allEqual(u8, bytes[runs.pos..], 0)) return error.CorruptPage;
 }
 
 pub fn bitWidth(max_value: u64) u8 {
@@ -348,6 +300,7 @@ fn equalRun(comptime T: type, values: []const T) usize {
 }
 
 const writeUleb = thrift.writeUleb;
+const writeZigzag = thrift.writeZigzag;
 
 fn writeRleRun(out: *std.Io.Writer, value: anytype, count: usize, bit_width: u8) std.Io.Writer.Error!void {
     try writeUleb(out, @as(u64, count) << 1);
@@ -525,19 +478,6 @@ fn copyWindows(comptime window: usize, region: []u8, src: []const u8, pos: *usiz
 
 // --- Dictionaries ---
 
-pub fn maxIndex(values: []const u32) u32 {
-    const Lanes = @Vector(8, u32);
-    var lanes: Lanes = @splat(0);
-    var i: usize = 0;
-    while (i + 8 <= values.len) : (i += 8) {
-        const chunk: Lanes = values[i..][0..8].*;
-        lanes = @max(lanes, chunk);
-    }
-    var max = @reduce(.Max, lanes);
-    for (values[i..]) |value| max = @max(max, value);
-    return max;
-}
-
 pub const index_block = 1024;
 
 const Span = struct { from: u32, len: u32 };
@@ -568,7 +508,7 @@ pub fn gatherByteArrays(
         const n = @min(index_block, ends.len - done);
         const block = indices[0..n];
         try decoder.decode(u32, block);
-        if (maxIndex(block) >= dictionary_ends.len) return error.CorruptPage;
+        if (bits.largest(u32, block) >= dictionary_ends.len) return error.CorruptPage;
         var total: usize = 0;
         var longest: u32 = 0;
         var last_from: u32 = 0;
@@ -585,13 +525,8 @@ pub fn gatherByteArrays(
         if (longest <= copy_window and @as(usize, last_from) + copy_window <= dictionary_bytes.len) {
             try bytes.ensureUnusedCapacity(allocator, total + copy_window);
             const region = bytes.addManyAsSliceAssumeCapacity(total + copy_window);
-            const ends_block = ends[done..][0..n];
-            if (longest <= 8) {
-                gatherWindows(8, region, dictionary_bytes, spans[0..n], ends_block, start);
-            } else if (longest <= 16) {
-                gatherWindows(16, region, dictionary_bytes, spans[0..n], ends_block, start);
-            } else {
-                gatherWindows(copy_window, region, dictionary_bytes, spans[0..n], ends_block, start);
+            inline for (.{ 8, 16, copy_window }) |window| {
+                if (longest <= window) break gatherWindows(window, region, dictionary_bytes, spans[0..n], ends[done..][0..n], start);
             }
             bytes.shrinkRetainingCapacity(start + total);
         } else {
@@ -685,10 +620,6 @@ pub const DictionaryBuilder = struct {
         b.page = 1;
     }
 
-    pub fn len(b: *const DictionaryBuilder) usize {
-        return b.count;
-    }
-
     pub fn heldBytes(b: *const DictionaryBuilder) usize {
         return b.plain.capacity + b.entries.capacity * @sizeOf(Entry) + b.table.len * @sizeOf(u32);
     }
@@ -696,10 +627,6 @@ pub const DictionaryBuilder = struct {
     pub fn plainOf(b: *const DictionaryBuilder, index: u32) []const u8 {
         const entry = b.entries.items[index];
         return b.plain.items[entry.start - 4 ..][0 .. 4 + entry.len];
-    }
-
-    pub fn bytes(b: *const DictionaryBuilder) usize {
-        return b.plain.items.len;
     }
 
     pub fn addShort(b: *DictionaryBuilder, allocator: std.mem.Allocator, values: []const u8, indices: []u32) DictionaryError!void {
@@ -925,18 +852,14 @@ pub const DeltaDecoder = struct {
     mini_delta: u64 = 0,
     mini_exact: bool = false,
 
-    pub fn init(src: []const u8) DeltaDecoder {
-        return .{ .src = src };
-    }
-
     fn start(d: *DeltaDecoder) Error!void {
         if (d.started) return;
-        var reader = thrift.Reader.init(d.src);
+        var reader: thrift.Reader = .{ .bytes = d.src };
         const block = reader.readVarint() catch return error.CorruptPage;
         const minis = reader.readVarint() catch return error.CorruptPage;
         const count = reader.readVarint() catch return error.CorruptPage;
         if (block == 0 or block > std.math.maxInt(u32) or block % 128 != 0 or minis == 0 or minis > block or block % minis != 0 or (block / minis) % 32 != 0) return error.CorruptPage;
-        d.first = reader.readI64() catch return error.CorruptPage;
+        d.first = reader.readInt(i64) catch return error.CorruptPage;
         d.count = std.math.cast(usize, count) orelse return error.CorruptPage;
         d.minis = std.math.cast(usize, minis) orelse return error.CorruptPage;
         d.per_mini = std.math.cast(usize, block / minis) orelse return error.CorruptPage;
@@ -1037,9 +960,8 @@ pub const DeltaDecoder = struct {
     fn nextMini(d: *DeltaDecoder, comptime T: type) Error!void {
         const remaining = d.count - d.decoded;
         if (d.mini_index == d.minis) {
-            var reader = thrift.Reader.init(d.src);
-            reader.pos = d.pos;
-            d.min_delta = reader.readI64() catch return error.CorruptPage;
+            var reader: thrift.Reader = .{ .bytes = d.src, .pos = d.pos };
+            d.min_delta = reader.readInt(i64) catch return error.CorruptPage;
             if (d.minis > reader.remaining()) return error.CorruptPage;
             d.widths = d.src[reader.pos..][0..d.minis];
             reader.pos += d.minis;
@@ -1141,15 +1063,7 @@ pub fn encodeLengthByteArray(allocator: std.mem.Allocator, out: *std.Io.Writer, 
     }
 }
 
-pub fn encodeByteArray(allocator: std.mem.Allocator, out: *std.Io.Writer, plain: []const u8, count: usize) EncodeError!void {
-    return encodeSharedPrefixes(allocator, out, plain, count, null);
-}
-
-pub fn encodeFixedByteArray(allocator: std.mem.Allocator, out: *std.Io.Writer, plain: []const u8, width: usize, count: usize) EncodeError!void {
-    return encodeSharedPrefixes(allocator, out, plain, count, width);
-}
-
-fn encodeSharedPrefixes(allocator: std.mem.Allocator, out: *std.Io.Writer, plain: []const u8, count: usize, width: ?usize) EncodeError!void {
+pub fn encodeByteArray(allocator: std.mem.Allocator, out: *std.Io.Writer, plain: []const u8, count: usize, width: ?usize) EncodeError!void {
     const lengths = try allocator.alloc(i32, 2 * count);
     defer allocator.free(lengths);
     const prefixes = lengths[0..count];
@@ -1191,10 +1105,6 @@ fn commonPrefix(a: []const u8, b: []const u8) usize {
     }
     while (n < limit and a[n] == b[n]) n += 1;
     return n;
-}
-
-fn writeZigzag(out: *std.Io.Writer, value: anytype) std.Io.Writer.Error!void {
-    try thrift.writeZigzag(out, value);
 }
 
 // --- Byte stream split ---
@@ -1611,7 +1521,7 @@ test "[unit] - [dictionary encoder]: entries follow first use and repeats share 
     try std.testing.expectEqual(@as(u32, 1), try indexOf(&b, ""));
     try std.testing.expectEqual(@as(u32, 0), try indexOf(&b, "ab"));
     try std.testing.expectEqual(@as(u32, 2), try indexOf(&b, "cde"));
-    try std.testing.expectEqual(@as(usize, 3), b.len());
+    try std.testing.expectEqual(@as(usize, 3), b.count);
     try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 'a', 'b', 0, 0, 0, 0, 3, 0, 0, 0, 'c', 'd', 'e' }, b.plain.items);
 }
 
@@ -1657,7 +1567,7 @@ fn expectFirstUse(b: *DictionaryBuilder, random: std.Random, width: ?usize, valu
         b.newPage();
         page.clearRetainingCapacity();
     }
-    try std.testing.expectEqual(@as(usize, seen.count()), b.len());
+    try std.testing.expectEqual(@as(usize, seen.count()), b.count);
     try std.testing.expectEqualSlices(u8, expected.items, b.plain.items);
 }
 
@@ -1771,7 +1681,7 @@ test "[unit] - [dictionary encoder]: the table grows and every value keeps its i
         const value = try std.fmt.bufPrint(&text, "value-{d}", .{i});
         try std.testing.expectEqual(@as(u32, @intCast(i)), try indexOf(&b, value));
     }
-    try std.testing.expectEqual(@as(usize, 2000), b.len());
+    try std.testing.expectEqual(@as(usize, 2000), b.count);
 }
 
 test "[edge] - [dictionary encoder]: pages are told apart after their number wraps" {
@@ -1802,7 +1712,7 @@ test "[edge] - [dictionary encoder]: fixed-width values compare by bit pattern" 
     try std.testing.expectEqual(@as(u32, 2), try indexOf(&b, &nan_a));
     try std.testing.expectEqual(@as(u32, 3), try indexOf(&b, &nan_b));
     try std.testing.expectEqual(@as(u32, 1), try indexOf(&b, &negative_zero));
-    try std.testing.expectEqual(@as(usize, 32), b.bytes());
+    try std.testing.expectEqual(@as(usize, 32), b.plain.items.len);
 }
 
 test "[unit] - [dictionary]: gathers byte arrays into one buffer" {
@@ -1885,7 +1795,7 @@ fn decodeWritten(src: []const u8, out: []u32) !void {
 
 fn decodeDelta(comptime T: type, src: []const u8, out: []T) Error!usize {
     if (out.len == 0 and src.len == 0) return 0;
-    var d: DeltaDecoder = .init(src);
+    var d: DeltaDecoder = .{ .src = src };
     try d.start();
     if (d.count != out.len) return error.CorruptPage;
     try d.next(T, out);
@@ -1964,7 +1874,7 @@ test "[property] - [delta stepping]: differences of every width give their value
         for ([_]usize{ end, end + 1, end + 16 }) |length| {
             const src = try std.testing.allocator.dupe(u8, buffer[0..length]);
             defer std.testing.allocator.free(src);
-            var decoder: DeltaDecoder = .init(src);
+            var decoder: DeltaDecoder = .{ .src = src };
             var decoded: [values.len]i64 = undefined;
             var done: usize = 0;
             while (done < count) {
@@ -1990,13 +1900,13 @@ test "[property] - [delta integers]: 32-bit values read the same when a writer c
         const count = random.intRangeAtMost(usize, 1, values.len);
         var out = std.Io.Writer.fixed(&buffer);
         try encodeBinaryPacked(i64, &out, values[0..count]);
-        var decoder: DeltaDecoder = .init(out.buffered());
+        var decoder: DeltaDecoder = .{ .src = out.buffered() };
         var decoded: [values.len]i32 = undefined;
         const cut = random.uintAtMost(usize, count);
         try decoder.next(i32, decoded[0..cut]);
         try decoder.next(i32, decoded[cut..count]);
         for (values[0..count], decoded[0..count]) |value, bits_of| try std.testing.expectEqual(@as(i32, @truncate(value)), bits_of);
-        var skipped: DeltaDecoder = .init(out.buffered());
+        var skipped: DeltaDecoder = .{ .src = out.buffered() };
         try std.testing.expectEqual(out.end, try skipped.skipAll(i32));
     }
 }
@@ -2041,7 +1951,7 @@ test "[unit] - [delta encoder]: length and prefix byte arrays round-trip" {
     try std.testing.expectEqual(out.buffered().len, at);
 
     var prefix_out = std.Io.Writer.fixed(&buffer);
-    try encodeByteArray(std.testing.allocator, &prefix_out, plain, strings.len);
+    try encodeByteArray(std.testing.allocator, &prefix_out, plain, strings.len, null);
     var prefixes: [strings.len]i32 = undefined;
     const prefix_used = try decodeDelta(i32, prefix_out.buffered(), &prefixes);
     var suffixes: [strings.len]i32 = undefined;
@@ -2055,7 +1965,7 @@ test "[unit] - [delta encoder]: fixed-width values share prefixes and round-trip
     const values = [_][3]u8{ "app".*, "ape".*, "ape".*, "zzz".* };
     var buffer: [128]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
-    try encodeFixedByteArray(std.testing.allocator, &out, std.mem.sliceAsBytes(&values), 3, values.len);
+    try encodeByteArray(std.testing.allocator, &out, std.mem.sliceAsBytes(&values), values.len, 3);
     var prefixes: [values.len]i32 = undefined;
     const prefix_used = try decodeDelta(i32, out.buffered(), &prefixes);
     var suffixes: [values.len]i32 = undefined;
@@ -2122,7 +2032,7 @@ test "[property] - [delta stepping]: steps and skips agree with one-shot decodin
         try std.testing.expectEqual(len, try decodeDelta(i32, encoded[0..len], whole[0..count]));
         try std.testing.expectEqualSlices(i32, expected[0..count], whole[0..count]);
 
-        var stepped: DeltaDecoder = .init(encoded[0..len]);
+        var stepped: DeltaDecoder = .{ .src = encoded[0..len] };
         const cut = random.uintAtMost(usize, count);
         var split: [97]i32 = undefined;
         try stepped.next(i32, split[0..cut]);
@@ -2130,7 +2040,7 @@ test "[property] - [delta stepping]: steps and skips agree with one-shot decodin
         try std.testing.expectEqualSlices(i32, expected[0..count], split[0..count]);
         try stepped.finish();
 
-        var skipped: DeltaDecoder = .init(encoded[0..len]);
+        var skipped: DeltaDecoder = .{ .src = encoded[0..len] };
         try std.testing.expectEqual(len, try skipped.skipAll(i32));
         try skipped.finish();
     }

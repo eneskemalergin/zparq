@@ -1,5 +1,8 @@
-//! Record writer: Arrow struct rows written as row groups, from raw buffers,
-//! from a reader's Arrow stream, and from an Arrow stream of a fixture.
+//! Arrow struct rows written as row groups by `RecordWriter`: from arrays over plain memory, from
+//! the stream of a reader, and from streams that fail.
+//!
+//! Rows are compared as text, one line for each record. Tests of the byte limit count what a row
+//! costs: its values, 4 bytes for the length of a text, and 3 for a value that may be null.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -8,9 +11,6 @@ const gpa = std.testing.allocator;
 
 const Arrow = zparq.arrow;
 
-/// The fields of a nested struct in raw Arrow buffers: lists with null and empty
-/// rows, nullable elements, a map with a null value, and a nullable struct with a
-/// required child.
 const Input = struct {
     id_values: [4]i64 = .{ 1, 2, 3, 4 },
     tags_validity: [1]u8 = .{0x0E},
@@ -30,11 +30,6 @@ const Input = struct {
     point_y: [4]f64 = .{ 2.5, 0, 3.5, 5.5 },
 };
 
-/// Builds the Arrow schema and array of `Input`: id (required int64), tags
-/// (nullable list of nullable strings), pairs (nullable map of string to
-/// nullable int64), and point (nullable struct of a nullable and a required
-/// double). `Built` holds the schema and the array, which point into it, so
-/// the caller keeps it in place.
 const Built = struct {
     id: Arrow.Schema = .{},
     tags_field: Arrow.Schema = .{},
@@ -81,8 +76,6 @@ const Built = struct {
     buffers_x: [2]?*const anyopaque = .{ undefined, undefined },
     buffers_y: [2]?*const anyopaque = .{ null, undefined },
 
-    /// Builds the schema and the struct array of `input` into this value. The
-    /// value must not move afterwards.
     fn build(built: *Built, input: *const Input) void {
         built.id = .{ .format = "l", .name = "id", .flags = 0 };
         built.buffers_id = .{ null, &input.id_values };
@@ -147,7 +140,6 @@ const Built = struct {
     }
 };
 
-/// Appends the rows of a struct array as text, one line per root record.
 fn dumpRows(schema: *const Arrow.Schema, array: *const Arrow.Array, out: *std.Io.Writer) !void {
     for (0..@intCast(array.length)) |row| {
         try dumpValue(schema, array, row, out);
@@ -155,7 +147,6 @@ fn dumpRows(schema: *const Arrow.Schema, array: *const Arrow.Array, out: *std.Io
     }
 }
 
-/// Appends one value of `array` at logical index `row`, by its Arrow format.
 fn dumpValue(schema: *const Arrow.Schema, array: *const Arrow.Array, row: usize, out: *std.Io.Writer) !void {
     const physical = @as(usize, @intCast(array.offset)) + row;
     const format = std.mem.span(schema.format.?);
@@ -210,7 +201,6 @@ fn dumpValue(schema: *const Arrow.Schema, array: *const Arrow.Array, row: usize,
     try out.print("0x{x}", .{data[physical * width ..][0..width]});
 }
 
-/// The text of every row of a struct array, read through `dumpRows`.
 fn dumpAll(allocator: std.mem.Allocator, schema: *const Arrow.Schema, array: *const Arrow.Array) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -218,8 +208,6 @@ fn dumpAll(allocator: std.mem.Allocator, schema: *const Arrow.Schema, array: *co
     return out.toOwnedSlice();
 }
 
-/// Writes `array` (after the optional row slice in `first`..`first+count`) to a
-/// Parquet file in memory with the given options, and returns the file bytes.
 fn writeRows(allocator: std.mem.Allocator, schema: *const Arrow.Schema, slices: []const Arrow.Array, options: zparq.writer.RecordWriterOptions) !std.Io.Writer.Allocating {
     var output: std.Io.Writer.Allocating = .init(allocator);
     errdefer output.deinit();
@@ -230,7 +218,6 @@ fn writeRows(allocator: std.mem.Allocator, schema: *const Arrow.Schema, slices: 
     return output;
 }
 
-/// Reads every row group of `bytes` as record arrays, and returns their rows as text.
 fn readBack(allocator: std.mem.Allocator, bytes: []const u8, groups: *std.ArrayList(usize)) ![]u8 {
     var reader = try zparq.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
@@ -281,7 +268,6 @@ test "[unit] - [record writer]: slices of one struct array keep their rows and c
     built.build(&input);
     const expected = try dumpAll(gpa, &built.root, &built.root_array);
     defer gpa.free(expected);
-    // Records 0, 1 and 2, then 3, written as slices: the row limit of three cuts the groups.
     var slices: [3]Arrow.Array = .{ built.root_array, built.root_array, built.root_array };
     slices[0].offset = 0;
     slices[0].length = 1;
@@ -305,7 +291,6 @@ test "[unit] - [record writer]: flush ends a row group at the records written so
     built.build(&input);
     const expected = try dumpAll(gpa, &built.root, &built.root_array);
     defer gpa.free(expected);
-    // Records 0 and 1, a flush, a flush with nothing buffered, then records 2 and 3.
     var first = built.root_array;
     first.length = 2;
     var second = built.root_array;
@@ -335,8 +320,6 @@ test "[unit] - [record writer]: the byte limit cuts groups between records" {
     built.build(&input);
     const expected = try dumpAll(gpa, &built.root, &built.root_array);
     defer gpa.free(expected);
-    // Records 0 and 1 together fit in 128 logical bytes; records 2 and 3 each
-    // need a group of their own.
     var output = try writeRows(gpa, &built.root, &.{built.root_array}, .{ .max_group_bytes = 128 });
     defer output.deinit();
     var groups: std.ArrayList(usize) = .empty;
@@ -375,7 +358,6 @@ test "[failure] - [record writer]: a null in a required field is refused" {
     var input: Input = .{};
     var built: Built = .{};
     built.build(&input);
-    // Null out required y of the first record, whose point is valid.
     var point_y_validity = [1]u8{0x0E};
     built.buffers_y[0] = &point_y_validity;
     built.point_y_array.null_count = 1;
@@ -387,7 +369,6 @@ test "[failure] - [record writer]: a null in a required field is refused" {
 }
 
 test "[unit] - [record writer]: large strings and large lists with 64-bit offsets round trip" {
-    // A large string column ("U") and a large list ("+L") of int32, both with 64-bit offsets.
     const words_offsets = [_]i64{ 0, 2, 2, 4 };
     const words_data = [_]u8{ 'a', 'b', 0xC3, 0xA9 };
     const list_offsets = [_]i64{ 0, 2, 2, 3 };
@@ -422,8 +403,6 @@ test "[unit] - [record writer]: large strings and large lists with 64-bit offset
 }
 
 test "[unit] - [record writer]: string and binary views round trip to the same values" {
-    // Row 0 is inline, row 1 is null, row 2 names the start of the first data
-    // buffer, and row 3 names a range of the second.
     const validity = [_]u8{0x0d};
     var views: [64]u8 = @splat(0);
     std.mem.writeInt(i32, views[0..4], 3, .little);
@@ -522,7 +501,6 @@ test "[failure] - [record writer]: unsupported Arrow formats are refused by name
     }
 }
 
-/// Arrow field metadata with one pair, `ARROW:extension:name` set to `name`.
 fn extensionMetadata(comptime name: []const u8) []const u8 {
     const key = "ARROW:extension:name";
     return std.mem.toBytes(@as(i32, 1)) ++ std.mem.toBytes(@as(i32, key.len)) ++ key ++ std.mem.toBytes(@as(i32, name.len)) ++ name;
@@ -616,10 +594,6 @@ test "[unit] - [record writer]: a reader's Arrow stream round trips through writ
     try std.testing.expectEqualStrings(expected, actual);
 }
 
-/// The rows of `case_types.parquet` as `dumpRows` prints them, from the values
-/// of its recipe in `tools/fixtures.py`: a struct of BOOLEAN, int8, uint16, and
-/// 3-byte binary; a list of BOOLEAN; a map from strings to lists of int32; and
-/// decimal(9, 2) and decimal(18, 3) stored as INT32 and INT64, as decimal128.
 const case_types_rows =
     \\{{true, 0x80, 0xffff, 0x616263}, [true, ~, false], [{"a", [0x01000000, 0x02000000]}, {"b", ~}], 0xeb32a4f8ffffffffffffffffffffffff, 0xb20ccf59b46449feffffffffffffffff}
     \\{~, ~, ~, ~, ~}
@@ -652,13 +626,11 @@ test "[unit] - [record writer]: nested BOOLEAN, small integers, binary, maps of 
     try std.testing.expectEqualStrings(case_types_rows, written);
 }
 
-/// A stream of the reader's batches over every field, as the reader exports them.
 fn streamOf(source: *zparq.Reader) !Arrow.Stream {
     const records = try zparq.RecordBatchReader.init(gpa, source, .{});
     return Arrow.exportRecordStream(records);
 }
 
-/// The text of every row of every batch of `source`, read through its own stream.
 fn streamText(allocator: std.mem.Allocator, source: *zparq.Reader) ![]u8 {
     var stream = try streamOf(source);
     defer if (stream.release) |release| release(&stream);
@@ -677,11 +649,6 @@ fn streamText(allocator: std.mem.Allocator, source: *zparq.Reader) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// Writes the records of `bytes` through the record writer with `options`,
-/// then writes that file's columns again, read whole, through `Writer.appendLeaf`
-/// and `appendColumn` with the same options and row groups, and expects the same
-/// bytes: the record writer's nested leaves take the `appendEntries` path, which
-/// cuts and writes pages as `appendLeaf` does.
 fn expectLeafPathBytes(bytes: []const u8, options: zparq.writer.RecordWriterOptions) !void {
     var source = try zparq.openBuffer(gpa, bytes, .{});
     defer source.deinit();
@@ -728,14 +695,12 @@ test "[unit] - [record writer]: nested leaves write the bytes of the leaf path u
         .{ .writer = .{ .page_version = .v2 } },
         .{ .writer = .{ .dictionary = .off } },
         .{ .writer = .{ .dictionary = .all } },
-        // A dictionary bound this small ends dictionary encoding after the first page.
         .{ .writer = .{ .dictionary = .all, .max_dictionary_page_bytes = 8, .max_page_rows = 2 } },
         .{ .writer = .{ .dictionary = .off, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_length_byte_array, .float = .byte_stream_split } } },
         .{ .writer = .{ .dictionary = .off, .encodings = .{ .integer = .byte_stream_split, .byte_array = .delta_byte_array } } },
         .{ .writer = .{ .compression = .snappy } },
         .{ .writer = .{ .compression = .zstd, .page_version = .v2 } },
         .{ .writer = .{ .checksums = false, .statistics = false, .page_index = false } },
-        // The policy `auto` counts on the rows to come, which only `Writer` is told.
         .{ .writer = .{ .max_page_rows = 1, .dictionary = .byte_arrays } },
         .{ .writer = .{ .dictionary = .off, .max_page_bytes = 48 } },
     };
@@ -763,10 +728,6 @@ test "[failure] - [record writer]: a stream of another shape is refused" {
     try std.testing.expectError(error.InvalidSchema, writer.writeStream(&stream));
 }
 
-/// Flat records in raw Arrow buffers: a required int64 `id` and a nullable UTF-8
-/// `name` whose second row is null. Row costs: 8 + 3 + 4 + 2 = 17 bytes for
-/// row 0 ("ab"), 8 + 3 + 4 = 15 for row 1 (null), and 8 + 3 + 4 + 3 = 18 for
-/// row 2 ("xyz").
 const FlatInput = struct {
     id_values: [3]i64 = .{ 10, 20, 30 },
     id_validity: [1]u8 = .{0x07},
@@ -775,8 +736,6 @@ const FlatInput = struct {
     name_data: [5]u8 = .{ 'a', 'b', 'x', 'y', 'z' },
 };
 
-/// The schema and the struct array of `FlatInput`. The value must not move
-/// after `build`.
 const FlatBuilt = struct {
     id: Arrow.Schema = .{},
     name: Arrow.Schema = .{},
@@ -829,22 +788,20 @@ test "[unit] - [record writer]: flat records cut groups at the row and byte limi
     defer gpa.free(expected);
     var groups: std.ArrayList(usize) = .empty;
     defer groups.deinit(gpa);
-    // Rows 0 and 1 cost 32 bytes together; row 2 needs a group of its own.
-    var by_bytes = try writeRows(gpa, &built.root, &.{built.root_array}, .{ .max_group_bytes = 32 });
+    const row_costs = [_]usize{ 8 + 3 + 4 + "ab".len, 8 + 3 + 4, 8 + 3 + 4 + "xyz".len };
+    var by_bytes = try writeRows(gpa, &built.root, &.{built.root_array}, .{ .max_group_bytes = row_costs[0] + row_costs[1] });
     defer by_bytes.deinit();
     const actual = try readBack(gpa, by_bytes.written(), &groups);
     defer gpa.free(actual);
     try std.testing.expectEqualStrings(expected, actual);
     try std.testing.expectEqualSlices(usize, &.{ 2, 1 }, groups.items);
-    // 18 bytes holds the largest row alone, so every row gets its own group.
-    var single = try writeRows(gpa, &built.root, &.{built.root_array}, .{ .max_group_bytes = 18 });
+    var single = try writeRows(gpa, &built.root, &.{built.root_array}, .{ .max_group_bytes = row_costs[2] });
     defer single.deinit();
     groups.clearRetainingCapacity();
     const single_actual = try readBack(gpa, single.written(), &groups);
     defer gpa.free(single_actual);
     try std.testing.expectEqualStrings(expected, single_actual);
     try std.testing.expectEqualSlices(usize, &.{ 1, 1, 1 }, groups.items);
-    // The row limit cuts the same way.
     var by_rows = try writeRows(gpa, &built.root, &.{built.root_array}, .{ .max_group_rows = 2 });
     defer by_rows.deinit();
     groups.clearRetainingCapacity();
@@ -911,7 +868,6 @@ test "[failure] - [record writer]: a child offset whose byte position overflows 
     var number: Arrow.Schema = .{ .format = "i", .name = "n", .flags = 0 };
     var children = [_]*Arrow.Schema{&number};
     var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
-    // The child's offset times the 4-byte width is past the address range.
     var number_array: Arrow.Array = .{ .offset = 1 << 62, .length = 4, .n_buffers = 2, .buffers = &buffers };
     var child_arrays = [_]*Arrow.Array{&number_array};
     var root_array: Arrow.Array = .{ .length = 1, .n_children = 1, .children = &child_arrays };
@@ -930,8 +886,6 @@ test "[failure] - [record writer]: a nested child offset whose byte position ove
     var inner: Arrow.Schema = .{ .format = "+s", .name = "s", .flags = 0, .n_children = 1, .children = &inner_children };
     var children = [_]*Arrow.Schema{&inner};
     var root: Arrow.Schema = .{ .format = "+s", .name = "", .flags = 0, .n_children = 1, .children = &children };
-    // The leaf sits under a struct, so the record is shredded row by row; its
-    // offset times the 8-byte width is past the address range.
     var number_array: Arrow.Array = .{ .offset = 1 << 61, .length = 1, .n_buffers = 2, .buffers = &buffers };
     var inner_arrays = [_]*Arrow.Array{&number_array};
     var inner_array: Arrow.Array = .{ .length = 1, .n_buffers = 1, .buffers = &[_]?*const anyopaque{null}, .n_children = 1, .children = &inner_arrays };
@@ -968,8 +922,6 @@ test "[failure] - [record writer]: a stream that reports an allocation failure i
     try std.testing.expectError(error.OutOfMemory, writer.writeStream(&stream));
 }
 
-/// A struct array of one column with no nulls: `format` names its Arrow type and
-/// `data` holds `length` values of it.
 const SingleColumn = struct {
     field: Arrow.Schema = .{},
     root: Arrow.Schema = .{},
@@ -992,7 +944,6 @@ const SingleColumn = struct {
     }
 };
 
-/// Writes the records of `built`, reads them back as Arrow, and checks the text of every row.
 fn expectRoundTrip(built: *const SingleColumn) !void {
     const expected = try dumpAll(gpa, &built.root, &built.root_array);
     defer gpa.free(expected);
@@ -1018,7 +969,6 @@ test "[unit] - [record writer]: narrow signed and unsigned integers round trip t
 }
 
 test "[failure] - [record writer]: a decimal128 value past its precision's width is refused" {
-    // d:9,2 holds 9 digits in 4 bytes. 12345 and -12345 fit; 2^40 does not.
     const fits = [_]i128{ 12345, -12345 };
     var built_fits: SingleColumn = .{};
     built_fits.build("d:9,2", &fits, 2);

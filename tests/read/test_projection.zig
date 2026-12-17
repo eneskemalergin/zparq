@@ -1,5 +1,8 @@
-//! Single leaf columns read in place of whole fields: structs and lists keep the listed columns
-//! and nothing else, with the same rows, nulls, and values as a read of every column.
+//! Single leaf columns read in place of whole fields: structs and lists keep the listed columns and
+//! nothing else, with the same rows, nulls, and values as a read of every column.
+//!
+//! Every choice of a file's columns is read if there are few, and otherwise each column alone and
+//! some choices at random.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -9,7 +12,6 @@ const gpa = std.testing.allocator;
 const Array = zparq.arrow.Array;
 const Schema = zparq.arrow.Schema;
 
-/// Structs, lists, and a map, some inside each other, in one row group each.
 const files = [_][]const u8{ support.fixtures.nested, support.fixtures.struct_list, support.fixtures.case_types };
 
 fn nameOf(schema: *const Schema) []const u8 {
@@ -20,7 +22,6 @@ fn formatOf(schema: *const Schema) []const u8 {
     return std.mem.span(schema.format.?);
 }
 
-/// Checks that `part` is `whole` without some of its descendants.
 fn expectPart(part_schema: *const Schema, part: *const Array, whole_schema: *const Schema, whole: *const Array) !void {
     try std.testing.expectEqualStrings(formatOf(whole_schema), formatOf(part_schema));
     try std.testing.expectEqualStrings(nameOf(whole_schema), nameOf(part_schema));
@@ -60,7 +61,6 @@ fn expectPart(part_schema: *const Schema, part: *const Array, whole_schema: *con
             try std.testing.expectEqualSlices(u8, whole_values[(whole_from + i) * width ..][0..width], values[(from + i) * width ..][0..width]);
         }
     }
-    // The children that are left keep their order.
     var next: usize = 0;
     for (0..@intCast(part_schema.n_children)) |i| {
         const child = part_schema.children.?[i];
@@ -70,7 +70,6 @@ fn expectPart(part_schema: *const Schema, part: *const Array, whole_schema: *con
     }
 }
 
-/// Number of leaf columns below `schema`.
 fn leavesOf(schema: *const Schema) usize {
     if (schema.n_children == 0) return 1;
     var count: usize = 0;
@@ -78,7 +77,6 @@ fn leavesOf(schema: *const Schema) usize {
     return count;
 }
 
-/// Whether `columns` holds one part of a map without the other, which Arrow has no type for.
 fn halvesMap(reader: *const zparq.Reader, columns: []const usize) bool {
     var keys = false;
     var values = false;
@@ -104,7 +102,6 @@ test "[property] - [columns]: any columns of nested files hold what a read of al
         defer whole.schema.release.?(&whole.schema);
         const count = reader.metadata.columns.len;
         const subsets = @as(usize, 1) << @intCast(count);
-        // Every subset of a few columns, and of more columns each one alone and some at random.
         for (1..@min(subsets, 64)) |k| {
             const chosen = if (subsets <= 64) k else if (k <= count) @as(usize, 1) << @intCast(k - 1) else random.intRangeLessThan(usize, 1, subsets);
             var buffer: [16]usize = undefined;
@@ -112,7 +109,6 @@ test "[property] - [columns]: any columns of nested files hold what a read of al
             for (0..count) |column| if (chosen >> @intCast(column) & 1 == 1) columns.appendAssumeCapacity(column);
             var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .columns = columns.items });
             defer stream.deinit();
-            // The views are the listed leaves, with the levels and slots of a read of their own.
             const batch = (try stream.next()).?;
             try std.testing.expectEqual(columns.items.len, batch.columns.len);
             for (batch.columns, columns.items) |view, column| {

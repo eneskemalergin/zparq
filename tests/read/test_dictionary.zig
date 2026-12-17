@@ -1,6 +1,8 @@
-//! Dictionary output of byte-array fields: the same values as plain output,
-//! the dictionary contract of each batch, the Arrow export and its lifetimes,
-//! and the options that refuse a field.
+//! Byte-array fields read as dictionaries: the same values as plain output, the entries of each
+//! batch, the arrays handed out, and the fields that are refused.
+//!
+//! A batch's dictionary has the entries that its rows name and no others. Rows are compared in one
+//! form for all kinds of output: 0 for a null, or 1, the length, and the bytes.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -9,8 +11,6 @@ const gpa = std.testing.allocator;
 
 const Arrow = zparq.arrow;
 
-/// Appends the canonical form of every row of `view`: a 0 byte for a null, or
-/// a 1 byte, the u32 length, and the bytes of the value.
 fn appendRows(list: *std.ArrayList(u8), allocator: std.mem.Allocator, view: zparq.ColumnView) !void {
     for (0..view.len) |index| {
         if (view.isNull(index)) {
@@ -24,9 +24,6 @@ fn appendRows(list: *std.ArrayList(u8), allocator: std.mem.Allocator, view: zpar
     }
 }
 
-/// Checks the dictionary contract of one view: every index names an entry, and
-/// every entry is named by a value of the view, so the dictionary holds what
-/// the view references and nothing else.
 fn expectDictionaryView(view: zparq.ColumnView) !void {
     const indices = view.indices() orelse return error.TestExpectedEqual;
     const dictionary = view.dictionary() orelse return error.TestExpectedEqual;
@@ -49,10 +46,6 @@ fn expectDictionaryView(view: zparq.ColumnView) !void {
     for (seen) |used| try std.testing.expect(used);
 }
 
-/// The output charge of a dictionary view, as the stream counts it for a flat
-/// byte-array leaf: per row 4 bytes for the entry, 5 for the slot (offset and
-/// validity), and 4 for the index, plus the length of each value. The stream
-/// adds 4 bytes per byte-array leaf to every batch.
 fn dictionaryCharge(view: zparq.ColumnView) usize {
     var cost: usize = 0;
     for (0..view.len) |row| {
@@ -62,10 +55,6 @@ fn dictionaryCharge(view: zparq.ColumnView) usize {
     return cost;
 }
 
-/// Reads `fields` of `bytes` as plain values and again with `dictionary_fields`
-/// in dictionary form, at several row and byte limits, and expects the same rows
-/// from both, each dictionary view keeping its contract and each batch its
-/// output limit. `dictionary_fields` are the first fields of `fields`.
 fn expectDictionaryMatchesPlain(bytes: []const u8, comptime fields: []const usize, comptime dictionary_fields: []const usize) !void {
     var reader = try zparq.openBuffer(gpa, bytes, .{});
     defer reader.deinit();
@@ -108,8 +97,6 @@ test "[unit] - [dictionary output]: dictionary views carry the plain values in r
 }
 
 test "[unit] - [dictionary output]: strings stored in the delta encodings become the same dictionary rows" {
-    // The flat fixtures' field 5 is a nullable string column; these two store it
-    // as DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY.
     try expectDictionaryMatchesPlain(support.fixtures.delta_length_byte_array, &.{5}, &.{5});
     try expectDictionaryMatchesPlain(support.fixtures.delta_byte_array, &.{5}, &.{5});
 }
@@ -121,7 +108,6 @@ test "[unit] - [dictionary output]: a field refused by the options is a named er
     try std.testing.expectError(error.ColumnOutOfRange, zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{9} }));
     try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{1}, .dictionary_fields = &.{0} }));
     try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{0}, .max_rows = std.math.maxInt(i32) + 1 }));
-    // An int32 field and a list of strings are not dictionary-capable.
     try std.testing.expectError(error.DictionaryUnsupported, zparq.RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{3} }));
     var nested = try zparq.openBuffer(gpa, support.fixtures.nested_strings, .{});
     defer nested.deinit();
@@ -144,9 +130,6 @@ test "[unit] - [dictionary output]: the exported schema is an int32 index over t
     try std.testing.expectEqualStrings("z", std.mem.span(children[2].dictionary.?.format.?));
 }
 
-/// Appends the canonical form of one exported child, the same form as
-/// `appendRows`: a dictionary child through its indices and dictionary, a
-/// plain child through its offsets and bytes.
 fn appendExported(list: *std.ArrayList(u8), allocator: std.mem.Allocator, schema: *const Arrow.Schema, array: *const Arrow.Array) !void {
     const length: usize = @intCast(array.length);
     const validity: ?[*]const u8 = if (array.n_buffers > 0 and array.buffers.?[0] != null) @ptrCast(array.buffers.?[0]) else null;
@@ -195,8 +178,6 @@ test "[unit] - [dictionary output]: exported dictionary arrays keep their values
         for (&plain_values, 0..) |*list, field| try appendExported(list, gpa, plain_schema.children.?[field], array.children.?[field]);
     }
 
-    // Hold every batch of the dictionary stream, then decode them all after the
-    // stream has ended. Each array releases on its own, in reverse order.
     var held: std.ArrayList(Arrow.Array) = .empty;
     defer {
         var index = held.items.len;
@@ -241,12 +222,9 @@ test "[unit] - [dictionary output]: a rewound stream exports the same dictionary
     for (first, again) |expected, actual| try std.testing.expectEqualSlices(u8, expected.items, actual.items);
 }
 
-/// Streams every batch of the fallback fixture in dictionary form through `allocator`.
 fn streamDictionaryFixture(allocator: std.mem.Allocator) !void {
     var reader = try zparq.openBuffer(gpa, support.fixtures.dictionary_fallback, .{});
     defer reader.deinit();
-    // One dictionary field in one batch: each allocation of the dictionary path
-    // fails once.
     var stream = try zparq.RecordBatchReader.init(allocator, &reader, .{ .fields = &.{0}, .dictionary_fields = &.{0} });
     defer stream.deinit();
     while (try stream.nextArray()) |array| {

@@ -34,6 +34,7 @@ Six changes need action:
 - **Order of the rows** (`WriterOptions.sorting_columns`): a file can declare the columns that its rows are sorted by, and `metadata.RowGroup.sorting_columns` has those of a file that is read.
 - **Settings by column** (`WriterOptions.columns`): single columns can have an encoding, a dictionary, a codec, and a level of their own.
 - **Smallest encodings** (`WriterOptions.encodings`): with `.auto`, each column chunk gets the encoding of its type that makes it smallest. Files with timestamps, counters, or sorted keys shrink most. Some readers do not know every encoding, so it can be set for integers, floats, or strings alone.
+- **Whole columns** (`Writer.appendLeaf`): every `Writer` takes them. Before, only one from `initSchema` did.
 - **Page index of columns inside lists**: they have one too, and their pages start at a record.
 - **Null count** (`ColumnChunk.nullCount`): the number of entries without a value, as the format counts them.
 
@@ -47,7 +48,7 @@ Six changes need action:
 - **Errors**:
   - A compression level for a codec without levels fails with `InvalidOptions`, not `UnsupportedCompression`.
   - `limits.max_schema_elements` fails with `MetadataTooLarge`, not `InvalidSchema`.
-  - `readRowGroupFields` fails with `InvalidOptions` for a field listed twice, and `appendLeaf` with `InvalidState` in a writer without a nested schema. Before, both were `InvalidSchema`.
+  - `readRowGroupFields` fails with `InvalidOptions` for a field listed twice, not `InvalidSchema`.
 - **Large Snappy pages** (`RecordBatchReader`, `ColumnCursor`):
   - A damaged page of 128 KiB or more without a checksum can give the rows before the damage first, and then the error.
   - A view of a page of that size has at most 4,096 rows.
@@ -81,7 +82,9 @@ Six changes need action:
   - `appendColumn` refuses text that is not UTF-8 with `InvalidBatch` in a writer opened with `initSchema` too.
   - `appendColumn` and `appendLeaf` refuse a batch that holds fewer values than it counts, with `InvalidBatch` as well.
   - `init` refuses a page limit that a value of some column can never fit. Before, the first row failed.
-- **Broken Arrow arrays** (`ipc.StreamWriter`, `ipc.FileWriter`): an array with fewer values than its parent uses fails with `InvalidArray`. Before, the writer read past its end.
+- **Broken Arrow arrays**: the writers refuse two more kinds with `InvalidArray`.
+  - `ipc.StreamWriter` and `ipc.FileWriter` refuse an array with fewer values than its parent uses. Before, they read past its end.
+  - `RecordWriter` refuses offsets that go back in a null row. Before, it skipped them.
 
 ## [0.2.0] - 2026-11-26
 

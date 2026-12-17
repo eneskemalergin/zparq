@@ -28,7 +28,6 @@ const ColumnChunk = reader_mod.ColumnChunk;
 const PageReader = decode.PageReader;
 
 const max_step = 8192;
-
 const first_step = 256;
 
 pub const RowRange = struct { group: usize, start: u64, end: u64 };
@@ -55,24 +54,6 @@ const default_decode_leaf_bytes = 4 * 1024 * 1024;
 
 pub const Error = decode.ReadError || AssembleError || metadata.Error || PredicateError || error{ InvalidOptions, OutputTooLarge, CursorFailed, IndexTooLarge, RowOutOfRange };
 
-fn indexError(err: metadata.Error, budget: *const memory.Budget) Error {
-    return if (err == error.OutOfMemory and budget.denied) error.IndexTooLarge else err;
-}
-
-fn checkLocations(locations: []const metadata.PageLocation, start: u64, declared: u64, rows: u64) Error!void {
-    const low: i64 = std.math.cast(i64, start) orelse return error.InvalidMetadata;
-    const high: i64 = std.math.cast(i64, declared) orelse return error.InvalidMetadata;
-    const last_row: i64 = std.math.cast(i64, rows) orelse return error.InvalidMetadata;
-    var previous_row: i64 = 0;
-    for (locations) |location| {
-        if (location.offset < low or location.offset >= high) return error.InvalidMetadata;
-        if (location.first_row < previous_row or location.first_row > last_row) return error.InvalidMetadata;
-        previous_row = location.first_row;
-    }
-}
-
-const view_extra_cost = arrow.view_bytes - 4;
-
 pub const RecordBatch = struct {
     rows: usize = 0,
     columns: []const reader_mod.ColumnView = &.{},
@@ -86,21 +67,31 @@ const Limits = struct {
     max_decode_bytes: usize,
 };
 
+const Place = struct {
+    entry: usize = 0,
+    slot: usize = 0,
+
+    fn after(place: Place, count: Place) Place {
+        return .{ .entry = place.entry + count.entry, .slot = place.slot + count.slot };
+    }
+
+    fn endOf(batch: *const ColumnChunk) Place {
+        return .{ .entry = batch.len, .slot = batch.value_count };
+    }
+};
+
 const Leaf = struct {
     column: usize,
     pages: PageReader,
-    entry: usize = 0,
-    slot: usize = 0,
-    batch_entry: usize = 0,
-    batch_slot: usize = 0,
-    copied: bool = false,
+    at: Place = .{},
+    batch_at: Place = .{},
+    fits: Place = .{},
+    tried: Place = .{},
+    scanned: usize = 0,
+    starts: usize = 0,
     out: ColumnChunk = .{},
     view: bool = false,
     taken: ?Capacity = null,
-    cursor: Cursor = .{},
-    next: Cursor = .{},
-    scanned: usize = 0,
-    starts: usize = 0,
     locations: []metadata.PageLocation = &.{},
     locations_group: ?usize = null,
     row: u64 = 0,
@@ -111,8 +102,19 @@ const Leaf = struct {
     fn deinit(leaf: *Leaf, allocator: std.mem.Allocator) void {
         leaf.pages.deinit();
         leaf.out.deinit(allocator);
-        if (leaf.locations.len > 0) allocator.free(leaf.locations);
+        allocator.free(leaf.locations);
         leaf.* = undefined;
+    }
+
+    fn startAt(leaf: *Leaf, place: Place) void {
+        leaf.at = place;
+        leaf.fits = .{};
+        leaf.scanned = 0;
+        leaf.starts = 0;
+    }
+
+    fn heldBytes(leaf: *const Leaf) usize {
+        return leaf.pages.heldBytes() + decode.batchBytes(&leaf.out) + leaf.locations.len * @sizeOf(metadata.PageLocation);
     }
 };
 
@@ -132,103 +134,143 @@ const Capacity = struct {
     }
 };
 
-const Fit = struct { records: usize, cost: usize };
-
-const RecordSpan = struct { entries: usize, slots: usize, cost: usize };
-
-const Cursor = struct { records: usize = 0, entries: usize = 0, slots: usize = 0 };
-
 pub const RecordBatchReader = struct {
     allocator: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
     reader: *const reader_mod.Reader,
     limits: Limits,
     leaves: []Leaf,
-    codec_scratch: codec.Scratch = .{},
-    step: decode.Scratch = .{},
-    payloads: std.ArrayList(u8) = .empty,
-    ahead: decode.ReadAhead = .{},
     views: []reader_mod.ColumnView,
+    choice: Choice,
+    filter: []const Term,
+    filter_columns: []const usize,
+    gather: bool,
+    base_cost: usize,
+
+    shared: decode.Shared = .{},
+    index_bytes: std.ArrayList(u8) = .empty,
+    offset_bytes: std.ArrayList(u8) = .empty,
+    remap: std.ArrayList(u32) = .empty,
+    retained: usize = 0,
+
     selection: std.ArrayList(RowRange),
     group_pos: usize = 0,
-    loaded: bool = false,
-    group_remaining: usize = 0,
-    segment_whole: bool = true,
-    filter: []Term,
-    filter_columns: []usize,
     ranges: std.ArrayList(Interval) = .empty,
     range_pos: usize = 0,
     range_group: usize = 0,
     segment: []const Interval = &.{},
+    segment_whole: bool = true,
     segment_range: usize = 0,
     segment_row: u64 = 0,
-    gather: bool = false,
+    segment_left: usize = 0,
     at: ?struct { group: usize, row: u64 } = null,
-    index_bytes: std.ArrayList(u8) = .empty,
-    offset_bytes: std.ArrayList(u8) = .empty,
-    base_cost: usize = 0,
-    retained: u128 = 0,
-    walked: usize = 0,
+
     batch: RecordBatch = .{},
     batch_range: RowRange = .{ .group = 0, .start = 0, .end = 0 },
     failed: bool = false,
-    fields: []usize = &.{},
-    columns: ?[]bool = null,
-    dictionary: []usize = &.{},
-    view_fields: []usize = &.{},
-    large_offsets: bool = false,
-    remap: std.ArrayList(u32) = .empty,
     plan: ?Plan = null,
     pool: ?*Pool = null,
     taken: []ColumnChunk = &.{},
 
     pub fn init(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error!RecordBatchReader {
-        var result = try allocate(allocator, reader, options);
+        var result = try prepare(allocator, reader, options);
         errdefer result.deinit();
-        if (result.dictionary.len > 0 or result.view_fields.len > 0) _ = try result.ensurePlan();
+        if (options.dictionary_fields.len > 0 or options.view_fields.len > 0) _ = try result.ensurePlan();
         _ = try result.startSegment();
         return result;
     }
 
+    fn prepare(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error!RecordBatchReader {
+        if (options.max_rows == 0 or options.max_output_bytes == 0 or options.max_header_bytes == 0) return error.InvalidOptions;
+        if (options.fields.len > 0 and options.columns.len > 0) return error.InvalidOptions;
+        if (options.rows != null and options.row_groups != null) return error.InvalidOptions;
+        if (options.dictionary_fields.len > 0 and options.max_rows > std.math.maxInt(i32)) return error.InvalidOptions;
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        errdefer arena.deinit();
+        const kept = arena.allocator();
+        const spans = try fieldSpans(kept, reader.metadata.schema);
+        const columns = if (options.columns.len > 0) try markColumns(kept, options.columns, reader.metadata.columns.len) else null;
+        const fields = try selectFields(kept, spans, options);
+        try checkByteArrays(reader, spans, fields, options.dictionary_fields, error.DictionaryUnsupported);
+        try checkByteArrays(reader, spans, fields, options.view_fields, error.ViewUnsupported);
+        for (options.view_fields) |field| if (contains(options.dictionary_fields, field)) return error.InvalidOptions;
+        const filter = try kept.dupe(Term, options.filter);
+        const filter_columns = try checkFilter(kept, reader, spans, filter);
+        var selection = try selectRanges(allocator, reader, options);
+        errdefer selection.deinit(allocator);
+        var leaf_count = options.columns.len;
+        if (columns == null) for (fields) |field| {
+            leaf_count += spans[field].end - spans[field].first;
+        };
+        var leaves: std.ArrayList(Leaf) = try .initCapacity(allocator, leaf_count);
+        errdefer leaves.deinit(allocator);
+        const views = try allocator.alloc(reader_mod.ColumnView, leaf_count);
+        errdefer allocator.free(views);
+        var base_cost: usize = 0;
+        for (fields) |field| for (spans[field].first..spans[field].end) |column| {
+            if (columns) |marked| if (!marked[column]) continue;
+            const pages: PageReader = .{ .reader = reader, .allocator = allocator, .dictionary = contains(options.dictionary_fields, field) };
+            leaves.appendAssumeCapacity(.{ .column = column, .pages = pages, .view = contains(options.view_fields, field) });
+            if (reader.metadata.columns[column].physical_type == .byte_array) base_cost += 4;
+        };
+        const choice: Choice = .{
+            .fields = fields,
+            .columns = columns,
+            .dictionary = try kept.dupe(usize, options.dictionary_fields),
+            .views = try kept.dupe(usize, options.view_fields),
+            .large_offsets = options.large_offsets,
+        };
+        return .{
+            .allocator = allocator,
+            .reader = reader,
+            .limits = .{
+                .max_rows = options.max_rows,
+                .max_output_bytes = options.max_output_bytes,
+                .max_stored_page_bytes = options.max_stored_page_bytes,
+                .max_header_bytes = options.max_header_bytes,
+                .max_decode_bytes = options.max_decode_bytes orelse default_decode_base_bytes +| leaves.items.len *| default_decode_leaf_bytes,
+            },
+            .leaves = leaves.items,
+            .views = views,
+            .choice = choice,
+            .filter = filter,
+            .filter_columns = filter_columns,
+            .gather = options.gather,
+            .base_cost = base_cost,
+            .selection = selection,
+            .arena = arena,
+        };
+    }
+
     pub fn deinit(stream_reader: *RecordBatchReader) void {
-        for (stream_reader.leaves) |*leaf| leaf.deinit(stream_reader.allocator);
-        for (stream_reader.taken) |*window| window.deinit(stream_reader.allocator);
-        stream_reader.allocator.free(stream_reader.taken);
-        stream_reader.codec_scratch.deinit(stream_reader.reader.gpa);
-        stream_reader.step.deinit(stream_reader.reader.gpa);
-        stream_reader.payloads.deinit(stream_reader.reader.gpa);
-        stream_reader.ahead.deinit(stream_reader.reader.gpa);
-        stream_reader.allocator.free(stream_reader.leaves);
-        stream_reader.allocator.free(stream_reader.views);
-        stream_reader.selection.deinit(stream_reader.allocator);
-        stream_reader.allocator.free(stream_reader.filter);
-        stream_reader.allocator.free(stream_reader.filter_columns);
-        stream_reader.ranges.deinit(stream_reader.allocator);
-        stream_reader.index_bytes.deinit(stream_reader.reader.gpa);
-        stream_reader.offset_bytes.deinit(stream_reader.reader.gpa);
-        stream_reader.allocator.free(stream_reader.fields);
-        if (stream_reader.columns) |columns| stream_reader.allocator.free(columns);
-        stream_reader.allocator.free(stream_reader.dictionary);
-        stream_reader.allocator.free(stream_reader.view_fields);
-        stream_reader.remap.deinit(stream_reader.allocator);
+        const allocator = stream_reader.allocator;
+        const page_allocator = stream_reader.reader.gpa;
+        for (stream_reader.leaves) |*leaf| leaf.deinit(allocator);
+        allocator.free(stream_reader.leaves);
+        allocator.free(stream_reader.views);
+        for (stream_reader.taken) |*window| window.deinit(allocator);
+        stream_reader.shared.deinit(page_allocator);
+        stream_reader.index_bytes.deinit(page_allocator);
+        stream_reader.offset_bytes.deinit(page_allocator);
+        stream_reader.remap.deinit(allocator);
+        stream_reader.selection.deinit(allocator);
+        stream_reader.ranges.deinit(allocator);
         if (stream_reader.plan) |*plan| plan.deinit();
         if (stream_reader.pool) |pool| {
             pool.close();
             pool.release();
         }
+        stream_reader.arena.deinit();
         stream_reader.* = undefined;
     }
 
     pub fn rewind(stream_reader: *RecordBatchReader) void {
-        if (stream_reader.failed or (stream_reader.loaded and stream_reader.group_remaining > 0)) {
-            stream_reader.at = null;
-        } else if (stream_reader.loaded) {
-            stream_reader.at = .{ .group = stream_reader.range_group, .row = stream_reader.segment[stream_reader.segment.len - 1].end };
-        }
+        if (stream_reader.failed or stream_reader.segment_left > 0) stream_reader.at = null else stream_reader.leaveSegment();
         stream_reader.group_pos = 0;
         stream_reader.range_pos = 0;
         stream_reader.ranges.clearRetainingCapacity();
-        stream_reader.loaded = false;
-        stream_reader.group_remaining = 0;
+        stream_reader.segment = &.{};
+        stream_reader.segment_left = 0;
         stream_reader.failed = false;
     }
 
@@ -249,12 +291,13 @@ pub const RecordBatchReader = struct {
         errdefer stream_reader.failed = true;
         const rows = stream_reader.batch.rows;
         for (stream_reader.leaves, stream_reader.views) |*leaf, *view| {
-            try copyBatch(stream_reader.allocator, leaf, &stream_reader.remap);
-            leaf.out.row_count = rows;
-            view.* = if (leaf.copied)
-                .{ .batch = &leaf.out, .offset = 0, .len = rows }
-            else
-                .{ .batch = &leaf.pages.batch, .offset = leaf.batch_slot, .len = rows };
+            const window = &leaf.pages.batch;
+            if (window.max_repetition_level == 0 and !(window.dictionary and leaf.batch_at.slot != 0)) {
+                view.* = .{ .batch = window, .offset = leaf.batch_at.slot, .len = rows };
+                continue;
+            }
+            try copyRange(stream_reader.allocator, &leaf.out, window, leaf.batch_at, leaf.at, &stream_reader.remap);
+            view.* = .{ .batch = &leaf.out, .offset = 0, .len = rows };
         }
         stream_reader.batch.columns = stream_reader.views;
         return &stream_reader.batch;
@@ -264,29 +307,24 @@ pub const RecordBatchReader = struct {
         if (stream_reader.failed) return error.CursorFailed;
         errdefer stream_reader.failed = true;
         for (stream_reader.leaves) |*leaf| {
-            leaf.copied = false;
             leaf.out.clear();
             clearTaken(leaf);
         }
-        while (stream_reader.group_remaining == 0) {
-            if (stream_reader.loaded) try stream_reader.finishGroup();
+        while (stream_reader.segment_left == 0) {
+            try stream_reader.finishSegment();
             if (!try stream_reader.startSegment()) return false;
         }
         try stream_reader.renewWindows();
-        stream_reader.totalFootprint();
-        stream_reader.limitPool();
+        stream_reader.countRetained();
 
-        const limit = @min(stream_reader.limits.max_rows, stream_reader.group_remaining);
-        const complete = try stream_reader.fillWindows(limit);
-        try checkRecordStarts(stream_reader.leaves);
-        const fit = try stream_reader.fitRecords(complete, stream_reader.base_cost);
-        if (fit.records == 0) return if (complete > 0) error.OutputTooLarge else error.InvalidMetadata;
-        for (stream_reader.leaves) |*leaf| try commitRecords(leaf, fit.records);
-        stream_reader.batch_range = stream_reader.takeRange(fit.records);
-        stream_reader.group_remaining -= fit.records;
-        stream_reader.walked = 0;
-
-        stream_reader.batch.rows = fit.records;
+        const records = try stream_reader.fillWindows(@min(stream_reader.limits.max_rows, stream_reader.segment_left));
+        for (stream_reader.leaves) |*leaf| {
+            leaf.batch_at = leaf.at;
+            leaf.startAt(leaf.at.after(leaf.fits));
+        }
+        stream_reader.batch_range = stream_reader.takeRange(records);
+        stream_reader.segment_left -= records;
+        stream_reader.batch.rows = records;
         return true;
     }
 
@@ -296,32 +334,25 @@ pub const RecordBatchReader = struct {
         const rows = stream_reader.batch.rows;
         const plan = try stream_reader.ensurePlan();
         if (plan.columns.len != stream_reader.leaves.len) return error.InvalidMetadata;
-        for (stream_reader.leaves, plan.columns) |*leaf, *column| {
-            column.* = .{ .batch = &leaf.pages.batch, .entry = leaf.batch_entry, .entry_end = leaf.entry, .slot = leaf.batch_slot, .slot_end = leaf.slot };
-        }
-        const pool = try stream_reader.ensurePool(plan);
+        for (stream_reader.leaves, plan.columns) |*leaf, *column| column.* = .{ .batch = &leaf.pages.batch, .from = leaf.batch_at, .to = leaf.at };
+        if (stream_reader.pool == null) stream_reader.pool = try Pool.create(stream_reader.allocator, plan.adopt_leaves.len);
+        const pool = stream_reader.pool.?;
         const taken = stream_reader.taken;
         errdefer for (taken) |*window| pool.giveBatch(window);
         var i = taken.len;
         while (i > 0) {
             i -= 1;
             const index = plan.adopt_leaves[i];
-            const leaf = &stream_reader.leaves[index];
-            const entries = leaf.entry - leaf.batch_entry;
-            const slots = leaf.slot - leaf.batch_slot;
             try stream_reader.takeRecords(index, rows, &taken[i]);
-            plan.columns[index] = .{ .batch = &taken[i], .entry = 0, .entry_end = entries, .slot = 0, .slot_end = slots };
+            plan.columns[index] = .{ .batch = &taken[i], .to = .endOf(&taken[i]) };
         }
-        stream_reader.totalFootprint();
-        stream_reader.limitPool();
+        stream_reader.countRetained();
         const array = try assemble(stream_reader.allocator, plan, rows, pool, taken);
         for (taken, plan.adopt_leaves) |*rest, index| {
             const window = &stream_reader.leaves[index].pages.batch;
-            for ([_]*std.ArrayList(u16){ &rest.def_levels, &rest.rep_levels }, [_]*std.ArrayList(u16){ &window.def_levels, &window.rep_levels }) |levels, held| {
-                if (levels.capacity <= held.capacity) continue;
-                levels.clearRetainingCapacity();
-                levels.appendSliceAssumeCapacity(held.items);
-                std.mem.swap(std.ArrayList(u16), levels, held);
+            inline for (.{ "def_levels", "rep_levels" }) |name| {
+                const levels = &@field(rest, name);
+                moveInto(stream_reader.allocator, &@field(window, name), levels, levels.capacity) catch unreachable;
             }
             rest.deinit(stream_reader.allocator);
             rest.* = .{};
@@ -332,37 +363,26 @@ pub const RecordBatchReader = struct {
     fn takeRecords(stream_reader: *RecordBatchReader, index: usize, rows: usize, out: *ColumnChunk) Error!void {
         const leaf = &stream_reader.leaves[index];
         const window = &leaf.pages.batch;
-        if (leaf.batch_entry == 0 and window.len - leaf.entry <= leaf.entry) {
-            out.* = try stream_reader.detachWindow(index);
-            out.row_count = rows;
-            return;
+        if (leaf.batch_at.entry == 0 and window.len - leaf.at.entry <= leaf.at.entry) {
+            out.* = try stream_reader.detachWindow(leaf);
+        } else {
+            out.* = stream_reader.pool.?.takeBatch() orelse .{};
+            try copyRange(stream_reader.allocator, out, window, leaf.batch_at, leaf.at, &stream_reader.remap);
         }
-        out.* = stream_reader.pool.?.takeBatch() orelse .{};
-        try appendRange(stream_reader.allocator, out, window, leaf.batch_entry, leaf.entry, leaf.batch_slot, leaf.slot, &stream_reader.remap);
         out.row_count = rows;
     }
 
-    fn detachWindow(stream_reader: *RecordBatchReader, index: usize) Error!ColumnChunk {
-        const leaf = &stream_reader.leaves[index];
+    fn detachWindow(stream_reader: *RecordBatchReader, leaf: *Leaf) Error!ColumnChunk {
         var old = leaf.pages.batch;
-        var fresh: ColumnChunk = .{
-            .physical_type = old.physical_type,
-            .type_length = old.type_length,
-            .max_definition_level = old.max_definition_level,
-            .max_repetition_level = old.max_repetition_level,
-            .element_definition_level = old.element_definition_level,
-            .layout = old.layout,
-            .dictionary = old.dictionary,
-        };
+        var fresh: ColumnChunk = .{};
         errdefer fresh.deinit(stream_reader.allocator);
-        if (old.len > leaf.entry) try appendRange(stream_reader.allocator, &fresh, &old, leaf.entry, old.len, leaf.slot, old.value_count, &stream_reader.remap);
-        fresh.row_count = rowCountOf(&fresh);
-        maskPadding(&old, leaf.slot);
+        try copyRange(stream_reader.allocator, &fresh, &old, leaf.at, .endOf(&old), &stream_reader.remap);
+        maskPadding(&old, leaf.at.slot);
+        old.len = leaf.at.entry;
+        old.value_count = leaf.at.slot;
         leaf.pages.batch = fresh;
-        leaf.entry = 0;
-        leaf.slot = 0;
         leaf.taken = .of(&old);
-        if (old.dictionary) leaf.pages.scratch.renumberDictionary();
+        startWindow(leaf);
         return old;
     }
 
@@ -383,21 +403,10 @@ pub const RecordBatchReader = struct {
         }
     }
 
-    fn limitPool(stream_reader: *RecordBatchReader) void {
-        const pool = stream_reader.pool orelse return;
-        pool.byte_limit = @as(u128, stream_reader.limits.max_decode_bytes) -| stream_reader.retained;
-    }
-
-    fn ensurePool(stream_reader: *RecordBatchReader, plan: *const Plan) error{OutOfMemory}!*Pool {
-        if (stream_reader.pool == null) stream_reader.pool = try Pool.create(stream_reader.allocator, plan.adopt_leaves.len);
-        return stream_reader.pool.?;
-    }
-
     pub fn nextArrow(stream_reader: *RecordBatchReader) Error!?arrow.Export {
         var array = (try stream_reader.nextArray()) orelse return null;
-        errdefer if (array.release) |release| release(&array);
-        const schema = try stream_reader.arrowSchema();
-        return .{ .array = array, .schema = schema };
+        errdefer arrow.release(&array);
+        return .{ .array = array, .schema = try stream_reader.arrowSchema() };
     }
 
     pub fn arrowSchema(stream_reader: *RecordBatchReader) Error!arrow.Schema {
@@ -407,12 +416,11 @@ pub const RecordBatchReader = struct {
 
     fn ensurePlan(stream_reader: *RecordBatchReader) AssembleError!*Plan {
         if (stream_reader.plan == null) {
-            var plan = try Plan.init(stream_reader.allocator, stream_reader.reader.metadata.schema, stream_reader.reader.metadata.columns.len, stream_reader.fields, stream_reader.columns, stream_reader.dictionary, stream_reader.view_fields);
+            const meta = &stream_reader.reader.metadata;
+            var plan = try Plan.init(stream_reader.allocator, meta.schema, meta.columns.len, stream_reader.choice);
             errdefer plan.deinit();
-            if (stream_reader.large_offsets) plan.useLargeOffsets();
-            const taken = try stream_reader.allocator.alloc(ColumnChunk, plan.adopt_leaves.len);
-            @memset(taken, .{});
-            stream_reader.taken = taken;
+            stream_reader.taken = try stream_reader.arena.allocator().alloc(ColumnChunk, plan.adopt_leaves.len);
+            @memset(stream_reader.taken, .{});
             stream_reader.plan = plan;
         }
         return &stream_reader.plan.?;
@@ -444,47 +452,31 @@ pub const RecordBatchReader = struct {
         stream_reader.at = null;
         const reads_on = !whole and at != null and at.?.group == group and at.?.row <= first;
         for (stream_reader.leaves) |*leaf| {
-            leaf.cursor = .{};
             leaf.range = 0;
-            leaf.row = 0;
+            leaf.row = if (reads_on) at.?.row else 0;
             leaf.started = false;
             leaf.keeps = false;
             if (reads_on) {
-                leaf.row = at.?.row;
                 leaf.pages.extend(end);
                 continue;
             }
-            var fresh = try PageReader.init(stream_reader.reader, group, leaf.column);
-            fresh.allocator = leaf.pages.allocator;
-            fresh.dictionary = leaf.pages.dictionary;
-            fresh.scratch = leaf.pages.scratch;
-            fresh.batch = leaf.pages.batch;
-            fresh.stored = leaf.pages.stored;
-            fresh.header_bytes = leaf.pages.header_bytes;
-            fresh.held_dictionary = leaf.pages.held_dictionary;
-            fresh.rewind();
-            leaf.pages = fresh;
-            leaf.entry = 0;
-            leaf.slot = 0;
-            leaf.scanned = 0;
-            leaf.starts = 0;
+            try leaf.pages.open(group, leaf.column);
+            leaf.startAt(.{});
         }
-        stream_reader.totalFootprint();
+        stream_reader.countRetained();
         stream_reader.segment_whole = whole;
         if (!whole) for (stream_reader.leaves, 0..) |*leaf, index| {
             if (reads_on) {
-                try sift(leaf, segment, leaf.entry, leaf.slot);
-            } else if (try stream_reader.locationsOf(index, group)) |locations| {
-                leaf.row = first - try stream_reader.seekLeaf(index, locations, rows, first, end);
+                try sift(leaf, segment, leaf.at);
+            } else if (try stream_reader.locationsOf(leaf, group)) |locations| {
+                leaf.row = first - try stream_reader.decodeLeaf(index, PageReader.seek, .{ locations, rows, first, end });
             }
         };
         var count: u64 = 0;
         for (segment) |range| count += range.end - range.start;
-        stream_reader.walked = 0;
-        stream_reader.group_remaining = std.math.cast(usize, count) orelse return error.InvalidMetadata;
+        stream_reader.segment_left = std.math.cast(usize, count) orelse return error.InvalidMetadata;
         stream_reader.segment_range = 0;
         stream_reader.segment_row = first;
-        stream_reader.loaded = true;
     }
 
     fn takeRange(stream_reader: *RecordBatchReader, count: usize) RowRange {
@@ -506,12 +498,17 @@ pub const RecordBatchReader = struct {
         return .{ .group = stream_reader.range_group, .start = start, .end = end };
     }
 
-    fn finishGroup(stream_reader: *RecordBatchReader) Error!void {
-        if (stream_reader.segment_whole) for (stream_reader.leaves) |*leaf| {
-            if (leaf.pages.pending() != 0 or leaf.entry != leaf.pages.batch.len) return error.InvalidMetadata;
+    fn finishSegment(stream_reader: *RecordBatchReader) Error!void {
+        if (stream_reader.segment.len > 0 and stream_reader.segment_whole) for (stream_reader.leaves) |*leaf| {
+            if (leaf.pages.pending() != 0 or leaf.at.entry != leaf.pages.batch.len) return error.InvalidMetadata;
         };
-        stream_reader.loaded = false;
+        stream_reader.leaveSegment();
+    }
+
+    fn leaveSegment(stream_reader: *RecordBatchReader) void {
+        if (stream_reader.segment.len == 0) return;
         stream_reader.at = .{ .group = stream_reader.range_group, .row = stream_reader.segment[stream_reader.segment.len - 1].end };
+        stream_reader.segment = &.{};
     }
 
     fn rowsOf(stream_reader: *const RecordBatchReader, group: usize) Error!u64 {
@@ -521,39 +518,35 @@ pub const RecordBatchReader = struct {
 
     fn findRanges(stream_reader: *RecordBatchReader, group: usize) Error!void {
         const allocator = stream_reader.allocator;
-        stream_reader.ranges.clearRetainingCapacity();
+        const ranges = &stream_reader.ranges;
+        ranges.clearRetainingCapacity();
         stream_reader.range_pos = 0;
         const rows = try stream_reader.rowsOf(group);
         if (rows == 0) {
             stream_reader.group_pos += 1;
-            for (stream_reader.leaves) |leaf| {
-                var pages = try decode.PageReader.init(stream_reader.reader, group, leaf.column);
-                pages.deinit();
-            }
+            for (stream_reader.leaves) |*leaf| try leaf.pages.open(group, leaf.column);
             return;
         }
         for (stream_reader.selection.items[stream_reader.group_pos..]) |selected| {
             if (selected.group != group) break;
             const end = @min(selected.end, rows);
             if (selected.start < end) {
-                if (stream_reader.ranges.getLastOrNull()) |last| if (selected.start < last.end) break;
-                try stream_reader.ranges.append(allocator, .{ .start = selected.start, .end = end });
+                if (ranges.getLastOrNull()) |last| if (selected.start < last.end) break;
+                try ranges.append(allocator, .{ .start = selected.start, .end = end });
             }
             stream_reader.group_pos += 1;
         }
-        if (stream_reader.ranges.items.len == 0) return;
         for (stream_reader.filter, stream_reader.filter_columns) |term, column| {
-            const spans = try stream_reader.termSpans(group, term, column, rows);
-            defer allocator.free(spans);
-            const both = try intersect(allocator, stream_reader.ranges.items, spans);
-            defer allocator.free(both);
-            stream_reader.ranges.clearRetainingCapacity();
-            try stream_reader.ranges.appendSlice(allocator, both);
-            if (stream_reader.ranges.items.len == 0) return;
+            if (ranges.items.len == 0) return;
+            var spans = try stream_reader.termSpans(group, term, column, rows);
+            defer spans.deinit(allocator);
+            const both = try intersect(allocator, ranges.items, spans.items);
+            ranges.deinit(allocator);
+            ranges.* = both;
         }
     }
 
-    fn termSpans(stream_reader: *RecordBatchReader, group: usize, term: Term, column: usize, rows: u64) Error![]Interval {
+    fn termSpans(stream_reader: *RecordBatchReader, group: usize, term: Term, column: usize, rows: u64) Error!std.ArrayList(Interval) {
         const allocator = stream_reader.allocator;
         const reader = stream_reader.reader;
         const meta = &reader.metadata;
@@ -561,345 +554,129 @@ pub const RecordBatchReader = struct {
         const leaf = meta.columns[column];
         const kind = columnOf(leaf, meta.schema[leaf.node]);
         const order = statsOrder(meta.column_orders, column, leaf.physical_type);
-        if (!mayMatch(term.op, kind, boundsOf(chunk.statistics, rows, order))) return allocator.alloc(Interval, 0);
-        const index_location = chunk.column_index orelse return wholeGroup(allocator, rows);
-        const offset_location = chunk.offset_index orelse return wholeGroup(allocator, rows);
+        var spans: std.ArrayList(Interval) = .empty;
+        errdefer spans.deinit(allocator);
+        if (!mayMatch(term.op, kind, boundsOf(chunk.statistics, rows, order))) return spans;
+        try spans.append(allocator, .{ .start = 0, .end = rows });
+        const index_location = chunk.column_index orelse return spans;
+        const offset_location = chunk.offset_index orelse return spans;
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        const index_bytes = try reader.indexBytes(&stream_reader.index_bytes, index_location);
-        var index_budget: memory.Budget = .{ .used = 0, .limit = reader.options.max_index_bytes };
-        var index_charge: memory.BudgetAllocator = .{ .backing = arena.allocator(), .budget = &index_budget };
-        const index = metadata.parseColumnIndex(index_charge.allocator(), index_bytes) catch |err| return indexError(err, &index_budget);
-        const offset_bytes = try reader.indexBytes(&stream_reader.offset_bytes, offset_location);
-        var offset_budget: memory.Budget = .{ .used = 0, .limit = reader.options.max_index_bytes };
-        var offset_charge: memory.BudgetAllocator = .{ .backing = arena.allocator(), .budget = &offset_budget };
-        const locations = metadata.parseOffsetIndex(offset_charge.allocator(), offset_bytes) catch |err| return indexError(err, &offset_budget);
-        if (locations.len == 0 or locations.len != index.null_pages.len) return wholeGroup(allocator, rows);
-        return pageRanges(allocator, term.op, kind, rows, locations, index, order);
+        const index = try parseIndex(reader, arena.allocator(), &stream_reader.index_bytes, index_location, metadata.parseColumnIndex);
+        const locations = try parseIndex(reader, arena.allocator(), &stream_reader.offset_bytes, offset_location, metadata.parseOffsetIndex);
+        if (locations.len == 0 or locations.len != index.null_pages.len) return spans;
+        spans.clearRetainingCapacity();
+        try pageRanges(allocator, &spans, term.op, kind, rows, locations, index, order);
+        return spans;
     }
 
-    fn locationsOf(stream_reader: *RecordBatchReader, index: usize, group: usize) Error!?[]const metadata.PageLocation {
-        const leaf = &stream_reader.leaves[index];
+    fn locationsOf(stream_reader: *RecordBatchReader, leaf: *Leaf, group: usize) Error!?[]const metadata.PageLocation {
         const chunk = stream_reader.reader.metadata.row_groups[group].columns[leaf.column];
         const location = chunk.offset_index orelse return null;
         if (leaf.locations_group != group) {
-            if (leaf.locations.len > 0) stream_reader.allocator.free(leaf.locations);
+            stream_reader.allocator.free(leaf.locations);
             leaf.locations = &.{};
             leaf.locations_group = null;
-            const bytes = try stream_reader.reader.indexBytes(&stream_reader.offset_bytes, location);
-            var budget: memory.Budget = .{ .used = 0, .limit = stream_reader.reader.options.max_index_bytes };
-            var charge: memory.BudgetAllocator = .{ .backing = stream_reader.allocator, .budget = &budget };
-            const items = metadata.parseOffsetIndex(charge.allocator(), bytes) catch |err| return indexError(err, &budget);
-            errdefer if (items.len > 0) stream_reader.allocator.free(items);
+            const items = try parseIndex(stream_reader.reader, stream_reader.allocator, &stream_reader.offset_bytes, location, metadata.parseOffsetIndex);
+            errdefer stream_reader.allocator.free(items);
             const span = try stream_reader.reader.chunkSpan(group, leaf.column);
             try checkLocations(items, span.start, span.declared, try stream_reader.rowsOf(group));
             leaf.locations = items;
             leaf.locations_group = group;
-            stream_reader.totalFootprint();
+            stream_reader.countRetained();
         }
         return leaf.locations;
     }
 
     fn fillWindows(stream_reader: *RecordBatchReader, limit: usize) Error!usize {
+        const budget = stream_reader.limits.max_output_bytes;
+        var fit: Fit = .{ .records = 0, .cost = stream_reader.base_cost };
         while (true) {
-            const complete = completeAll(stream_reader.leaves, limit);
+            const complete = try completeAll(stream_reader.leaves, limit);
+            try stream_reader.extendFit(&fit, complete);
+            if (fit.records < complete) return if (fit.records == 0) error.OutputTooLarge else fit.records;
             if (complete == limit) return complete;
-            if (complete > 0 and !try stream_reader.fitsComplete(complete)) return complete;
-            var room: ?usize = null;
+            const room = if (complete == 0) 0 else (budget - fit.cost) / @max(1, fit.cost / complete);
+            const step = if (complete == 0) first_step else @min(max_step, @max(1, room));
             var filled = false;
             for (stream_reader.leaves, 0..) |*leaf, index| {
                 if (leaf.pages.pending() == 0 or completeRecords(leaf, limit) != complete) continue;
-                if (room == null and complete > 0) room = try stream_reader.stepRoom(complete);
-                const want = stepEntries(leaf, limit - complete, complete, room orelse 0);
-                try stream_reader.fillLeaf(index, want);
+                try stream_reader.fillLeaf(index, @min(limit - complete, step));
                 filled = true;
             }
-            if (!filled) return complete;
+            if (!filled) return if (complete == 0) error.InvalidMetadata else complete;
         }
     }
 
-    fn fitsComplete(stream_reader: *RecordBatchReader, complete: usize) Error!bool {
-        if (stream_reader.anyRepeated()) return (try stream_reader.walkFit(complete, stream_reader.base_cost)).records == complete;
-        return (try stream_reader.costOf(complete, stream_reader.base_cost)) <= stream_reader.limits.max_output_bytes;
-    }
-
-    fn anyRepeated(stream_reader: *const RecordBatchReader) bool {
-        for (stream_reader.leaves) |*leaf| if (leaf.pages.batch.max_repetition_level != 0) return true;
-        return false;
-    }
-
-    fn stepRoom(stream_reader: *RecordBatchReader, complete: usize) Error!usize {
-        const total = try stream_reader.costOf(complete, stream_reader.base_cost);
-        const per_record = @max(1, total / complete);
-        return if (total >= stream_reader.limits.max_output_bytes) 0 else (stream_reader.limits.max_output_bytes - total) / per_record;
+    fn extendFit(stream_reader: *RecordBatchReader, fit: *Fit, complete: usize) Error!void {
+        var most = complete;
+        while (fit.records < most) {
+            const records = if (most == complete) most else most - (most - fit.records) / 2;
+            var cost = stream_reader.base_cost;
+            for (stream_reader.leaves) |*leaf| {
+                leaf.tried = leaf.fits.after(try nextRecords(leaf, records - fit.records));
+                cost += try costOf(leaf, leaf.tried);
+            }
+            if (cost > stream_reader.limits.max_output_bytes) {
+                most = records - 1;
+                continue;
+            }
+            for (stream_reader.leaves) |*leaf| leaf.fits = leaf.tried;
+            fit.* = .{ .records = records, .cost = cost };
+        }
     }
 
     fn fillLeaf(stream_reader: *RecordBatchReader, index: usize, want: usize) Error!void {
         const leaf = &stream_reader.leaves[index];
-        if (leaf.entry > 0) {
-            const held = footprint(leaf) + stream_reader.remapBytes();
+        if (leaf.at.entry > 0) {
+            const held = leaf.heldBytes() + stream_reader.remapBytes();
             try compact(stream_reader.allocator, leaf, &stream_reader.remap);
-            stream_reader.retained = stream_reader.retained - held + footprint(leaf) + stream_reader.remapBytes();
+            stream_reader.retained = stream_reader.retained - held + leaf.heldBytes() + stream_reader.remapBytes();
         }
         if (stream_reader.segment_whole) {
-            _ = try stream_reader.decodeLeaf(index, want);
+            _ = try stream_reader.decodeLeaf(index, PageReader.fill, .{want});
             return;
         }
         const window = &leaf.pages.batch;
         const enough = window.len + want;
         while (window.len < enough) {
+            const from: Place = .endOf(window);
             const step = stepOver(leaf, stream_reader.segment, enough - window.len);
-            const from = window.len;
-            const slot = window.value_count;
-            if (try stream_reader.decodeLeaf(index, step) == 0) return;
-            try sift(leaf, stream_reader.segment, from, slot);
+            if (try stream_reader.decodeLeaf(index, PageReader.fill, .{step}) == 0) return;
+            try sift(leaf, stream_reader.segment, from);
         }
     }
 
-    fn decodeLeaf(stream_reader: *RecordBatchReader, index: usize, want: usize) Error!usize {
-        const leaf = &stream_reader.leaves[index];
-        const before = footprint(leaf) + stream_reader.step.stepBytes();
-        const limits = try stream_reader.enterLeaf(index);
-        const result = leaf.pages.fill(limits, want);
-        stream_reader.leaveLeaf(index);
-        const filled = try result;
-        stream_reader.retained = stream_reader.retained - before + footprint(leaf) + stream_reader.step.stepBytes();
-        return filled;
+    fn decodeLeaf(stream_reader: *RecordBatchReader, index: usize, comptime call: anytype, args: anytype) Error!u64 {
+        const pages = &stream_reader.leaves[index].pages;
+        const limits = &stream_reader.limits;
+        const shared = &stream_reader.shared;
+        const held = pages.heldBytes() + shared.heldBytes();
+        if (stream_reader.pool) |pool| pool.trimTo(limits.max_decode_bytes -| (stream_reader.retained +| limits.max_output_bytes));
+        const others = stream_reader.retained - held + if (stream_reader.pool) |pool| pool.heldBytes() else 0;
+        if (others > limits.max_decode_bytes) return error.DecodeTooLarge;
+        defer stream_reader.retained = stream_reader.retained - held + pages.heldBytes() + shared.heldBytes();
+        return try @call(.auto, call, .{ pages, decode.Limits{
+            .max_stored_page_bytes = limits.max_stored_page_bytes,
+            .max_header_bytes = limits.max_header_bytes,
+            .max_decode_bytes = limits.max_decode_bytes - others,
+            .shared = shared,
+        } } ++ args);
     }
 
-    fn seekLeaf(stream_reader: *RecordBatchReader, index: usize, locations: []const metadata.PageLocation, rows: u64, row: u64, end: u64) Error!u64 {
-        const leaf = &stream_reader.leaves[index];
-        const before = footprint(leaf) + stream_reader.step.stepBytes();
-        const limits = try stream_reader.enterLeaf(index);
-        const result = leaf.pages.seek(limits, locations, rows, row, end);
-        stream_reader.leaveLeaf(index);
-        const skip = try result;
-        stream_reader.retained = stream_reader.retained - before + footprint(leaf) + stream_reader.step.stepBytes();
-        return skip;
+    fn remapBytes(stream_reader: *const RecordBatchReader) usize {
+        return stream_reader.remap.capacity * @sizeOf(u32);
     }
 
-    fn enterLeaf(stream_reader: *RecordBatchReader, index: usize) Error!decode.Limits {
-        const budget = stream_reader.limits.max_decode_bytes;
-        const leaf = &stream_reader.leaves[index];
-        const own = decode.retainedBytes(&leaf.pages.batch, &leaf.pages.scratch);
-        const windows = stream_reader.retained - own - stream_reader.step.stepBytes();
-        const room: u128 = @as(u128, budget) -| (stream_reader.retained + stream_reader.limits.max_output_bytes);
-        if (stream_reader.pool) |pool| pool.trimTo(room);
-        const others = windows + stream_reader.poolBytes();
-        if (others > budget) return error.DecodeTooLarge;
-        std.mem.swap(codec.Scratch, &leaf.pages.scratch.codec, &stream_reader.codec_scratch);
-        leaf.pages.scratch.swapStep(&stream_reader.step);
-        return .{
-            .max_stored_page_bytes = stream_reader.limits.max_stored_page_bytes,
-            .max_header_bytes = stream_reader.limits.max_header_bytes,
-            .max_decode_bytes = budget - @as(usize, @intCast(others)),
-            .payloads = &stream_reader.payloads,
-            .ahead = &stream_reader.ahead,
-        };
-    }
-
-    fn leaveLeaf(stream_reader: *RecordBatchReader, index: usize) void {
-        const leaf = &stream_reader.leaves[index];
-        leaf.pages.scratch.swapStep(&stream_reader.step);
-        std.mem.swap(codec.Scratch, &leaf.pages.scratch.codec, &stream_reader.codec_scratch);
-    }
-
-    fn poolBytes(stream_reader: *const RecordBatchReader) u128 {
-        return if (stream_reader.pool) |pool| pool.retainedBytes() else 0;
-    }
-
-    fn footprint(leaf: *const Leaf) u128 {
-        return decode.retainedBytes(&leaf.pages.batch, &leaf.pages.scratch) + decode.batchBytes(&leaf.out) + decode.dictionaryBytes(&leaf.out) + @as(u128, leaf.locations.len) * @sizeOf(metadata.PageLocation);
-    }
-
-    fn remapBytes(stream_reader: *const RecordBatchReader) u128 {
-        return @as(u128, stream_reader.remap.capacity) * @sizeOf(u32);
-    }
-
-    fn totalFootprint(stream_reader: *RecordBatchReader) void {
-        var total: u128 = stream_reader.remapBytes() + stream_reader.step.stepBytes() + stream_reader.index_bytes.capacity + stream_reader.offset_bytes.capacity + @as(u128, stream_reader.ranges.capacity) * @sizeOf(Interval);
-        for (stream_reader.leaves) |*leaf| total += footprint(leaf);
+    fn countRetained(stream_reader: *RecordBatchReader) void {
+        var total = stream_reader.remapBytes() + stream_reader.shared.heldBytes() + stream_reader.index_bytes.capacity + stream_reader.offset_bytes.capacity + stream_reader.ranges.capacity * @sizeOf(Interval);
+        for (stream_reader.leaves) |*leaf| total += leaf.heldBytes();
         stream_reader.retained = total;
-    }
-
-    fn fitRecords(stream_reader: *RecordBatchReader, complete: usize, cost: usize) Error!Fit {
-        if (stream_reader.anyRepeated()) return stream_reader.walkFit(complete, cost);
-        var low: usize = 0;
-        var high: usize = complete;
-        var low_cost = cost;
-        while (low < high) {
-            const middle = low + (high - low + 1) / 2;
-            const total = try stream_reader.costOf(middle, cost);
-            if (total <= stream_reader.limits.max_output_bytes) {
-                low = middle;
-                low_cost = total;
-            } else {
-                high = middle - 1;
-            }
-        }
-        return .{ .records = low, .cost = low_cost };
-    }
-
-    fn walkFit(stream_reader: *RecordBatchReader, complete: usize, cost: usize) Error!Fit {
-        const budget = stream_reader.limits.max_output_bytes;
-        if (stream_reader.walked > complete) return error.InvalidMetadata;
-        var whole = cost;
-        for (stream_reader.leaves) |*leaf| {
-            if (leaf.pages.batch.max_repetition_level == 0) {
-                whole += (try recordSpan(leaf, complete)).cost;
-            } else {
-                leaf.next = try advanceTo(leaf, leaf.cursor, complete);
-                whole += try spanCost(leaf, leaf.next.entries, leaf.next.slots);
-            }
-        }
-        if (whole <= budget) {
-            for (stream_reader.leaves) |*leaf| {
-                if (leaf.pages.batch.max_repetition_level != 0) leaf.cursor = leaf.next;
-            }
-            stream_reader.walked = complete;
-            return .{ .records = complete, .cost = whole };
-        }
-        var records = stream_reader.walked;
-        var total = try stream_reader.costOf(records, cost);
-        while (records < complete) {
-            var next_total = cost;
-            for (stream_reader.leaves) |*leaf| {
-                if (leaf.pages.batch.max_repetition_level == 0) {
-                    next_total += (try recordSpan(leaf, records + 1)).cost;
-                } else {
-                    leaf.next = try stepRecord(leaf, leaf.cursor);
-                    next_total += try spanCost(leaf, leaf.next.entries, leaf.next.slots);
-                }
-            }
-            if (next_total > budget) break;
-            for (stream_reader.leaves) |*leaf| {
-                if (leaf.pages.batch.max_repetition_level != 0) leaf.cursor = leaf.next;
-            }
-            records += 1;
-            total = next_total;
-        }
-        stream_reader.walked = records;
-        return .{ .records = records, .cost = total };
-    }
-
-    fn costOf(stream_reader: *RecordBatchReader, records: usize, cost: usize) Error!usize {
-        var total = cost;
-        for (stream_reader.leaves) |*leaf| total += (try spanOf(leaf, records)).cost;
-        return total;
-    }
-
-    fn allocate(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, given: RecordBatchReaderOptions) Error!RecordBatchReader {
-        var options = given;
-        if (options.max_rows == 0 or options.max_output_bytes == 0 or options.max_header_bytes == 0) return error.InvalidOptions;
-        const schema = reader.metadata.schema;
-        const column_count = reader.metadata.columns.len;
-        var leaf_total: usize = column_count;
-        if (options.fields.len > 0 and options.columns.len > 0) return error.InvalidOptions;
-        const columns: ?[]bool = if (options.columns.len > 0) try markColumns(allocator, options.columns, column_count) else null;
-        errdefer if (columns) |marked| allocator.free(marked);
-        const column_fields = try fieldsOfColumns(allocator, schema, options.columns);
-        defer allocator.free(column_fields);
-        if (columns != null) {
-            options.fields = column_fields;
-            leaf_total = options.columns.len;
-        } else if (options.fields.len > 0) {
-            leaf_total = 0;
-            for (options.fields, 0..) |field, i| {
-                for (options.fields[0..i]) |previous| if (previous == field) return error.InvalidOptions;
-                leaf_total += (try topLevelLeaves(schema, field)).count;
-            }
-        }
-        const dictionary = try checkDictionaryFields(allocator, reader, options);
-        errdefer allocator.free(dictionary);
-        const view_fields = try checkViewFields(allocator, reader, options);
-        errdefer allocator.free(view_fields);
-        const filter = try allocator.dupe(Term, options.filter);
-        errdefer allocator.free(filter);
-        const filter_columns = try checkFilter(allocator, reader, filter);
-        errdefer allocator.free(filter_columns);
-        if (options.rows != null and options.row_groups != null) return error.InvalidOptions;
-        const group_count = reader.metadata.row_groups.len;
-        var selection: std.ArrayList(RowRange) = .empty;
-        errdefer selection.deinit(allocator);
-        if (options.rows) |rows| {
-            try checkRows(reader, rows);
-            try selection.appendSlice(allocator, rows);
-        } else {
-            const count = if (options.row_groups) |list| list.len else group_count;
-            try selection.ensureTotalCapacityPrecise(allocator, count);
-            for (0..count) |i| {
-                const group = if (options.row_groups) |list| list[i] else i;
-                if (group >= group_count) return error.RowGroupOutOfRange;
-                selection.appendAssumeCapacity(.{ .group = group, .start = 0, .end = std.math.maxInt(u64) });
-            }
-        }
-        const leaves = try allocator.alloc(Leaf, leaf_total);
-        errdefer allocator.free(leaves);
-        const views = try allocator.alloc(reader_mod.ColumnView, leaf_total);
-        errdefer allocator.free(views);
-        if (schema.len == 0) return error.InvalidSchema;
-        const field_count = if (options.fields.len == 0) @as(usize, schema[0].num_children) else options.fields.len;
-        const fields = try allocator.alloc(usize, field_count);
-        errdefer allocator.free(fields);
-        for (fields, 0..) |*field, i| field.* = if (options.fields.len == 0) i else options.fields[i];
-        if (options.fields.len == 0) {
-            for (leaves, 0..) |*leaf, column| leaf.* = try newLeaf(allocator, reader, column);
-        } else {
-            var n: usize = 0;
-            for (options.fields) |field| {
-                const span = try topLevelLeaves(schema, field);
-                for (span.first..span.first + span.count) |column| {
-                    if (columns) |marked| if (!marked[column]) continue;
-                    leaves[n] = try newLeaf(allocator, reader, column);
-                    n += 1;
-                }
-            }
-        }
-        for (dictionary) |field| {
-            const first = (try topLevelLeaves(schema, field)).first;
-            for (leaves) |*leaf| {
-                if (leaf.column == first) leaf.pages.dictionary = true;
-            }
-        }
-        for (view_fields) |field| {
-            const first = (try topLevelLeaves(schema, field)).first;
-            for (leaves) |*leaf| {
-                if (leaf.column == first) leaf.view = true;
-            }
-        }
-        var base_cost: usize = 0;
-        for (leaves) |leaf| {
-            if (reader.metadata.columns[leaf.column].physical_type == .byte_array) base_cost += 4;
-        }
-        const decode_bytes = options.max_decode_bytes orelse blk: {
-            const per_leaf = std.math.mul(usize, leaf_total, default_decode_leaf_bytes) catch std.math.maxInt(usize);
-            break :blk default_decode_base_bytes +| per_leaf;
-        };
-        return .{
-            .allocator = allocator,
-            .reader = reader,
-            .limits = .{
-                .max_rows = options.max_rows,
-                .max_output_bytes = options.max_output_bytes,
-                .max_stored_page_bytes = options.max_stored_page_bytes,
-                .max_header_bytes = options.max_header_bytes,
-                .max_decode_bytes = decode_bytes,
-            },
-            .leaves = leaves,
-            .views = views,
-            .selection = selection,
-            .filter = filter,
-            .filter_columns = filter_columns,
-            .fields = fields,
-            .columns = columns,
-            .dictionary = dictionary,
-            .view_fields = view_fields,
-            .large_offsets = options.large_offsets,
-            .gather = options.gather,
-            .base_cost = base_cost,
-        };
+        if (stream_reader.pool) |pool| pool.byte_limit = stream_reader.limits.max_decode_bytes -| total;
     }
 };
+
+const Fit = struct { records: usize, cost: usize };
 
 const group_bytes = 1 << 30;
 
@@ -908,9 +685,7 @@ pub fn readRowGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, gr
 }
 
 pub fn readRowGroupFields(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: []const usize) Error!arrow.Export {
-    for (fields, 0..) |field, i| {
-        if (std.mem.indexOfScalar(usize, fields[0..i], field) != null) return error.InvalidOptions;
-    }
+    for (fields, 0..) |field, i| if (contains(fields[0..i], field)) return error.InvalidOptions;
     return readGroup(allocator, reader, group, fields, group_bytes);
 }
 
@@ -918,10 +693,9 @@ fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: us
     if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
     const rows = std.math.cast(usize, reader.metadata.row_groups[group].num_rows) orelse return error.OffsetOverflow;
     if (rows == 0 or (fields != null and fields.?.len == 0)) return readEmptyGroup(allocator, reader, group, fields);
-    const groups = [_]usize{group};
     var records = try RecordBatchReader.init(allocator, reader, .{
         .fields = fields orelse &.{},
-        .row_groups = &groups,
+        .row_groups = &.{group},
         .max_rows = rows,
         .max_output_bytes = budget,
         .max_stored_page_bytes = budget,
@@ -936,24 +710,104 @@ fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: us
 }
 
 fn readEmptyGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, selection: ?[]const usize) Error!arrow.Export {
-    if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
-    var plan = try Plan.init(allocator, reader.metadata.schema, reader.metadata.columns.len, selection, null, &.{}, &.{});
+    var plan = try Plan.init(allocator, reader.metadata.schema, reader.metadata.columns.len, .{ .fields = selection });
     defer plan.deinit();
-    const batches = try allocator.alloc(reader_mod.ColumnChunk, plan.leaf_columns.len);
+    const batches = try allocator.alloc(ColumnChunk, plan.leaves.len);
     @memset(batches, .{});
     defer {
         for (batches) |*batch| batch.deinit(allocator);
         allocator.free(batches);
     }
-    for (plan.leaf_columns, batches, plan.columns) |leaf, *batch, *column| {
-        batch.* = try reader.readColumn(allocator, group, leaf, .{});
-        column.* = .ofBatch(batch);
+    for (plan.leaves, batches, plan.columns) |leaf, *batch, *column| {
+        batch.* = try reader.readColumn(allocator, group, leaf.column, .{});
+        column.* = .{ .batch = batch, .to = .endOf(batch) };
     }
     const rows = std.math.cast(usize, reader.metadata.row_groups[group].num_rows) orelse return error.OffsetOverflow;
     var array = try assemble(allocator, &plan, rows, null, &.{});
-    errdefer if (array.release) |release| release(&array);
-    const schema = try plan.exportSchema(allocator);
-    return .{ .array = array, .schema = schema };
+    errdefer arrow.release(&array);
+    return .{ .array = array, .schema = try plan.exportSchema(allocator) };
+}
+
+// --- Selection ---
+
+fn contains(list: []const usize, value: usize) bool {
+    return std.mem.indexOfScalar(usize, list, value) != null;
+}
+
+const LeafSpan = struct { first: usize, end: usize };
+
+fn fieldSpans(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode) Error![]LeafSpan {
+    if (schema.len == 0) return error.InvalidSchema;
+    const spans = try allocator.alloc(LeafSpan, schema[0].num_children);
+    var node: usize = 1;
+    var leaf: usize = 0;
+    for (spans) |*span| {
+        span.first = leaf;
+        var open: usize = 1;
+        while (open > 0) : (node += 1) {
+            if (node >= schema.len) return error.InvalidMetadata;
+            open = open - 1 + schema[node].num_children;
+            leaf += @intFromBool(!schema[node].isGroup());
+        }
+        span.end = leaf;
+    }
+    return spans;
+}
+
+fn markColumns(allocator: std.mem.Allocator, columns: []const usize, count: usize) Error![]bool {
+    const marked = try allocator.alloc(bool, count);
+    @memset(marked, false);
+    for (columns) |column| {
+        if (column >= count) return error.ColumnOutOfRange;
+        if (marked[column]) return error.InvalidOptions;
+        marked[column] = true;
+    }
+    return marked;
+}
+
+fn selectFields(allocator: std.mem.Allocator, spans: []const LeafSpan, options: RecordBatchReaderOptions) Error![]usize {
+    var fields: std.ArrayList(usize) = .empty;
+    if (options.columns.len > 0) {
+        for (options.columns) |column| {
+            const field = for (spans, 0..) |span, i| {
+                if (column < span.end) break i;
+            } else return error.InvalidMetadata;
+            if (!contains(fields.items, field)) try fields.append(allocator, field);
+        }
+    } else if (options.fields.len > 0) {
+        for (options.fields, 0..) |field, i| {
+            if (contains(options.fields[0..i], field)) return error.InvalidOptions;
+            if (field >= spans.len) return error.ColumnOutOfRange;
+        }
+        try fields.appendSlice(allocator, options.fields);
+    } else for (0..spans.len) |field| try fields.append(allocator, field);
+    return fields.items;
+}
+
+fn checkByteArrays(reader: *const reader_mod.Reader, spans: []const LeafSpan, selected: []const usize, given: []const usize, refusal: Error) Error!void {
+    for (given, 0..) |field, i| {
+        if (field >= spans.len) return error.ColumnOutOfRange;
+        if (contains(given[0..i], field) or !contains(selected, field)) return error.InvalidOptions;
+        const span = spans[field];
+        if (span.end - span.first != 1) return refusal;
+        const column = reader.metadata.columns[span.first];
+        if (column.physical_type != .byte_array or column.max_repetition_level != 0) return refusal;
+    }
+}
+
+fn selectRanges(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error!std.ArrayList(RowRange) {
+    var selection: std.ArrayList(RowRange) = .empty;
+    errdefer selection.deinit(allocator);
+    const group_count = reader.metadata.row_groups.len;
+    if (options.rows) |rows| {
+        try checkRows(reader, rows);
+        try selection.appendSlice(allocator, rows);
+    } else for (0..if (options.row_groups) |groups| groups.len else group_count) |i| {
+        const group = if (options.row_groups) |groups| groups[i] else i;
+        if (group >= group_count) return error.RowGroupOutOfRange;
+        try selection.append(allocator, .{ .group = group, .start = 0, .end = std.math.maxInt(u64) });
+    }
+    return selection;
 }
 
 fn checkRows(reader: *const reader_mod.Reader, ranges: []const RowRange) Error!void {
@@ -964,190 +818,56 @@ fn checkRows(reader: *const reader_mod.Reader, ranges: []const RowRange) Error!v
     }
 }
 
-fn checkFilter(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, terms: []const Term) Error![]usize {
+fn checkFilter(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, spans: []const LeafSpan, terms: []const Term) Error![]usize {
     const columns = try allocator.alloc(usize, terms.len);
-    errdefer allocator.free(columns);
-    const schema = reader.metadata.schema;
     for (terms, columns) |term, *column| {
-        if (schema.len == 0) return error.InvalidSchema;
         if ((term.field == null) == (term.column == null)) return error.InvalidPredicate;
         if (term.field) |field| {
-            if (field >= schema[0].num_children) return error.ColumnOutOfRange;
-            const span = try topLevelLeaves(schema, field);
-            if (span.count != 1 or reader.metadata.columns[span.first].path.len != 1) return error.UnsupportedPredicate;
+            if (field >= spans.len) return error.ColumnOutOfRange;
+            const span = spans[field];
+            if (span.end - span.first != 1 or reader.metadata.columns[span.first].path.len != 1) return error.UnsupportedPredicate;
             column.* = span.first;
         } else column.* = term.column.?;
         if (column.* >= reader.metadata.columns.len) return error.ColumnOutOfRange;
         const leaf = reader.metadata.columns[column.*];
         if (leaf.max_repetition_level != 0) return error.UnsupportedPredicate;
-        try check(term, columnOf(leaf, schema[leaf.node]));
+        try check(term, columnOf(leaf, reader.metadata.schema[leaf.node]));
     }
     return columns;
 }
 
-fn statsOrder(orders: []const metadata.ColumnOrder, column: usize, physical: metadata.PhysicalType) Order {
-    if (column >= orders.len) return .unordered;
-    return switch (orders[column]) {
-        .type_defined => .type_defined,
-        .ieee_754_total => if (physical == .float or physical == .double) .ieee_754_total else .unordered,
-        .int96_timestamp, .unrecognized => .unordered,
-    };
+fn parseIndex(reader: *const reader_mod.Reader, allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), location: metadata.IndexLocation, comptime parse: anytype) Error!@typeInfo(@typeInfo(@TypeOf(parse)).@"fn".return_type.?).error_union.payload {
+    const bytes = try reader.indexBytes(buffer, location);
+    var budget: memory.Budget = .{ .used = 0, .limit = reader.options.max_index_bytes };
+    var charged: memory.BudgetAllocator = .{ .backing = allocator, .budget = &budget };
+    return parse(charged.allocator(), bytes) catch |err| if (err == error.OutOfMemory and budget.denied) error.IndexTooLarge else err;
 }
 
-fn boundsOf(statistics: ?metadata.Statistics, rows: u64, order: Order) Bounds {
-    const stats = statistics orelse return .{ .rows = rows, .order = order };
-    return .{
-        .rows = rows,
-        .nulls = if (stats.null_count) |count| countOf(count, rows) else null,
-        .min = stats.min_value,
-        .max = stats.max_value,
-        .order = order,
-    };
-}
-
-fn wholeGroup(allocator: std.mem.Allocator, rows: u64) Error![]Interval {
-    const whole = try allocator.alloc(Interval, 1);
-    whole[0] = .{ .start = 0, .end = rows };
-    return whole;
-}
-
-fn newLeaf(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, column: usize) Error!Leaf {
-    if (column >= reader.metadata.columns.len) return error.InvalidMetadata;
-    var pages = PageReader.detached(reader, column);
-    pages.allocator = allocator;
-    return .{ .column = column, .pages = pages };
-}
-
-fn moveInto(allocator: std.mem.Allocator, list: anytype, storage: @TypeOf(list), capacity: usize) Error!void {
-    if (list.capacity >= capacity) return;
-    storage.clearRetainingCapacity();
-    try storage.ensureTotalCapacityPrecise(allocator, @max(storage.capacity, capacity));
-    storage.appendSliceAssumeCapacity(list.items);
-    std.mem.swap(@TypeOf(list.*), list, storage);
-}
-
-fn maskPadding(batch: *ColumnChunk, rows: usize) void {
-    const rest = rows % 8;
-    if (rest == 0) return;
-    const mask: u8 = (@as(u8, 1) << @intCast(rest)) - 1;
-    const last = rows / 8;
-    if (batch.null_slots != 0 and last < batch.validity_bits.items.len) batch.validity_bits.items[last] &= mask;
-    if (batch.physical_type == .boolean and last < batch.value_bytes.items.len) batch.value_bytes.items[last] &= mask;
-}
-
-fn checkDictionaryFields(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error![]usize {
-    const dictionary = try allocator.dupe(usize, options.dictionary_fields);
-    errdefer allocator.free(dictionary);
-    if (dictionary.len == 0) return dictionary;
-    if (options.max_rows > std.math.maxInt(i32)) return error.InvalidOptions;
-    const schema = reader.metadata.schema;
-    if (schema.len == 0) return error.InvalidSchema;
-    for (dictionary, 0..) |field, i| {
-        if (field >= schema[0].num_children) return error.ColumnOutOfRange;
-        for (dictionary[0..i]) |previous| if (previous == field) return error.InvalidOptions;
-        if (options.fields.len > 0 and std.mem.indexOfScalar(usize, options.fields, field) == null) return error.InvalidOptions;
-        const span = try topLevelLeaves(schema, field);
-        if (span.count != 1) return error.DictionaryUnsupported;
-        const column = reader.metadata.columns[span.first];
-        if (column.physical_type != .byte_array or column.max_repetition_level != 0) return error.DictionaryUnsupported;
+fn checkLocations(locations: []const metadata.PageLocation, start: u64, declared: u64, rows: u64) Error!void {
+    const low: i64 = std.math.cast(i64, start) orelse return error.InvalidMetadata;
+    const high: i64 = std.math.cast(i64, declared) orelse return error.InvalidMetadata;
+    const last_row: i64 = std.math.cast(i64, rows) orelse return error.InvalidMetadata;
+    for (locations) |location| {
+        if (location.offset < low or location.offset >= high or location.first_row > last_row) return error.InvalidMetadata;
     }
-    return dictionary;
 }
 
-fn checkViewFields(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error![]usize {
-    const view_fields = try allocator.dupe(usize, options.view_fields);
-    errdefer allocator.free(view_fields);
-    if (view_fields.len == 0) return view_fields;
-    const schema = reader.metadata.schema;
-    if (schema.len == 0) return error.InvalidSchema;
-    for (view_fields, 0..) |field, i| {
-        if (field >= schema[0].num_children) return error.ColumnOutOfRange;
-        for (view_fields[0..i]) |previous| if (previous == field) return error.InvalidOptions;
-        if (options.fields.len > 0 and std.mem.indexOfScalar(usize, options.fields, field) == null) return error.InvalidOptions;
-        if (std.mem.indexOfScalar(usize, options.dictionary_fields, field) != null) return error.InvalidOptions;
-        const span = try topLevelLeaves(schema, field);
-        if (span.count != 1) return error.ViewUnsupported;
-        const column = reader.metadata.columns[span.first];
-        if (column.physical_type != .byte_array or column.max_repetition_level != 0) return error.ViewUnsupported;
-    }
-    return view_fields;
-}
+// --- Windows ---
 
-fn markColumns(allocator: std.mem.Allocator, columns: []const usize, count: usize) Error![]bool {
-    const marked = try allocator.alloc(bool, count);
-    errdefer allocator.free(marked);
-    @memset(marked, false);
-    for (columns) |column| {
-        if (column >= count) return error.ColumnOutOfRange;
-        if (marked[column]) return error.InvalidOptions;
-        marked[column] = true;
-    }
-    return marked;
-}
-
-fn fieldsOfColumns(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, columns: []const usize) Error![]usize {
-    var fields: std.ArrayList(usize) = .empty;
-    errdefer fields.deinit(allocator);
-    for (columns) |column| {
-        var index: usize = 1;
-        var leaves: usize = 0;
-        var field: usize = 0;
-        while (true) : (field += 1) {
-            index = skipSubtree(schema, index, &leaves) orelse return error.InvalidMetadata;
-            if (leaves > column) break;
-        }
-        if (std.mem.indexOfScalar(usize, fields.items, field) == null) try fields.append(allocator, field);
-    }
-    return fields.toOwnedSlice(allocator);
-}
-
-const TopLevel = struct { first: usize, count: usize };
-
-fn topLevelLeaves(schema: []const metadata.SchemaNode, field: usize) Error!TopLevel {
-    if (schema.len == 0 or field >= schema[0].num_children) return error.ColumnOutOfRange;
-    var index: usize = 1;
-    var leaf: usize = 0;
-    for (0..field) |_| index = skipSubtree(schema, index, &leaf) orelse return error.InvalidMetadata;
-    const first = leaf;
-    _ = skipSubtree(schema, index, &leaf) orelse return error.InvalidMetadata;
-    return .{ .first = first, .count = leaf - first };
-}
-
-fn skipSubtree(schema: []const metadata.SchemaNode, index: usize, leaves: *usize) ?usize {
-    if (index >= schema.len) return null;
-    const node = schema[index];
-    if (!node.isGroup()) {
-        leaves.* += 1;
-        return index + 1;
-    }
-    var next = index + 1;
-    for (0..node.num_children) |_| next = skipSubtree(schema, next, leaves) orelse return null;
-    return next;
-}
-
-fn checkRecordStarts(leaves: []const Leaf) Error!void {
+fn completeAll(leaves: []Leaf, limit: usize) Error!usize {
+    var complete = limit;
     for (leaves) |*leaf| {
         const batch = &leaf.pages.batch;
-        if (batch.max_repetition_level != 0 and leaf.entry < batch.len and batch.rep_levels.items[leaf.entry] != 0) return error.CorruptPage;
+        if (batch.max_repetition_level != 0 and leaf.at.entry < batch.len and batch.rep_levels.items[leaf.at.entry] != 0) return error.CorruptPage;
+        complete = @min(complete, completeRecords(leaf, complete));
     }
-}
-
-fn stepEntries(leaf: *Leaf, want: usize, complete: usize, room: usize) usize {
-    const records = completeRecords(leaf, want);
-    if (records == 0 or complete == 0) return @min(want, first_step);
-    return @min(want, max_step, @max(1, room));
-}
-
-fn completeAll(leaves: []Leaf, limit: usize) usize {
-    var complete = limit;
-    for (leaves) |*leaf| complete = @min(complete, completeRecords(leaf, complete));
     return complete;
 }
 
 fn completeRecords(leaf: *Leaf, limit: usize) usize {
     const batch = &leaf.pages.batch;
-    if (batch.max_repetition_level == 0) return @min(limit, batch.len - leaf.entry);
-    var index = leaf.entry + leaf.scanned;
+    if (batch.max_repetition_level == 0) return @min(limit, batch.len - leaf.at.entry);
+    var index = leaf.at.entry + leaf.scanned;
     while (index + bits.level_block <= batch.len) : (index += bits.level_block) {
         const starts = bits.countZeroLevels(batch.rep_levels.items[index..][0..bits.level_block]);
         if (leaf.starts + starts > limit) break;
@@ -1156,59 +876,31 @@ fn completeRecords(leaf: *Leaf, limit: usize) usize {
     while (index < batch.len and leaf.starts <= limit) : (index += 1) {
         leaf.starts += @intFromBool(batch.rep_levels.items[index] == 0);
     }
-    leaf.scanned = index - leaf.entry;
+    leaf.scanned = index - leaf.at.entry;
     if (leaf.pages.pending() != 0) return @min(limit, leaf.starts -| 1);
     return @min(limit, leaf.starts);
 }
 
-fn recordSpan(leaf: *const Leaf, records: usize) Error!RecordSpan {
-    const entries = records;
-    return .{ .entries = entries, .slots = records, .cost = try spanCost(leaf, entries, records) };
-}
-
-fn spanCost(leaf: *const Leaf, entries: usize, slots: usize) Error!usize {
+fn nextRecords(leaf: *const Leaf, records: usize) Error!Place {
     const batch = &leaf.pages.batch;
-    const per_entry = 4 * entries;
-    return switch (batch.physical_type) {
-        .byte_array => {
-            if (slots == 0) return per_entry;
-            if (batch.offsets.items.len < leaf.slot + slots + 1) return error.InvalidMetadata;
-            const bytes = batch.offsets.items[leaf.slot + slots] - batch.offsets.items[leaf.slot];
-            const per_slot: usize = if (leaf.view) 5 + view_extra_cost else 5;
-            return per_entry + per_slot * slots + bytes;
-        },
-        else => per_entry + (try fixedWidth(batch) + 1) * slots,
-    };
+    if (batch.max_repetition_level == 0) return .{ .entry = records, .slot = records };
+    const from = leaf.at.entry + leaf.fits.entry;
+    if (from >= batch.len) return error.InvalidMetadata;
+    const entries = 1 + bits.indexOfZeroLevel(batch.rep_levels.items[from + 1 .. batch.len], records);
+    return .{ .entry = entries, .slot = bits.countAtLeast(batch.def_levels.items[from..][0..entries], batch.element_definition_level) };
 }
 
-fn spanOf(leaf: *Leaf, records: usize) Error!RecordSpan {
-    if (leaf.pages.batch.max_repetition_level == 0) return recordSpan(leaf, records);
-    if (records < leaf.cursor.records) leaf.cursor = .{};
-    leaf.cursor = try advanceTo(leaf, leaf.cursor, records);
-    return .{ .entries = leaf.cursor.entries, .slots = leaf.cursor.slots, .cost = try spanCost(leaf, leaf.cursor.entries, leaf.cursor.slots) };
-}
+const view_extra_cost = arrow.view_bytes - 4;
 
-fn advanceTo(leaf: *const Leaf, from: Cursor, records: usize) Error!Cursor {
-    if (records <= from.records) return from;
+fn costOf(leaf: *const Leaf, count: Place) Error!usize {
     const batch = &leaf.pages.batch;
-    const first = leaf.entry + from.entries;
-    if (first >= batch.len) return .{ .records = records, .entries = from.entries, .slots = from.slots };
-    const entries = 1 + bits.indexOfZeroLevel(batch.rep_levels.items[first + 1 .. batch.len], records - from.records);
-    const slots = bits.countAtLeast(batch.def_levels.items[first..][0..entries], batch.element_definition_level);
-    return .{ .records = records, .entries = from.entries + entries, .slots = from.slots + slots };
-}
-
-fn stepRecord(leaf: *const Leaf, from: Cursor) Error!Cursor {
-    const batch = &leaf.pages.batch;
-    var entry = leaf.entry + from.entries;
-    var slot = leaf.slot + from.slots;
-    var first = true;
-    while (entry < batch.len and (first or batch.rep_levels.items[entry] != 0)) : (first = false) {
-        const definition: u16 = if (batch.definitionLevels()) |levels| levels[entry] else if (batch.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(slot));
-        slot += @intFromBool(definition >= batch.element_definition_level);
-        entry += 1;
-    }
-    return .{ .records = from.records + 1, .entries = entry - leaf.entry, .slots = slot - leaf.slot };
+    const levels = 4 * count.entry;
+    if (batch.physical_type != .byte_array) return levels + (try fixedWidth(batch) + 1) * count.slot;
+    if (count.slot == 0) return levels;
+    const offsets = batch.offsets.items;
+    if (offsets.len < leaf.at.slot + count.slot + 1) return error.InvalidMetadata;
+    const per_slot: usize = if (leaf.view) 5 + view_extra_cost else 5;
+    return levels + per_slot * count.slot + offsets[leaf.at.slot + count.slot] - offsets[leaf.at.slot];
 }
 
 fn fixedWidth(batch: *const ColumnChunk) Error!usize {
@@ -1220,24 +912,45 @@ fn fixedWidth(batch: *const ColumnChunk) Error!usize {
 
 fn clearTaken(leaf: *Leaf) void {
     const window = &leaf.pages.batch;
-    if (leaf.entry == 0 or leaf.entry < window.len) return;
+    if (leaf.at.entry == 0 or leaf.at.entry < window.len) return;
     window.clear();
     startWindow(leaf);
 }
 
+fn startWindow(leaf: *Leaf) void {
+    if (leaf.pages.batch.dictionary) leaf.pages.scratch.renumberDictionary();
+    leaf.at = .{};
+}
+
 fn compact(allocator: std.mem.Allocator, leaf: *Leaf, remap: *std.ArrayList(u32)) Error!void {
     clearTaken(leaf);
-    if (leaf.entry == 0) return;
+    if (leaf.at.entry == 0) return;
     const window = &leaf.pages.batch;
     if (window.dictionary) {
         var rest: ColumnChunk = .{};
         errdefer rest.deinit(allocator);
-        try appendRange(allocator, &rest, window, leaf.entry, window.len, leaf.slot, window.value_count, remap);
-        rest.row_count = rowCountOf(&rest);
+        try copyRange(allocator, &rest, window, leaf.at, .endOf(window), remap);
         window.deinit(allocator);
         window.* = rest;
-    } else try shiftWindow(window, leaf.entry, leaf.slot);
+    } else try shiftWindow(window, leaf.at);
     startWindow(leaf);
+}
+
+fn moveInto(allocator: std.mem.Allocator, list: anytype, storage: @TypeOf(list), capacity: usize) error{OutOfMemory}!void {
+    if (list.capacity >= capacity) return;
+    storage.clearRetainingCapacity();
+    try storage.ensureTotalCapacityPrecise(allocator, @max(storage.capacity, capacity));
+    storage.appendSliceAssumeCapacity(list.items);
+    std.mem.swap(@TypeOf(list.*), list, storage);
+}
+
+fn maskPadding(batch: *ColumnChunk, slots: usize) void {
+    const rest = slots % 8;
+    if (rest == 0) return;
+    const mask: u8 = (@as(u8, 1) << @intCast(rest)) - 1;
+    const last = slots / 8;
+    if (batch.null_slots != 0 and last < batch.validity_bits.items.len) batch.validity_bits.items[last] &= mask;
+    if (batch.physical_type == .boolean and last < batch.value_bytes.items.len) batch.value_bytes.items[last] &= mask;
 }
 
 fn stepOver(leaf: *Leaf, segment: []const Interval, want: usize) usize {
@@ -1262,25 +975,16 @@ fn stepOver(leaf: *Leaf, segment: []const Interval, want: usize) usize {
     return @intCast(@min(entries, max_step));
 }
 
-const Place = struct {
-    entry: usize,
-    slot: usize,
-
-    fn after(place: Place, count: Place) Place {
-        return .{ .entry = place.entry + count.entry, .slot = place.slot + count.slot };
-    }
-};
-
-fn sift(leaf: *Leaf, segment: []const Interval, from: usize, slot: usize) Error!void {
+fn sift(leaf: *Leaf, segment: []const Interval, from: Place) Error!void {
     const window = &leaf.pages.batch;
     const nested = window.max_repetition_level != 0;
-    const end: Place = .{ .entry = window.len, .slot = window.value_count };
-    var read: Place = .{ .entry = from, .slot = slot };
-    var write = read;
-    const nulls = if (window.null_slots == 0) 0 else end.slot - slot - bits.count(window.validity_bits.items, slot, end.slot - slot);
+    const end: Place = .endOf(window);
+    var read = from;
+    var write = from;
+    const nulls = if (window.null_slots == 0) 0 else end.slot - from.slot - bits.count(window.validity_bits.items, from.slot, end.slot - from.slot);
     var starts: RowStarts = undefined;
     if (nested) {
-        starts = .init(window, from);
+        starts = .init(window, from.entry);
         const count = starts.pass(1).count;
         if (count.entry > 0) {
             if (!leaf.started) return error.CorruptPage;
@@ -1310,7 +1014,7 @@ fn sift(leaf: *Leaf, segment: []const Interval, from: usize, slot: usize) Error!
     }
     if (write.entry == end.entry) return;
     try endWindow(window, write);
-    if (window.null_slots != 0) window.null_slots -= nulls - (write.slot - slot - bits.count(window.validity_bits.items, slot, write.slot - slot));
+    if (window.null_slots != 0) window.null_slots -= nulls - (write.slot - from.slot - bits.count(window.validity_bits.items, from.slot, write.slot - from.slot));
 }
 
 const RowStarts = struct {
@@ -1403,157 +1107,83 @@ fn endWindow(window: *ColumnChunk, end: Place) Error!void {
     window.row_count = rowCountOf(window);
 }
 
-fn shiftWindow(window: *ColumnChunk, entry: usize, slot: usize) Error!void {
-    const slots = window.value_count - slot;
-    shiftItems(&window.def_levels, @min(entry, window.def_levels.items.len));
-    shiftItems(&window.rep_levels, @min(entry, window.rep_levels.items.len));
-    if (window.max_definition_level > 0) shiftBits(&window.validity_bits, slot, slots);
-    switch (window.physical_type) {
-        .byte_array => {
-            const base = window.offsets.items[slot];
-            shiftItems(&window.bytes, base);
-            shiftItems(&window.offsets, slot);
-            for (window.offsets.items) |*offset| offset.* -= base;
-        },
-        .boolean => shiftBits(&window.value_bytes, slot, slots),
-        else => shiftItems(&window.value_bytes, slot * try fixedWidth(window)),
-    }
-    window.len -= entry;
-    window.value_count = slots;
-    if (window.null_slots != 0) window.null_slots = slots - bits.count(window.validity_bits.items, 0, slots);
-    window.null_entries = if (window.definitionLevels()) |levels| window.len - bits.countAtLeast(levels, window.max_definition_level) else window.null_slots;
-    window.row_count = rowCountOf(window);
-}
-
-fn shiftItems(list: anytype, count: usize) void {
-    const left = list.items.len - count;
-    @memmove(list.items[0..left], list.items[count..]);
-    list.shrinkRetainingCapacity(left);
-}
-
-fn shiftBits(list: anytype, from: usize, len: usize) void {
-    bits.move(list.items, 0, from, len);
-    list.shrinkRetainingCapacity((len + 7) / 8);
-}
-
-fn startWindow(leaf: *Leaf) void {
-    if (leaf.pages.batch.dictionary) leaf.pages.scratch.renumberDictionary();
-    leaf.entry = 0;
-    leaf.slot = 0;
+fn shiftWindow(window: *ColumnChunk, at: Place) Error!void {
+    const left: Place = .{ .entry = window.len - at.entry, .slot = window.value_count - at.slot };
+    try endWindow(window, try moveEntries(window, at, .{}, left));
+    if (window.null_slots != 0) window.null_slots = left.slot - bits.count(window.validity_bits.items, 0, left.slot);
 }
 
 fn rowCountOf(batch: *const ColumnChunk) usize {
-    if (batch.max_repetition_level == 0) return batch.len;
-    var rows: usize = 0;
-    for (batch.rep_levels.items) |level| rows += @intFromBool(level == 0);
-    return rows;
+    return if (batch.max_repetition_level == 0) batch.len else bits.countZeroLevels(batch.rep_levels.items);
 }
 
-fn appendRange(allocator: std.mem.Allocator, dst: *ColumnChunk, src: *const ColumnChunk, entry_from: usize, entry_to: usize, slot_from: usize, slot_to: usize, remap: *std.ArrayList(u32)) Error!void {
-    const slots = slot_to - slot_from;
-    const first_slot = dst.value_count;
-    dst.physical_type = src.physical_type;
-    dst.type_length = src.type_length;
-    dst.max_definition_level = src.max_definition_level;
-    dst.max_repetition_level = src.max_repetition_level;
-    dst.element_definition_level = src.element_definition_level;
-    dst.layout = .spaced;
-    dst.dictionary = src.dictionary;
-
-    var nulls: usize = 0;
+fn copyRange(allocator: std.mem.Allocator, out: *ColumnChunk, src: *const ColumnChunk, from: Place, to: Place, remap: *std.ArrayList(u32)) Error!void {
+    const entries = to.entry - from.entry;
+    const slots = to.slot - from.slot;
+    std.debug.assert(out.len == 0);
+    out.physical_type = src.physical_type;
+    out.type_length = src.type_length;
+    out.max_definition_level = src.max_definition_level;
+    out.max_repetition_level = src.max_repetition_level;
+    out.element_definition_level = src.element_definition_level;
+    out.layout = .spaced;
+    out.dictionary = src.dictionary;
+    if (entries == 0) return;
     if (src.max_definition_level > 0) {
-        const old_len = dst.validity_bits.items.len;
-        try dst.validity_bits.resize(allocator, (first_slot + slots + 7) / 8);
-        bits.fillBytes(dst.validity_bits.items[old_len..], 0);
-        if (src.null_slots == 0) {
-            bits.fill(dst.validity_bits.items, first_slot, slots, true);
-        } else {
-            bits.copy(dst.validity_bits.items, first_slot, src.validity_bits.items, slot_from, slots);
-            nulls = slots - bits.count(src.validity_bits.items, slot_from, slots);
-        }
+        try copyBits(allocator, &out.validity_bits, src.validity_bits.items, from.slot, slots);
+        if (src.null_slots > 0) out.null_slots = slots - bits.count(out.validity_bits.items, 0, slots);
     }
     switch (src.physical_type) {
         .byte_array => if (src.dictionary) {
-            try appendDictionarySlots(allocator, dst, src, slot_from, slot_to, remap);
+            try copyDictionary(allocator, out, src, from.slot, to.slot, remap);
         } else {
-            if (dst.offsets.items.len == 0) try dst.offsets.append(allocator, 0);
-            const base = src.offsets.items[slot_from];
-            const end = src.offsets.items[slot_to];
-            const dst_base = dst.bytes.items.len;
-            try dst.bytes.appendSlice(allocator, src.bytes.items[base..end]);
-            try dst.offsets.ensureUnusedCapacity(allocator, slots);
-            for (src.offsets.items[slot_from + 1 .. slot_to + 1]) |offset| {
-                const rebased = dst_base + (offset - base);
-                dst.offsets.appendAssumeCapacity(std.math.cast(u32, rebased) orelse return error.OutputTooLarge);
-            }
+            const offsets = src.offsets.items[from.slot .. to.slot + 1];
+            try out.offsets.resize(allocator, offsets.len);
+            for (out.offsets.items, offsets) |*offset, source| offset.* = source - offsets[0];
+            try out.bytes.appendSlice(allocator, src.bytes.items[offsets[0]..offsets[slots]]);
         },
-        .boolean => {
-            const old_len = dst.value_bytes.items.len;
-            try dst.value_bytes.resize(allocator, (first_slot + slots + 7) / 8);
-            bits.fillBytes(dst.value_bytes.items[old_len..], 0);
-            bits.copy(dst.value_bytes.items, first_slot, src.value_bytes.items, slot_from, slots);
-        },
+        .boolean => try copyBits(allocator, &out.value_bytes, src.value_bytes.items, from.slot, slots),
         else => {
             const width = try fixedWidth(src);
-            try dst.value_bytes.appendSlice(allocator, src.value_bytes.items[slot_from * width ..][0 .. slots * width]);
+            try out.value_bytes.appendSlice(allocator, src.value_bytes.items[from.slot * width .. to.slot * width]);
         },
     }
-    if (src.max_definition_level > 1 or src.max_repetition_level != 0) try dst.def_levels.appendSlice(allocator, src.def_levels.items[entry_from..entry_to]);
-    if (src.max_repetition_level != 0) try dst.rep_levels.appendSlice(allocator, src.rep_levels.items[entry_from..entry_to]);
-    if (src.definitionLevels()) |definitions| {
-        dst.null_entries += entry_to - entry_from - bits.countAtLeast(definitions[entry_from..entry_to], src.max_definition_level);
-    } else {
-        dst.null_entries += nulls;
-    }
-    dst.len += entry_to - entry_from;
-    dst.value_count += slots;
-    dst.null_slots += nulls;
+    if (src.definitionLevels()) |levels| try out.def_levels.appendSlice(allocator, levels[from.entry..to.entry]);
+    if (src.repetitionLevels()) |levels| try out.rep_levels.appendSlice(allocator, levels[from.entry..to.entry]);
+    out.null_entries = if (out.definitionLevels()) |levels| entries - bits.countAtLeast(levels, out.max_definition_level) else out.null_slots;
+    out.len = entries;
+    out.value_count = slots;
+    out.row_count = rowCountOf(out);
 }
 
-fn appendDictionarySlots(allocator: std.mem.Allocator, dst: *ColumnChunk, src: *const ColumnChunk, slot_from: usize, slot_to: usize, remap: *std.ArrayList(u32)) Error!void {
+fn copyBits(allocator: std.mem.Allocator, out: anytype, source: []const u8, from: usize, len: usize) error{OutOfMemory}!void {
+    try out.resize(allocator, (len + 7) / 8);
+    bits.fillBytes(out.items, 0);
+    bits.copy(out.items, 0, source, from, len);
+}
+
+fn copyDictionary(allocator: std.mem.Allocator, out: *ColumnChunk, src: *const ColumnChunk, from: usize, to: usize, remap: *std.ArrayList(u32)) Error!void {
     const unmapped = std.math.maxInt(u32);
-    if (dst.dict_offsets.items.len == 0) try dst.dict_offsets.append(allocator, 0);
-    if (dst.offsets.items.len == 0) try dst.offsets.append(allocator, 0);
-    try remap.resize(allocator, if (src.dict_offsets.items.len == 0) 0 else src.dict_offsets.items.len - 1);
+    try remap.resize(allocator, src.dict_offsets.items.len -| 1);
     @memset(remap.items, unmapped);
-    try dst.value_bytes.ensureUnusedCapacity(allocator, (slot_to - slot_from) * @sizeOf(u32));
-    try dst.offsets.ensureUnusedCapacity(allocator, slot_to - slot_from);
-    const indices = src.dictionaryIndices();
-    var total: usize = dst.offsets.items[dst.offsets.items.len - 1];
-    for (slot_from..slot_to) |slot| {
+    try out.dict_offsets.append(allocator, 0);
+    try out.offsets.ensureTotalCapacity(allocator, to - from + 1);
+    try out.value_bytes.ensureTotalCapacity(allocator, (to - from) * @sizeOf(u32));
+    const charges = src.offsets.items[from .. to + 1];
+    out.offsets.appendAssumeCapacity(0);
+    for (src.dictionaryIndices()[from..to], charges[1..], from..) |old, charge, slot| {
         var index: u32 = 0;
         if (src.null_slots == 0 or bits.get(src.validity_bits.items, slot)) {
-            const old = indices[slot];
             if (remap.items[old] == unmapped) {
-                const entry = src.dictionaryEntry(old);
-                if (dst.bytes.items.len + entry.len > std.math.maxInt(u32)) return error.OutputTooLarge;
-                try dst.bytes.appendSlice(allocator, entry);
-                try dst.dict_offsets.append(allocator, @intCast(dst.bytes.items.len));
-                remap.items[old] = std.math.cast(u32, dst.dict_offsets.items.len - 2) orelse return error.OutputTooLarge;
+                try out.bytes.appendSlice(allocator, src.dictionaryEntry(old));
+                remap.items[old] = @intCast(out.dict_offsets.items.len - 1);
+                try out.dict_offsets.append(allocator, @intCast(out.bytes.items.len));
             }
             index = remap.items[old];
         }
-        dst.value_bytes.appendSliceAssumeCapacity(std.mem.asBytes(&index));
-        total += src.offsets.items[slot + 1] - src.offsets.items[slot];
-        dst.offsets.appendAssumeCapacity(std.math.cast(u32, total) orelse return error.OutputTooLarge);
+        out.value_bytes.appendSliceAssumeCapacity(std.mem.asBytes(&index));
+        out.offsets.appendAssumeCapacity(charge - charges[0]);
     }
-}
-
-fn commitRecords(leaf: *Leaf, records: usize) Error!void {
-    const span = try spanOf(leaf, records);
-    leaf.batch_entry = leaf.entry;
-    leaf.batch_slot = leaf.slot;
-    leaf.entry += span.entries;
-    leaf.slot += span.slots;
-    leaf.cursor = .{};
-    leaf.scanned = 0;
-    leaf.starts = 0;
-}
-
-fn copyBatch(allocator: std.mem.Allocator, leaf: *Leaf, remap: *std.ArrayList(u32)) Error!void {
-    const window = &leaf.pages.batch;
-    leaf.copied = window.max_repetition_level != 0 or (window.dictionary and leaf.batch_slot != 0);
-    if (leaf.copied) try appendRange(allocator, &leaf.out, window, leaf.batch_entry, leaf.entry, leaf.batch_slot, leaf.slot, remap);
 }
 
 // --- Arrays of records ---
@@ -1561,46 +1191,25 @@ fn copyBatch(allocator: std.mem.Allocator, leaf: *Leaf, remap: *std.ArrayList(u3
 const AssembleError = reader_mod.ReadError || arrow.Error || error{ InvalidSchema, UnsupportedLogicalType, TimestampOutOfRange, DecimalOutOfRange, DictionaryUnsupported, ViewUnsupported };
 
 const LeafWindow = struct {
-    batch: *const reader_mod.ColumnChunk,
-    entry: usize,
-    entry_end: usize,
-    slot: usize,
-    slot_end: usize,
+    batch: *const ColumnChunk,
+    from: Place = .{},
+    to: Place,
 
-    pub fn ofBatch(batch: *const reader_mod.ColumnChunk) LeafWindow {
-        return .{ .batch = batch, .entry = 0, .entry_end = batch.len, .slot = 0, .slot_end = batch.value_count };
-    }
-
-    fn definition(column: *const LeafWindow) AssembleError!u16 {
-        if (column.entry >= column.entry_end) return error.InvalidMetadata;
-        const batch = column.batch;
-        if (batch.definitionLevels()) |levels| return levels[column.entry];
-        if (batch.max_definition_level == 0) return 0;
-        if (column.slot >= column.slot_end) return error.InvalidMetadata;
-        return @intFromBool(!batch.isNull(column.slot));
-    }
-
-    fn advance(column: *LeafWindow) AssembleError!void {
-        if (try column.definition() >= column.batch.element_definition_level) column.slot += 1;
-        column.entry += 1;
+    fn bytes(window: LeafWindow) AssembleError![]const u8 {
+        const offsets = window.batch.offsets.items;
+        if (window.from.slot == window.to.slot) return &.{};
+        if (offsets.len < window.to.slot + 1) return error.InvalidMetadata;
+        const start = offsets[window.from.slot];
+        const end = offsets[window.to.slot];
+        if (end < start or window.batch.bytes.items.len < end) return error.InvalidMetadata;
+        if (end - start > std.math.maxInt(i32)) return error.OffsetOverflow;
+        return window.batch.bytes.items[start..end];
     }
 };
 
 const Kind = enum { primitive, structure, list, map };
 
-const Value = enum {
-    boolean,
-    binary,
-    utf8,
-    fixed,
-    decimal,
-    int96,
-    int8,
-    uint8,
-    int16,
-    uint16,
-    unknown,
-};
+const Value = enum { boolean, binary, utf8, fixed, decimal, int96, int8, uint8, int16, uint16, unknown };
 
 const Node = struct {
     name: []const u8,
@@ -1616,84 +1225,108 @@ const Node = struct {
     physical: metadata.PhysicalType = .boolean,
     value: Value = .boolean,
     width: usize = 0,
-    flat: bool = false,
-    adopt: ?usize = null,
+    adoptable: bool = false,
     dictionary: bool = false,
     view: bool = false,
     wide: bool = false,
+    out: Output = .{},
 
-    len: usize = 0,
-    nulls: usize = 0,
-    used: usize = 0,
-    offsets_used: usize = 0,
-    validity: []u8 = &.{},
-    values: []u8 = &.{},
-    offsets: []i32 = &.{},
-    dict_offsets: []const i32 = &.{},
-    dict_values: []const u8 = &.{},
-    dict_len: usize = 0,
-    views: []u8 = &.{},
-    sizes: []i64 = &.{},
+    fn hasOffsets(node: *const Node) bool {
+        return switch (node.kind) {
+            .structure => false,
+            .list, .map => true,
+            .primitive => (node.value == .binary or node.value == .utf8) and !node.dictionary,
+        };
+    }
+
+    fn bufferCount(node: *const Node) usize {
+        return switch (node.kind) {
+            .structure => 1,
+            .list, .map => 2,
+            .primitive => if (node.value == .unknown) 0 else if (node.view) 4 else if (node.hasOffsets()) 3 else 2,
+        };
+    }
 };
 
-const empty_dictionary_bytes = [1]u8{0};
+const Output = struct {
+    rows: usize = 0,
+    nulls: usize = 0,
+    validity: []const u8 = &.{},
+    offsets: []const i32 = &.{},
+    values: []const u8 = &.{},
+    dictionary_offsets: []const i32 = &.{},
+    dictionary_values: []const u8 = &.{},
+    room: Room = .{},
+};
+
+const Room = struct {
+    validity: []u8 = &.{},
+    offsets: []i32 = &.{},
+    values: []u8 = &.{},
+    views: []u8 = &.{},
+    sizes: []i64 = &.{},
+    wide_offsets: []i64 = &.{},
+    arrays: []arrow.Array = &.{},
+    buffers: []?*const anyopaque = &.{},
+    dictionary_buffers: []?*const anyopaque = &.{},
+    children: []*arrow.Array = &.{},
+};
 
 const no_values: [1]u8 align(64) = .{0};
+
+const Choice = struct {
+    fields: ?[]const usize = null,
+    columns: ?[]const bool = null,
+    dictionary: []const usize = &.{},
+    views: []const usize = &.{},
+    large_offsets: bool = false,
+};
 
 const Plan = struct {
     arena: std.heap.ArenaAllocator,
     root: *Node,
-    leaf_columns: []usize,
     leaves: []*const Node,
+    adopt_leaves: []const usize,
     columns: []LeafWindow,
-    by_column: bool = true,
-    adopt_leaves: []usize,
     adopting: bool = false,
 
-    pub fn init(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, column_count: usize, fields: ?[]const usize, selected: ?[]const bool, dictionary: []const usize, views: []const usize) AssembleError!Plan {
+    pub fn init(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, column_count: usize, choice: Choice) AssembleError!Plan {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const nodes = arena.allocator();
         var index: usize = 0;
-        var column: usize = 0;
-        const root = try parseNode(nodes, schema, &index, &column, 0, 0, true);
-        if (index != schema.len or column != column_count) return error.InvalidSchema;
-        var leaf_count = column;
-        if (fields) |listed| {
+        var leaf_count: usize = 0;
+        const root = try parseNode(nodes, schema, &index, &leaf_count, 0, 0, true);
+        if (index != schema.len or leaf_count != column_count) return error.InvalidSchema;
+        if (choice.fields) |listed| {
             const children = try nodes.alloc(*Node, listed.len);
             leaf_count = 0;
-            for (listed, 0..) |field, i| {
+            for (listed, children, 0..) |field, *child, i| {
                 if (field >= root.children.len) return error.ColumnOutOfRange;
-                for (listed[0..i]) |previous| if (previous == field) return error.InvalidSchema;
-                const child = root.children[field];
-                if (selected) |marked| try prune(child, marked);
-                numberLeaves(child, &leaf_count);
-                children[i] = child;
+                if (contains(listed[0..i], field)) return error.InvalidSchema;
+                child.* = root.children[field];
+                if (choice.columns) |marked| try prune(child.*, marked);
+                numberLeaves(child.*, &leaf_count);
             }
             root.children = children;
         }
         root.first_leaf = 0;
         root.leaf_end = leaf_count;
-        for (root.children) |child| _ = markFlat(child);
-        for (dictionary) |field| {
-            const child = try selectedChild(root, fields, field);
-            if (child.kind != .primitive or !child.flat or (child.value != .binary and child.value != .utf8)) return error.DictionaryUnsupported;
+        for (choice.dictionary) |field| {
+            const child = try flatByteArray(root, choice.fields, field) orelse return error.DictionaryUnsupported;
             child.dictionary = true;
         }
-        for (views) |field| {
-            const child = try selectedChild(root, fields, field);
-            if (child.kind != .primitive or !child.flat or (child.value != .binary and child.value != .utf8)) return error.ViewUnsupported;
+        for (choice.views) |field| {
+            const child = try flatByteArray(root, choice.fields, field) orelse return error.ViewUnsupported;
             if (child.dictionary) return error.InvalidSchema;
             child.view = true;
         }
-        const leaf_columns = try nodes.alloc(usize, leaf_count);
+        if (choice.large_offsets) markWide(root);
         const leaves = try nodes.alloc(*const Node, leaf_count);
-        collectLeaves(root, leaf_columns, leaves);
+        var adopted: std.ArrayList(usize) = try .initCapacity(nodes, leaf_count);
+        collectLeaves(root, leaves, &adopted);
         const columns = try nodes.alloc(LeafWindow, leaf_count);
-        const adopt_leaves = try nodes.alloc(usize, leaf_count);
-        var adopted: usize = 0;
-        markAdoptable(root, adopt_leaves, &adopted);
-        return .{ .arena = arena, .root = root, .leaf_columns = leaf_columns, .leaves = leaves, .columns = columns, .adopt_leaves = adopt_leaves[0..adopted] };
+        return .{ .arena = arena, .root = root, .leaves = leaves, .adopt_leaves = adopted.items, .columns = columns };
     }
 
     pub fn deinit(plan: *Plan) void {
@@ -1701,665 +1334,386 @@ const Plan = struct {
         plan.* = undefined;
     }
 
-    pub fn useLargeOffsets(plan: *Plan) void {
-        markWide(plan.root);
-    }
-
     pub fn exportSchema(plan: *const Plan, allocator: std.mem.Allocator) AssembleError!arrow.Schema {
-        const owner = try SchemaOwner.init(allocator);
+        const owner = try arrow.SchemaOwner.create(allocator);
         errdefer owner.destroy();
         return exportSchemaNode(owner, plan.root);
     }
+
+    fn windowOf(plan: *const Plan, node: *const Node) LeafWindow {
+        return plan.columns[node.first_leaf];
+    }
+
+    fn adopts(plan: *const Plan, node: *const Node) bool {
+        return plan.adopting and node.adoptable;
+    }
 };
+
+fn flatByteArray(root: *const Node, fields: ?[]const usize, field: usize) AssembleError!?*Node {
+    const position = if (fields) |selected| (std.mem.indexOfScalar(usize, selected, field) orelse return error.ColumnOutOfRange) else field;
+    if (position >= root.children.len) return error.ColumnOutOfRange;
+    const child = root.children[position];
+    return if (child.kind == .primitive and child.repetition == 0 and child.hasOffsets()) child else null;
+}
+
+fn collectLeaves(node: *Node, leaves: []*const Node, adopted: *std.ArrayList(usize)) void {
+    for (node.children) |child| collectLeaves(child, leaves, adopted);
+    if (node.kind != .primitive) return;
+    leaves[node.first_leaf] = node;
+    switch (node.value) {
+        .boolean, .binary, .utf8, .fixed => {
+            node.adoptable = true;
+            adopted.appendAssumeCapacity(node.first_leaf);
+        },
+        .decimal, .int96, .int8, .uint8, .int16, .uint16, .unknown => {},
+    }
+}
 
 fn markWide(node: *Node) void {
     for (node.children) |child| markWide(child);
-    switch (node.kind) {
-        .list => {
-            node.wide = true;
-            node.format = "+L";
-        },
-        .primitive => if (isByteArray(node) and !node.view) {
-            node.wide = true;
-            node.format = if (node.value == .utf8) "U" else "Z";
-        },
-        .structure, .map => {},
-    }
+    if (node.kind == .map or node.view or !node.hasOffsets()) return;
+    node.wide = true;
+    node.format = if (node.kind == .list) "+L" else if (node.value == .utf8) "U" else "Z";
 }
 
-fn selectedChild(root: *const Node, fields: ?[]const usize, field: usize) AssembleError!*Node {
-    const position = if (fields) |selected| (std.mem.indexOfScalar(usize, selected, field) orelse return error.ColumnOutOfRange) else field;
-    if (position >= root.children.len) return error.ColumnOutOfRange;
-    return root.children[position];
-}
-
-fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*Pool, taken: []reader_mod.ColumnChunk) AssembleError!arrow.Array {
-    const adopting = taken.len != 0;
-    if (adopting and (!plan.by_column or taken.len != plan.adopt_leaves.len)) return error.InvalidMetadata;
-    plan.adopting = adopting;
-    defer plan.adopting = false;
-    for (plan.columns, plan.leaves) |column, leaf| {
-        try checkColumn(column);
-        if (leaf.value == .utf8 and !leaf.dictionary) try checkUtf8(column);
-        if ((leaf.dictionary or leaf.view) and !adopting) return error.InvalidMetadata;
-    }
-    const root = plan.root;
-    var measure: Measure = .{};
-    try measure.add(1, @sizeOf(BlockOwner));
-    if (adopting) try measure.add(taken.len, @sizeOf(reader_mod.ColumnChunk));
-    try measureNode(plan, root, true, rows, &measure);
-    const block = if (pool) |shared| try shared.take(measure.bytes) else try allocator.alignedAlloc(u8, .@"64", measure.bytes);
-    errdefer if (pool) |shared| shared.give(block) else allocator.free(block);
-    var fixed = std.heap.FixedBufferAllocator.init(block);
-    const block_allocator = fixed.allocator();
-    const owner = try block_allocator.create(BlockOwner);
-    owner.* = .{ .allocator = allocator, .block = block, .references = measure.arrays, .pool = pool };
-    if (adopting) {
-        owner.kept = try block_allocator.alloc(reader_mod.ColumnChunk, taken.len);
-        @memset(owner.kept, .{});
-    }
-    try carve(block_allocator, plan, root, true, rows);
-    try fill(plan, root, rows);
-    const array = try describe(block_allocator, root, owner);
-    for (owner.kept, taken) |*kept, *source| {
-        kept.* = source.*;
-        kept.def_levels = .empty;
-        kept.rep_levels = .empty;
-        source.* = .{ .def_levels = source.def_levels, .rep_levels = source.rep_levels };
-    }
-    if (pool) |shared| shared.references += 1;
-    return array.*;
-}
-
-const Measure = struct {
-    bytes: usize = 0,
+const Block = struct {
+    bytes: []align(64) u8 = &.{},
+    used: usize = 0,
     arrays: usize = 0,
 
-    fn add(measure: *Measure, count: usize, size: usize) AssembleError!void {
-        const total = std.math.mul(usize, count, size) catch return error.OffsetOverflow;
-        const with_slack = std.math.add(usize, total, 64) catch return error.OffsetOverflow;
-        measure.bytes = std.math.add(usize, measure.bytes, with_slack) catch return error.OffsetOverflow;
+    fn take(block: *Block, comptime T: type, count: usize) error{OffsetOverflow}![]T {
+        const size = std.math.mul(usize, count, @sizeOf(T)) catch return error.OffsetOverflow;
+        const start = block.used;
+        if (size > std.math.maxInt(isize) - 64 -| start) return error.OffsetOverflow;
+        block.used = std.mem.alignForward(usize, start + size, 64);
+        if (block.bytes.len == 0) return &.{};
+        return @as([*]T, @ptrCast(@alignCast(block.bytes[start..].ptr)))[0..count];
+    }
+
+    fn takeAll(block: *Block, plan: *const Plan, rows: usize, taken: usize) AssembleError!struct { []BlockOwner, []ColumnChunk } {
+        const owner = try block.take(BlockOwner, 1);
+        const kept = try block.take(ColumnChunk, taken);
+        try block.takeNode(plan, plan.root, rows);
+        return .{ owner, kept };
+    }
+
+    fn takeNode(block: *Block, plan: *const Plan, node: *Node, rows: usize) AssembleError!void {
+        const room = &node.out.room;
+        node.out = .{};
+        block.arrays += 1;
+        room.arrays = try block.take(arrow.Array, if (node.dictionary) 2 else 1);
+        room.buffers = try block.take(?*const anyopaque, node.bufferCount());
+        room.children = try block.take(*arrow.Array, node.children.len);
+        for (node.children) |child| try block.takeNode(plan, child, rows);
+        if (node == plan.root) return;
+        if (node.first_leaf == node.leaf_end) return;
+        const window = plan.windowOf(node);
+        const entries = window.to.entry - window.from.entry;
+        if (node.wide) room.wide_offsets = try block.take(i64, entries + 1);
+        if (plan.adopts(node)) {
+            if (node.view) {
+                room.views = try block.take(u8, std.math.mul(usize, entries, arrow.view_bytes) catch return error.OffsetOverflow);
+                room.sizes = try block.take(i64, 1);
+            }
+            if (node.dictionary) {
+                block.arrays += 1;
+                room.dictionary_buffers = try block.take(?*const anyopaque, 3);
+            }
+            return;
+        }
+        room.validity = try block.take(u8, (entries + 7) / 8);
+        if (node.hasOffsets()) room.offsets = try block.take(i32, entries + 1);
+        if (node.kind == .primitive) room.values = try block.take(u8, switch (node.value) {
+            .boolean => (entries + 7) / 8,
+            .binary, .utf8 => (try window.bytes()).len,
+            else => std.math.mul(usize, entries, node.width) catch return error.OffsetOverflow,
+        });
     }
 };
 
-fn measureNode(plan: *const Plan, node: *const Node, is_root: bool, rows: usize, measure: *Measure) AssembleError!void {
-    measure.arrays += 1;
-    const count: usize = bufferCount(node);
-    try measure.add(1, @sizeOf(arrow.Array));
-    try measure.add(count, @sizeOf(?*const anyopaque));
-    if (node.children.len > 0) try measure.add(node.children.len, @sizeOf(*arrow.Array));
-    if (adopts(plan, node)) {
-        if (node.dictionary) {
-            measure.arrays += 1;
-            try measure.add(1, @sizeOf(arrow.Array));
-            try measure.add(3, @sizeOf(?*const anyopaque));
-        }
-        if (node.view) {
-            try measure.add(1, try viewBytes(rows));
-            try measure.add(1, @sizeOf(i64));
-        }
-        if (node.wide) try measure.add(1, try wideOffsetBytes(plan.columns[node.first_leaf].slot_end));
-        return;
+fn assemble(allocator: std.mem.Allocator, plan: *Plan, rows: usize, pool: ?*Pool, taken: []ColumnChunk) AssembleError!arrow.Array {
+    plan.adopting = taken.len != 0;
+    defer plan.adopting = false;
+    if (plan.adopting and taken.len != plan.adopt_leaves.len) return error.InvalidMetadata;
+    for (plan.columns, plan.leaves) |window, leaf| {
+        const batch = window.batch;
+        if (window.from.entry > window.to.entry or window.to.entry > batch.len or window.from.slot > window.to.slot or window.to.slot > batch.value_count) return error.InvalidMetadata;
+        if ((leaf.dictionary or leaf.view) and !plan.adopting) return error.InvalidMetadata;
+        if (leaf.value == .utf8 and !leaf.dictionary) try checkCharacters(try window.bytes(), batch.offsets.items[window.from.slot..window.to.slot]);
     }
-    const entries = entriesOf(plan, node, is_root, rows);
-    if (!is_root) try measure.add(1, (entries + 7) / 8);
-    switch (node.kind) {
-        .structure => {},
-        .list, .map => try measure.add(1, try offsetBytes(entries)),
-        .primitive => if (isByteArray(node)) {
-            try measure.add(1, try offsetBytes(entries));
-            try measure.add(1, try valueBytes(plan, node));
-        } else if (isBool(node)) {
-            try measure.add(1, (entries + 7) / 8);
-        } else {
-            try measure.add(1, std.math.mul(usize, entries, node.width) catch return error.OffsetOverflow);
-        },
+    var counted: Block = .{};
+    _ = try counted.takeAll(plan, rows, taken.len);
+    const bytes = if (pool) |shared| try shared.take(counted.used) else try allocator.alignedAlloc(u8, .@"64", counted.used);
+    errdefer if (pool) |shared| shared.give(bytes) else allocator.free(bytes);
+    var block: Block = .{ .bytes = bytes };
+    const owner, const kept = try block.takeAll(plan, rows, taken.len);
+    owner[0] = .{ .allocator = allocator, .block = bytes, .references = block.arrays, .pool = pool, .kept = kept };
+    plan.root.out.rows = rows;
+    for (plan.root.children) |child| try fillNode(plan, child, .{}, rows);
+    describe(plan.root, &owner[0]);
+    for (kept, taken) |*held, *source| {
+        held.* = source.*;
+        held.def_levels = .empty;
+        held.rep_levels = .empty;
+        source.* = .{ .def_levels = source.def_levels, .rep_levels = source.rep_levels };
     }
-    if (node.wide) try measure.add(1, try wideOffsetBytes(entries));
-    for (node.children) |child| try measureNode(plan, child, false, rows, measure);
+    if (pool) |shared| shared.references += 1;
+    return plan.root.out.room.arrays[0];
 }
 
-fn viewBytes(rows: usize) AssembleError!usize {
-    return std.math.mul(usize, rows, arrow.view_bytes) catch error.OffsetOverflow;
-}
-
-fn offsetBytes(entries: usize) AssembleError!usize {
-    const count = std.math.add(usize, entries, 1) catch return error.OffsetOverflow;
-    return std.math.mul(usize, count, @sizeOf(i32)) catch return error.OffsetOverflow;
-}
-
-fn wideOffsetBytes(entries: usize) AssembleError!usize {
-    const count = std.math.add(usize, entries, 1) catch return error.OffsetOverflow;
-    return std.math.mul(usize, count, @sizeOf(i64)) catch return error.OffsetOverflow;
-}
-
-fn carve(allocator: std.mem.Allocator, plan: *const Plan, node: *Node, is_root: bool, rows: usize) AssembleError!void {
-    if (adopts(plan, node)) {
-        try adoptLeaf(node, plan.columns[node.first_leaf], rows);
-        if (node.view) try carveViews(allocator, node, rows);
-        return;
-    }
-    node.len = 0;
-    node.nulls = 0;
-    node.used = 0;
-    node.offsets_used = 0;
-    const entries = entriesOf(plan, node, is_root, rows);
-    if (!is_root) {
-        node.validity = try allocator.alignedAlloc(u8, .@"64", (entries + 7) / 8);
-        bits.fillBytes(node.validity, 0);
-    }
-    switch (node.kind) {
-        .structure => {},
-        .list, .map => {
-            node.offsets = try carveOffsets(allocator, entries);
-            node.offsets_used = 1;
-        },
-        .primitive => if (isByteArray(node)) {
-            node.offsets = try carveOffsets(allocator, entries);
-            node.offsets_used = 1;
-            node.values = try allocator.alignedAlloc(u8, .@"64", try valueBytes(plan, node));
-        } else if (isBool(node)) {
-            node.values = try allocator.alignedAlloc(u8, .@"64", (entries + 7) / 8);
-            bits.fillBytes(node.values, 0);
-        } else {
-            node.values = try allocator.alignedAlloc(u8, .@"64", entries * node.width);
-        },
-    }
-    for (node.children) |child| try carve(allocator, plan, child, false, rows);
-}
-
-fn carveViews(allocator: std.mem.Allocator, node: *Node, rows: usize) AssembleError!void {
-    node.views = try allocator.alignedAlloc(u8, .@"64", try viewBytes(rows));
-    node.sizes = try allocator.alloc(i64, 1);
-    node.sizes[0] = @intCast(node.values.len);
-    arrow.fillViews(node.views, node.offsets, node.values);
-}
-
-fn carveOffsets(allocator: std.mem.Allocator, entries: usize) AssembleError![]i32 {
-    const offsets = try allocator.alignedAlloc(i32, .@"64", entries + 1);
-    offsets[0] = 0;
-    return offsets;
-}
-
-fn adopts(plan: *const Plan, node: *const Node) bool {
-    return plan.adopting and node.adopt != null;
-}
-
-fn adoptLeaf(node: *Node, column: LeafWindow, records: usize) AssembleError!void {
-    if (column.entry != 0 or column.slot != 0 or (node.flat and (column.entry_end != records or column.slot_end != records))) return error.InvalidMetadata;
-    const batch = column.batch;
-    const rows = column.slot_end;
-    node.len = rows;
-    node.nulls = 0;
-    node.used = 0;
-    node.offsets_used = 0;
-    if (batch.null_slots != 0) {
-        if (batch.validity_bits.items.len * 8 < rows) return error.InvalidMetadata;
-        node.validity = batch.validity_bits.items;
-        node.nulls = rows - bits.count(node.validity, 0, rows);
-    }
-    if (node.dictionary) return adoptDictionary(node, batch, rows);
-    switch (node.value) {
-        .boolean => {
-            if (batch.value_bytes.items.len * 8 < rows) return error.InvalidMetadata;
-            node.values = batch.value_bytes.items;
-        },
-        .fixed => {
-            if (batch.value_bytes.items.len < rows * node.width) return error.InvalidMetadata;
-            node.values = batch.value_bytes.items;
-        },
-        .binary, .utf8 => {
-            if (batch.offsets.items.len < rows + 1 or batch.offsets.items[0] != 0) return error.InvalidMetadata;
-            const end = batch.offsets.items[rows];
-            if (end > std.math.maxInt(i32)) return error.OffsetOverflow;
-            if (batch.bytes.items.len < end) return error.InvalidMetadata;
-            node.offsets = @as([*]i32, @ptrCast(batch.offsets.items.ptr))[0 .. rows + 1];
-            node.values = batch.bytes.items;
-            node.offsets_used = rows + 1;
-            node.used = end;
-        },
-        else => return error.InvalidMetadata,
-    }
-    if (node.values.len == 0) node.values = @constCast(no_values[0..0]);
-}
-
-fn adoptDictionary(node: *Node, batch: *const reader_mod.ColumnChunk, rows: usize) AssembleError!void {
-    if (!batch.dictionary or batch.value_bytes.items.len < rows * @sizeOf(u32)) return error.InvalidMetadata;
-    node.values = batch.value_bytes.items;
-    const count = batch.dictionaryLen(rows);
-    node.dict_len = count;
-    if (count == 0) {
-        node.dict_offsets = @as([*]const i32, @ptrCast(&reader_mod.empty_dictionary_offsets))[0..2];
-        node.dict_values = &empty_dictionary_bytes;
-        return;
-    }
-    const ends = batch.dict_offsets.items;
-    if (ends.len < count + 1 or ends[0] != 0) return error.InvalidMetadata;
-    if (ends[count] > std.math.maxInt(i32)) return error.OffsetOverflow;
-    if (batch.bytes.items.len < ends[count]) return error.InvalidMetadata;
-    node.dict_offsets = @as([*]const i32, @ptrCast(ends.ptr))[0 .. count + 1];
-    node.dict_values = batch.bytes.items[0..ends[count]];
-    if (node.value == .utf8) try checkCharacters(node.dict_values, ends[0..count]);
-}
-
-fn describe(allocator: std.mem.Allocator, node: *Node, owner: *BlockOwner) AssembleError!*arrow.Array {
-    const array = try allocator.create(arrow.Array);
-    const count = bufferCount(node);
-    const buffers = try allocator.alloc(?*const anyopaque, count);
-    if (count > 0) buffers[0] = if (node.nulls == 0) null else @ptrCast(node.validity.ptr);
+fn describe(node: *Node, owner: *BlockOwner) void {
+    const out = &node.out;
+    const room = &out.room;
+    const buffers = room.buffers;
+    if (buffers.len > 0) buffers[0] = if (out.nulls == 0) null else out.validity.ptr;
     if (node.view) {
-        buffers[1] = @ptrCast(node.views.ptr);
-        buffers[2] = @ptrCast(node.values.ptr);
-        buffers[3] = @ptrCast(node.sizes.ptr);
-    } else {
-        if (count > 1) buffers[1] = if (node.wide) @ptrCast((try widenOffsets(allocator, node.offsets)).ptr) else if (node.kind == .list or node.kind == .map or isByteArray(node)) @ptrCast(node.offsets.ptr) else @ptrCast(node.values.ptr);
-        if (count == 3) buffers[2] = @ptrCast(node.values.ptr);
+        buffers[1] = room.views.ptr;
+        buffers[2] = pointer(out.values);
+        buffers[3] = room.sizes.ptr;
+    } else if (node.hasOffsets()) {
+        buffers[1] = if (node.wide) room.wide_offsets.ptr else out.offsets.ptr;
+        if (buffers.len == 3) buffers[2] = pointer(out.values);
+    } else if (buffers.len == 2) buffers[1] = pointer(out.values);
+    for (node.children, room.children) |child, *slot| {
+        describe(child, owner);
+        slot.* = &child.out.room.arrays[0];
     }
-    const children = try allocator.alloc(*arrow.Array, node.children.len);
-    for (node.children, children) |child, *slot| slot.* = try describe(allocator, child, owner);
-    array.* = .{
-        .length = @intCast(node.len),
-        .null_count = @intCast(node.nulls),
-        .n_buffers = @intCast(count),
+    room.arrays[0] = .{
+        .length = @intCast(out.rows),
+        .null_count = @intCast(out.nulls),
+        .n_buffers = @intCast(buffers.len),
         .buffers = buffers.ptr,
-        .n_children = @intCast(children.len),
-        .children = if (children.len == 0) null else children.ptr,
-        .dictionary = if (node.dictionary) try describeDictionary(allocator, node, owner) else null,
-        .release = releaseArray,
+        .n_children = @intCast(node.children.len),
+        .children = if (node.children.len == 0) null else room.children.ptr,
+        .dictionary = if (node.dictionary) &room.arrays[1] else null,
+        .release = arrow.releaseWith(arrow.Array, BlockOwner),
         .private_data = owner,
     };
-    return array;
-}
-
-fn widenOffsets(allocator: std.mem.Allocator, offsets: []const i32) AssembleError![]i64 {
-    const wide = try allocator.alignedAlloc(i64, .@"64", offsets.len);
-    for (wide, offsets) |*item, value| item.* = value;
-    return wide;
-}
-
-fn describeDictionary(allocator: std.mem.Allocator, node: *const Node, owner: *BlockOwner) AssembleError!*arrow.Array {
-    const array = try allocator.create(arrow.Array);
-    const buffers = try allocator.alloc(?*const anyopaque, 3);
-    buffers[0] = null;
-    buffers[1] = @ptrCast(node.dict_offsets.ptr);
-    buffers[2] = @ptrCast(node.dict_values.ptr);
-    array.* = .{
-        .length = @intCast(node.dict_len),
-        .null_count = 0,
+    if (!node.dictionary) return;
+    room.dictionary_buffers[0..3].* = .{ null, out.dictionary_offsets.ptr, pointer(out.dictionary_values) };
+    room.arrays[1] = .{
+        .length = @intCast(out.dictionary_offsets.len - 1),
         .n_buffers = 3,
-        .buffers = buffers.ptr,
-        .release = releaseArray,
+        .buffers = room.dictionary_buffers.ptr,
+        .release = arrow.releaseWith(arrow.Array, BlockOwner),
         .private_data = owner,
     };
-    return array;
 }
 
-fn bufferCount(node: *const Node) usize {
-    return switch (node.kind) {
-        .structure => 1,
-        .list, .map => 2,
-        .primitive => if (node.value == .unknown) 0 else if (node.view) 4 else if (isByteArray(node)) 3 else 2,
-    };
+fn pointer(bytes: []const u8) *const anyopaque {
+    return if (bytes.len == 0) &no_values else bytes.ptr;
 }
 
 // --- Filling ---
 
-fn fill(plan: *Plan, root: *Node, rows: usize) AssembleError!void {
-    root.len = rows;
-    for (root.children) |child| {
-        if (child.flat and plan.by_column) {
-            try copyFlat(plan, child, rows);
-        } else if (plan.by_column) {
-            try fillNested(plan, child, 0, 0, rows);
-        } else {
-            for (0..rows) |_| try visit(plan.columns, child);
-        }
-    }
-    for (plan.columns) |column| if (column.entry != column.entry_end or column.slot != column.slot_end) return error.InvalidMetadata;
-}
+const Context = struct { repetition: u16 = 0, definition: u16 = 0 };
 
-fn fillNested(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: usize) AssembleError!void {
-    node.len = rows;
-    if (node.kind != .primitive) node.nulls = 0;
-    switch (node.kind) {
-        .structure => {
-            if (node.first_leaf == node.leaf_end) {
-                if (rows > 0) return error.InvalidMetadata;
-                return;
-            }
-            try structRows(plan, node, context_rep, context_def, rows);
-            for (node.children) |child| try fillNested(plan, child, context_rep, context_def, rows);
-        },
-        .list, .map => {
-            const elements = try listRows(plan, node, context_rep, context_def, rows);
-            try fillNested(plan, node.children[0], context_rep + 1, node.definition + 1, elements);
-        },
-        .primitive => try primitiveRows(plan, node, rows),
-    }
-}
+const Entries = struct {
+    batch: *const ColumnChunk,
+    at: Place,
+    end: usize,
+    count: usize = 0,
 
-fn levelsAt(column: LeafWindow, entry: usize, slot: usize) struct { definition: u16, repetition: u16 } {
-    const batch = column.batch;
-    const definition: u16 = if (batch.definitionLevels()) |levels| levels[entry] else if (batch.max_definition_level == 0) 0 else @intFromBool(!batch.isNull(slot));
-    const repetition: u16 = if (batch.repetitionLevels()) |levels| levels[entry] else 0;
-    return .{ .definition = definition, .repetition = repetition };
-}
-
-fn structRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: usize) AssembleError!void {
-    const column = plan.columns[node.first_leaf];
-    if (node.validity.len * 8 < rows) return error.InvalidMetadata;
-    var row: usize = 0;
-    var nulls: usize = 0;
-    var instances = Instances.init(column, context_rep, context_def) orelse return structRowsBySlot(plan, node, context_rep, context_def, rows);
-    while (instances.next()) |step| {
-        const valid = bits.atLeast(step.definitions, node.definition);
-        const missing = @popCount(step.starts & ~valid);
-        const count = @popCount(step.starts);
-        if (count > rows - row) return error.InvalidMetadata;
-        bits.store(node.validity, row, bits.pack(valid, step.starts), count);
-        nulls += missing;
-        row += count;
-    }
-    if (row != rows) return error.InvalidMetadata;
-    node.nulls = nulls;
-    if (nulls == 0) return;
-    for (plan.columns[node.first_leaf..node.leaf_end]) |leaf| {
-        try checkNullRows(leaf, node, context_rep, context_def, rows);
-    }
-}
-
-const Instances = struct {
-    definitions: []const u16,
-    repetitions: ?[]const u16,
-    context_rep: u16,
-    context_def: u16,
-
-    const Step = struct {
-        definitions: []const u16,
-        repetitions: ?[]const u16,
-        starts: u64,
-    };
-
-    fn init(column: LeafWindow, context_rep: u16, context_def: u16) ?Instances {
-        const definitions = column.batch.definitionLevels() orelse return null;
-        const repetitions = column.batch.repetitionLevels();
-        return .{
-            .definitions = definitions[column.entry..column.entry_end],
-            .repetitions = if (repetitions) |all| all[column.entry..column.entry_end] else null,
-            .context_rep = context_rep,
-            .context_def = context_def,
-        };
+    fn of(window: LeafWindow) Entries {
+        return .{ .batch = window.batch, .at = window.from, .end = window.to.entry };
     }
 
-    fn next(instances: *Instances) ?Step {
-        const count = @min(bits.level_block, instances.definitions.len);
-        if (count == 0) return null;
-        const definitions = instances.definitions[0..count];
-        instances.definitions = instances.definitions[count..];
-        var starts = bits.atLeast(definitions, instances.context_def);
-        var step: Step = .{ .definitions = definitions, .repetitions = null, .starts = undefined };
-        if (instances.repetitions) |all| {
-            step.repetitions = all[0..count];
-            instances.repetitions = all[count..];
-            starts &= bits.atMost(all[0..count], instances.context_rep);
-        }
-        step.starts = starts;
-        return step;
+    fn next(entries: *Entries) bool {
+        entries.at = entries.at.after(.{ .entry = entries.count, .slot = entries.count });
+        entries.count = @min(bits.level_block, entries.end - entries.at.entry);
+        return entries.count > 0;
+    }
+
+    fn reaching(entries: *const Entries, definition: u16) u64 {
+        const batch = entries.batch;
+        if (batch.definitionLevels()) |levels| return bits.atLeast(levels[entries.at.entry..][0..entries.count], definition);
+        if (definition > batch.max_definition_level) return 0;
+        const all = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - entries.count);
+        const slot_per_entry = entries.at.slot;
+        return if (definition == 0 or batch.null_slots == 0) all else all & bits.load64(batch.validity_bits.items, slot_per_entry);
+    }
+
+    fn starting(entries: *const Entries, context: Context) u64 {
+        const reached = entries.reaching(context.definition);
+        const levels = entries.batch.repetitionLevels() orelse return reached;
+        return reached & bits.atMost(levels[entries.at.entry..][0..entries.count], context.repetition);
     }
 };
 
-fn structRowsBySlot(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: usize) AssembleError!void {
-    const column = plan.columns[node.first_leaf];
-    var row: usize = 0;
-    var nulls: usize = 0;
-    var slot = column.slot;
-    for (column.entry..column.entry_end) |entry| {
-        const level = levelsAt(column, entry, slot);
-        if (level.repetition <= context_rep and level.definition >= context_def) {
-            if (row == rows) return error.InvalidMetadata;
-            const valid = level.definition >= node.definition;
-            bits.set(node.validity, row, valid);
-            nulls += @intFromBool(!valid);
-            row += 1;
-        }
-        slot += @intFromBool(level.definition >= column.batch.element_definition_level);
+fn fillNode(plan: *const Plan, node: *Node, context: Context, rows: usize) AssembleError!void {
+    node.out.rows = rows;
+    if (node.first_leaf == node.leaf_end) return if (rows > 0) error.InvalidMetadata;
+    switch (node.kind) {
+        .structure => {
+            try structRows(plan, node, context, rows);
+            for (node.children) |child| try fillNode(plan, child, context, rows);
+        },
+        .list, .map => {
+            const elements = try listRows(plan, node, context, rows);
+            try fillNode(plan, node.children[0], .{ .repetition = context.repetition + 1, .definition = node.definition + 1 }, elements);
+        },
+        .primitive => {
+            const window = plan.windowOf(node);
+            if (window.to.slot - window.from.slot != rows) return error.InvalidMetadata;
+            if (plan.adopts(node)) try adoptLeaf(node, window, rows) else try copyLeaf(node, window, rows);
+        },
     }
-    if (row != rows) return error.InvalidMetadata;
-    node.nulls = nulls;
-    if (nulls == 0) return;
-    for (plan.columns[node.first_leaf..node.leaf_end]) |leaf| {
-        try checkNullRows(leaf, node, context_rep, context_def, rows);
-    }
+    for (node.out.room.wide_offsets[0..if (node.wide) rows + 1 else 0], 0..) |*wide, i| wide.* = node.out.offsets[i];
 }
 
-fn checkNullRows(column: LeafWindow, node: *const Node, context_rep: u16, context_def: u16, rows: usize) AssembleError!void {
-    var row: usize = 0;
-    if (Instances.init(column, context_rep, context_def)) |walk| {
-        var instances = walk;
-        while (instances.next()) |step| {
-            const count = @popCount(step.starts);
-            if (count > rows - row) return error.InvalidMetadata;
-            const reached = bits.pack(bits.atLeast(step.definitions, node.definition), step.starts);
-            if (reached & ~bits.load64(node.validity, row) != 0) return error.InvalidMetadata;
-            row += count;
-        }
-        return if (row != rows) error.InvalidMetadata;
-    }
-    var slot = column.slot;
-    for (column.entry..column.entry_end) |entry| {
-        const level = levelsAt(column, entry, slot);
-        if (level.repetition <= context_rep and level.definition >= context_def) {
-            if (row == rows) return error.InvalidMetadata;
-            if (!bits.get(node.validity, row) and level.definition >= node.definition) return error.InvalidMetadata;
-            row += 1;
-        }
-        slot += @intFromBool(level.definition >= column.batch.element_definition_level);
-    }
-    if (row != rows) return error.InvalidMetadata;
+fn setValidity(node: *Node, row: usize, starts: u64, valid: u64, rows: usize) AssembleError!usize {
+    const count = @popCount(starts);
+    if (count > rows - row) return error.InvalidMetadata;
+    bits.store(node.out.room.validity, row, bits.pack(valid, starts), count);
+    node.out.nulls += @popCount(starts & ~valid);
+    return row + count;
 }
 
-fn listRows(plan: *Plan, node: *Node, context_rep: u16, context_def: u16, rows: usize) AssembleError!usize {
-    const column = plan.columns[node.first_leaf];
-    if (node.validity.len * 8 < rows or node.offsets.len < rows + 1) return error.InvalidMetadata;
-    const element_def = node.definition + 1;
+fn structRows(plan: *const Plan, node: *Node, context: Context, rows: usize) AssembleError!void {
+    const out = &node.out;
+    bits.fillBytes(out.room.validity, 0);
+    out.validity = out.room.validity;
     var row: usize = 0;
-    var nulls: usize = 0;
-    var elements: usize = 0;
-    var instances = Instances.init(column, context_rep, context_def) orelse return error.InvalidMetadata;
-    while (instances.next()) |step| {
-        const repetitions = step.repetitions orelse return error.InvalidMetadata;
-        const valid = bits.atLeast(step.definitions, node.definition);
-        const starts_element = bits.atMost(repetitions, context_rep + 1) & bits.atLeast(step.definitions, element_def);
-        const missing = @popCount(step.starts & ~valid);
-        const count = @popCount(step.starts);
+    var entries: Entries = .of(plan.windowOf(node));
+    while (entries.next()) row = try setValidity(node, row, entries.starting(context), entries.reaching(node.definition), rows);
+    if (row != rows) return error.InvalidMetadata;
+    if (out.nulls > 0) for (plan.columns[node.first_leaf..node.leaf_end]) |leaf| try checkNullRows(leaf, node, context, rows);
+}
+
+fn checkNullRows(window: LeafWindow, node: *const Node, context: Context, rows: usize) AssembleError!void {
+    var row: usize = 0;
+    var entries: Entries = .of(window);
+    while (entries.next()) {
+        const starts = entries.starting(context);
+        const count = @popCount(starts);
         if (count > rows - row) return error.InvalidMetadata;
-        const total = elements + @popCount(starts_element);
-        if (total > std.math.maxInt(i32)) return error.OffsetOverflow;
-        bits.store(node.validity, row, bits.pack(valid, step.starts), count);
-        nulls += missing;
-        var starts = step.starts;
-        while (starts != 0) : (starts &= starts - 1) {
-            const before = starts_element & ((starts & (~starts +% 1)) - 1);
-            node.offsets[row] = @intCast(elements + @popCount(before));
-            row += 1;
-        }
-        elements = total;
+        const holds_value = bits.pack(entries.reaching(node.definition), starts);
+        if (holds_value & ~bits.load64(node.out.validity, row) != 0) return error.InvalidMetadata;
+        row += count;
     }
-    if (rows > 0 and row > 0 and node.offsets[0] != 0) return error.InvalidMetadata;
     if (row != rows) return error.InvalidMetadata;
-    node.offsets[rows] = std.math.cast(i32, elements) orelse return error.OffsetOverflow;
-    node.offsets_used = rows + 1;
-    node.nulls = nulls;
+}
+
+fn listRows(plan: *const Plan, node: *Node, context: Context, rows: usize) AssembleError!usize {
+    const out = &node.out;
+    const offsets = out.room.offsets;
+    bits.fillBytes(out.room.validity, 0);
+    out.validity = out.room.validity;
+    out.offsets = offsets;
+    var row: usize = 0;
+    var elements: usize = 0;
+    var entries: Entries = .of(plan.windowOf(node));
+    while (entries.next()) {
+        const starts = entries.starting(context);
+        const element_starts = entries.starting(.{ .repetition = context.repetition + 1, .definition = node.definition + 1 });
+        const after = try setValidity(node, row, starts, entries.reaching(node.definition), rows);
+        var left = starts;
+        for (offsets[row..after]) |*offset| {
+            const before = (left & (~left +% 1)) - 1;
+            offset.* = @intCast(elements + @popCount(element_starts & before));
+            left &= left - 1;
+        }
+        row = after;
+        elements += @popCount(element_starts);
+        if (elements > std.math.maxInt(i32)) return error.OffsetOverflow;
+    }
+    if (row != rows or (rows > 0 and offsets[0] != 0)) return error.InvalidMetadata;
+    offsets[rows] = @intCast(elements);
     return elements;
 }
 
-fn primitiveRows(plan: *Plan, node: *Node, rows: usize) AssembleError!void {
-    const column = &plan.columns[node.first_leaf];
-    if (column.slot_end - column.slot != rows) return error.InvalidMetadata;
-    if (adopts(plan, node)) {
-        column.entry = column.entry_end;
-        column.slot = column.slot_end;
-        return;
-    }
-    if (rows == 0) {
-        node.offsets_used = if (isByteArray(node)) 1 else 0;
-        if (isByteArray(node)) node.offsets[0] = 0;
-        column.entry = column.entry_end;
-        column.slot = column.slot_end;
-        return;
-    }
-    try copySlots(node, column.*, rows);
-    column.entry = column.entry_end;
-    column.slot = column.slot_end;
-}
-
-fn copyFlat(plan: *Plan, node: *Node, rows: usize) AssembleError!void {
-    node.len = rows;
-    if (node.first_leaf == node.leaf_end) {
-        if (rows > 0) return error.InvalidMetadata;
-        return;
-    }
-    if (node.kind == .primitive) {
-        const column = &plan.columns[node.first_leaf];
-        if (adopts(plan, node)) {
-            column.entry = column.entry_end;
-            column.slot = column.slot_end;
-            return;
-        }
-        return copyLeaf(node, column, rows);
-    }
-    try structValidity(node, plan.columns[node.first_leaf], rows);
-    if (node.nulls != 0) try checkNullSpan(plan, node, rows);
-    for (node.children) |child| try copyFlat(plan, child, rows);
-}
-
-fn structValidity(node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
-    if (column.entry_end - column.entry != rows or column.slot_end - column.slot != rows) return error.InvalidMetadata;
-    if (node.validity.len * 8 < rows) return error.InvalidMetadata;
-    if (node.definition == 0) {
-        bits.fill(node.validity, 0, rows, true);
-        node.nulls = 0;
-        return;
-    }
-    var present: usize = 0;
-    var row: usize = 0;
-    while (row < rows) : (row += bits.level_block) {
-        const count = @min(bits.level_block, rows - row);
-        const valid = rowsReaching(node.definition, column, row, count);
-        bits.store(node.validity, row, valid, count);
-        present += @popCount(valid);
-    }
-    node.nulls = rows - present;
-}
-
-fn rowsReaching(definition: u16, column: LeafWindow, row: usize, count: usize) u64 {
-    const batch = column.batch;
-    if (batch.definitionLevels()) |levels| return bits.atLeast(levels[column.entry + row ..][0..count], definition);
-    if (definition > batch.max_definition_level) return 0;
-    const all = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - count);
-    return if (batch.null_slots == 0) all else all & bits.load64(batch.validity_bits.items, column.slot + row);
-}
-
-fn checkNullSpan(plan: *const Plan, node: *const Node, rows: usize) AssembleError!void {
-    for (plan.columns[node.first_leaf..node.leaf_end]) |column| {
-        var row: usize = 0;
-        while (row < rows) : (row += bits.level_block) {
-            const reached = rowsReaching(node.definition, column, row, @min(bits.level_block, rows - row));
-            if (reached & ~bits.load64(node.validity, row) != 0) return error.InvalidMetadata;
-        }
-    }
-}
-
-fn copyLeaf(node: *Node, column: *LeafWindow, rows: usize) AssembleError!void {
-    if (column.entry_end - column.entry != rows or column.slot_end - column.slot != rows) return error.InvalidMetadata;
-    defer {
-        column.entry = column.entry_end;
-        column.slot = column.slot_end;
-    }
-    try copySlots(node, column.*, rows);
-}
-
-fn copySlots(node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
-    const batch = column.batch;
-    node.len = rows;
+fn adoptLeaf(node: *Node, window: LeafWindow, rows: usize) AssembleError!void {
+    const batch = window.batch;
+    const out = &node.out;
+    if (window.from.entry != 0 or window.from.slot != 0) return error.InvalidMetadata;
     if (batch.null_slots != 0) {
-        bits.copy(node.validity, 0, batch.validity_bits.items, column.slot, rows);
-        node.nulls = rows - bits.count(node.validity, 0, rows);
+        if (batch.validity_bits.items.len * 8 < rows) return error.InvalidMetadata;
+        out.validity = batch.validity_bits.items;
+        out.nulls = rows - bits.count(out.validity, 0, rows);
     }
-    switch (node.value) {
-        .boolean => bits.copy(node.values, 0, batch.value_bytes.items, column.slot, rows),
-        .binary, .utf8 => try copyVariable(node, column, rows),
-        .fixed => {
-            const width = node.width;
-            const from = column.slot * width;
-            if (batch.value_bytes.items.len < from + rows * width) return error.InvalidMetadata;
-            @memcpy(node.values[0 .. rows * width], batch.value_bytes.items[from..][0 .. rows * width]);
-        },
-        .decimal => switch (node.physical) {
-            .int32 => try copyDecimal(.int32, node, column, rows),
-            .int64 => try copyDecimal(.int64, node, column, rows),
-            else => if (batch.physical_type == .fixed_len_byte_array and batch.type_length >= 1 and batch.type_length <= 8)
-                try copyDecimalWindow(node, column, rows)
-            else
-                try copyDecimal(.bytes, node, column, rows),
-        },
-        .int96 => try copyInt96(node, column, rows),
-        .int8 => try copyNarrow(i8, node, column, rows),
-        .uint8 => try copyNarrow(u8, node, column, rows),
-        .int16 => try copyNarrow(i16, node, column, rows),
-        .uint16 => try copyNarrow(u16, node, column, rows),
-        .unknown => try copyUnknown(node, column, rows),
-    }
-}
-
-fn copyUnknown(node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
-    const batch = column.batch;
-    for (0..rows) |row| if (!batch.isNull(column.slot + row)) return error.InvalidMetadata;
-    node.nulls = rows;
-}
-
-fn copyVariable(node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
-    const batch = column.batch;
-    if (batch.offsets.items.len < column.slot_end + 1) return error.InvalidMetadata;
-    const source = batch.offsets.items[column.slot .. column.slot + rows + 1];
-    const base = source[0];
-    const end = source[rows];
-    if (end - base > std.math.maxInt(i32)) return error.OffsetOverflow;
-    if (batch.bytes.items.len < end) return error.InvalidMetadata;
-    for (node.offsets[0..source.len], source) |*out, offset| out.* = @intCast(offset - base);
-    @memcpy(node.values[0 .. end - base], batch.bytes.items[base..end]);
-    node.offsets_used = rows + 1;
-    node.used = end - base;
-}
-
-const DecimalSource = enum { int32, int64, bytes };
-
-fn decimalAt(comptime source: DecimalSource, batch: *const reader_mod.ColumnChunk, slot: usize) AssembleError!i128 {
-    return switch (source) {
-        .int32 => @as(i128, std.mem.readInt(i32, batch.value_bytes.items[slot * 4 ..][0..4], .little)),
-        .int64 => @as(i128, std.mem.readInt(i64, batch.value_bytes.items[slot * 8 ..][0..8], .little)),
-        .bytes => try decimalToI128(batch.byteArray(slot)),
-    };
-}
-
-fn copyDecimal(comptime source: DecimalSource, node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
-    const batch = column.batch;
-    if (source != .bytes) {
-        const T = if (source == .int32) i32 else i64;
-        const size = @sizeOf(T);
-        const values = batch.value_bytes.items;
-        if (values.len < (column.slot + rows) * size) return error.InvalidMetadata;
-        const slots = values[column.slot * size ..][0 .. rows * size];
-        for (0..rows) |row| writeWide(node.values[row * 16 ..][0..16], std.mem.readInt(T, slots[row * size ..][0..size], .little));
+    if (node.dictionary) return adoptDictionary(node, batch, rows);
+    if (!node.hasOffsets()) {
+        const size = if (node.value == .boolean) (rows + 7) / 8 else rows * node.width;
+        if (batch.value_bytes.items.len < size) return error.InvalidMetadata;
+        out.values = batch.value_bytes.items;
         return;
     }
-    for (0..rows) |row| {
-        const out = node.values[row * 16 ..][0..16];
-        if (batch.isNull(column.slot + row)) {
-            @memset(out, 0);
-            continue;
-        }
-        bits.storeAs(i128, out, std.mem.nativeToLittle(i128, try decimalAt(source, batch, column.slot + row)));
+    const offsets = batch.offsets.items;
+    if (offsets.len < rows + 1 or offsets[0] != 0 or batch.bytes.items.len < offsets[rows]) return error.InvalidMetadata;
+    if (offsets[rows] > std.math.maxInt(i32)) return error.OffsetOverflow;
+    out.offsets = @ptrCast(offsets[0 .. rows + 1]);
+    out.values = batch.bytes.items;
+    if (!node.view) return;
+    out.room.sizes[0] = @intCast(out.values.len);
+    arrow.fillViews(out.room.views[0 .. rows * arrow.view_bytes], out.offsets, out.values);
+}
+
+fn adoptDictionary(node: *Node, batch: *const ColumnChunk, rows: usize) AssembleError!void {
+    const out = &node.out;
+    if (!batch.dictionary or batch.value_bytes.items.len < rows * @sizeOf(u32)) return error.InvalidMetadata;
+    out.values = batch.value_bytes.items;
+    const count = batch.dictionaryLen(rows);
+    const offsets = if (count == 0) reader_mod.empty_dictionary_offsets[0..1] else batch.dict_offsets.items[0 .. count + 1];
+    if (offsets[0] != 0 or batch.bytes.items.len < offsets[count]) return error.InvalidMetadata;
+    if (offsets[count] > std.math.maxInt(i32)) return error.OffsetOverflow;
+    out.dictionary_offsets = @ptrCast(offsets);
+    out.dictionary_values = batch.bytes.items[0..offsets[count]];
+    if (node.value == .utf8) try checkCharacters(out.dictionary_values, offsets[0..count]);
+}
+
+fn copyLeaf(node: *Node, window: LeafWindow, rows: usize) AssembleError!void {
+    const batch = window.batch;
+    const out = &node.out;
+    const slot = window.from.slot;
+    const values = out.room.values;
+    if (batch.null_slots != 0) {
+        bits.fillBytes(out.room.validity, 0);
+        bits.copy(out.room.validity, 0, batch.validity_bits.items, slot, rows);
+        out.validity = out.room.validity;
+        out.nulls = rows - bits.count(out.validity, 0, rows);
+    }
+    out.values = values;
+    switch (node.value) {
+        .boolean => {
+            bits.fillBytes(values, 0);
+            bits.copy(values, 0, batch.value_bytes.items, slot, rows);
+        },
+        .binary, .utf8 => {
+            const offsets = out.room.offsets[0 .. rows + 1];
+            out.offsets = offsets;
+            offsets[0] = 0;
+            if (rows == 0) return;
+            const source = batch.offsets.items[slot..][0 .. rows + 1];
+            for (offsets, source) |*offset, end| offset.* = @intCast(end - source[0]);
+            @memcpy(values, try window.bytes());
+        },
+        .unknown => {
+            for (slot..slot + rows) |at| if (!batch.isNull(at)) return error.InvalidMetadata;
+            out.nulls = rows;
+        },
+        else => {
+            const width = batch.physical_type.fixedWidth(batch.type_length) orelse 0;
+            const stored = batch.value_bytes.items;
+            if (stored.len < (slot + rows) * width) return error.InvalidMetadata;
+            const source = stored[slot * width ..];
+            switch (node.value) {
+                .fixed => @memcpy(values[0 .. rows * width], source[0 .. rows * width]),
+                .int8 => try copyNarrow(i8, values, source, rows),
+                .uint8 => try copyNarrow(u8, values, source, rows),
+                .int16 => try copyNarrow(i16, values, source, rows),
+                .uint16 => try copyNarrow(u16, values, source, rows),
+                .int96 => for (0..rows) |row| {
+                    const nanos = if (batch.isNull(slot + row)) 0 else try int96ToUnixNanos(source[row * 12 ..][0..12].*);
+                    std.mem.writeInt(i64, values[row * 8 ..][0..8], nanos, .little);
+                },
+                .decimal => switch (node.physical) {
+                    .int32 => for (0..rows) |row| writeWide(values[row * 16 ..][0..16], std.mem.readInt(i32, source[row * 4 ..][0..4], .little)),
+                    .int64 => for (0..rows) |row| writeWide(values[row * 16 ..][0..16], std.mem.readInt(i64, source[row * 8 ..][0..8], .little)),
+                    else => try copyDecimals(values, batch, slot, rows),
+                },
+                else => unreachable,
+            }
+        },
     }
 }
 
@@ -2368,42 +1722,20 @@ inline fn writeWide(out: *[16]u8, value: i64) void {
     std.mem.writeInt(i64, out[8..16], value >> 63, .little);
 }
 
-noinline fn copyDecimalWindow(node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
-    const batch = column.batch;
-    const width: usize = batch.type_length;
-    const values = batch.value_bytes.items;
-    if (values.len < (column.slot + rows) * width) return error.InvalidMetadata;
-    const windows = if (values.len < 8) 0 else (values.len - 8) / width + 1;
-    const loaded = @min(rows, windows -| column.slot);
-    for (0..loaded) |row| {
-        const window = values[(column.slot + row) * width ..][0..8];
-        writeWide(node.values[row * 16 ..][0..16], decimalWindow(window, width));
-    }
-    for (loaded..rows) |row| {
-        const value = try decimalToI128(batch.byteArray(column.slot + row));
-        bits.storeAs(i128, node.values[row * 16 ..][0..16], std.mem.nativeToLittle(i128, value));
+noinline fn copyDecimals(out: []u8, batch: *const ColumnChunk, slot: usize, rows: usize) AssembleError!void {
+    const width: usize = if (batch.physical_type == .fixed_len_byte_array) batch.type_length else 0;
+    const stored = batch.value_bytes.items;
+    const words = if (width == 0 or width > 8 or stored.len < 8) 0 else @min(rows, ((stored.len - 8) / width + 1) -| slot);
+    for (0..words) |row| writeWide(out[row * 16 ..][0..16], decimalWindow(stored[(slot + row) * width ..][0..8], width));
+    for (words..rows) |row| {
+        const value = if (batch.isNull(slot + row)) 0 else try decimalToI128(batch.byteArray(slot + row));
+        bits.storeAs(i128, out[row * 16 ..][0..16], std.mem.nativeToLittle(i128, value));
     }
 }
 
-fn copyInt96(node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
-    const batch = column.batch;
-    for (0..rows) |row| {
-        const out = node.values[row * 8 ..][0..8];
-        if (batch.isNull(column.slot + row)) {
-            @memset(out, 0);
-            continue;
-        }
-        const value = try int96ToUnixNanos(batch.value_bytes.items[(column.slot + row) * 12 ..][0..12].*);
-        std.mem.writeInt(i64, out, value, .little);
-    }
-}
-
-fn copyNarrow(comptime T: type, node: *Node, column: LeafWindow, rows: usize) AssembleError!void {
-    const value_bytes = column.batch.value_bytes.items;
-    if (value_bytes.len < (column.slot + rows) * 4) return error.InvalidMetadata;
-    const source = value_bytes[column.slot * 4 ..][0 .. rows * 4];
-    const out: []T = @as([*]T, @ptrCast(@alignCast(node.values.ptr)))[0..rows];
-    if (!narrowInt32(T, out, source)) return error.InvalidArray;
+fn copyNarrow(comptime T: type, out: []u8, source: []const u8, rows: usize) AssembleError!void {
+    const values: []T = @as([*]T, @ptrCast(@alignCast(out.ptr)))[0..rows];
+    if (!narrowInt32(T, values, source[0 .. rows * 4])) return error.InvalidArray;
 }
 
 fn narrowInt32(comptime T: type, out: []T, source: []const u8) bool {
@@ -2431,182 +1763,6 @@ fn narrowInt32(comptime T: type, out: []T, source: []const u8) bool {
     return fits;
 }
 
-fn visit(columns: []LeafWindow, node: *Node) AssembleError!void {
-    if (node.first_leaf == node.leaf_end) return appendValidity(node, true);
-    const span = columns[node.first_leaf..node.leaf_end];
-    const first = &columns[node.first_leaf];
-    const definition = try first.definition();
-    if (definition < node.definition) {
-        if (!node.nullable) return error.InvalidMetadata;
-        try appendNull(node);
-        for (span) |*column| {
-            if (try column.definition() >= node.definition) return error.InvalidMetadata;
-            try column.advance();
-        }
-        return;
-    }
-    try appendValidity(node, true);
-    switch (node.kind) {
-        .structure => for (node.children) |child| try visit(columns, child),
-        .list, .map => {
-            if (definition == node.definition) {
-                for (span) |*column| {
-                    if (try column.definition() != definition) return error.InvalidMetadata;
-                    try column.advance();
-                }
-            } else while (true) {
-                try visit(columns, node.children[0]);
-                if (first.entry == first.entry_end or first.batch.rep_levels.items[first.entry] <= node.repetition) break;
-            }
-            try appendOffset(node, node.children[0].len);
-        },
-        .primitive => {
-            try appendValue(node, first);
-            try first.advance();
-        },
-    }
-}
-
-fn appendValidity(node: *Node, valid: bool) AssembleError!void {
-    if (node.len >= std.math.maxInt(i32)) return error.OffsetOverflow;
-    if (node.len / 8 >= node.validity.len) return error.InvalidMetadata;
-    bits.set(node.validity, node.len, valid);
-    node.len += 1;
-    node.nulls += @intFromBool(!valid);
-}
-
-fn appendNull(node: *Node) AssembleError!void {
-    try appendValidity(node, false);
-    switch (node.kind) {
-        .structure => for (node.children) |child| try appendNull(child),
-        .list, .map => try appendOffset(node, node.children[0].len),
-        .primitive => if (isBool(node)) {} else if (isByteArray(node)) {
-            try appendOffset(node, node.used);
-        } else {
-            @memset(try takeValues(node, node.width), 0);
-        },
-    }
-}
-
-fn appendOffset(node: *Node, value: usize) AssembleError!void {
-    if (node.offsets_used >= node.offsets.len) return error.InvalidMetadata;
-    node.offsets[node.offsets_used] = std.math.cast(i32, value) orelse return error.OffsetOverflow;
-    node.offsets_used += 1;
-}
-
-fn takeValues(node: *Node, count: usize) AssembleError![]u8 {
-    const end = std.math.add(usize, node.used, count) catch return error.InvalidMetadata;
-    if (end > node.values.len) return error.InvalidMetadata;
-    const out = node.values[node.used..end];
-    node.used = end;
-    return out;
-}
-
-fn appendValue(node: *Node, column: *const LeafWindow) AssembleError!void {
-    const batch = column.batch;
-    const slot = column.slot;
-    if (slot >= column.slot_end) return error.InvalidMetadata;
-    switch (node.value) {
-        .boolean => {
-            if ((node.len - 1) / 8 >= node.values.len) return error.InvalidMetadata;
-            bits.set(node.values, node.len - 1, batch.boolean(slot));
-        },
-        .binary, .utf8 => {
-            const value = batch.byteArray(slot);
-            if (value.len > std.math.maxInt(i32) - node.used) return error.OffsetOverflow;
-            @memcpy(try takeValues(node, value.len), value);
-            try appendOffset(node, node.used);
-        },
-        .fixed => {
-            const bytes = batch.value_bytes.items[slot * node.width ..][0..node.width];
-            @memcpy(try takeValues(node, node.width), bytes);
-        },
-        .decimal => {
-            const out = try takeValues(node, 16);
-            const value: i128 = switch (node.physical) {
-                .int32 => try decimalAt(.int32, batch, slot),
-                .int64 => try decimalAt(.int64, batch, slot),
-                else => try decimalAt(.bytes, batch, slot),
-            };
-            bits.storeAs(i128, out[0..16], std.mem.nativeToLittle(i128, value));
-        },
-        .int96 => {
-            const value = try int96ToUnixNanos(batch.value_bytes.items[slot * 12 ..][0..12].*);
-            std.mem.writeInt(i64, (try takeValues(node, 8))[0..8], value, .little);
-        },
-        .int8 => try appendNarrow(i8, node, batch, slot),
-        .uint8 => try appendNarrow(u8, node, batch, slot),
-        .int16 => try appendNarrow(i16, node, batch, slot),
-        .uint16 => try appendNarrow(u16, node, batch, slot),
-        .unknown => return error.InvalidMetadata,
-    }
-}
-
-fn appendNarrow(comptime T: type, node: *Node, batch: *const reader_mod.ColumnChunk, slot: usize) AssembleError!void {
-    const value = std.mem.readInt(i32, batch.value_bytes.items[slot * 4 ..][0..4], .little);
-    const narrow = std.math.cast(T, value) orelse return error.InvalidArray;
-    std.mem.writeInt(T, (try takeValues(node, @sizeOf(T)))[0..@sizeOf(T)], narrow, .little);
-}
-
-// --- Node facts ---
-
-fn isBool(node: *const Node) bool {
-    return node.value == .boolean;
-}
-
-fn isByteArray(node: *const Node) bool {
-    return (node.value == .binary or node.value == .utf8) and !node.dictionary;
-}
-
-fn markFlat(node: *Node) bool {
-    var flat = node.repetition == 0;
-    for (node.children) |child| {
-        if (!markFlat(child)) flat = false;
-    }
-    node.flat = flat;
-    return flat;
-}
-
-fn markAdoptable(node: *Node, list: []usize, count: *usize) void {
-    if (node.kind != .primitive) {
-        for (node.children) |child| markAdoptable(child, list, count);
-        return;
-    }
-    if (node.first_leaf == node.leaf_end) return;
-    switch (node.value) {
-        .boolean, .binary, .utf8, .fixed => {
-            node.adopt = count.*;
-            list[count.*] = node.first_leaf;
-            count.* += 1;
-        },
-        .decimal, .int96, .int8, .uint8, .int16, .uint16, .unknown => {},
-    }
-}
-
-fn entriesOf(plan: *const Plan, node: *const Node, is_root: bool, rows: usize) usize {
-    if (is_root) return rows;
-    if (node.first_leaf == node.leaf_end) return 0;
-    const column = plan.columns[node.first_leaf];
-    return column.entry_end - column.entry;
-}
-
-fn valueBytes(plan: *const Plan, node: *const Node) AssembleError!usize {
-    if (node.first_leaf == node.leaf_end) return 0;
-    const column = plan.columns[node.first_leaf];
-    if (column.slot_end == column.slot) return 0;
-    const offsets = column.batch.offsets.items;
-    if (offsets.len < column.slot_end + 1) return error.InvalidMetadata;
-    const start = offsets[column.slot];
-    const end = offsets[column.slot_end];
-    if (end < start) return error.InvalidMetadata;
-    if (end - start > std.math.maxInt(i32)) return error.OffsetOverflow;
-    return end - start;
-}
-
-fn checkColumn(column: LeafWindow) AssembleError!void {
-    if (column.entry > column.entry_end or column.entry_end > column.batch.len or column.slot > column.slot_end or column.slot_end > column.batch.value_count) return error.InvalidMetadata;
-}
-
 // --- Plan construction ---
 
 fn numberLeaves(node: *Node, next: *usize) void {
@@ -2626,28 +1782,6 @@ fn prune(node: *Node, selected: []const bool) AssembleError!void {
     }
     if (node.kind == .map and node.children[0].children.len != 2) return error.UnsupportedNesting;
     node.children = node.children[0..kept];
-}
-
-fn collectLeaves(node: *const Node, columns: []usize, leaves: []*const Node) void {
-    if (node.kind == .primitive) {
-        if (node.first_leaf != node.leaf_end) {
-            columns[node.first_leaf] = node.column;
-            leaves[node.first_leaf] = node;
-        }
-        return;
-    }
-    for (node.children) |child| collectLeaves(child, columns, leaves);
-}
-
-fn checkUtf8(column: LeafWindow) AssembleError!void {
-    if (column.slot == column.slot_end) return;
-    const batch = column.batch;
-    if (batch.offsets.items.len < column.slot_end + 1) return error.InvalidMetadata;
-    const offsets = batch.offsets.items[column.slot .. column.slot_end + 1];
-    const start = offsets[0];
-    const end = offsets[offsets.len - 1];
-    if (end < start or batch.bytes.items.len < end) return error.InvalidMetadata;
-    try checkCharacters(batch.bytes.items[start..end], offsets[0 .. offsets.len - 1]);
 }
 
 fn checkCharacters(bytes: []const u8, starts: []const u32) AssembleError!void {
@@ -2826,55 +1960,23 @@ fn valueKind(physical: metadata.PhysicalType, format: []const u8, width: usize) 
 
 // --- Schema export ---
 
-const SchemaOwner = struct {
-    allocator: std.mem.Allocator,
-    arena: std.heap.ArenaAllocator,
-    references: usize = 0,
-
-    fn init(allocator: std.mem.Allocator) AssembleError!*SchemaOwner {
-        const owner = try allocator.create(SchemaOwner);
-        owner.* = .{ .allocator = allocator, .arena = .init(allocator) };
-        return owner;
-    }
-
-    fn destroy(owner: *SchemaOwner) void {
-        const allocator = owner.allocator;
-        owner.arena.deinit();
-        allocator.destroy(owner);
-    }
-
-    fn release(owner: *SchemaOwner) void {
-        owner.references -= 1;
-        if (owner.references == 0) owner.destroy();
-    }
-};
-
-fn exportSchemaNode(owner: *SchemaOwner, node: *const Node) AssembleError!arrow.Schema {
-    const allocator = owner.arena.allocator();
-    const children = try allocator.alloc(*arrow.Schema, node.children.len);
+fn exportSchemaNode(owner: *arrow.SchemaOwner, node: *const Node) AssembleError!arrow.Schema {
+    const arena = owner.arena.allocator();
+    const children = try arena.alloc(*arrow.Schema, node.children.len);
     for (children, node.children) |*child, source| {
-        child.* = try allocator.create(arrow.Schema);
+        child.* = try arena.create(arrow.Schema);
         child.*.* = try exportSchemaNode(owner, source);
     }
-    owner.references += 1;
-    var result: arrow.Schema = .{ .format = (try allocator.dupeSentinel(u8, node.format, 0)).ptr, .name = (try allocator.dupeSentinel(u8, node.name, 0)).ptr, .flags = if (node.nullable) 2 else 0, .n_children = @intCast(children.len), .children = children.ptr, .release = releaseSchema, .private_data = owner };
-    if (node.view) result.format = if (node.value == .utf8) "vu" else "vz";
+    const format = if (!node.view) node.format else if (node.value == .utf8) "vu" else "vz";
+    var result = try owner.add(if (node.dictionary) "i" else format, node.name);
+    result.flags = if (node.nullable) 2 else 0;
+    result.n_children = @intCast(children.len);
+    result.children = children.ptr;
     if (node.dictionary) {
-        const values = try allocator.create(arrow.Schema);
-        values.* = .{ .format = (try allocator.dupeSentinel(u8, node.format, 0)).ptr, .name = (try allocator.dupeSentinel(u8, "", 0)).ptr, .release = releaseSchema, .private_data = owner };
-        owner.references += 1;
-        result.format = "i";
-        result.dictionary = values;
+        result.dictionary = try arena.create(arrow.Schema);
+        result.dictionary.?.* = try owner.add(node.format, "");
     }
     return result;
-}
-
-fn releaseSchema(schema: *arrow.Schema) callconv(.c) void {
-    const owner: *SchemaOwner = @ptrCast(@alignCast(schema.private_data.?));
-    arrow.releaseChildren(schema);
-    schema.release = null;
-    schema.private_data = null;
-    owner.release();
 }
 
 // --- Reused buffers ---
@@ -2883,9 +1985,9 @@ const Pool = struct {
     allocator: std.mem.Allocator,
     spare: ?[]align(64) u8 = null,
     batches: std.ArrayList(reader_mod.ColumnChunk) = .empty,
-    batch_bytes: u128 = 0,
+    batch_bytes: usize = 0,
     batch_limit: usize,
-    byte_limit: u128 = 0,
+    byte_limit: usize = 0,
     open: bool = true,
     references: usize = 1,
 
@@ -2919,18 +2021,18 @@ const Pool = struct {
         pool.batch_bytes = 0;
     }
 
-    pub fn trimTo(pool: *Pool, limit: u128) void {
-        while (pool.retainedBytes() > limit and pool.batches.items.len > 0) {
+    pub fn trimTo(pool: *Pool, limit: usize) void {
+        while (pool.heldBytes() > limit and pool.batches.items.len > 0) {
             var batch = pool.takeBatch().?;
             batch.deinit(pool.allocator);
         }
-        if (pool.retainedBytes() > limit) {
+        if (pool.heldBytes() > limit) {
             if (pool.spare) |spare| pool.allocator.free(spare);
             pool.spare = null;
         }
     }
 
-    pub fn retainedBytes(pool: *const Pool) u128 {
+    pub fn heldBytes(pool: *const Pool) usize {
         return (if (pool.spare) |spare| spare.len else 0) + pool.batch_bytes;
     }
 
@@ -2942,9 +2044,8 @@ const Pool = struct {
 
     pub fn giveBatch(pool: *Pool, batch: *reader_mod.ColumnChunk) void {
         defer batch.* = .{};
-        batch.dict_offsets.clearAndFree(pool.allocator);
         const bytes = decode.batchBytes(batch);
-        if (pool.open and pool.batches.items.len < pool.batch_limit and bytes > 0 and pool.retainedBytes() + bytes <= pool.byte_limit) {
+        if (pool.open and pool.batches.items.len < pool.batch_limit and bytes > 0 and pool.heldBytes() + bytes <= pool.byte_limit) {
             batch.clear();
             pool.batches.appendAssumeCapacity(batch.*);
             pool.batch_bytes += bytes;
@@ -2997,14 +2098,6 @@ const BlockOwner = struct {
         }
     }
 };
-
-fn releaseArray(array: *arrow.Array) callconv(.c) void {
-    const owner: *BlockOwner = @ptrCast(@alignCast(array.private_data.?));
-    arrow.releaseChildren(array);
-    array.release = null;
-    array.private_data = null;
-    owner.release();
-}
 
 // --- Decimals and old timestamps ---
 
@@ -3208,6 +2301,26 @@ fn compareBound(column: FilterColumn, bytes: []const u8, value: Literal) ?std.ma
     }
 }
 
+fn statsOrder(orders: []const metadata.ColumnOrder, column: usize, physical: metadata.PhysicalType) Order {
+    if (column >= orders.len) return .unordered;
+    return switch (orders[column]) {
+        .type_defined => .type_defined,
+        .ieee_754_total => if (physical == .float or physical == .double) .ieee_754_total else .unordered,
+        .int96_timestamp, .unrecognized => .unordered,
+    };
+}
+
+fn boundsOf(statistics: ?metadata.Statistics, rows: u64, order: Order) Bounds {
+    const stats = statistics orelse return .{ .rows = rows, .order = order };
+    return .{
+        .rows = rows,
+        .nulls = if (stats.null_count) |count| countOf(count, rows) else null,
+        .min = stats.min_value,
+        .max = stats.max_value,
+        .order = order,
+    };
+}
+
 fn allNaN(column: FilterColumn, min: ?[]const u8, max: ?[]const u8) bool {
     return isNanBound(column, min orelse return false) and isNanBound(column, max orelse return false);
 }
@@ -3273,43 +2386,24 @@ const Interval = struct {
     end: u64,
 };
 
-fn appendInterval(allocator: std.mem.Allocator, list: *std.ArrayList(Interval), start: u64, end: u64) std.mem.Allocator.Error!void {
-    if (start >= end) return;
-    if (list.items.len > 0 and list.items[list.items.len - 1].end == start) {
-        list.items[list.items.len - 1].end = end;
-        return;
-    }
-    try list.append(allocator, .{ .start = start, .end = end });
-}
-
-fn pageRanges(
-    allocator: std.mem.Allocator,
-    op: Op,
-    column: FilterColumn,
-    rows: u64,
-    locations: []const metadata.PageLocation,
-    index: metadata.ColumnIndex,
-    order: Order,
-) (std.mem.Allocator.Error || error{InvalidMetadata})![]Interval {
-    var list: std.ArrayList(Interval) = .empty;
-    errdefer list.deinit(allocator);
+fn pageRanges(allocator: std.mem.Allocator, spans: *std.ArrayList(Interval), op: Op, column: FilterColumn, rows: u64, locations: []const metadata.PageLocation, index: metadata.ColumnIndex, order: Order) error{ OutOfMemory, InvalidMetadata }!void {
     for (locations, 0..) |location, page| {
         const start: u64 = @intCast(location.first_row);
         const end: u64 = if (page + 1 < locations.len) @intCast(locations[page + 1].first_row) else rows;
         if (end < start or end > rows) return error.InvalidMetadata;
         const page_rows = end - start;
         const all_null = index.null_pages[page];
-        const nulls: ?u64 = if (all_null) page_rows else if (index.null_counts) |counts| countOf(counts[page], page_rows) else null;
         const bounds: Bounds = .{
             .rows = page_rows,
-            .nulls = nulls,
+            .nulls = if (all_null) page_rows else if (index.null_counts) |counts| countOf(counts[page], page_rows) else null,
             .min = if (all_null) null else index.min_values[page],
             .max = if (all_null) null else index.max_values[page],
             .order = order,
         };
-        if (mayMatch(op, column, bounds)) try appendInterval(allocator, &list, start, end);
+        if (start == end or !mayMatch(op, column, bounds)) continue;
+        const last = spans.items.len -% 1;
+        if (spans.items.len > 0 and spans.items[last].end == start) spans.items[last].end = end else try spans.append(allocator, .{ .start = start, .end = end });
     }
-    return list.toOwnedSlice(allocator);
 }
 
 fn countOf(count: i64, rows: u64) ?u64 {
@@ -3318,21 +2412,23 @@ fn countOf(count: i64, rows: u64) ?u64 {
     return if (value > rows) null else value;
 }
 
-fn intersect(allocator: std.mem.Allocator, a: []const Interval, b: []const Interval) std.mem.Allocator.Error![]Interval {
-    var list: std.ArrayList(Interval) = .empty;
-    errdefer list.deinit(allocator);
+fn intersect(allocator: std.mem.Allocator, a: []const Interval, b: []const Interval) error{OutOfMemory}!std.ArrayList(Interval) {
+    var both: std.ArrayList(Interval) = .empty;
+    errdefer both.deinit(allocator);
     var i: usize = 0;
     var j: usize = 0;
     while (i < a.len and j < b.len) {
         const start = @max(a[i].start, b[j].start);
         const end = @min(a[i].end, b[j].end);
-        if (start < end) try list.append(allocator, .{ .start = start, .end = end });
+        if (start < end) try both.append(allocator, .{ .start = start, .end = end });
         if (a[i].end < b[j].end) i += 1 else j += 1;
     }
-    return list.toOwnedSlice(allocator);
+    return both;
 }
 
 // --- Tests ---
+
+const gpa = std.testing.allocator;
 
 test "[unit] - [record batch]: only TYPE_ORDER and IEEE total order on a float give usable bounds" {
     const orders = [_]metadata.ColumnOrder{ .type_defined, .ieee_754_total, .ieee_754_total, .int96_timestamp, .unrecognized };
@@ -3346,82 +2442,75 @@ test "[unit] - [record batch]: only TYPE_ORDER and IEEE total order on a float g
 }
 
 test "[unit] - [record batch]: compacts a window to the entries no batch has taken" {
-    const allocator = std.testing.allocator;
     var leaf: Leaf = undefined;
-    leaf.entry = 2;
-    leaf.slot = 2;
-    leaf.pages = undefined;
+    leaf.at = .{ .entry = 2, .slot = 2 };
     leaf.pages.batch = .{ .physical_type = .int32, .layout = .spaced };
     var remap: std.ArrayList(u32) = .empty;
-    defer remap.deinit(allocator);
-    defer leaf.pages.batch.deinit(allocator);
-    try leaf.pages.batch.value_bytes.appendSlice(allocator, std.mem.sliceAsBytes(&[_]i32{ 10, 11, 12, 13 }));
+    defer remap.deinit(gpa);
+    defer leaf.pages.batch.deinit(gpa);
+    try leaf.pages.batch.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&[_]i32{ 10, 11, 12, 13 }));
     leaf.pages.batch.len = 4;
     leaf.pages.batch.value_count = 4;
     const storage = leaf.pages.batch.value_bytes.allocatedSlice();
-    try compact(allocator, &leaf, &remap);
-    try std.testing.expectEqual(@as(usize, 0), leaf.entry);
+    try compact(gpa, &leaf, &remap);
+    try std.testing.expectEqual(Place{}, leaf.at);
     try std.testing.expectEqual(@as(usize, 2), leaf.pages.batch.len);
-    const kept = leaf.pages.batch.values(i32) catch unreachable;
-    try std.testing.expectEqual(@as(usize, 2), kept.len);
-    try std.testing.expectEqual(@as(i32, 12), kept[0]);
-    try std.testing.expectEqual(@as(i32, 13), kept[1]);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&[_]i32{ 12, 13 }), leaf.pages.batch.valueBytes());
     try std.testing.expectEqual(storage.ptr, leaf.pages.batch.value_bytes.allocatedSlice().ptr);
     try std.testing.expectEqual(storage.len, leaf.pages.batch.value_bytes.capacity);
 }
 
 test "[property] - [record batch]: a shifted window holds what a copy of its entries holds" {
-    const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     var remap: std.ArrayList(u32) = .empty;
-    defer remap.deinit(allocator);
+    defer remap.deinit(gpa);
     for (0..300) |round| {
         const nested = round % 2 == 0;
         var window: ColumnChunk = .{ .layout = .spaced, .physical_type = ([_]metadata.PhysicalType{ .int64, .boolean, .byte_array })[round % 3] };
-        defer window.deinit(allocator);
+        defer window.deinit(gpa);
         window.max_repetition_level = @intFromBool(nested);
         window.max_definition_level = if (nested) 3 else 1;
         window.element_definition_level = if (nested) 2 else 0;
-        if (window.physical_type == .byte_array) try window.offsets.append(allocator, 0);
+        if (window.physical_type == .byte_array) try window.offsets.append(gpa, 0);
         for (0..random.uintAtMost(usize, 200)) |i| {
             const definition: u16 = if (nested) random.uintAtMost(u16, 3) else random.uintAtMost(u16, 1);
             if (nested) {
-                try window.def_levels.append(allocator, definition);
-                try window.rep_levels.append(allocator, if (i == 0 or definition < 2) 0 else random.uintAtMost(u16, 1));
+                try window.def_levels.append(gpa, definition);
+                try window.rep_levels.append(gpa, if (i == 0 or definition < 2) 0 else random.uintAtMost(u16, 1));
             }
             const present = definition == window.max_definition_level;
             window.len += 1;
             window.null_entries += @intFromBool(!present);
             if (definition < window.element_definition_level) continue;
             const slot = window.value_count;
-            if (slot % 8 == 0) try window.validity_bits.append(allocator, 0);
+            if (slot % 8 == 0) try window.validity_bits.append(gpa, 0);
             if (present) bits.set(window.validity_bits.items, slot, true) else window.null_slots += 1;
             switch (window.physical_type) {
                 .boolean => {
-                    if (slot % 8 == 0) try window.value_bytes.append(allocator, 0);
+                    if (slot % 8 == 0) try window.value_bytes.append(gpa, 0);
                     bits.set(window.value_bytes.items, slot, present and random.boolean());
                 },
                 .byte_array => {
-                    for (0..if (present) random.uintAtMost(usize, 9) else 0) |_| try window.bytes.append(allocator, random.int(u8));
-                    try window.offsets.append(allocator, @intCast(window.bytes.items.len));
+                    for (0..if (present) random.uintAtMost(usize, 9) else 0) |_| try window.bytes.append(gpa, random.int(u8));
+                    try window.offsets.append(gpa, @intCast(window.bytes.items.len));
                 },
-                else => try window.value_bytes.appendSlice(allocator, std.mem.asBytes(&@as(u64, if (present) random.int(u64) else 0))),
+                else => try window.value_bytes.appendSlice(gpa, std.mem.asBytes(&@as(u64, if (present) random.int(u64) else 0))),
             }
             window.value_count += 1;
         }
         const entry = random.uintAtMost(usize, window.len);
-        const slot = if (nested) bits.countAtLeast(window.def_levels.items[0..entry], 2) else entry;
+        const at: Place = .{ .entry = entry, .slot = if (nested) bits.countAtLeast(window.def_levels.items[0..entry], 2) else entry };
         var copy: ColumnChunk = .{};
-        defer copy.deinit(allocator);
-        try appendRange(allocator, &copy, &window, entry, window.len, slot, window.value_count, &remap);
-        try shiftWindow(&window, entry, slot);
+        defer copy.deinit(gpa);
+        try copyRange(gpa, &copy, &window, at, .endOf(&window), &remap);
+        try shiftWindow(&window, at);
         inline for (.{ "len", "value_count", "null_slots", "null_entries" }) |name| try std.testing.expectEqual(@field(copy, name), @field(window, name));
-        inline for (.{ "def_levels", "rep_levels", "offsets", "bytes" }) |name| {
+        if (copy.len > 0) inline for (.{ "def_levels", "rep_levels", "offsets", "bytes" }) |name| {
             const Item = std.meta.Elem(@TypeOf(@field(copy, name).items));
             try std.testing.expectEqualSlices(Item, @field(copy, name).items, @field(window, name).items);
-        }
+        };
         for (0..copy.value_count) |i| {
             try std.testing.expectEqual(copy.isNull(i), window.isNull(i));
             if (copy.physical_type == .boolean) try std.testing.expectEqual(copy.boolean(i), window.boolean(i));
@@ -3431,27 +2520,25 @@ test "[property] - [record batch]: a shifted window holds what a copy of its ent
 }
 
 test "[unit] - [record batch]: a window moves into released storage with its entries and its capacity" {
-    const allocator = std.testing.allocator;
     var list: std.ArrayList(u32) = .empty;
-    defer list.deinit(allocator);
-    try list.appendSlice(allocator, &.{ 7, 8, 9 });
+    defer list.deinit(gpa);
+    try list.appendSlice(gpa, &.{ 7, 8, 9 });
     var storage: std.ArrayList(u32) = .empty;
-    defer storage.deinit(allocator);
-    try storage.ensureTotalCapacityPrecise(allocator, 1000);
+    defer storage.deinit(gpa);
+    try storage.ensureTotalCapacityPrecise(gpa, 1000);
     const released = storage.allocatedSlice().ptr;
-    try moveInto(allocator, &list, &storage, 1000);
+    try moveInto(gpa, &list, &storage, 1000);
     try std.testing.expectEqual(released, list.items.ptr);
     try std.testing.expectEqualSlices(u32, &.{ 7, 8, 9 }, list.items);
-    try moveInto(allocator, &list, &storage, 2000);
+    try moveInto(gpa, &list, &storage, 2000);
     try std.testing.expect(list.capacity >= 2000);
     try std.testing.expectEqualSlices(u32, &.{ 7, 8, 9 }, list.items);
     const kept = list.items.ptr;
-    try moveInto(allocator, &list, &storage, 10);
+    try moveInto(gpa, &list, &storage, 10);
     try std.testing.expectEqual(kept, list.items.ptr);
 }
 
 test "[failure] - [record batch]: a row group over the group budget fails and returns no part of it" {
-    const gpa = std.testing.allocator;
     const writer = @import("writer.zig");
     var values: [1000]i64 = undefined;
     for (&values, 0..) |*value, i| value.* = @intCast(i);
@@ -3476,18 +2563,17 @@ test "[failure] - [record batch]: a row group over the group budget fails and re
 }
 
 test "[edge] - [record pool]: a released block stays only while the pool is open and has room for it" {
-    const gpa = std.testing.allocator;
     const pool = try Pool.create(gpa, 1);
     pool.byte_limit = 128;
     pool.give(try gpa.alignedAlloc(u8, .@"64", 192));
-    try std.testing.expectEqual(@as(u128, 0), pool.retainedBytes());
+    try std.testing.expectEqual(@as(usize, 0), pool.heldBytes());
     pool.give(try gpa.alignedAlloc(u8, .@"64", 128));
-    try std.testing.expectEqual(@as(u128, 128), pool.retainedBytes());
+    try std.testing.expectEqual(@as(usize, 128), pool.heldBytes());
     const block = try pool.take(100);
     try std.testing.expectEqual(@as(usize, 128), block.len);
     pool.close();
     pool.give(block);
-    try std.testing.expectEqual(@as(u128, 0), pool.retainedBytes());
+    try std.testing.expectEqual(@as(usize, 0), pool.heldBytes());
     pool.release();
 }
 
@@ -3660,33 +2746,30 @@ test "[unit] - [predicate]: null counts decide the null tests and empty spans" {
 }
 
 test "[unit] - [predicate]: page ranges merge adjacent matching pages" {
-    const allocator = std.testing.allocator;
     const locations = [_]metadata.PageLocation{
         .{ .offset = 4, .compressed_size = 10, .first_row = 0 },
         .{ .offset = 20, .compressed_size = 10, .first_row = 10 },
         .{ .offset = 40, .compressed_size = 10, .first_row = 20 },
         .{ .offset = 60, .compressed_size = 10, .first_row = 30 },
     };
-    var page_min: [4][8]u8 = undefined;
-    var page_max: [4][8]u8 = undefined;
-    for (0..4) |page| {
-        std.mem.writeInt(i64, &page_min[page], @intCast(page * 10), .little);
-        std.mem.writeInt(i64, &page_max[page], @intCast(page * 10 + 9), .little);
-    }
+    const firsts = [_]i64{ 0, 10, 20, 30 };
+    const lasts = [_]i64{ 9, 19, 29, 39 };
+    const third_is_null = [_]bool{ false, false, true, false };
     const index: metadata.ColumnIndex = .{
-        .null_pages = &.{ false, false, true, false },
-        .min_values = &.{ page_min[0][0..], page_min[1][0..], "", page_min[3][0..] },
-        .max_values = &.{ page_max[0][0..], page_max[1][0..], "", page_max[3][0..] },
+        .null_pages = &third_is_null,
+        .min_values = &.{ std.mem.asBytes(&firsts[0]), std.mem.asBytes(&firsts[1]), "", std.mem.asBytes(&firsts[3]) },
+        .max_values = &.{ std.mem.asBytes(&lasts[0]), std.mem.asBytes(&lasts[1]), "", std.mem.asBytes(&lasts[3]) },
     };
-    const ranges = try pageRanges(allocator, .{ .ge = .{ .signed = 5 } }, .{ .physical = .int64 }, 40, &locations, index, .type_defined);
-    defer allocator.free(ranges);
-    try std.testing.expectEqualSlices(Interval, &.{ .{ .start = 0, .end = 20 }, .{ .start = 30, .end = 40 } }, ranges);
-    const not_null = try pageRanges(allocator, .is_not_null, .{ .physical = .int64 }, 40, &locations, index, .type_defined);
-    defer allocator.free(not_null);
-    try std.testing.expectEqualSlices(Interval, &.{ .{ .start = 0, .end = 20 }, .{ .start = 30, .end = 40 } }, not_null);
-    const common = try intersect(allocator, ranges, &.{.{ .start = 5, .end = 35 }});
-    defer allocator.free(common);
-    try std.testing.expectEqualSlices(Interval, &.{ .{ .start = 5, .end = 20 }, .{ .start = 30, .end = 35 } }, common);
+    const without_nulls = [_]Interval{ .{ .start = 0, .end = 20 }, .{ .start = 30, .end = 40 } };
+    for ([_]Op{ .{ .ge = .{ .signed = 5 } }, .is_not_null }) |op| {
+        var spans: std.ArrayList(Interval) = .empty;
+        defer spans.deinit(gpa);
+        try pageRanges(gpa, &spans, op, .{ .physical = .int64 }, 40, &locations, index, .type_defined);
+        try std.testing.expectEqualSlices(Interval, &without_nulls, spans.items);
+    }
+    var both = try intersect(gpa, &without_nulls, &.{.{ .start = 5, .end = 35 }});
+    defer both.deinit(gpa);
+    try std.testing.expectEqualSlices(Interval, &.{ .{ .start = 5, .end = 20 }, .{ .start = 30, .end = 35 } }, both.items);
 }
 
 test "[unit] - [predicate]: under IEEE total order a span of NaN bounds matches no comparison" {
@@ -3719,10 +2802,144 @@ test "[unit] - [predicate]: under IEEE total order a minimum of -0.0 and a maxim
     try std.testing.expect(!mayMatch(.{ .lt = .{ .float = 0.0 } }, column, zeros));
 }
 
-const test_rows = 9;
-const test_leaves = 14;
+const Shape = struct { def: u16 = 0, rep: u16 = 0, element: u16 = 0 };
 
-const test_schema = [_]metadata.SchemaNode{
+fn appendSlot(comptime T: type, batch: *ColumnChunk, value: ?T) !void {
+    const slot = batch.value_count;
+    const byte_starts = slot % 8 == 0;
+    if (batch.max_definition_level > 0) {
+        if (byte_starts) try batch.validity_bits.append(gpa, 0);
+        bits.set(batch.validity_bits.items, slot, value != null);
+    }
+    batch.value_count += 1;
+    batch.null_slots += @intFromBool(value == null);
+    switch (T) {
+        bool => {
+            if (byte_starts) try batch.value_bytes.append(gpa, 0);
+            bits.set(batch.value_bytes.items, slot, value orelse false);
+        },
+        []const u8 => {
+            if (slot == 0) try batch.offsets.append(gpa, 0);
+            try batch.bytes.appendSlice(gpa, value orelse "");
+            try batch.offsets.append(gpa, @intCast(batch.bytes.items.len));
+        },
+        else => try batch.value_bytes.appendSlice(gpa, std.mem.asBytes(&(value orelse std.mem.zeroes(T)))),
+    }
+}
+
+fn leafOf(comptime T: type, physical: metadata.PhysicalType, shape: Shape, defs: []const u16, reps: []const u16, present: []const T) !ColumnChunk {
+    var batch: ColumnChunk = .{ .physical_type = physical, .max_definition_level = shape.def, .max_repetition_level = shape.rep, .element_definition_level = shape.element, .len = defs.len };
+    errdefer batch.deinit(gpa);
+    if (physical == .fixed_len_byte_array) batch.type_length = @sizeOf(T);
+    var taken: usize = 0;
+    for (defs) |def| {
+        const holds = def == shape.def;
+        if (def >= shape.element) try appendSlot(T, &batch, if (holds) present[taken] else null);
+        taken += @intFromBool(holds);
+    }
+    batch.null_entries = defs.len - taken;
+    if (shape.def > 1 or shape.rep > 0) try batch.def_levels.appendSlice(gpa, defs);
+    try batch.rep_levels.appendSlice(gpa, reps);
+    batch.row_count = rowCountOf(&batch);
+    return batch;
+}
+
+fn windowOf(batch: *const ColumnChunk, from: usize, to: usize) LeafWindow {
+    var window: LeafWindow = .{ .batch = batch, .from = .endOf(batch), .to = .endOf(batch) };
+    var place: Place = .{};
+    var row: usize = 0;
+    for (0..batch.len) |entry| {
+        if (batch.max_repetition_level == 0 or batch.rep_levels.items[entry] == 0) {
+            if (row == from) window.from = place;
+            if (row == to) window.to = place;
+            row += 1;
+        }
+        const level = if (batch.definitionLevels()) |levels| levels[entry] else batch.element_definition_level;
+        place = place.after(.{ .entry = 1, .slot = @intFromBool(level >= batch.element_definition_level) });
+    }
+    return window;
+}
+
+fn render(out: *std.Io.Writer, schema: *const arrow.Schema, array: *const arrow.Array, row: usize) !void {
+    const buffers = array.buffers.?;
+    if (buffers[0]) |validity| if (!bits.get(@as([*]const u8, @ptrCast(validity))[0 .. row / 8 + 1], row)) return out.writeAll("null");
+    const format = std.mem.span(schema.format.?);
+    if (std.mem.eql(u8, format, "+s")) {
+        try out.writeByte('{');
+        for (0..@intCast(array.n_children)) |i| {
+            if (i > 0) try out.writeByte(' ');
+            try render(out, schema.children.?[i], array.children.?[i], row);
+        }
+        return out.writeByte('}');
+    }
+    const values: [*]const u8 = @ptrCast(buffers[1].?);
+    if (format[0] == '+' or format[0] == 'u' or format[0] == 'z') {
+        const offsets: [*]align(1) const i32 = @ptrCast(values);
+        const from: usize = @intCast(offsets[row]);
+        const to: usize = @intCast(offsets[row + 1]);
+        if (format[0] != '+') return out.print("'{s}'", .{@as([*]const u8, @ptrCast(buffers[2].?))[from..to]});
+        try out.writeByte('[');
+        for (from..to) |element| {
+            if (element > from) try out.writeByte(' ');
+            try render(out, schema.children.?[0], array.children.?[0], element);
+        }
+        return out.writeByte(']');
+    }
+    switch (format[0]) {
+        'b' => try out.print("{}", .{bits.get(values[0 .. row / 8 + 1], row)}),
+        'w' => {
+            const width = try std.fmt.parseInt(usize, format[2..], 10);
+            try out.print("{x}", .{values[row * width ..][0..width]});
+        },
+        inline 'c', 'C', 's', 'i', 'l', 'g', 'd', 't' => |kind| {
+            const T = switch (kind) {
+                'c' => i8,
+                'C' => u8,
+                's' => i16,
+                'i' => i32,
+                'l', 't' => i64,
+                'g' => f64,
+                'd' => i128,
+                else => comptime unreachable,
+            };
+            try out.print("{d}", .{@as([*]align(1) const T, @ptrCast(values))[row]});
+        },
+        else => return error.UnknownFormat,
+    }
+}
+
+fn expectRows(schema: []const metadata.SchemaNode, batches: []ColumnChunk, from: usize, to: usize, expected: []const []const u8) !void {
+    var plan = try Plan.init(gpa, schema, batches.len, .{});
+    defer plan.deinit();
+    var exported = try plan.exportSchema(gpa);
+    defer exported.release.?(&exported);
+    for (plan.columns, batches) |*window, *batch| window.* = windowOf(batch, from, to);
+    var array = try assemble(gpa, &plan, to - from, null, &.{});
+    defer array.release.?(&array);
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    for (expected, 0..) |rows, field| {
+        text.clearRetainingCapacity();
+        for (0..to - from) |row| {
+            if (row > 0) try text.writer.writeByte(' ');
+            try render(&text.writer, exported.children.?[field], array.children.?[field], row);
+        }
+        try std.testing.expectEqualStrings(rows, text.written());
+    }
+}
+
+fn expectFailure(expected: anyerror, schema: []const metadata.SchemaNode, batches: []ColumnChunk) !void {
+    var plan = try Plan.init(gpa, schema, batches.len, .{});
+    defer plan.deinit();
+    for (plan.columns, batches) |*window, *batch| window.* = .{ .batch = batch, .to = .endOf(batch) };
+    try std.testing.expectError(expected, assemble(gpa, &plan, batches[0].row_count, null, &.{}));
+}
+
+fn freeAll(batches: []ColumnChunk) void {
+    for (batches) |*batch| batch.deinit(gpa);
+}
+
+const flat_schema = [_]metadata.SchemaNode{
     .{ .name = "schema", .num_children = 13 },
     .{ .name = "i32", .physical_type = .int32, .repetition = .required },
     .{ .name = "i16", .physical_type = .int32, .repetition = .optional, .logical_type = .{ .integer = .{ .bit_width = 16, .signed = true } } },
@@ -3733,8 +2950,8 @@ const test_schema = [_]metadata.SchemaNode{
     .{ .name = "text", .physical_type = .byte_array, .repetition = .optional, .logical_type = .string },
     .{ .name = "blob", .physical_type = .byte_array, .repetition = .optional },
     .{ .name = "fixed4", .physical_type = .fixed_len_byte_array, .type_length = 4, .repetition = .optional },
-    .{ .name = "dec", .physical_type = .int32, .repetition = .optional, .logical_type = .{ .decimal = .{ .precision = 5, .scale = 2 } } },
-    .{ .name = "ts96", .physical_type = .int96, .repetition = .optional },
+    .{ .name = "decimal", .physical_type = .int32, .repetition = .optional, .logical_type = .{ .decimal = .{ .precision = 5, .scale = 2 } } },
+    .{ .name = "time96", .physical_type = .int96, .repetition = .optional },
     .{ .name = "group", .repetition = .optional, .num_children = 2 },
     .{ .name = "i32", .physical_type = .int32, .repetition = .optional },
     .{ .name = "text", .physical_type = .byte_array, .repetition = .optional, .logical_type = .string },
@@ -3742,492 +2959,195 @@ const test_schema = [_]metadata.SchemaNode{
     .{ .name = "i64", .physical_type = .int64, .repetition = .required },
 };
 
-fn setBit(bitmap: []u8, i: usize, value: bool) void {
-    const mask = @as(u8, 1) << @intCast(i % 8);
-    if (value) bitmap[i / 8] |= mask else bitmap[i / 8] &= ~mask;
+fn epochNanos(nanos: i64) [12]u8 {
+    var value: [12]u8 = undefined;
+    std.mem.writeInt(i64, value[0..8], nanos, .little);
+    std.mem.writeInt(i32, value[8..12], unix_epoch_julian_day, .little);
+    return value;
 }
 
-fn testLeaf(allocator: std.mem.Allocator, physical: metadata.PhysicalType, type_length: u32, max_def: u16, valid: []const bool, levels: []const u16) !reader_mod.ColumnChunk {
-    const rows = if (max_def > 1) levels.len else valid.len;
-    var batch: reader_mod.ColumnChunk = .{ .physical_type = physical, .type_length = type_length, .max_definition_level = max_def, .len = rows, .value_count = rows, .row_count = rows };
-    if (max_def > 1) try batch.def_levels.appendSlice(allocator, levels);
-    if (max_def > 0) {
-        try batch.validity_bits.resize(allocator, (rows + 7) / 8);
-        @memset(batch.validity_bits.items, 0);
-        for (0..rows) |i| {
-            const present = if (max_def > 1) levels[i] == max_def else valid[i];
-            setBit(batch.validity_bits.items, i, present);
-            batch.null_slots += @intFromBool(!present);
-        }
-        batch.null_entries = batch.null_slots;
-    }
-    return batch;
-}
-
-fn appendTestValues(comptime T: type, allocator: std.mem.Allocator, batch: *reader_mod.ColumnChunk, values: []const T) !void {
-    try batch.value_bytes.appendSlice(allocator, std.mem.sliceAsBytes(values));
-}
-
-fn appendTestBools(allocator: std.mem.Allocator, batch: *reader_mod.ColumnChunk, values: []const bool) !void {
-    try batch.value_bytes.resize(allocator, (values.len + 7) / 8);
-    @memset(batch.value_bytes.items, 0);
-    for (values, 0..) |value, i| setBit(batch.value_bytes.items, i, value);
-}
-
-fn appendTestStrings(allocator: std.mem.Allocator, batch: *reader_mod.ColumnChunk, values: []const []const u8) !void {
-    try batch.offsets.append(allocator, 0);
-    for (values) |value| {
-        try batch.bytes.appendSlice(allocator, value);
-        try batch.offsets.append(allocator, @intCast(batch.bytes.items.len));
-    }
-}
-
-fn buildTestLeaves(allocator: std.mem.Allocator, batches: *[test_leaves]reader_mod.ColumnChunk) !void {
-    const all: [test_rows]bool = @splat(true);
-    const nothing = [_]u16{};
-    const i16_valid = [_]bool{ true, false, true, true, false, true, true, true, true };
-    const u8_valid = [_]bool{ true, true, true, false, true, true, false, true, true };
-    const i64_valid = [_]bool{ false, true, true, true, false, true, true, true, false };
-    const f64_valid = [_]bool{ true, true, false, true, true, true, true, false, true };
-    const flag_valid = [_]bool{ true, true, true, true, false, true, true, true, true };
-    const text_valid = [_]bool{ true, true, false, true, true, true, true, true, false };
-    const blob_valid = [_]bool{ true, false, true, true, true, true, true, true, true };
-    const fixed_valid = [_]bool{ true, true, true, false, true, true, true, true, true };
-    const dec_valid = [_]bool{ true, true, false, true, true, true, true, true, true };
-    const ts_valid = [_]bool{ true, false, true, true, true, true, true, true, true };
-
-    const group = [_]bool{ true, true, false, true, true, true, false, true, true };
-    const group_i32 = [_]bool{ true, false, true, true, false, true, true, true, true };
-    const group_text = [_]bool{ true, true, false, true, true, false, true, true, true };
-    var group_i32_levels: [test_rows]u16 = undefined;
-    var group_text_levels: [test_rows]u16 = undefined;
-    for (0..test_rows) |i| {
-        group_i32_levels[i] = if (!group[i]) 0 else if (group_i32[i]) 2 else 1;
-        group_text_levels[i] = if (!group[i]) 0 else if (group_text[i]) 2 else 1;
-    }
-
-    batches[0] = try testLeaf(allocator, .int32, 0, 0, &all, &nothing);
-    try appendTestValues(i32, allocator, &batches[0], &.{ 1, -2, 3, -4, 5, -6, 7, -8, 9 });
-    batches[1] = try testLeaf(allocator, .int32, 0, 1, &i16_valid, &nothing);
-    try appendTestValues(i32, allocator, &batches[1], &.{ 300, 0, -5, 7, 0, -2000, 100, 9, -9 });
-    batches[2] = try testLeaf(allocator, .int32, 0, 1, &u8_valid, &nothing);
-    try appendTestValues(i32, allocator, &batches[2], &.{ 0, 255, 1, 0, 7, 200, 0, 3, 4 });
-    batches[3] = try testLeaf(allocator, .int64, 0, 1, &i64_valid, &nothing);
-    try appendTestValues(i64, allocator, &batches[3], &.{ 0, 1 << 40, -7, 8, 0, 9, 10, 11, 0 });
-    batches[4] = try testLeaf(allocator, .double, 0, 1, &f64_valid, &nothing);
-    try appendTestValues(f64, allocator, &batches[4], &.{ 1.5, -2.25, 0, 3.0, 4.5, 5.5, 6.25, 0, 8.0 });
-    batches[5] = try testLeaf(allocator, .boolean, 0, 1, &flag_valid, &nothing);
-    try appendTestBools(allocator, &batches[5], &.{ true, false, true, true, false, true, false, true, true });
-    batches[6] = try testLeaf(allocator, .byte_array, 0, 1, &text_valid, &nothing);
-    try appendTestStrings(allocator, &batches[6], &.{ "abc", "", "", "\xc3\xa9", "xyz", "w\xc3\xb6rd", "n", "\xc3\x9f", "" });
-    batches[7] = try testLeaf(allocator, .byte_array, 0, 1, &blob_valid, &nothing);
-    try appendTestStrings(allocator, &batches[7], &.{ "\xff\x00", "", "\x80", "a", "bc", "", "\xc3", "xy", "z" });
-    batches[8] = try testLeaf(allocator, .fixed_len_byte_array, 4, 1, &fixed_valid, &nothing);
-    try appendTestValues(u8, allocator, &batches[8], &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5 });
-    batches[9] = try testLeaf(allocator, .int32, 0, 1, &dec_valid, &nothing);
-    try appendTestValues(i32, allocator, &batches[9], &.{ 12345, -1, 0, 99999, 7, -99999, 1, 2, 3 });
-    batches[10] = try testLeaf(allocator, .int96, 0, 1, &ts_valid, &nothing);
-    var timestamps: [test_rows][12]u8 = @splat(@as([12]u8, @splat(0)));
-    for (0..test_rows) |i| {
-        if (!ts_valid[i]) continue;
-        std.mem.writeInt(i64, timestamps[i][0..8], @as(i64, @intCast(i + 1)) * 1000, .little);
-        std.mem.writeInt(i32, timestamps[i][8..12], 2440588, .little);
-    }
-    try appendTestValues([12]u8, allocator, &batches[10], &timestamps);
-    batches[11] = try testLeaf(allocator, .int32, 0, 2, &.{}, &group_i32_levels);
-    try appendTestValues(i32, allocator, &batches[11], &.{ 10, 0, 0, 40, 0, 60, 0, 80, 90 });
-    batches[12] = try testLeaf(allocator, .byte_array, 0, 2, &.{}, &group_text_levels);
-    try appendTestStrings(allocator, &batches[12], &.{ "a", "bb", "", "ddd", "e", "", "", "h", "i" });
-    batches[13] = try testLeaf(allocator, .int64, 0, 0, &all, &nothing);
-    try appendTestValues(i64, allocator, &batches[13], &.{ 0, 100, 200, 300, 400, 500, 600, 700, 800 });
-}
-
-fn deinitTestLeaves(allocator: std.mem.Allocator, batches: *[test_leaves]reader_mod.ColumnChunk) void {
-    for (batches) |*batch| batch.deinit(allocator);
-}
-
-fn assembleRange(allocator: std.mem.Allocator, plan: *Plan, batches: *[test_leaves]reader_mod.ColumnChunk, start: usize, rows: usize) AssembleError!arrow.Array {
-    for (plan.columns, 0..) |*column, i| column.* = .{ .batch = &batches[i], .entry = start, .entry_end = start + rows, .slot = start, .slot_end = start + rows };
-    return assemble(allocator, plan, rows, null, &.{});
-}
-
-fn validAt(array: *const arrow.Array, i: usize) bool {
-    const bitmap: [*]const u8 = @ptrCast(array.buffers.?[0] orelse return true);
-    return (bitmap[i / 8] >> @intCast(i % 8)) & 1 == 1;
-}
-
-fn bytesOf(pointer: ?*const anyopaque, len: usize) []const u8 {
-    const bytes: [*]const u8 = @ptrCast(pointer.?);
-    return bytes[0..len];
-}
-
-fn formatWidth(format: []const u8) usize {
-    if (std.mem.startsWith(u8, format, "w:")) return std.fmt.parseInt(usize, format[2..], 10) catch unreachable;
-    if (std.mem.startsWith(u8, format, "d:")) return 16;
-    if (std.mem.startsWith(u8, format, "ts")) return 8;
-    if (std.mem.startsWith(u8, format, "tt")) return if (format[2] == 'm') 4 else 8;
-    if (std.mem.startsWith(u8, format, "td")) return 4;
-    return switch (format[0]) {
-        'c', 'C' => 1,
-        's', 'S', 'e' => 2,
-        'i', 'I', 'f' => 4,
-        'l', 'L', 'g' => 8,
-        else => unreachable,
+fn flatLeaves() ![14]ColumnChunk {
+    const optional: Shape = .{ .def = 1 };
+    const in_group: Shape = .{ .def = 2 };
+    return .{
+        try leafOf(i32, .int32, .{}, &.{ 0, 0, 0, 0, 0 }, &.{}, &.{ 1, -2, 3, -4, 5 }),
+        try leafOf(i32, .int32, optional, &.{ 1, 0, 1, 1, 1 }, &.{}, &.{ 300, -5, -32768, 32767 }),
+        try leafOf(i32, .int32, optional, &.{ 1, 1, 0, 1, 1 }, &.{}, &.{ 0, 255, 7, 1 }),
+        try leafOf(i64, .int64, optional, &.{ 0, 1, 1, 1, 0 }, &.{}, &.{ 1 << 40, -7, 8 }),
+        try leafOf(f64, .double, optional, &.{ 1, 1, 0, 1, 1 }, &.{}, &.{ 1.5, -2.25, 3, 4.5 }),
+        try leafOf(bool, .boolean, optional, &.{ 1, 1, 1, 0, 1 }, &.{}, &.{ true, false, true, true }),
+        try leafOf([]const u8, .byte_array, optional, &.{ 1, 0, 1, 1, 1 }, &.{}, &.{ "abc", "", "é", "ß" }),
+        try leafOf([]const u8, .byte_array, optional, &.{ 1, 0, 1, 1, 1 }, &.{}, &.{ "\xff", "a", "", "bc" }),
+        try leafOf([4]u8, .fixed_len_byte_array, optional, &.{ 1, 1, 0, 1, 1 }, &.{}, &.{ .{ 1, 2, 3, 4 }, .{ 0, 0, 0, 0 }, .{ 9, 9, 9, 9 }, .{ 0xaa, 0, 0, 1 } }),
+        try leafOf(i32, .int32, optional, &.{ 1, 1, 0, 1, 1 }, &.{}, &.{ 12345, -1, 99999, -99999 }),
+        try leafOf([12]u8, .int96, optional, &.{ 1, 0, 1, 1, 1 }, &.{}, &.{ epochNanos(1000), epochNanos(3000), epochNanos(0), epochNanos(5) }),
+        try leafOf(i32, .int32, in_group, &.{ 2, 1, 0, 2, 1 }, &.{}, &.{ 10, 40 }),
+        try leafOf([]const u8, .byte_array, in_group, &.{ 2, 2, 0, 1, 2 }, &.{}, &.{ "a", "bb", "e" }),
+        try leafOf(i64, .int64, .{}, &.{ 0, 0, 0, 0, 0 }, &.{}, &.{ 0, 100, 200, 300, 400 }),
     };
 }
 
-fn expectSameArray(schema: *const arrow.Schema, expected: *const arrow.Array, actual: *const arrow.Array) !void {
-    const format = std.mem.span(schema.format.?);
-    const len: usize = @intCast(expected.length);
-    try std.testing.expectEqual(expected.length, actual.length);
-    try std.testing.expectEqual(expected.null_count, actual.null_count);
-    try std.testing.expectEqual(expected.buffers.?[0] == null, actual.buffers.?[0] == null);
-    for (0..len) |i| try std.testing.expectEqual(validAt(expected, i), validAt(actual, i));
-    if (std.mem.eql(u8, format, "+s")) {
-        try std.testing.expectEqual(expected.n_children, actual.n_children);
-        for (0..@intCast(actual.n_children)) |i| try expectSameArray(schema.children.?[i], expected.children.?[i], actual.children.?[i]);
-        return;
-    }
-    if (std.mem.eql(u8, format, "+l") or std.mem.eql(u8, format, "+m")) {
-        try std.testing.expectEqual(expected.n_children, actual.n_children);
-        const want_offsets: [*]align(1) const i32 = @ptrCast(expected.buffers.?[1].?);
-        const got_offsets: [*]align(1) const i32 = @ptrCast(actual.buffers.?[1].?);
-        for (0..len + 1) |i| try std.testing.expectEqual(want_offsets[i], got_offsets[i]);
-        try expectSameArray(schema.children.?[0], expected.children.?[0], actual.children.?[0]);
-        return;
-    }
-    const want = expected.buffers.?;
-    const got = actual.buffers.?;
-    if (std.mem.eql(u8, format, "b")) {
-        try std.testing.expectEqualSlices(u8, bytesOf(want[1], (len + 7) / 8), bytesOf(got[1], (len + 7) / 8));
-    } else if (std.mem.eql(u8, format, "z") or std.mem.eql(u8, format, "u")) {
-        const want_offsets: [*]align(1) const i32 = @ptrCast(want[1].?);
-        const got_offsets: [*]align(1) const i32 = @ptrCast(got[1].?);
-        for (0..len + 1) |i| try std.testing.expectEqual(want_offsets[i], got_offsets[i]);
-        const total: usize = @intCast(want_offsets[len]);
-        try std.testing.expectEqualSlices(u8, bytesOf(want[2], total), bytesOf(got[2], total));
-    } else {
-        const width = formatWidth(format);
-        try std.testing.expectEqualSlices(u8, bytesOf(want[1], len * width), bytesOf(got[1], len * width));
-    }
-}
-
-test "[unit] - [record]: column copies match the per-record path on every flat leaf kind" {
-    const allocator = std.testing.allocator;
-    var batches: [test_leaves]reader_mod.ColumnChunk = @splat(.{});
-    defer deinitTestLeaves(allocator, &batches);
-    try buildTestLeaves(allocator, &batches);
-    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, null, &.{}, &.{});
-    defer plan.deinit();
-    var exported = try plan.exportSchema(allocator);
-    defer exported.release.?(&exported);
-
-    for ([_][2]usize{ .{ 0, test_rows }, .{ 2, 6 } }) |range| {
-        plan.by_column = true;
-        var copied = try assembleRange(allocator, &plan, &batches, range[0], range[1]);
-        defer if (copied.release) |release| release(&copied);
-        plan.by_column = false;
-        var reference = try assembleRange(allocator, &plan, &batches, range[0], range[1]);
-        defer if (reference.release) |release| release(&reference);
-        try expectSameArray(&exported, &reference, &copied);
-    }
-}
-
-test "[failure] - [record]: the array comparison refuses a changed value" {
-    const allocator = std.testing.allocator;
-    var batches: [test_leaves]reader_mod.ColumnChunk = @splat(.{});
-    defer deinitTestLeaves(allocator, &batches);
-    try buildTestLeaves(allocator, &batches);
-    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, null, &.{}, &.{});
-    defer plan.deinit();
-    var exported = try plan.exportSchema(allocator);
-    defer exported.release.?(&exported);
-    var reference = try assembleRange(allocator, &plan, &batches, 0, test_rows);
-    defer if (reference.release) |release| release(&reference);
-    var changed = try assembleRange(allocator, &plan, &batches, 0, test_rows);
-    defer if (changed.release) |release| release(&changed);
-    const values: [*]u8 = @ptrCast(@constCast(changed.children.?[0].buffers.?[1].?));
-    values[0] ^= 1;
-    try std.testing.expectError(error.TestExpectedEqual, expectSameArray(&exported, &reference, &changed));
+test "[unit] - [record]: every kind of flat leaf becomes its Arrow values, from any row on" {
+    var leaves = try flatLeaves();
+    defer freeAll(&leaves);
+    try expectRows(&flat_schema, &leaves, 0, 5, &.{
+        "1 -2 3 -4 5",
+        "300 null -5 -32768 32767",
+        "0 255 null 7 1",
+        "null 1099511627776 -7 8 null",
+        "1.5 -2.25 null 3 4.5",
+        "true false true null true",
+        "'abc' null '' 'é' 'ß'",
+        "'\xff' null 'a' '' 'bc'",
+        "01020304 00000000 null 09090909 aa000001",
+        "12345 -1 null 99999 -99999",
+        "1000 null 3000 0 5",
+        "{10 'a'} {null 'bb'} null {40 null} {null 'e'}",
+        "{0} {100} {200} {300} {400}",
+    });
+    try expectRows(&flat_schema, &leaves, 1, 4, &.{
+        "-2 3 -4",
+        "null -5 -32768",
+        "255 null 7",
+        "1099511627776 -7 8",
+        "-2.25 null 3",
+        "false true null",
+        "null '' 'é'",
+        "null 'a' ''",
+        "00000000 null 09090909",
+        "-1 null 99999",
+        "null 3000 0",
+        "{null 'bb'} null {40 null}",
+        "{100} {200} {300}",
+    });
 }
 
 test "[edge] - [record]: narrowInt32 accepts the bounds of each narrow type and refuses one past them" {
     inline for (.{ i8, u8, i16, u16 }) |T| {
         const low: i32 = if (@typeInfo(T).int.signedness == .signed) std.math.minInt(T) else 0;
         const high: i32 = std.math.maxInt(T);
-        const values = [_]i32{ low, high, 0, low, high, high, low, 1, low, high, 0 };
-        var source: [values.len * 4]u8 = undefined;
-        var out: [values.len]T = undefined;
-        for (values, 0..) |value, i| std.mem.writeInt(i32, source[i * 4 ..][0..4], value, .little);
-        try std.testing.expect(narrowInt32(T, &out, &source));
-        for (values, out) |value, item| try std.testing.expectEqual(value, @as(i32, item));
-        for ([_]usize{ 5, 9 }) |at| {
-            for ([_]i32{ high + 1, low - 1 }) |past| {
-                var changed = values;
-                changed[at] = past;
-                for (changed, 0..) |value, i| std.mem.writeInt(i32, source[i * 4 ..][0..4], value, .little);
-                try std.testing.expect(!narrowInt32(T, &out, &source));
-            }
-        }
+        const vector_and_tail = [_]i32{ low, high, 0, low, high, high, low, 1, low, high, 0 };
+        var out: [vector_and_tail.len]T = undefined;
+        try std.testing.expect(narrowInt32(T, &out, std.mem.sliceAsBytes(&vector_and_tail)));
+        for (vector_and_tail, out) |value, item| try std.testing.expectEqual(value, @as(i32, item));
+        for ([_]usize{ 5, 9 }) |at| for ([_]i32{ high + 1, low - 1 }) |past| {
+            var changed = vector_and_tail;
+            changed[at] = past;
+            try std.testing.expect(!narrowInt32(T, &out, std.mem.sliceAsBytes(&changed)));
+        };
     }
 }
 
-test "[unit] - [record]: a flat struct's children are null where the struct is" {
-    const allocator = std.testing.allocator;
-    var batches: [test_leaves]reader_mod.ColumnChunk = @splat(.{});
-    defer deinitTestLeaves(allocator, &batches);
-    try buildTestLeaves(allocator, &batches);
-    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, null, &.{}, &.{});
-    defer plan.deinit();
-    var array = try assembleRange(allocator, &plan, &batches, 0, test_rows);
-    defer if (array.release) |release| release(&array);
-    const group = array.children.?[11];
-    try std.testing.expectEqual(@as(i64, 2), group.null_count);
-    const inner = group.children.?[0];
-    const text = group.children.?[1];
-    try std.testing.expectEqual(@as(i64, 4), inner.null_count);
-    try std.testing.expectEqual(@as(i64, 3), text.null_count);
-    try std.testing.expect(!validAt(inner, 2) and !validAt(inner, 6) and !validAt(text, 2) and !validAt(text, 6));
-    try std.testing.expect(validAt(inner, 0) and validAt(text, 0));
-    const i16_values: [*]align(1) const i16 = @ptrCast(array.children.?[1].buffers.?[1].?);
-    try std.testing.expectEqual(@as(i16, -2000), i16_values[5]);
-}
-
-test "[failure] - [record]: refuses invalid UTF-8 values on both paths" {
-    const allocator = std.testing.allocator;
-    const text_schema = [_]metadata.SchemaNode{
+test "[failure] - [record]: refuses text that is no UTF-8, and a character cut between two values" {
+    const schema = [_]metadata.SchemaNode{
         .{ .name = "schema", .num_children = 1 },
         .{ .name = "text", .physical_type = .byte_array, .repetition = .optional, .logical_type = .string },
     };
     for ([_][2][]const u8{ .{ "\xc3", "\xa9" }, .{ "ok", "\xff" } }) |values| {
-        var batch = try testLeaf(allocator, .byte_array, 0, 1, &.{ true, true }, &.{});
-        defer batch.deinit(allocator);
-        try appendTestStrings(allocator, &batch, &values);
-        var batches = [_]reader_mod.ColumnChunk{batch};
-        var plan = try Plan.init(allocator, &text_schema, 1, null, null, &.{}, &.{});
-        defer plan.deinit();
-        for ([_]bool{ true, false }) |by_column| {
-            plan.by_column = by_column;
-            for (plan.columns, 0..) |*column, i| column.* = .{ .batch = &batches[i], .entry = 0, .entry_end = 2, .slot = 0, .slot_end = 2 };
-            try std.testing.expectError(error.InvalidArray, assemble(allocator, &plan, 2, null, &.{}));
+        var leaves = [_]ColumnChunk{try leafOf([]const u8, .byte_array, .{ .def = 1 }, &.{ 1, 1 }, &.{}, &values)};
+        defer freeAll(&leaves);
+        try expectFailure(error.InvalidArray, &schema, &leaves);
+    }
+}
+
+const list_schema = [_]metadata.SchemaNode{
+    .{ .name = "schema", .num_children = 1 },
+    .{ .name = "xs", .repetition = .optional, .num_children = 1, .logical_type = .list },
+    .{ .name = "list", .repetition = .repeated, .num_children = 1 },
+    .{ .name = "element", .physical_type = .int32, .repetition = .optional },
+};
+const struct_list_schema = list_schema[0..3].* ++ [_]metadata.SchemaNode{
+    .{ .name = "element", .repetition = .optional, .num_children = 2 },
+    .{ .name = "a", .physical_type = .int32, .repetition = .optional },
+    .{ .name = "b", .physical_type = .int32, .repetition = .optional },
+};
+const nested_list_schema = list_schema[0..3].* ++ [_]metadata.SchemaNode{
+    .{ .name = "inner", .repetition = .optional, .num_children = 1, .logical_type = .list },
+    list_schema[2],
+    list_schema[3],
+};
+const group_and_list_schema = [_]metadata.SchemaNode{
+    .{ .name = "schema", .num_children = 1 },
+    .{ .name = "group", .repetition = .optional, .num_children = 2 },
+    .{ .name = "id", .physical_type = .int32, .repetition = .required },
+} ++ list_schema[1..].*;
+
+test "[unit] - [record]: lists of values, of structs, and of lists come from the levels, whichever records are taken" {
+    var values = [_]ColumnChunk{try leafOf(i32, .int32, .{ .def = 3, .rep = 1, .element = 2 }, &.{ 0, 1, 3, 2, 3, 1, 2, 3 }, &.{ 0, 0, 0, 1, 1, 0, 0, 0 }, &.{ 1, 3, 7 })};
+    defer freeAll(&values);
+    try expectRows(&list_schema, &values, 0, 6, &.{"null [] [1 null 3] [] [null] [7]"});
+    try expectRows(&list_schema, &values, 0, 2, &.{"null []"});
+    try expectRows(&list_schema, &values, 2, 6, &.{"[1 null 3] [] [null] [7]"});
+
+    const in_struct: Shape = .{ .def = 4, .rep = 1, .element = 2 };
+    var structs = [_]ColumnChunk{
+        try leafOf(i32, .int32, in_struct, &.{ 0, 4, 2, 1, 3 }, &.{ 0, 0, 1, 0, 0 }, &.{1}),
+        try leafOf(i32, .int32, in_struct, &.{ 0, 4, 2, 1, 4 }, &.{ 0, 0, 1, 0, 0 }, &.{ 2, 5 }),
+    };
+    defer freeAll(&structs);
+    try expectRows(&struct_list_schema, &structs, 0, 4, &.{"null [{1 2} null] [] [{null 5}]"});
+    try expectRows(&struct_list_schema, &structs, 1, 3, &.{"[{1 2} null] []"});
+
+    var lists = [_]ColumnChunk{try leafOf(i32, .int32, .{ .def = 5, .rep = 2, .element = 4 }, &.{ 0, 1, 5, 5, 2, 3, 5, 4 }, &.{ 0, 0, 0, 2, 1, 1, 0, 0 }, &.{ 1, 2, 5 })};
+    defer freeAll(&lists);
+    try expectRows(&nested_list_schema, &lists, 0, 5, &.{"null [] [[1 2] null []] [[5]] [[null]]"});
+    try expectRows(&nested_list_schema, &lists, 2, 4, &.{"[[1 2] null []] [[5]]"});
+}
+
+test "[unit] - [record]: a struct takes its nulls from the validity of a leaf without levels, past a block of entries" {
+    const rows = 70;
+    var id_levels: [rows]u16 = @splat(1);
+    var list_levels: [rows]u16 = @splat(2);
+    for ([_]usize{ 0, 63, 64, 69 }) |row| {
+        id_levels[row] = 0;
+        list_levels[row] = 0;
+    }
+    var leaves = [_]ColumnChunk{
+        try leafOf(i32, .int32, .{ .def = 1 }, &id_levels, &.{}, &@as([rows - 4]i32, @splat(8))),
+        try leafOf(i32, .int32, .{ .def = 4, .rep = 1, .element = 3 }, &list_levels, &@as([rows]u16, @splat(0)), &.{}),
+    };
+    defer freeAll(&leaves);
+    try expectRows(&group_and_list_schema, &leaves, 62, 66, &.{"{8 []} null null {8 []}"});
+    try expectRows(&group_and_list_schema, &leaves, 68, 70, &.{"{8 []} null"});
+}
+
+test "[failure] - [record]: refuses a null struct one of whose leaves holds a value, in a field and in a list" {
+    const group_schema = [_]metadata.SchemaNode{ .{ .name = "schema", .num_children = 1 }, .{ .name = "group", .repetition = .optional, .num_children = 2 } } ++ struct_list_schema[4..].*;
+    var fields = [_]ColumnChunk{
+        try leafOf(i32, .int32, .{ .def = 2 }, &.{ 0, 2, 1 }, &.{}, &.{2}),
+        try leafOf(i32, .int32, .{ .def = 2 }, &.{ 2, 2, 1 }, &.{}, &.{ 5, 6 }),
+    };
+    defer freeAll(&fields);
+    try expectFailure(error.InvalidMetadata, &group_schema, &fields);
+    const in_struct: Shape = .{ .def = 4, .rep = 1, .element = 2 };
+    var elements = [_]ColumnChunk{
+        try leafOf(i32, .int32, in_struct, &.{ 0, 4, 2, 1, 3 }, &.{ 0, 0, 1, 0, 0 }, &.{1}),
+        try leafOf(i32, .int32, in_struct, &.{ 0, 4, 3, 1, 4 }, &.{ 0, 0, 1, 0, 0 }, &.{ 2, 5 }),
+    };
+    defer freeAll(&elements);
+    try expectFailure(error.InvalidMetadata, &struct_list_schema, &elements);
+}
+
+test "[edge] - [record]: a plan gives back its memory at every number of columns" {
+    var schema: [200]metadata.SchemaNode = @splat(.{ .name = "value", .physical_type = .int32, .repetition = .required });
+    for (1..schema.len) |columns| {
+        schema[0] = .{ .name = "schema", .num_children = @intCast(columns) };
+        var plan = try Plan.init(gpa, schema[0 .. columns + 1], columns, .{});
+        plan.deinit();
+    }
+}
+
+test "[failure] - [record]: an array survives every allocation failure" {
+    var leaves = try flatLeaves();
+    defer freeAll(&leaves);
+    const steps = struct {
+        fn run(allocator: std.mem.Allocator, batches: []ColumnChunk) !void {
+            var plan = try Plan.init(allocator, &flat_schema, batches.len, .{});
+            defer plan.deinit();
+            for (plan.columns, batches) |*window, *batch| window.* = windowOf(batch, 1, 4);
+            var array = try assemble(allocator, &plan, 3, null, &.{});
+            array.release.?(&array);
         }
-    }
-}
-
-test "[failure] - [record]: refuses a null struct whose child holds a value on both paths" {
-    const allocator = std.testing.allocator;
-    const group_schema = [_]metadata.SchemaNode{
-        .{ .name = "schema", .num_children = 1 },
-        .{ .name = "group", .repetition = .optional, .num_children = 2 },
-        .{ .name = "a", .physical_type = .int32, .repetition = .optional },
-        .{ .name = "b", .physical_type = .int32, .repetition = .optional },
     };
-    var a = try testLeaf(allocator, .int32, 0, 2, &.{}, &.{ 0, 2, 1 });
-    defer a.deinit(allocator);
-    try appendTestValues(i32, allocator, &a, &.{ 0, 2, 0 });
-    var b = try testLeaf(allocator, .int32, 0, 2, &.{}, &.{ 2, 2, 1 });
-    defer b.deinit(allocator);
-    try appendTestValues(i32, allocator, &b, &.{ 5, 6, 0 });
-    var batches = [_]reader_mod.ColumnChunk{ a, b };
-    var plan = try Plan.init(allocator, &group_schema, 2, null, null, &.{}, &.{});
-    defer plan.deinit();
-    for ([_]bool{ true, false }) |by_column| {
-        plan.by_column = by_column;
-        for (plan.columns, 0..) |*column, i| column.* = .{ .batch = &batches[i], .entry = 0, .entry_end = 3, .slot = 0, .slot_end = 3 };
-        try std.testing.expectError(error.InvalidMetadata, assemble(allocator, &plan, 3, null, &.{}));
-    }
-}
-
-fn assembleFixture(allocator: std.mem.Allocator, batches: *[test_leaves]reader_mod.ColumnChunk) !void {
-    var plan = try Plan.init(allocator, &test_schema, test_leaves, null, null, &.{}, &.{});
-    defer plan.deinit();
-    var array = try assembleRange(allocator, &plan, batches, 2, 6);
-    if (array.release) |release| release(&array);
-}
-
-test "[failure] - [record]: flat assembly survives every allocation failure" {
-    const allocator = std.testing.allocator;
-    var batches: [test_leaves]reader_mod.ColumnChunk = @splat(.{});
-    defer deinitTestLeaves(allocator, &batches);
-    try buildTestLeaves(allocator, &batches);
-    try std.testing.checkAllAllocationFailures(allocator, assembleFixture, .{&batches});
-}
-
-fn repeatedLeaf(allocator: std.mem.Allocator, max_def: u16, max_rep: u16, element_def: u16, defs: []const u16, reps: []const u16, values: []const i32) !reader_mod.ColumnChunk {
-    var batch: reader_mod.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = max_def, .max_repetition_level = max_rep, .element_definition_level = element_def, .len = defs.len };
-    try batch.def_levels.appendSlice(allocator, defs);
-    try batch.rep_levels.appendSlice(allocator, reps);
-    var slots: usize = 0;
-    var records: usize = 0;
-    for (defs, reps) |d, r| {
-        slots += @intFromBool(d >= element_def);
-        records += @intFromBool(r == 0);
-    }
-    if (slots != values.len) return error.InvalidTestData;
-    batch.value_count = slots;
-    batch.row_count = records;
-    try batch.validity_bits.resize(allocator, (slots + 7) / 8);
-    @memset(batch.validity_bits.items, 0);
-    var slot: usize = 0;
-    for (defs) |d| {
-        if (d < element_def) continue;
-        const valid = d == max_def;
-        setBit(batch.validity_bits.items, slot, valid);
-        batch.null_slots += @intFromBool(!valid);
-        slot += 1;
-    }
-    batch.null_entries = batch.null_slots;
-    try batch.value_bytes.appendSlice(allocator, std.mem.sliceAsBytes(values));
-    return batch;
-}
-
-fn recordColumn(batch: *const reader_mod.ColumnChunk, from: usize, to: usize) LeafWindow {
-    var column: LeafWindow = .{ .batch = batch, .entry = batch.len, .entry_end = batch.len, .slot = batch.value_count, .slot_end = batch.value_count };
-    var record: usize = 0;
-    var slot: usize = 0;
-    for (0..batch.len) |entry| {
-        if (batch.rep_levels.items[entry] == 0) {
-            if (record == from) {
-                column.entry = entry;
-                column.slot = slot;
-            }
-            if (record == to) {
-                column.entry_end = entry;
-                column.slot_end = slot;
-                break;
-            }
-            record += 1;
-        }
-        slot += @intFromBool(batch.def_levels.items[entry] >= batch.element_definition_level);
-    }
-    return column;
-}
-
-fn expectBulkMatchesReference(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, batches: []reader_mod.ColumnChunk, records: usize) !void {
-    var plan = try Plan.init(allocator, schema, batches.len, null, null, &.{}, &.{});
-    defer plan.deinit();
-    var exported = try plan.exportSchema(allocator);
-    defer exported.release.?(&exported);
-    for ([_][2]usize{ .{ 0, records }, .{ 0, 2 }, .{ 2, records }, .{ 1, 3 } }) |range| {
-        var copied: arrow.Array = undefined;
-        var reference: arrow.Array = undefined;
-        for ([_]bool{ true, false }) |by_column| {
-            plan.by_column = by_column;
-            for (plan.columns, batches) |*column, *batch| column.* = recordColumn(batch, range[0], range[1]);
-            const array = try assemble(allocator, &plan, range[1] - range[0], null, &.{});
-            if (by_column) copied = array else reference = array;
-        }
-        defer if (copied.release) |release| release(&copied);
-        defer if (reference.release) |release| release(&reference);
-        try expectSameArray(&exported, &reference, &copied);
-    }
-}
-
-fn offsetsOf(array: *const arrow.Array, count: usize) []const i32 {
-    const offsets: [*]const i32 = @ptrCast(@alignCast(array.buffers.?[1].?));
-    return offsets[0 .. count + 1];
-}
-
-test "[unit] - [record]: a list's offsets and elements match the per-record path" {
-    const allocator = std.testing.allocator;
-    const schema = [_]metadata.SchemaNode{
-        .{ .name = "schema", .num_children = 1 },
-        .{ .name = "xs", .repetition = .optional, .num_children = 1, .logical_type = .list },
-        .{ .name = "list", .repetition = .repeated, .num_children = 1 },
-        .{ .name = "element", .physical_type = .int32, .repetition = .optional },
-    };
-    var batches = [_]reader_mod.ColumnChunk{try repeatedLeaf(allocator, 3, 1, 2, &.{ 0, 1, 3, 2, 3, 1, 2, 3 }, &.{ 0, 0, 0, 1, 1, 0, 0, 0 }, &.{ 1, 0, 3, 0, 7 })};
-    defer batches[0].deinit(allocator);
-    try expectBulkMatchesReference(allocator, &schema, &batches, 6);
-
-    var plan = try Plan.init(allocator, &schema, 1, null, null, &.{}, &.{});
-    defer plan.deinit();
-    plan.columns[0] = recordColumn(&batches[0], 0, 6);
-    var array = try assemble(allocator, &plan, 6, null, &.{});
-    defer if (array.release) |release| release(&array);
-    const list = array.children.?[0];
-    try std.testing.expectEqualSlices(i32, &.{ 0, 0, 0, 3, 3, 4, 5 }, offsetsOf(list, 6));
-    try std.testing.expectEqual(@as(i64, 1), list.null_count);
-    try std.testing.expectEqual(@as(i64, 2), list.children.?[0].null_count);
-}
-
-test "[unit] - [record]: a list of nullable structs matches the per-record path" {
-    const allocator = std.testing.allocator;
-    const schema = [_]metadata.SchemaNode{
-        .{ .name = "schema", .num_children = 1 },
-        .{ .name = "xs", .repetition = .optional, .num_children = 1, .logical_type = .list },
-        .{ .name = "list", .repetition = .repeated, .num_children = 1 },
-        .{ .name = "element", .repetition = .optional, .num_children = 2 },
-        .{ .name = "a", .physical_type = .int32, .repetition = .optional },
-        .{ .name = "b", .physical_type = .int32, .repetition = .optional },
-    };
-    var batches = [_]reader_mod.ColumnChunk{
-        try repeatedLeaf(allocator, 4, 1, 2, &.{ 0, 4, 2, 1, 3 }, &.{ 0, 0, 1, 0, 0 }, &.{ 1, 0, 0 }),
-        try repeatedLeaf(allocator, 4, 1, 2, &.{ 0, 4, 2, 1, 4 }, &.{ 0, 0, 1, 0, 0 }, &.{ 2, 0, 5 }),
-    };
-    defer for (&batches) |*batch| batch.deinit(allocator);
-    try expectBulkMatchesReference(allocator, &schema, &batches, 4);
-
-    var plan = try Plan.init(allocator, &schema, 2, null, null, &.{}, &.{});
-    defer plan.deinit();
-    for (plan.columns, &batches) |*column, *batch| column.* = recordColumn(batch, 0, 4);
-    var array = try assemble(allocator, &plan, 4, null, &.{});
-    defer if (array.release) |release| release(&array);
-    const list = array.children.?[0];
-    try std.testing.expectEqualSlices(i32, &.{ 0, 0, 2, 2, 3 }, offsetsOf(list, 4));
-    try std.testing.expectEqual(@as(i64, 1), list.null_count);
-    const element = list.children.?[0];
-    try std.testing.expectEqual(@as(i64, 1), element.null_count);
-    try std.testing.expectEqual(@as(i64, 2), element.children.?[0].null_count);
-    try std.testing.expectEqual(@as(i64, 1), element.children.?[1].null_count);
-}
-
-test "[failure] - [record]: a list of nullable structs refuses a null struct whose child holds a value" {
-    const allocator = std.testing.allocator;
-    const schema = [_]metadata.SchemaNode{
-        .{ .name = "schema", .num_children = 1 },
-        .{ .name = "xs", .repetition = .optional, .num_children = 1, .logical_type = .list },
-        .{ .name = "list", .repetition = .repeated, .num_children = 1 },
-        .{ .name = "element", .repetition = .optional, .num_children = 2 },
-        .{ .name = "a", .physical_type = .int32, .repetition = .optional },
-        .{ .name = "b", .physical_type = .int32, .repetition = .optional },
-    };
-    var batches = [_]reader_mod.ColumnChunk{
-        try repeatedLeaf(allocator, 4, 1, 2, &.{ 0, 4, 2, 1, 3 }, &.{ 0, 0, 1, 0, 0 }, &.{ 1, 0, 0 }),
-        try repeatedLeaf(allocator, 4, 1, 2, &.{ 0, 4, 3, 1, 4 }, &.{ 0, 0, 1, 0, 0 }, &.{ 2, 0, 5 }),
-    };
-    defer for (&batches) |*batch| batch.deinit(allocator);
-    var plan = try Plan.init(allocator, &schema, 2, null, null, &.{}, &.{});
-    defer plan.deinit();
-    for ([_]bool{ true, false }) |by_column| {
-        plan.by_column = by_column;
-        for (plan.columns, &batches) |*column, *batch| column.* = recordColumn(batch, 0, 4);
-        try std.testing.expectError(error.InvalidMetadata, assemble(allocator, &plan, 4, null, &.{}));
-    }
-}
-
-test "[unit] - [record]: a list of lists matches the per-record path" {
-    const allocator = std.testing.allocator;
-    const schema = [_]metadata.SchemaNode{
-        .{ .name = "schema", .num_children = 1 },
-        .{ .name = "xss", .repetition = .optional, .num_children = 1, .logical_type = .list },
-        .{ .name = "list", .repetition = .repeated, .num_children = 1 },
-        .{ .name = "inner", .repetition = .optional, .num_children = 1, .logical_type = .list },
-        .{ .name = "list", .repetition = .repeated, .num_children = 1 },
-        .{ .name = "element", .physical_type = .int32, .repetition = .optional },
-    };
-    var batches = [_]reader_mod.ColumnChunk{try repeatedLeaf(allocator, 5, 2, 4, &.{ 0, 1, 5, 5, 2, 3, 5, 4 }, &.{ 0, 0, 0, 2, 1, 1, 0, 0 }, &.{ 1, 2, 5, 0 })};
-    defer batches[0].deinit(allocator);
-    try expectBulkMatchesReference(allocator, &schema, &batches, 5);
-
-    var plan = try Plan.init(allocator, &schema, 1, null, null, &.{}, &.{});
-    defer plan.deinit();
-    plan.columns[0] = recordColumn(&batches[0], 0, 5);
-    var array = try assemble(allocator, &plan, 5, null, &.{});
-    defer if (array.release) |release| release(&array);
-    const outer = array.children.?[0];
-    try std.testing.expectEqualSlices(i32, &.{ 0, 0, 0, 3, 4, 5 }, offsetsOf(outer, 5));
-    const inner = outer.children.?[0];
-    try std.testing.expectEqualSlices(i32, &.{ 0, 2, 2, 2, 3, 4 }, offsetsOf(inner, 5));
-    try std.testing.expectEqual(@as(i64, 1), inner.null_count);
+    try std.testing.checkAllAllocationFailures(gpa, steps.run, .{&leaves});
 }

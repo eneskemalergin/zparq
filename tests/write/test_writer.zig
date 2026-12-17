@@ -1,12 +1,15 @@
-//! Native writer pages, row groups, finalization, and failure cleanup.
+//! Files made by `Writer` and `BufferedWriter`: pages, row groups, statistics, and schemas, input
+//! that is refused, and failures of the sink or the allocator.
+//!
+//! In a sweep of allocation failures only the writer has the failing allocator, not the source nor
+//! the check. One test states the bytes of a whole file, so the layout of pages and footer cannot
+//! change unnoticed.
 
 const std = @import("std");
 const zparq = @import("zparq");
 const support = @import("../support.zig");
 const gpa = std.testing.allocator;
 
-/// Only the writer takes `allocator`, so an allocation sweep over this round
-/// trip fails writer allocations; the source and verification reads use `gpa`.
 fn roundtrip(allocator: std.mem.Allocator, options: zparq.writer.WriterOptions, groups: usize) !void {
     var source = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer source.deinit();
@@ -85,8 +88,6 @@ fn nestedRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.WriterOpt
     try std.testing.expectEqual(@as(usize, 4), count);
 }
 
-/// Writes the eight rows of `flat_plain` as three row groups through a buffered
-/// writer that takes `allocator`; the file goes to `output`, which uses gpa.
 fn bufferedWrite(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating) !void {
     var source = try zparq.openBuffer(allocator, support.fixtures.flat_plain, .{});
     defer source.deinit();
@@ -110,9 +111,6 @@ fn bufferedWrite(allocator: std.mem.Allocator, output: *std.Io.Writer.Allocating
     try std.testing.expectError(error.InvalidState, writer.finish());
 }
 
-/// Reads row group `index` of `bytes`, which hold the rows of `flat_plain`, and
-/// checks its values against the fixture. The reader takes `allocator`; the
-/// fixture and the expected values use gpa.
 fn bufferedReadGroup(allocator: std.mem.Allocator, bytes: []const u8, index: usize) !void {
     var source = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer source.deinit();
@@ -141,7 +139,6 @@ fn bufferedReadGroup(allocator: std.mem.Allocator, bytes: []const u8, index: usi
     }
 }
 
-/// Checks that `bytes` holds three row groups of the eight rows, and every group's values.
 fn bufferedReadAll(allocator: std.mem.Allocator, bytes: []const u8) !void {
     var reader = try zparq.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
@@ -227,7 +224,7 @@ test "[integration] - [buffered writer]: oversized rows fail and empty input fin
     defer writer.deinit();
     try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{}));
     try writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 1 }});
-    try std.testing.expectEqual(@as(u64, 1), writer.group.rows);
+    try std.testing.expectEqual(@as(u64, 1), writer.groups.rows);
     try std.testing.expectError(error.GroupTooLarge, writer.writeBatch(&.{.{ .batch = &batch, .offset = 7, .len = 1 }}));
     try std.testing.expectError(error.InvalidState, writer.finish());
 
@@ -254,7 +251,7 @@ test "[integration] - [buffered writer]: copies borrowed input and preserves row
     batch.bytes.items[0] = 0xff;
     try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = 1 }}));
     try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{.{ .batch = &batch, .offset = 1, .len = 1 }}));
-    try std.testing.expectEqual(@as(u64, 1), writer.group.rows);
+    try std.testing.expectEqual(@as(u64, 1), writer.groups.rows);
     try writer.finish();
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
@@ -358,7 +355,6 @@ test "[edge] - [writer]: finalizes an empty schema-valid file" {
     try std.testing.expectEqual(@as(usize, 0), reader.metadata.key_value_metadata.len);
 }
 
-/// Writes one row group of two int32 columns with `compression` and returns the file.
 fn twoColumnFile(compression: zparq.Codec) !std.Io.Writer.Allocating {
     var batch = try nullableInt32(gpa, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, &.{ true, true, false, true, true, true, true, true });
     defer batch.deinit(gpa);
@@ -388,9 +384,7 @@ test "[unit] - [writer metadata]: chunk and row-group sizes count the uncompress
     const snappy_group = snappy_reader.metadata.row_groups[0];
     var sum: i64 = 0;
     for (plain_group.columns, snappy_group.columns) |plain_chunk, snappy_chunk| {
-        // Without a codec the stored pages are the uncompressed pages.
         try std.testing.expectEqual(plain_chunk.total_compressed_size, plain_chunk.total_uncompressed_size);
-        // The same pages compressed keep their uncompressed size.
         try std.testing.expectEqual(plain_chunk.total_uncompressed_size, snappy_chunk.total_uncompressed_size);
         sum += plain_chunk.total_uncompressed_size;
     }
@@ -452,11 +446,11 @@ test "[failure] - [writer]: rejects invalid UTF-8 before emission and bounds met
     var writer = try zparq.writer.Writer.init(gpa, &output.writer, &.{.{ .name = "s", .physical_type = .byte_array, .utf8 = true }}, .{ .max_row_groups = 1 });
     defer writer.deinit();
     try writer.beginRowGroup(8);
-    // Leaves go to a writer that was opened with a nested schema.
-    try std.testing.expectError(error.InvalidState, writer.appendLeaf(&valid));
+    try std.testing.expectError(error.InvalidBatch, writer.appendLeaf(&valid));
     try std.testing.expectError(error.InvalidBatch, writer.appendColumn(.{ .batch = &invalid, .offset = 0, .len = 8 }));
     try std.testing.expectEqual(@as(usize, 4), output.written().len);
-    try writer.appendColumn(.{ .batch = &valid, .offset = 0, .len = 8 });
+    valid.max_definition_level = 1;
+    try writer.appendLeaf(&valid);
     try writer.endColumn();
     try std.testing.expectError(error.FooterTooLarge, writer.beginRowGroup(1));
     try writer.finish();
@@ -476,8 +470,6 @@ test "[integration] - [nested writer]: preserves levels and records across page 
 }
 
 test "[integration] - [nested writer]: dictionary pages fall back to PLAIN inside a chunk" {
-    // A 16-byte bound passes on the first few distinct values, so the later
-    // pages of the nested byte-array leaves are PLAIN.
     const options: zparq.writer.WriterOptions = .{ .max_page_rows = 2, .dictionary = .all, .max_dictionary_page_bytes = 16 };
     try nestedRoundtrip(gpa, options);
     try std.testing.checkAllAllocationFailures(gpa, nestedRoundtrip, .{options});
@@ -485,6 +477,7 @@ test "[integration] - [nested writer]: dictionary pages fall back to PLAIN insid
 
 test "[failure] - [writer init]: rejects invalid schemas and options before writing the magic" {
     const int32: zparq.writer.Field = .{ .name = "x", .physical_type = .int32 };
+    const levels_of_a_value = 14;
     const Case = struct { fields: []const zparq.writer.Field, options: zparq.writer.WriterOptions, expected: anyerror };
     const cases = [_]Case{
         .{ .fields = &.{}, .options = .{}, .expected = error.InvalidSchema },
@@ -493,8 +486,7 @@ test "[failure] - [writer init]: rejects invalid schemas and options before writ
         .{ .fields = &.{.{ .name = "f", .physical_type = .fixed_len_byte_array }}, .options = .{}, .expected = error.InvalidSchema },
         .{ .fields = &.{.{ .name = "x", .physical_type = .int32, .utf8 = true }}, .options = .{}, .expected = error.InvalidSchema },
         .{ .fields = &.{int32}, .options = .{ .max_page_rows = 0 }, .expected = error.InvalidOptions },
-        // A page holds a value of every column: its bytes, and 14 for its levels.
-        .{ .fields = &.{int32}, .options = .{ .max_page_bytes = 17 }, .expected = error.InvalidOptions },
+        .{ .fields = &.{int32}, .options = .{ .max_page_bytes = levels_of_a_value + @sizeOf(i32) - 1 }, .expected = error.InvalidOptions },
         .{ .fields = &.{ int32, .{ .name = "f", .physical_type = .fixed_len_byte_array, .type_length = 40 } }, .options = .{ .max_page_bytes = 53 }, .expected = error.InvalidOptions },
         .{ .fields = &.{int32}, .options = .{ .compression = .lz4, .compression_level = 1 }, .expected = error.InvalidOptions },
         .{ .fields = &.{int32}, .options = .{ .compression = .lzo }, .expected = error.UnsupportedCompression },
@@ -601,7 +593,6 @@ test "[integration] - [writer]: a dictionary view is written as its values" {
         for (&files, 0..) |*file, way| {
             file.* = .init(gpa);
             errdefer for (files[0 .. way + 1]) |*made| made.deinit();
-            // The plain views of the column, its dictionary views, and those through the buffered writer.
             var stream = try zparq.RecordBatchReader.init(gpa, &source, .{ .fields = &.{0}, .dictionary_fields = if (way == 0) &.{} else &.{0}, .max_rows = 7 });
             defer stream.deinit();
             const options: zparq.writer.WriterOptions = .{ .dictionary = dictionary, .max_page_rows = 5 };
@@ -661,7 +652,6 @@ test "[failure] - [writer]: writeBatch rejects column-count and length mismatche
     try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{full}));
     try std.testing.expectError(error.RowCountMismatch, writer.writeBatch(&.{ full, .{ .batch = &batch, .offset = 0, .len = 7 } }));
 
-    // The rejected calls emitted nothing, so the writer still accepts a group.
     try writer.writeBatch(&.{ full, full });
     try writer.finish();
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
@@ -711,45 +701,37 @@ test "[failure] - [buffered writer]: rejects zero group limits, nested and dense
     defer output.deinit();
     try std.testing.expectError(error.InvalidOptions, zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_rows = 0 }));
     try std.testing.expectError(error.InvalidOptions, zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_bytes = 0 }));
-    // A group may be larger than 4 GiB, as it may for `RecordWriter`.
-    var writer = try zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_rows = 1 << 33, .max_group_bytes = 1 << 33 });
+    const past_4_gib = 1 << 33;
+    var writer = try zparq.writer.BufferedWriter.init(gpa, &output.writer, &fields, .{ .max_group_rows = past_4_gib, .max_group_bytes = past_4_gib });
     defer writer.deinit();
     try std.testing.expectError(error.UnsupportedNesting, writer.writeBatch(&.{.{ .batch = &repeated, .offset = 0, .len = 4 }}));
     try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{.{ .batch = &dense, .offset = 0, .len = 8 }}));
-    try std.testing.expectEqual(@as(u64, 0), writer.group.rows);
+    try std.testing.expectEqual(@as(u64, 0), writer.groups.rows);
 }
 
 test "[unit] - [writer]: writes the PLAIN V1 bytes of three int32 values without a codec and statistics" {
-    // Statistics and the page index are off, so this pins the page and footer layout alone.
-    // Each segment follows the Parquet thrift layout: the magic, a page header
-    // (type, sizes, CRC32 of the payload, data page header), the payload (a
-    // 4-byte length 2, then one bit-packed group: header (1 << 1) | 1 = 0x03 and
-    // the level bits 1, 1, 1 with five zero pad bits = 0x07, then the values), the
-    // FileMetaData footer (one optional INT32 column `x`, 3 rows, then field 6,
-    // created_by, as a length byte and "zparq version X.Y.Z", and the stop byte),
-    // the footer length, and the magic.
-    const header = [_]u8{
-        0x05, 0x02, 0x00, 0x05, 0x04, 0x24, 0x05, 0x06, 0x24, 0x05, 0x08, 0x9d, 0xf1,
-        0xbc, 0xf1, 0x0a, 0x0c, 0x0a, 0x05, 0x02, 0x06, 0x05, 0x04, 0x00, 0x05, 0x06,
-        0x06, 0x05, 0x08, 0x06, 0x00, 0x00,
-    };
-    const payload = [_]u8{
-        0x02, 0x00, 0x00, 0x00, 0x03, 0x07, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
-        0x00, 0x03, 0x00, 0x00, 0x00,
-    };
-    const footer_head = [_]u8{
-        0x05, 0x02, 0x02, 0x09, 0x04, 0x2c, 0x08, 0x08, 0x06, 0x73, 0x63, 0x68, 0x65,
-        0x6d, 0x61, 0x05, 0x0a, 0x02, 0x00, 0x05, 0x02, 0x02, 0x05, 0x06, 0x02, 0x08,
-        0x08, 0x01, 0x78, 0x00, 0x06, 0x06, 0x06, 0x09, 0x08, 0x1c, 0x09, 0x02, 0x1c,
-        0x06, 0x04, 0x08, 0x0c, 0x06, 0x05, 0x02, 0x02, 0x09, 0x04, 0x25, 0x00, 0x06,
-        0x09, 0x06, 0x18, 0x01, 0x78, 0x05, 0x08, 0x00, 0x06, 0x0a, 0x06, 0x06, 0x0c,
-        0x64, 0x06, 0x0e, 0x64, 0x06, 0x12, 0x08, 0x00, 0x00, 0x06, 0x04, 0x64, 0x06,
-        0x06, 0x06, 0x00, 0x08, 0x0c,
-    };
+    const type_and_sizes = [_]u8{ 0x05, 0x02, 0x00, 0x05, 0x04, 0x24, 0x05, 0x06, 0x24 };
+    const checksum = [_]u8{ 0x05, 0x08, 0x9d, 0xf1, 0xbc, 0xf1, 0x0a };
+    const three_plain_values_with_rle_levels = [_]u8{ 0x0c, 0x0a, 0x05, 0x02, 0x06, 0x05, 0x04, 0x00, 0x05, 0x06, 0x06, 0x05, 0x08, 0x06, 0x00, 0x00 };
+    const levels = [_]u8{ 0x02, 0x00, 0x00, 0x00, 0x03, 0b111 };
+    const values = [_]u8{ 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0 };
+    const page = type_and_sizes ++ checksum ++ three_plain_values_with_rle_levels ++ levels ++ values;
+
+    const version_and_two_nodes = [_]u8{ 0x05, 0x02, 0x02, 0x09, 0x04, 0x2c };
+    const root = [_]u8{ 0x08, 0x08, 0x06 } ++ "schema".* ++ [_]u8{ 0x05, 0x0a, 0x02, 0x00 };
+    const optional_int32_x = [_]u8{ 0x05, 0x02, 0x02, 0x05, 0x06, 0x02, 0x08, 0x08, 0x01, 'x', 0x00 };
+    const three_rows_in_one_group_of_one_column = [_]u8{ 0x06, 0x06, 0x06, 0x09, 0x08, 0x1c, 0x09, 0x02, 0x1c };
+    const chunk_start = [_]u8{ 0x06, 0x04, 0x08, 0x0c, 0x06 };
+    const type_encodings_path_and_codec = [_]u8{ 0x05, 0x02, 0x02, 0x09, 0x04, 0x25, 0x00, 0x06, 0x09, 0x06, 0x18, 0x01, 'x', 0x05, 0x08, 0x00 };
+    const count_sizes_and_data_offset = [_]u8{ 0x06, 0x0a, 0x06, 0x06, 0x0c, 0x64, 0x06, 0x0e, 0x64, 0x06, 0x12, 0x08, 0x00, 0x00 };
+    const group_size_and_rows = [_]u8{ 0x06, 0x04, 0x64, 0x06, 0x06, 0x06, 0x00 };
+    const created_by = [_]u8{ 0x08, 0x0c };
+    const footer_head = version_and_two_nodes ++ root ++ optional_int32_x ++ three_rows_in_one_group_of_one_column ++ chunk_start ++
+        type_encodings_path_and_codec ++ count_sizes_and_data_offset ++ group_size_and_rows ++ created_by;
     const stamp = "zparq version " ++ zparq.version;
     comptime std.debug.assert(stamp.len < 0x80);
     const footer = footer_head ++ [_]u8{stamp.len} ++ stamp.* ++ [_]u8{0x00};
-    const expected = "PAR1".* ++ header ++ payload ++ footer ++ std.mem.toBytes(std.mem.nativeToLittle(u32, footer.len)) ++ "PAR1".*;
+    const expected = "PAR1".* ++ page ++ footer ++ std.mem.toBytes(std.mem.nativeToLittle(u32, footer.len)) ++ "PAR1".*;
 
     var source = try zparq.openBuffer(gpa, support.fixtures.plain_crc, .{});
     defer source.deinit();
@@ -771,7 +753,6 @@ test "[unit] - [writer]: writes the PLAIN V1 bytes of three int32 values without
     try support.expectValues(i32, &.{ 1, 2, 3 }, try decoded.values(i32));
 }
 
-/// A spaced INT32 batch; `valid[i]` false makes row i null, and its value must be 0.
 fn nullableInt32(allocator: std.mem.Allocator, values: []const i32, valid: []const bool) !zparq.ColumnChunk {
     var batch: zparq.ColumnChunk = .{ .physical_type = .int32, .max_definition_level = 1, .len = values.len, .value_count = values.len, .row_count = values.len };
     errdefer batch.deinit(allocator);
@@ -786,7 +767,6 @@ fn nullableInt32(allocator: std.mem.Allocator, values: []const i32, valid: []con
     return batch;
 }
 
-/// A required batch of one fixed-width physical type.
 fn requiredBatch(allocator: std.mem.Allocator, physical: zparq.PhysicalType, values: anytype) !zparq.ColumnChunk {
     var batch: zparq.ColumnChunk = .{ .physical_type = physical, .len = values.len, .value_count = values.len, .row_count = values.len };
     errdefer batch.deinit(allocator);
@@ -794,7 +774,6 @@ fn requiredBatch(allocator: std.mem.Allocator, physical: zparq.PhysicalType, val
     return batch;
 }
 
-/// A required BYTE_ARRAY batch; each string is one value.
 fn stringBatch(allocator: std.mem.Allocator, strings: []const []const u8) !zparq.ColumnChunk {
     var batch: zparq.ColumnChunk = .{ .physical_type = .byte_array, .len = strings.len, .value_count = strings.len, .row_count = strings.len };
     errdefer batch.deinit(allocator);
@@ -901,8 +880,12 @@ test "[unit] - [writer statistics]: float16 bounds follow the IEEE total order a
         .{ .name = "schema", .num_children = 1 },
         .{ .name = "h", .physical_type = .fixed_len_byte_array, .type_length = 2, .repetition = .required, .logical_type = .float16 },
     };
-    // -0.0, NaN, the largest finite value, the smallest subnormal, and 1.0.
-    const halves = [_]u16{ 0x8000, 0x7e00, 0x7bff, 0x0001, 0x3c00 };
+    const negative_zero = 0x8000;
+    const nan = 0x7e00;
+    const largest_finite = 0x7bff;
+    const smallest = 0x0001;
+    const one = 0x3c00;
+    const halves = [_]u16{ negative_zero, nan, largest_finite, smallest, one };
     var batch: zparq.ColumnChunk = .{ .physical_type = .fixed_len_byte_array, .type_length = 2, .len = halves.len, .value_count = halves.len, .row_count = halves.len };
     defer batch.deinit(gpa);
     try batch.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&halves));
@@ -920,7 +903,6 @@ test "[unit] - [writer statistics]: float16 bounds follow the IEEE total order a
     try std.testing.expectEqual(zparq.metadata.ColumnOrder.ieee_754_total, reader.metadata.column_orders[0]);
     const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
     try std.testing.expectEqual(@as(i64, 1), stats.nan_count.?);
-    // The minimum is -0.0, the maximum the largest finite value; the NaN is not a bound.
     try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x80 }, stats.min_value.?);
     try std.testing.expectEqualSlices(u8, &.{ 0xff, 0x7b }, stats.max_value.?);
     var record = try zparq.readRowGroup(gpa, &reader, 0);
@@ -1043,7 +1025,6 @@ test "[failure] - [writer]: STRING, JSON, and ENUM values that are not UTF-8 are
         try writer.beginRowGroup(2);
         try std.testing.expectError(error.InvalidBatch, writer.appendLeaf(&bad));
         try std.testing.expectError(error.InvalidBatch, writer.appendColumn(.{ .batch = &bad, .offset = 0, .len = 2 }));
-        // The rows before the bad one can still be written.
         try writer.appendColumn(.{ .batch = &bad, .offset = 0, .len = 1 });
     }
 }
@@ -1138,9 +1119,6 @@ test "[failure] - [writer]: an UNKNOWN column that holds a value is refused on r
     try std.testing.expectError(error.InvalidMetadata, zparq.readRowGroup(gpa, &reader, 0));
 }
 
-/// Writes one required DOUBLE column and checks its bounds bit for bit.
-/// Null bounds are checked as absent. A NaN count is always written, and the
-/// column order is IEEE 754 total order.
 fn expectDoubleBounds(values: []const f64, min: ?f64, max: ?f64, nans: i64) !void {
     var batch = try requiredBatch(gpa, .double, values);
     defer batch.deinit(gpa);
@@ -1170,7 +1148,6 @@ fn expectDoubleBounds(values: []const f64, min: ?f64, max: ?f64, nans: i64) !voi
 
 test "[unit] - [writer statistics]: float bounds follow the IEEE total order and count NaN apart" {
     const nan = std.math.nan(f64);
-    // NaN is left out of the bounds, and -0.0 sorts below +0.0.
     try expectDoubleBounds(&.{ nan, -0.0, 2.5 }, -0.0, 2.5, 1);
     try expectDoubleBounds(&.{ 0.0, -0.0 }, -0.0, 0.0, 0);
     try expectDoubleBounds(&.{ std.math.inf(f64), -0.0, 0.0, -std.math.inf(f64), nan }, -std.math.inf(f64), std.math.inf(f64), 1);
@@ -1179,7 +1156,6 @@ test "[unit] - [writer statistics]: float bounds follow the IEEE total order and
 test "[edge] - [writer statistics]: a double chunk of only NaN has its smallest and largest NaN as bounds" {
     const nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0000));
     const negative_nan: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_0000));
-    // -NaN sorts below every number and +NaN above every number.
     try expectDoubleBounds(&.{ nan, negative_nan, nan }, negative_nan, nan, 3);
     try expectDoubleBounds(&.{nan}, nan, nan, 1);
 }
@@ -1293,14 +1269,12 @@ test "[edge] - [writer statistics]: truncated bounds stay valid and are marked i
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
     const stats = reader.metadata.row_groups[0].columns[0].statistics.?;
-    // The minimum keeps a prefix. The maximum keeps "cher" and raises its last byte: "ches".
     try std.testing.expectEqualStrings("appl", stats.min_value.?);
     try std.testing.expectEqualStrings("ches", stats.max_value.?);
     try std.testing.expect(!stats.is_min_value_exact.? and !stats.is_max_value_exact.?);
 }
 
 test "[edge] - [writer statistics]: truncated bounds are values of their column" {
-    // A bound of text ends between characters, and one of a type of fixed length is not cut.
     var text = try stringBatch(gpa, &.{ "a\u{e9}t\u{e9}", "\u{17c}\u{f3}\u{142}w" });
     defer text.deinit(gpa);
     var keys: zparq.ColumnChunk = .{ .physical_type = .fixed_len_byte_array, .type_length = 4, .len = 2, .value_count = 2, .row_count = 2 };
@@ -1328,8 +1302,6 @@ test "[edge] - [writer statistics]: truncated bounds are values of their column"
 }
 
 test "[edge] - [writer statistics]: decimal bounds are never truncated" {
-    // The maximum 65536 is 00 01 00 00. A two-byte prefix reads as 2, which is not
-    // a bound on the column, so the bounds must stay whole.
     const schema = [_]zparq.metadata.SchemaNode{
         .{ .name = "schema", .num_children = 1 },
         .{ .name = "d", .physical_type = .byte_array, .repetition = .required, .converted_type = .decimal, .scale = 0, .precision = 9, .logical_type = .{ .decimal = .{ .scale = 0, .precision = 9 } } },
@@ -1431,8 +1403,6 @@ test "[unit] - [writer statistics]: nested leaves have bounds and a page index" 
 test "[failure] - [writer]: levels that add to a list no element started are refused" {
     var source = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer source.deinit();
-    // [[1, 2], null, [], [3, null, 4]]: the empty list's entry becomes a second
-    // element of the null list before it.
     var batch = try source.readColumn(gpa, 0, 0, .{});
     defer batch.deinit(gpa);
     batch.rep_levels.items[3] = 1;
@@ -1464,7 +1434,6 @@ test "[unit] - [writer statistics]: INT96 chunks carry null counts and no column
     try std.testing.expectEqual(@as(usize, 0), reader.metadata.column_orders.len);
 }
 
-/// Checks that each row of a required byte-array batch holds the expected string.
 fn expectStrings(batch: *const zparq.ColumnChunk, expected: []const []const u8) !void {
     try std.testing.expectEqual(expected.len, batch.len);
     for (expected, 0..) |text, i| {
@@ -1473,15 +1442,12 @@ fn expectStrings(batch: *const zparq.ColumnChunk, expected: []const []const u8) 
     }
 }
 
-/// Twenty distinct strings of two bytes: each dictionary entry takes six bytes.
 const distinct_strings = blk: {
     var names: [20][]const u8 = undefined;
     for (&names, 0..) |*name, i| name.* = std.fmt.comptimePrint("v{d}", .{i});
     break :blk names;
 };
 
-/// Writes `strings` as one required UTF-8 column and reads it back, checking
-/// every value. `allocator` serves the writer; the reader uses `gpa`.
 fn dictionaryRoundtrip(allocator: std.mem.Allocator, strings: []const []const u8, options: zparq.writer.WriterOptions) !void {
     var batch = try stringBatch(gpa, strings);
     defer batch.deinit(gpa);
@@ -1536,8 +1502,6 @@ test "[integration] - [writer dictionary]: a dictionary past its bound falls bac
     var reader = try zparq.openBuffer(gpa, output.written(), .{});
     defer reader.deinit();
     const chunk = reader.metadata.row_groups[0].columns[0];
-    // The first two pages are dictionary encoded; the second one crosses the
-    // bound, so the pages after it are PLAIN.
     try std.testing.expect(chunk.encodings.has(.rle_dictionary) and chunk.encodings.has(.plain));
     try std.testing.expect(chunk.dictionary_page_offset != null);
     const stats = chunk.statistics.?;
@@ -1549,8 +1513,6 @@ test "[integration] - [writer dictionary]: a dictionary past its bound falls bac
     try expectStrings(&actual, &distinct_strings);
 }
 
-/// Writes `distinct_strings` with `options` and returns the byte length of the
-/// chunk's dictionary page, from its start to the first data page.
 fn dictionaryPageLength(options: zparq.writer.WriterOptions) !i64 {
     var batch = try stringBatch(gpa, &distinct_strings);
     defer batch.deinit(gpa);
@@ -1567,8 +1529,6 @@ fn dictionaryPageLength(options: zparq.writer.WriterOptions) !i64 {
 }
 
 test "[regression] - [writer dictionary]: coalesced pages keep the dictionary within its bound" {
-    // One value per page crosses the 32-byte bound at the sixth entry. Coalesced
-    // pages must stop the dictionary at the same entry, not at the whole column.
     const per_value = try dictionaryPageLength(.{ .dictionary = .byte_arrays, .max_dictionary_page_bytes = 32, .max_page_rows = 1 });
     const coalesced = try dictionaryPageLength(.{ .dictionary = .byte_arrays, .max_dictionary_page_bytes = 32, .coalesce_pages = true });
     try std.testing.expectEqual(per_value, coalesced);
@@ -1606,7 +1566,6 @@ test "[unit] - [writer dictionary]: the policy picks the fixed-width types and P
     }
 }
 
-/// A nullable BYTE_ARRAY batch; `valid[i]` false makes row i null.
 fn nullableStrings(allocator: std.mem.Allocator, strings: []const []const u8, valid: []const bool) !zparq.ColumnChunk {
     var batch: zparq.ColumnChunk = .{ .physical_type = .byte_array, .max_definition_level = 1, .len = strings.len, .value_count = strings.len, .row_count = strings.len };
     errdefer batch.deinit(allocator);
@@ -1645,8 +1604,6 @@ test "[edge] - [writer dictionary]: an all-null column writes no dictionary page
     try std.testing.expectEqual(@as(usize, 4), actual.null_entries);
 }
 
-/// A nullable batch of one fixed-width physical type. `slots` holds one value
-/// per row, including the rows that are null.
 fn nullableFixed(allocator: std.mem.Allocator, physical: zparq.PhysicalType, slots: []const u8, valid: []const bool) !zparq.ColumnChunk {
     var batch: zparq.ColumnChunk = .{ .physical_type = physical, .max_definition_level = 1, .len = valid.len, .value_count = valid.len, .row_count = valid.len };
     errdefer batch.deinit(allocator);
@@ -1658,7 +1615,6 @@ fn nullableFixed(allocator: std.mem.Allocator, physical: zparq.PhysicalType, slo
     batch.null_slots = nulls;
     batch.null_entries = nulls;
     if (physical == .boolean) {
-        // Booleans are bit-packed: row i is bit i of `slots`.
         try batch.value_bytes.appendNTimes(allocator, 0, (valid.len + 7) / 8);
         for (0..valid.len) |i| {
             if ((slots[i / 8] >> @intCast(i % 8)) & 1 == 1) batch.value_bytes.items[i / 8] |= @as(u8, 1) << @intCast(i % 8);
@@ -1667,9 +1623,6 @@ fn nullableFixed(allocator: std.mem.Allocator, physical: zparq.PhysicalType, slo
     return batch;
 }
 
-/// Writes four nullable flat columns (INT32 with extreme values, INT64, DOUBLE,
-/// and a UTF-8 string column with repeats) with `options`, reads them back, and
-/// compares every value and null. Rows 5 to 9 are null, so one page is all null.
 fn encodingRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.WriterOptions) !void {
     const rows = 24;
     const words = [_][]const u8{ "delta", "deltas", "delta", "", "dewy", "dew", "zebra", "delta" };
@@ -1726,9 +1679,6 @@ fn encodingRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.WriterO
     }
 }
 
-/// The settings of the encoding round trips: delta and split encodings, delta
-/// byte arrays, a dictionary that falls back partway (later pages then use the
-/// delta encodings), coalesced pages, and compressed pages in both versions.
 const encoding_cases = [_]zparq.writer.WriterOptions{
     .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .integer = .delta_binary_packed, .byte_array = .delta_length_byte_array, .float = .byte_stream_split } },
     .{ .max_page_rows = 5, .dictionary = .off, .encodings = .{ .byte_array = .delta_byte_array } },
@@ -1742,7 +1692,6 @@ test "[integration] - [writer encodings]: delta, byte stream split, and dictiona
     for (encoding_cases) |options| try encodingRoundtrip(gpa, options);
 }
 
-/// One case of `encoding_cases`, so each allocation sweep is its own test.
 fn encodingCase(allocator: std.mem.Allocator, index: usize) !void {
     try encodingRoundtrip(allocator, encoding_cases[index]);
 }
@@ -1826,8 +1775,6 @@ test "[integration] - [writer encodings]: boolean RLE pages round-trip with null
 }
 
 test "[edge] - [writer encodings]: a delta page larger than its PLAIN size is still written" {
-    // Sixteen values fill a page of 128 PLAIN bytes exactly. Their differences
-    // span 64 bits, so the DELTA_BINARY_PACKED page is larger than the PLAIN one.
     var values: [16]i64 = undefined;
     for (&values, 0..) |*value, i| value.* = @as(i64, @intCast(i)) *% 0x5555_5555_5555_5555;
     var batch = try requiredBatch(gpa, .int64, &values);
@@ -1852,9 +1799,6 @@ test "[edge] - [writer encodings]: a delta page larger than its PLAIN size is st
     try support.expectValues(i64, &values, try actual.values(i64));
 }
 
-/// Writes a nullable INT32, a nullable INT64, and a nullable FIXED_LEN_BYTE_ARRAY(3)
-/// column with `options`, then reads them back and checks the values, the nulls,
-/// and the encodings each chunk names. Rows 3 to 5 are null.
 fn fixedEncodingRoundtrip(allocator: std.mem.Allocator, options: zparq.writer.WriterOptions, encodings: [3]zparq.Encoding) !void {
     const rows = 12;
     var valid: [rows]bool = undefined;
@@ -1923,7 +1867,6 @@ test "[integration] - [nested writer]: value encodings keep levels and records" 
 }
 
 test "[failure] - [writer]: refuses each logical type it cannot write before any output" {
-    // Each annotation is one the writer does not produce, so the schema is refused before the magic.
     const annotations = [_]zparq.LogicalType{
         .{ .variant = null },
         .{ .geometry = null },
