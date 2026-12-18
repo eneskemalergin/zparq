@@ -1090,7 +1090,7 @@ fn gatherChunks(comptime width: usize, region: []u8, dict: []const u8, dict_coun
         }
         const chunk = out[i..][0..take];
         if (mask == full) {
-            for (chunk, buf[pos..][0..take]) |*slot, index| slot.* = entries[index];
+            gatherEntries(width, chunk, entries, buf[pos..][0..take]);
         } else if (mask == 0) {
             bits.fillBytes(std.mem.sliceAsBytes(chunk), 0);
         } else {
@@ -1124,6 +1124,19 @@ fn fillSlots(comptime width: usize, slots: [][width]u8, entry: [width]u8) void {
     while (i < count) : (i += 1) slots[i] = entry;
 }
 
+fn gatherEntries(comptime width: usize, out: [][width]u8, entries: [*]const [width]u8, indices: []const u32) void {
+    const pairs = 4;
+    var i: usize = 0;
+    while (i + 2 * pairs <= out.len) : (i += 2 * pairs) {
+        inline for (0..pairs) |p| {
+            const two = std.mem.readInt(u64, std.mem.asBytes(indices[i + 2 * p ..][0..2]), .little);
+            out[i + 2 * p] = entries[@as(u32, @truncate(two))];
+            out[i + 2 * p + 1] = entries[@intCast(two >> 32)];
+        }
+    }
+    while (i < out.len) : (i += 1) out[i] = entries[indices[i]];
+}
+
 fn gatherDense(comptime width: usize, region: []u8, dict: []const u8, dict_count: usize, decoder: *encodings.RleDecoder, present: usize) Error!void {
     const Slot = [width]u8;
     const out: []Slot = @as([*]Slot, @ptrCast(region.ptr))[0..present];
@@ -1145,7 +1158,7 @@ fn gatherDense(comptime width: usize, region: []u8, dict: []const u8, dict_count
                 const word = std.mem.readInt(u64, dict[@as(usize, index) * width ..][0..8], .little);
                 std.mem.writeInt(u64, region[slot * width ..][0..8], word, .little);
             }
-            for (out[i + moves ..][0 .. take - moves], buf[moves..take]) |*slot, index| slot.* = entries[index];
+            gatherEntries(width, out[i + moves ..][0 .. take - moves], entries, buf[moves..take]);
             i += take;
         }
     }
@@ -1904,6 +1917,20 @@ test "[failure] - [decode]: an index equal to the dictionary's size is corrupt i
         var decoder = try encodings.RleDecoder.init(indices, 2);
         const result = gatherDense(4, std.mem.sliceAsBytes(&out), std.mem.sliceAsBytes(&dict), dict.len, &decoder, out.len);
         if (i < 2) try result else try std.testing.expectError(error.CorruptPage, result);
+    }
+}
+
+test "[unit] - [decode]: any number of entries is gathered by their indices" {
+    inline for (.{ 4, 7, 8, 12 }) |width| {
+        var entries: [9][width]u8 = undefined;
+        for (&entries, 1..) |*entry, i| entry.* = @splat(@intCast(i));
+        var indices: [20]u32 = undefined;
+        for (&indices, 0..) |*index, i| index.* = @intCast(i * 7 % entries.len);
+        for (0..indices.len + 1) |count| {
+            var out: [indices.len][width]u8 = @splat(@splat(0));
+            gatherEntries(width, out[0..count], &entries, indices[0..count]);
+            for (out, indices, 0..) |slot, index, i| try std.testing.expectEqual(if (i < count) entries[index] else @as([width]u8, @splat(0)), slot);
+        }
     }
 }
 
