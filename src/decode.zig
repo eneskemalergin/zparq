@@ -262,11 +262,14 @@ fn checkEnd(cursor: *Cursor) Error!void {
         .byte_stream_split => if (cursor.present_done != cursor.present_total) return error.CorruptPage,
         .plain => {
             const used = if (cursor.plain_bits) (cursor.pos + 7) / 8 else cursor.pos;
-            const rest = cursor.body[@min(used, cursor.body.len)..];
-            if (used > cursor.body.len or (rest.len != 0 and !std.mem.eql(u8, rest, &fastparquet_padding))) return error.CorruptPage;
+            if (used > cursor.body.len or !isPadding(cursor.body[used..])) return error.CorruptPage;
         },
         else => {},
     }
+}
+
+fn isPadding(rest: []const u8) bool {
+    return rest.len == 0 or std.mem.eql(u8, rest, &fastparquet_padding);
 }
 
 fn decodeDictionary(ctx: Context, header: metadata.PageHeader, payload: []const u8, dictionary_output: bool) Error!void {
@@ -297,7 +300,9 @@ fn decodeDictionary(ctx: Context, header: metadata.PageHeader, payload: []const 
         const width = widthOf(ctx.column) orelse return error.UnsupportedPhysicalType;
         const len = std.math.mul(usize, count, width) catch return error.CorruptPage;
         if (len > values.items.len) return error.CorruptPage;
-        if (physical == .fixed_len_byte_array and holdsLengths(values.items, count, width)) try dropLengths(values.items[0..len], values.items, width);
+        if (physical == .fixed_len_byte_array and holdsLengths(values.items, count, width)) {
+            try dropLengths(values.items[0..len], values.items, width);
+        } else if (!isPadding(values.items[len..])) return error.CorruptPage;
         values.items.len = len;
     }
     scratch.dict_count = count;
@@ -1780,6 +1785,33 @@ test "[failure] - [dictionary page]: rejects impossible entry counts before allo
     var pages: TestPages = .of(.byte_array, false, false);
     defer pages.deinit(gpa);
     try std.testing.expectError(error.CorruptPage, pages.readDictionary(std.testing.failing_allocator, dictionaryHeader(3, .plain, 0), &.{}));
+}
+
+test "[failure] - [dictionary page]: nothing but eight zero bytes may follow fixed-width entries" {
+    const entries = [_]u8{ 1, 0, 0, 0, 2, 0, 0, 0 };
+    for ([_]metadata.PhysicalType{ .int32, .fixed_len_byte_array }) |physical| {
+        var pages = fixedPages(false, 4);
+        defer pages.deinit(gpa);
+        pages.column.physical_type = physical;
+        for ([_][]const u8{ "", &fastparquet_padding, &.{0}, &([_]u8{0} ** 7 ++ [_]u8{1}), &([_]u8{0} ** 9) }, 0..) |rest, i| {
+            const body = try std.mem.concat(gpa, u8, &.{ &entries, rest });
+            defer gpa.free(body);
+            const result = pages.readDictionary(gpa, dictionaryHeader(2, .plain, body.len), body);
+            if (i > 1) try std.testing.expectError(error.CorruptPage, result) else {
+                try result;
+                try std.testing.expectEqualSlices(u8, &entries, pages.scratch.dict_values.items);
+            }
+        }
+    }
+}
+
+test "[edge] - [dictionary page]: bytes past the counted texts are ignored, as PyArrow leaves them for a repeated text" {
+    var pages: TestPages = .of(.byte_array, false, false);
+    defer pages.deinit(gpa);
+    const body = [_]u8{ 1, 0, 0, 0, 'a', 1, 0, 0, 0, 'b' } ++ [_]u8{0} ** 5;
+    try pages.readDictionary(gpa, dictionaryHeader(2, .plain, body.len), &body);
+    try std.testing.expectEqualSlices(u8, "ab", pages.scratch.dict_values.items);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, pages.scratch.dict_ends.items);
 }
 
 test "[failure] - [encodings]: refuses ALP pages and Boolean dictionaries by name" {

@@ -13,6 +13,7 @@ One change needs action:
 ### Fixed
 
 - **Fixed-width bytes stored with lengths**: a FIXED_LEN_BYTE_ARRAY column whose pages hold a length before each value gives the values without the lengths, whatever the encoding of the page.
+- **Damaged dictionary pages**: a dictionary page of fixed-width values that holds more than its entries fails with `CorruptPage`. Before, zparq ignored the rest. Eight zero bytes stay allowed, since fastparquet 0.0.6 to 0.6.3 wrote them after every dictionary.
 
 ## [0.3.0] - 2026-12-17
 
