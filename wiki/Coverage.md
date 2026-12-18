@@ -44,11 +44,12 @@ Reading a column gives physical values, whatever the annotation. The annotation 
 | GEOMETRY               | physical | no         |
 | GEOGRAPHY              | physical | no         |
 | FILE                   | physical | no         |
-| FINITE_VECTOR          | physical | no         |
+| FINITE_VECTOR          | as LIST  | no         |
 
 - ENUM and JSON read as UTF-8 strings, and BSON as binary. They are written from UTF-8 values, which are checked, and from bytes. Arrow has no ENUM or BSON type, so an Arrow field names them with the extension `parquet.enum` or `parquet.bson`; JSON takes `arrow.json`. An ENUM, JSON, or BSON annotation on a column that is not BYTE_ARRAY fails with `error.InvalidSchema`.
-- VARIANT, GEOMETRY, GEOGRAPHY, FILE, and FINITE_VECTOR read their physical type. Their own meaning is not read yet, and a group with the VARIANT annotation is a struct.
-- An unrecognized annotation does not fail a read. The column reads its physical type, and a group with one is a struct. Arrow export follows the same rule.
+- A repeated field outside a LIST or a MAP is a list, in which neither the list nor its elements are null. The Protocol Buffers writer of parquet-java stores lists so by default.
+- VARIANT, GEOMETRY, GEOGRAPHY, and FILE read their physical type. Their own meaning is not read yet, and a group with the VARIANT annotation is a struct.
+- An unrecognized annotation does not fail a read. The older ConvertedType counts where the file has one beside it, which makes a FINITE_VECTOR column a list. Without one, the column reads its physical type, and a group is a struct. Arrow export follows the same rule.
 - A UUID annotation on FIXED_LEN_BYTE_ARRAY(16) reads as fixed-size binary of 16 bytes (`w:16`). On any other physical type the column reads its physical type.
 - An UNKNOWN annotation reads as an Arrow null array (`n`) of the column's rows, all null, with no validity buffer. Inside a list or a map it has a null for each element. A value present in the column fails with `error.InvalidMetadata`.
 - `initSchema` writes the ConvertedType that matches each logical annotation, which readers that predate logical types look for. A DECIMAL node without its own scale and precision takes them from the annotation.

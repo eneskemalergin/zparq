@@ -1296,7 +1296,7 @@ const Plan = struct {
         const nodes = arena.allocator();
         var index: usize = 0;
         var leaf_count: usize = 0;
-        const root = try parseNode(nodes, schema, &index, &leaf_count, 0, 0, true);
+        const root = try parseNode(nodes, schema, &index, &leaf_count, 0, 0, .root);
         if (index != schema.len or leaf_count != column_count) return error.InvalidSchema;
         if (choice.fields) |listed| {
             const children = try nodes.alloc(*Node, listed.len);
@@ -1794,21 +1794,35 @@ fn checkCharacters(bytes: []const u8, starts: []const u32) AssembleError!void {
     }
 }
 
-fn parseNode(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, index: *usize, column: *usize, parent_def: u16, parent_rep: u16, root: bool) AssembleError!*Node {
+const Role = enum { root, field, element };
+
+fn labelOf(source: metadata.SchemaNode) ?metadata.LogicalType {
+    const label = source.logical_type orelse return null;
+    return if (label == .unrecognized and source.converted_type != null) null else label;
+}
+
+fn parseNode(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, index: *usize, column: *usize, parent_def: u16, parent_rep: u16, role: Role) AssembleError!*Node {
     if (index.* >= schema.len) return error.InvalidSchema;
     const source = schema[index.*];
     if (std.mem.indexOfScalar(u8, source.name, 0) != null) return error.InvalidArray;
-    index.* += 1;
-    const nullable = !root and source.repetition == .optional;
-    const repeated = !root and source.repetition == .repeated;
-    const definition = parent_def + @as(u16, @intFromBool(nullable or repeated));
-    const repetition = parent_rep + @as(u16, @intFromBool(repeated));
+    const annotation = labelOf(source);
+    const list = source.isGroup() and (if (annotation) |a| a == .list else source.converted_type == .list);
+    const map = source.isGroup() and (if (annotation) |a| a == .map else source.converted_type == .map);
+    const nullable = role == .field and source.repetition == .optional;
+    const definition = parent_def + @intFromBool(nullable);
     const node = try allocator.create(Node);
-    node.* = .{ .name = source.name, .format = "", .nullable = nullable, .definition = definition, .repetition = repetition, .first_leaf = column.*, .leaf_end = column.*, .kind = .primitive };
+    node.* = .{ .name = source.name, .format = "", .nullable = nullable, .definition = definition, .repetition = parent_rep, .first_leaf = column.*, .leaf_end = column.*, .kind = .primitive };
+    if (role == .field and source.repetition == .repeated) {
+        if (list or map) return error.UnsupportedNesting;
+        node.kind = .list;
+        node.format = "+l";
+        node.children = try allocator.alloc(*Node, 1);
+        node.children[0] = try parseNode(allocator, schema, index, column, definition + 1, parent_rep + 1, .element);
+        node.leaf_end = column.*;
+        return node;
+    }
+    index.* += 1;
     if (source.isGroup()) {
-        const annotation = source.logical_type;
-        const list = if (annotation) |a| a == .list else source.converted_type == .list;
-        const map = if (annotation) |a| a == .map else source.converted_type == .map;
         node.kind = if (list) .list else if (map) .map else .structure;
         node.format = if (list) "+l" else if (map) "+m" else "+s";
         if (annotation) |value| switch (value) {
@@ -1822,9 +1836,10 @@ fn parseNode(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, 
             node.children = try allocator.alloc(*Node, 1);
             if (list) {
                 index.* += 1;
-                node.children[0] = try parseNode(allocator, schema, index, column, definition + 1, repetition + 1, false);
+                if (index.* < schema.len and schema[index.*].repetition == .repeated) return error.UnsupportedNesting;
+                node.children[0] = try parseNode(allocator, schema, index, column, definition + 1, parent_rep + 1, .field);
             } else {
-                node.children[0] = try parseNode(allocator, schema, index, column, definition, repetition, false);
+                node.children[0] = try parseNode(allocator, schema, index, column, definition + 1, parent_rep + 1, .element);
                 if (node.children[0].children[0].nullable) return error.InvalidSchema;
                 node.children[0].name = "entries";
                 node.children[0].children[0].name = "key";
@@ -1832,7 +1847,7 @@ fn parseNode(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, 
             }
         } else {
             node.children = try allocator.alloc(*Node, source.num_children);
-            for (node.children) |*child| child.* = try parseNode(allocator, schema, index, column, definition, repetition, false);
+            for (node.children) |*child| child.* = try parseNode(allocator, schema, index, column, definition, parent_rep, .field);
         }
     } else {
         node.column = column.*;
@@ -1864,7 +1879,7 @@ fn primitiveFormat(allocator: std.mem.Allocator, source: metadata.SchemaNode, no
         .fixed_len_byte_array => try std.fmt.allocPrint(allocator, "w:{d}", .{node.width}),
         else => return error.UnsupportedType,
     };
-    var annotation = source.logical_type;
+    var annotation = labelOf(source);
     if (annotation == null) if (source.converted_type) |converted| {
         annotation = switch (converted) {
             .utf8 => .string,
@@ -2177,7 +2192,7 @@ fn columnOf(column: metadata.Column, node: metadata.SchemaNode) FilterColumn {
 }
 
 fn isUnsigned(node: metadata.SchemaNode) bool {
-    if (node.logical_type) |logical| return switch (logical) {
+    if (labelOf(node)) |label| return switch (label) {
         .integer => |integer| !integer.signed,
         else => false,
     };
@@ -2189,7 +2204,7 @@ fn isUnsigned(node: metadata.SchemaNode) bool {
 }
 
 fn isDecimal(node: metadata.SchemaNode) bool {
-    if (node.logical_type) |logical| return logical == .decimal;
+    if (labelOf(node)) |label| return label == .decimal;
     return node.converted_type == .decimal;
 }
 
@@ -3093,6 +3108,53 @@ test "[unit] - [record]: lists of values, of structs, and of lists come from the
     defer freeAll(&lists);
     try expectRows(&nested_list_schema, &lists, 0, 5, &.{"null [] [[1 2] null []] [[5]] [[null]]"});
     try expectRows(&nested_list_schema, &lists, 2, 4, &.{"[[1 2] null []] [[5]]"});
+}
+
+test "[unit] - [record]: a repeated field without a label is a list of its values, which are never null" {
+    const schema = [_]metadata.SchemaNode{
+        .{ .name = "schema", .num_children = 2 },
+        .{ .name = "xs", .physical_type = .int32, .repetition = .repeated },
+        .{ .name = "group", .repetition = .optional, .num_children = 1 },
+        .{ .name = "ys", .repetition = .repeated, .num_children = 2 },
+        .{ .name = "a", .physical_type = .int32, .repetition = .required },
+        .{ .name = "bs", .physical_type = .int32, .repetition = .repeated },
+    };
+    var leaves = [_]ColumnChunk{
+        try leafOf(i32, .int32, .{ .def = 1, .rep = 1, .element = 1 }, &.{ 1, 1, 0, 1 }, &.{ 0, 1, 0, 0 }, &.{ 1, 2, 3 }),
+        try leafOf(i32, .int32, .{ .def = 2, .rep = 1, .element = 2 }, &.{ 0, 1, 2, 2 }, &.{ 0, 0, 0, 1 }, &.{ 4, 5 }),
+        try leafOf(i32, .int32, .{ .def = 3, .rep = 2, .element = 3 }, &.{ 0, 1, 3, 3, 2 }, &.{ 0, 0, 0, 2, 1 }, &.{ 6, 7 }),
+    };
+    defer freeAll(&leaves);
+    try expectRows(&schema, &leaves, 0, 3, &.{ "[1 2] [] [3]", "null {[]} {[{4 [6 7]} {5 []}]}" });
+    var plan = try Plan.init(gpa, &schema, leaves.len, .{});
+    defer plan.deinit();
+    for ([_]*const Node{ plan.root.children[0], plan.root.children[1].children[0] }) |list| {
+        try std.testing.expect(!list.nullable and !list.children[0].nullable);
+        try std.testing.expectEqualStrings(list.name, list.children[0].name);
+    }
+    for ([_]metadata.LogicalType{ .list, .map }) |label| {
+        var labelled = schema;
+        labelled[3].logical_type = label;
+        try std.testing.expectError(error.UnsupportedNesting, Plan.init(gpa, &labelled, leaves.len, .{}));
+    }
+}
+
+test "[unit] - [record]: a label that zparq does not know leaves the converted type beside it in force" {
+    var schema = list_schema;
+    var text = [_]metadata.SchemaNode{ .{ .name = "schema", .num_children = 1 }, .{ .name = "t", .physical_type = .byte_array, .repetition = .required } };
+    for ([_]bool{ false, true }) |known| {
+        schema[1].logical_type = .{ .unrecognized = 99 };
+        schema[1].converted_type = if (known) .list else null;
+        text[1].logical_type = .{ .unrecognized = 99 };
+        text[1].converted_type = if (known) .utf8 else null;
+        for ([_][]const metadata.SchemaNode{ &schema, &text }, [_][]const u8{ if (known) "+l" else "+s", if (known) "u" else "z" }) |nodes, format| {
+            var plan = try Plan.init(gpa, nodes, 1, .{});
+            defer plan.deinit();
+            try std.testing.expectEqualStrings(format, plan.root.children[0].format);
+        }
+        const number: metadata.SchemaNode = .{ .name = "n", .physical_type = .int32, .logical_type = .{ .unrecognized = 99 }, .converted_type = if (known) .uint_32 else null };
+        try std.testing.expectEqual(known, isUnsigned(number));
+    }
 }
 
 test "[unit] - [record]: a struct takes its nulls from the validity of a leaf without levels, past a block of entries" {

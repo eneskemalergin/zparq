@@ -6,12 +6,14 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-One change needs action:
+Two changes need action:
 
 - **Read again the FIXED_LEN_BYTE_ARRAY columns that arrow-rs wrote from Arrow dictionaries.** arrow-rs up to 60.0.0 stored a length before each of their values, and versions 0.1.0 to 0.3.0 of zparq could take those lengths for values, without an error.
+- **Read again, as Arrow data, the files whose lists have no LIST annotation.** The Protocol Buffers writer of parquet-java stores repeated fields so by default. Versions 0.1.0 to 0.3.0 gave the elements in place of the lists where every row had exactly one, and failed with `InvalidMetadata` otherwise.
 
 ### Fixed
 
+- **Lists without an annotation** (`readRowGroup`, `RecordBatchReader`): a repeated field outside a LIST or a MAP is a list, and so is a column that has the older annotation LIST beside one that zparq does not know, such as FINITE_VECTOR.
 - **Fixed-width bytes stored with lengths**: a FIXED_LEN_BYTE_ARRAY column whose pages hold a length before each value gives the values without the lengths, whatever the encoding of the page.
 - **Damaged dictionary pages**: a dictionary page of fixed-width values that holds more than its entries fails with `CorruptPage`. Before, zparq ignored the rest. Eight zero bytes stay allowed, since fastparquet 0.0.6 to 0.6.3 wrote them after every dictionary.
 

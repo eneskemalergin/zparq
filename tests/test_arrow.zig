@@ -850,9 +850,11 @@ fn expectFormat(reader: *zparq.Reader, expected: []const u8) !void {
     try std.testing.expectEqualStrings(expected, std.mem.span(record.schema.children.?[5].format.?));
 }
 
-test "[edge] - [Arrow records]: VARIANT, GEOMETRY, GEOGRAPHY, FILE, and FINITE_VECTOR read their physical type" {
+test "[edge] - [Arrow records]: VARIANT, GEOMETRY, GEOGRAPHY, FILE, and unknown labels read the physical type" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
+    try std.testing.expectEqual(.utf8, reader.metadata.schema[6].converted_type.?);
+    reader.metadata.schema[6].converted_type = null;
     const annotations = [_]zparq.LogicalType{
         .{ .variant = null },
         .{ .geometry = null },
