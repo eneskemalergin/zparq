@@ -64,7 +64,7 @@ fn flatByteArrays(reader: *const zparq.Reader, selected: []const usize) ![]const
     var fields: support.Fields = .{ .columns = reader.metadata.columns };
     while (fields.next()) |field| {
         const leaf = field.leaves[0];
-        if (leaf.path.len > 1 or leaf.physical_type != .byte_array or reader.metadata.schema[leaf.node].converted_type == .decimal) continue;
+        if (leaf.path.len > 1 or leaf.max_repetition_level > 0 or leaf.physical_type != .byte_array or reader.metadata.schema[leaf.node].converted_type == .decimal) continue;
         if (selected.len == 0 or std.mem.indexOfScalar(usize, selected, field.number) != null) try found.append(gpa, field.number);
     }
     return found.toOwnedSlice(gpa);

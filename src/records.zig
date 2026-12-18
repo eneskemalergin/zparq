@@ -1801,13 +1801,20 @@ fn labelOf(source: metadata.SchemaNode) ?metadata.LogicalType {
     return if (label == .unrecognized and source.converted_type != null) null else label;
 }
 
+fn isElement(repeated: []const metadata.SchemaNode, list_name: []const u8) bool {
+    const field = repeated[0];
+    if (field.num_children != 1 or repeated.len < 2 or repeated[1].repetition == .repeated or std.mem.eql(u8, field.name, "array")) return true;
+    const suffix = "_tuple";
+    return field.name.len == list_name.len + suffix.len and std.mem.startsWith(u8, field.name, list_name) and std.mem.endsWith(u8, field.name, suffix);
+}
+
 fn parseNode(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, index: *usize, column: *usize, parent_def: u16, parent_rep: u16, role: Role) AssembleError!*Node {
     if (index.* >= schema.len) return error.InvalidSchema;
     const source = schema[index.*];
     if (std.mem.indexOfScalar(u8, source.name, 0) != null) return error.InvalidArray;
     const annotation = labelOf(source);
-    const list = source.isGroup() and (if (annotation) |a| a == .list else source.converted_type == .list);
-    const map = source.isGroup() and (if (annotation) |a| a == .map else source.converted_type == .map);
+    var list = source.isGroup() and (if (annotation) |a| a == .list else source.converted_type == .list);
+    var map = source.isGroup() and (if (annotation) |a| a == .map else source.converted_type == .map or (source.converted_type == .map_key_value and source.num_children == 1));
     const nullable = role == .field and source.repetition == .optional;
     const definition = parent_def + @intFromBool(nullable);
     const node = try allocator.create(Node);
@@ -1822,6 +1829,10 @@ fn parseNode(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, 
         return node;
     }
     index.* += 1;
+    if (map and index.* < schema.len and schema[index.*].num_children == 1) {
+        map = false;
+        list = true;
+    }
     if (source.isGroup()) {
         node.kind = if (list) .list else if (map) .map else .structure;
         node.format = if (list) "+l" else if (map) "+m" else "+s";
@@ -1831,13 +1842,13 @@ fn parseNode(allocator: std.mem.Allocator, schema: []const metadata.SchemaNode, 
         };
         if (list or map) {
             if (source.num_children != 1 or index.* >= schema.len) return error.UnsupportedNesting;
-            const wrapper = schema[index.*];
-            if (wrapper.repetition != .repeated or !wrapper.isGroup() or wrapper.num_children != (if (map) @as(u32, 2) else 1)) return error.UnsupportedNesting;
+            const repeated = schema[index.*];
+            if (repeated.repetition != .repeated or (map and repeated.num_children != 2)) return error.UnsupportedNesting;
             node.children = try allocator.alloc(*Node, 1);
             if (list) {
-                index.* += 1;
-                if (index.* < schema.len and schema[index.*].repetition == .repeated) return error.UnsupportedNesting;
-                node.children[0] = try parseNode(allocator, schema, index, column, definition + 1, parent_rep + 1, .field);
+                const element = isElement(schema[index.*..], source.name);
+                if (!element) index.* += 1;
+                node.children[0] = try parseNode(allocator, schema, index, column, definition + 1, parent_rep + 1, if (element) .element else .field);
             } else {
                 node.children[0] = try parseNode(allocator, schema, index, column, definition + 1, parent_rep + 1, .element);
                 if (node.children[0].children[0].nullable) return error.InvalidSchema;
@@ -3136,6 +3147,39 @@ test "[unit] - [record]: a repeated field without a label is a list of its value
         var labelled = schema;
         labelled[3].logical_type = label;
         try std.testing.expectError(error.UnsupportedNesting, Plan.init(gpa, &labelled, leaves.len, .{}));
+    }
+}
+
+test "[unit] - [record]: older lists and maps have the elements that the rules of the format give them" {
+    const Element = metadata.SchemaNode;
+    const a: Element = .{ .name = "a", .physical_type = .int32, .repetition = .required };
+    const as: Element = .{ .name = "as", .physical_type = .int32, .repetition = .repeated };
+    const Case = struct { nodes: []const Element, label: metadata.ConvertedType = .list, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .nodes = &.{as}, .expected = "null [] [1 2]" },
+        .{ .nodes = &.{ .{ .name = "element", .repetition = .repeated, .num_children = 2 }, a, a }, .expected = "null [] [{1 1} {2 2}]" },
+        .{ .nodes = &.{ .{ .name = "array", .repetition = .repeated, .num_children = 1 }, a }, .expected = "null [] [{1} {2}]" },
+        .{ .nodes = &.{ .{ .name = "xs_tuple", .repetition = .repeated, .num_children = 1 }, a }, .expected = "null [] [{1} {2}]" },
+        .{ .nodes = &.{ .{ .name = "ys_tuple", .repetition = .repeated, .num_children = 1 }, a }, .expected = "null [] [1 2]" },
+        .{ .nodes = &.{ .{ .name = "element", .repetition = .repeated, .num_children = 1 }, a }, .expected = "null [] [1 2]" },
+        .{ .nodes = &.{ .{ .name = "map", .repetition = .repeated, .num_children = 2 }, a, a }, .label = .map_key_value, .expected = "null [] [{1 1} {2 2}]" },
+        .{ .nodes = &.{ .{ .name = "key_value", .repetition = .repeated, .num_children = 1 }, a }, .label = .map, .expected = "null [] [1 2]" },
+        .{ .nodes = &.{ .{ .name = "list", .repetition = .repeated, .num_children = 1 }, as }, .expected = "null [{[]}] [{[1 2]} {[3]}]" },
+        .{ .nodes = &.{ .{ .name = "array", .repetition = .repeated, .num_children = 1, .converted_type = .list }, as }, .expected = "null [[]] [[1 2] [3]]" },
+    };
+    for (cases) |case| {
+        const outer = [_]Element{ .{ .name = "schema", .num_children = 1 }, .{ .name = "xs", .repetition = .optional, .num_children = 1, .converted_type = case.label } };
+        const schema = try std.mem.concat(gpa, Element, &.{ &outer, case.nodes });
+        defer gpa.free(schema);
+        const last = case.nodes[case.nodes.len - 1];
+        const deep = case.nodes.len > 1 and last.repetition == .repeated;
+        var leaves: [2]ColumnChunk = undefined;
+        for (&leaves) |*leaf| leaf.* = if (deep)
+            try leafOf(i32, .int32, .{ .def = 3, .rep = 2, .element = 3 }, &.{ 0, 2, 3, 3, 3 }, &.{ 0, 0, 0, 2, 1 }, &.{ 1, 2, 3 })
+        else
+            try leafOf(i32, .int32, .{ .def = 2, .rep = 1, .element = 2 }, &.{ 0, 1, 2, 2 }, &.{ 0, 0, 0, 1 }, &.{ 1, 2 });
+        defer freeAll(&leaves);
+        try expectRows(schema, leaves[0..@max(1, case.nodes[0].num_children)], 0, 3, &.{case.expected});
     }
 }
 

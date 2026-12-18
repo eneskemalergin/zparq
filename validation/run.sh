@@ -243,10 +243,12 @@ listed() { # TABLE DIR: the files that a table of outcomes records as read by al
 corpus=$(realpath -m -- "$installs/parquet-testing/current") real=$(realpath -m -- "${ZPARQ_REAL_DATA:-$installs/real-data/current}")
 fixtures=("$root"/tests/data/*.parquet "${inputs[@]}")
 # The files of the corpus, or its folder when it is not installed, which then is what a stage misses.
-corpus_files=("$corpus") corpus_read=("$corpus") shapes="$validation/zig-out/shapes/none" shape_files=("$shapes") real_files=("$real/corpus.tsv") real_written=("$real/corpus.tsv")
+corpus_files=("$corpus") corpus_read=("$corpus") corpus_arrow=("$corpus") shapes="$validation/zig-out/shapes/none" shape_files=("$shapes") real_files=("$real/corpus.tsv") real_written=("$real/corpus.tsv")
 if [[ -d $corpus ]]; then
   mapfile -t corpus_files < <(find "$corpus" -name '*.parquet' | LC_ALL=C sort)
   mapfile -t corpus_read < <(listed "$validation/conformance/expected.tsv" "$corpus")
+  # The first two have no Arrow table in zparq, and the last has the UUID type of PyArrow.
+  mapfile -t corpus_arrow < <(printf '%s\n' "${corpus_read[@]}" | grep -v 'incorrect_map_schema\|int96_from_spark\|variant/case-037')
 fi
 # Small files by every installed writer, written once for each version of the script and of the writers.
 if [[ -x ${python[0]} && -x $bin/clickhouse-local ]]; then
@@ -290,6 +292,7 @@ stage paths "$validate" paths "${fixtures[@]}" "${shape_files[@]}" "${corpus_fil
 stage filter "${python[@]}" "$checks/filter_check.py" --validate "$validate" "${fixtures[@]}" "${shape_files[@]}"
 stage arrow "${arrow[@]}" --directory DIR --consumers "${fixtures[@]}"
 stage arrow-shapes "${arrow[@]}" --directory DIR "${shape_files[@]}"
+stage arrow-corpus "${arrow[@]}" --directory DIR "${corpus_arrow[@]}"
 stage write-layout "${written[@]}" layout "${writes[@]}"
 split write-tables "${written[@]}" tables "${writes[@]}" "${fixtures[@]}" "${shape_files[@]}" "${real_written[@]}"
 split write-random "${written[@]}" random --validate "$validate" "${writes[@]}" --seed "$seed" --cases $(( 500 * times ))

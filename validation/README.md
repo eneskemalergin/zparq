@@ -33,7 +33,7 @@ Each kind of file goes through the same few checks.
 
 - **`read-fixtures`, `read-shapes`, `read-corpus`:** zparq reads each column whole, and parquet-rs and PyArrow must read the same values, nulls, and levels (`checks/read_check.py`). A shape or a file of the corpus must keep the outcome that `shapes/expected.tsv` or `conformance/expected.tsv` records.
 - **`paths`:** every other way to read a file gives what the whole columns hold, or fails as they do: from memory and from the file, dense, by cursors, and as records of any size (`validate paths`).
-- **`arrow`, `arrow-shapes`:** zparq's Arrow streams hold what PyArrow reads, in each layout of byte arrays, and so do its IPC streams and files, in both directions. DuckDB and Polars read the streams of the fixtures as well (`checks/arrow_check.py`).
+- **`arrow`, `arrow-shapes`, `arrow-corpus`:** zparq's Arrow streams hold what PyArrow reads, in each layout of byte arrays, and so do its IPC streams and files, in both directions. DuckDB and Polars read the streams of the fixtures as well (`checks/arrow_check.py`).
 - **`filter`:** a filtered read leaves out no row that PyArrow keeps, and the others are those of the file (`checks/filter_check.py`).
 - **`foreign`:** 800 random files through all of the above. Where PyArrow and parquet-rs fail, the table that was written decides.
 

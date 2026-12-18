@@ -11,6 +11,12 @@ Two changes need action:
 - **Read again the FIXED_LEN_BYTE_ARRAY columns that arrow-rs wrote from Arrow dictionaries.** arrow-rs up to 60.0.0 stored a length before each of their values, and versions 0.1.0 to 0.3.0 of zparq could take those lengths for values, without an error.
 - **Read again, as Arrow data, the files whose lists have no LIST annotation.** The Protocol Buffers writer of parquet-java stores repeated fields so by default. Versions 0.1.0 to 0.3.0 gave the elements in place of the lists where every row had exactly one, and failed with `InvalidMetadata` otherwise.
 
+### Added
+
+- **Older lists and maps** (`readRowGroup`, `RecordBatchReader`): zparq reads the forms of older writers by the rules of the format.
+  - Lists stored in two levels are read. The Avro writer of parquet-java still stores them so by default.
+  - A group with the annotation MAP_KEY_VALUE is a map, and a map without values is a list of its keys.
+
 ### Fixed
 
 - **Lists without an annotation** (`readRowGroup`, `RecordBatchReader`): a repeated field outside a LIST or a MAP is a list, and so is a column that has the older annotation LIST beside one that zparq does not know, such as FINITE_VECTOR.

@@ -36,7 +36,7 @@ The file is valid, but it uses something zparq does not read or write. [Coverage
 - `Encrypted`: Parquet modular encryption, whether the whole file is encrypted (it ends in `PARE`) or only some column chunks.
 - `ExternalColumnChunk`: a column chunk stored in another file.
 - `UnsupportedEncoding`, `UnsupportedCompression`, `UnsupportedPage`, `UnsupportedPhysicalType`: an encoding, codec, page type, or physical type that zparq does not decode.
-- `UnsupportedLogicalType`, `UnsupportedNesting`: an annotation that zparq does not convert, a legacy list shape, or a repeated leaf given to a call that takes only flat ones.
+- `UnsupportedLogicalType`, `UnsupportedNesting`: an annotation that zparq does not convert, a LIST or a MAP that is not built like one, or a repeated leaf given to a call that takes only flat ones.
 - `DictionaryUnsupported`, `ViewUnsupported`, `UnsupportedPredicate`: a `RecordBatchReader` option or filter term asks for something its field cannot give ([Record batches](Record-Batches#byte-arrays-as-dictionaries-or-views), [Filters and pruning](Filters-and-Pruning#terms)).
 - `UnsupportedType`: a type that a writer does not write, or that the Arrow import or Arrow IPC does not handle.
 - `DictionaryReplacement`: an IPC file asked to hold a second, different dictionary for a field.

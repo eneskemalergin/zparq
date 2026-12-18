@@ -34,7 +34,7 @@ Reading a column gives physical values, whatever the annotation. The annotation 
 | FLOAT16                | yes      | yes        |
 | LIST                   | yes      | yes        |
 | MAP                    | yes      | yes        |
-| legacy two-level lists | no       | no         |
+| legacy two-level lists | yes      | no         |
 | ENUM                   | yes      | yes        |
 | UUID                   | yes      | no         |
 | JSON                   | yes      | yes        |
@@ -47,7 +47,10 @@ Reading a column gives physical values, whatever the annotation. The annotation 
 | FINITE_VECTOR          | as LIST  | no         |
 
 - ENUM and JSON read as UTF-8 strings, and BSON as binary. They are written from UTF-8 values, which are checked, and from bytes. Arrow has no ENUM or BSON type, so an Arrow field names them with the extension `parquet.enum` or `parquet.bson`; JSON takes `arrow.json`. An ENUM, JSON, or BSON annotation on a column that is not BYTE_ARRAY fails with `error.InvalidSchema`.
-- A repeated field outside a LIST or a MAP is a list, in which neither the list nor its elements are null. The Protocol Buffers writer of parquet-java stores lists so by default.
+- Lists and maps of older writers are read by the format's rules for them:
+  - A LIST in two levels has elements that are never null. The Avro writer of parquet-java stores lists so by default.
+  - A repeated field outside a LIST or a MAP is a list, in which neither the list nor its elements are null. The Protocol Buffers writer of parquet-java stores lists so by default.
+  - MAP_KEY_VALUE counts as MAP, and a MAP without values is a list of its keys.
 - VARIANT, GEOMETRY, GEOGRAPHY, and FILE read their physical type. Their own meaning is not read yet, and a group with the VARIANT annotation is a struct.
 - An unrecognized annotation does not fail a read. The older ConvertedType counts where the file has one beside it, which makes a FINITE_VECTOR column a list. Without one, the column reads its physical type, and a group is a struct. Arrow export follows the same rule.
 - A UUID annotation on FIXED_LEN_BYTE_ARRAY(16) reads as fixed-size binary of 16 bytes (`w:16`). On any other physical type the column reads its physical type.

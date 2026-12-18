@@ -70,7 +70,7 @@ struct format=+s rows=4
 - Integers keep their width and sign. A Parquet INT32 annotated as an unsigned 8-bit integer leaves as `C`, not as a 32-bit value.
 - A timestamp adjusted to UTC leaves with the zone `UTC` (`tsu:UTC`). One that is not adjusted has no zone (`tsn:`). A file's own zone name is not restored, and neither is arbitrary Arrow schema metadata.
 - Decimals leave as Decimal128 and must fit its precision. FLOAT16 leaves as `e`. INT96 timestamps leave as nanoseconds and must fit an `i64`.
-- A legacy two-level list fails with `UnsupportedNesting`, and an annotation with no Arrow conversion fails with `UnsupportedLogicalType`. Neither returns raw values as if they were something else. [Coverage](Coverage#logical-types) lists which annotations convert; the ones it marks as physical are read as their physical type.
+- A LIST or a MAP without a repeated field fails with `UnsupportedNesting`, and an annotation with no Arrow conversion fails with `UnsupportedLogicalType`. Neither returns raw values as if they were something else. [Coverage](Coverage#logical-types) lists which annotations convert; the ones it marks as physical are read as their physical type.
 
 ## Into zparq
 

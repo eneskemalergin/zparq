@@ -165,7 +165,7 @@ Not supported:
 
 - Parquet modular encryption, refused with a named error.
 - Bloom filters, ignored when reading and not written.
-- INTERVAL columns, legacy two-level lists, and decimal256 arrays outside Arrow IPC.
+- INTERVAL columns, and decimal256 arrays outside Arrow IPC.
 - Remote object stores, and query or compute features.
 - Targets other than Linux x86_64.
 

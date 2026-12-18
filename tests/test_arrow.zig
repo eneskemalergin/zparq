@@ -884,7 +884,7 @@ test "[failure] - [Arrow records]: JSON, ENUM, and BSON on a non-byte-array colu
     try std.testing.expectError(error.InvalidSchema, zparq.readRowGroup(gpa, &reader, 0));
 }
 
-test "[failure] - [Arrow records]: refuses unsupported group annotations and legacy list shapes" {
+test "[failure] - [Arrow records]: refuses unsupported group annotations and a list without a repeated field" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
     defer reader.deinit();
     const schema = reader.metadata.schema;
