@@ -6,6 +6,14 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+One change needs action:
+
+- **Read again the FIXED_LEN_BYTE_ARRAY columns that arrow-rs wrote from Arrow dictionaries.** arrow-rs up to 60.0.0 stored a length before each of their values, and versions 0.1.0 to 0.3.0 of zparq could take those lengths for values, without an error.
+
+### Fixed
+
+- **Fixed-width bytes stored with lengths**: a FIXED_LEN_BYTE_ARRAY column whose pages hold a length before each value gives the values without the lengths, whatever the encoding of the page.
+
 ## [0.3.0] - 2026-12-17
 
 zparq reads ranges of rows and single nested columns, opens Parquet files inside other files, and compresses the files that it writes. Reading and writing take less time and less memory. Values are the same as in 0.2.0, except where a fault below is fixed. Some names and errors changed, so code may need edits before it compiles.

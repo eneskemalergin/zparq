@@ -157,6 +157,7 @@ const Cursor = struct {
     body: []const u8 = &.{},
     pos: usize = 0,
     plain_bits: bool = false,
+    has_lengths: bool = false,
     present_done: usize = 0,
     present_total: usize = 0,
     indices: ?encodings.RleDecoder = null,
@@ -196,6 +197,8 @@ const Counts = struct {
 };
 
 const count_step = 4096;
+
+const length_size = 4;
 
 fn reserveChunk(ctx: Context, batch: *ColumnChunk, entries: usize) Error!void {
     const allocator = ctx.allocator;
@@ -294,6 +297,7 @@ fn decodeDictionary(ctx: Context, header: metadata.PageHeader, payload: []const 
         const width = widthOf(ctx.column) orelse return error.UnsupportedPhysicalType;
         const len = std.math.mul(usize, count, width) catch return error.CorruptPage;
         if (len > values.items.len) return error.CorruptPage;
+        if (physical == .fixed_len_byte_array and holdsLengths(values.items, count, width)) try dropLengths(values.items[0..len], values.items, width);
         values.items.len = len;
     }
     scratch.dict_count = count;
@@ -316,7 +320,7 @@ fn startDataPage(ctx: Context, cursor: *Cursor, header: metadata.PageHeader, pay
             cursor.left = n;
             if (cursor.window) |*window| {
                 cursor.values_at = pos;
-                try window.reach(ctx.scratch_allocator, buffer, ctx.stored.?, pos, 1);
+                try window.reach(ctx.scratch_allocator, buffer, ctx.stored.?, pos, length_size);
                 try beginValues(ctx, cursor, window.held(buffer, pos), info.encoding);
             } else try beginValues(ctx, cursor, body[pos..], info.encoding);
         },
@@ -368,7 +372,8 @@ noinline fn reachValues(step: Step, present: usize) Error!void {
     try keepLent(step);
     if (cursor.encoding == .plain) {
         const width = widthOf(step.ctx.column) orelse return;
-        return moveWindow(step, cursor.pos, std.math.mul(usize, present, width) catch return error.CorruptPage);
+        const stride = if (cursor.has_lengths) width + length_size else width;
+        return moveWindow(step, cursor.pos, std.math.mul(usize, present, stride) catch return error.CorruptPage);
     }
     if (present == 0) return;
     const decoder = try indexDecoder(step);
@@ -426,7 +431,7 @@ fn checkEncoding(physical: metadata.PhysicalType, encoding: metadata.Encoding) E
         .float, .double => encoding == .plain or encoding == .plain_dictionary or encoding == .rle_dictionary or encoding == .byte_stream_split,
         .int96 => encoding == .plain or encoding == .plain_dictionary or encoding == .rle_dictionary,
         .byte_array => encoding == .plain or encoding == .plain_dictionary or encoding == .rle_dictionary or encoding == .delta_length_byte_array or encoding == .delta_byte_array,
-        .fixed_len_byte_array => encoding == .plain or encoding == .plain_dictionary or encoding == .rle_dictionary or encoding == .delta_byte_array or encoding == .byte_stream_split,
+        .fixed_len_byte_array => encoding == .plain or encoding == .plain_dictionary or encoding == .rle_dictionary or encoding == .delta_length_byte_array or encoding == .delta_byte_array or encoding == .byte_stream_split,
         _ => return error.UnsupportedPhysicalType,
     };
     if (!supported) return error.UnsupportedEncoding;
@@ -500,16 +505,48 @@ fn beginValues(ctx: Context, cursor: *Cursor, body: []const u8, encoding: metada
             var suffixes = cursor.lengths;
             cursor.data_pos = prefix_end + try suffixes.skipAll(i32);
         },
-        .plain => cursor.plain_bits = column.physical_type == .boolean,
+        .plain => {
+            cursor.plain_bits = column.physical_type == .boolean;
+            cursor.has_lengths = column.physical_type == .fixed_len_byte_array and try findLengths(ctx, cursor);
+        },
         .plain_dictionary, .rle_dictionary => if (body.len > 0 and body[0] > encodings.max_bit_width) return error.CorruptPage,
         .byte_stream_split => {
-            cursor.present_total = cursor.left;
-            if (column.max_definition_level > 0) cursor.present_total = try countLevels(ctx, cursor.def, cursor.left, column.max_definition_level, column.max_definition_level);
+            cursor.present_total = try countPresent(ctx, cursor);
             const total_bytes = std.math.mul(usize, cursor.present_total, widthOf(column) orelse 0) catch return error.CorruptPage;
             if (total_bytes != body.len) return error.CorruptPage;
         },
         else => {},
     }
+}
+
+fn findLengths(ctx: Context, cursor: *const Cursor) Error!bool {
+    const width = widthOf(ctx.column) orelse return false;
+    if (cursor.body.len < length_size or !hasLength(cursor.body, width)) return false;
+    const count = try countPresent(ctx, cursor);
+    const window = cursor.window orelse return holdsLengths(cursor.body, count, width);
+    return window.size - cursor.values_at == count * (width + length_size);
+}
+
+fn holdsLengths(body: []const u8, count: usize, width: usize) bool {
+    const stride = width + length_size;
+    return count > 0 and body.len == count * stride and hasLength(body, width) and hasLength(body[body.len - stride ..], width);
+}
+
+fn hasLength(entry: []const u8, width: usize) bool {
+    return std.mem.readInt(u32, entry[0..length_size], .little) == width;
+}
+
+fn dropLengths(out: []u8, stored: []const u8, width: usize) Error!void {
+    for (0..out.len / width) |i| {
+        const entry = stored[i * (width + length_size) ..][0 .. width + length_size];
+        if (!hasLength(entry, width)) return error.CorruptPage;
+        @memmove(out[i * width ..][0..width], entry[length_size..]);
+    }
+}
+
+fn countPresent(ctx: Context, cursor: *const Cursor) Error!usize {
+    const level = ctx.column.max_definition_level;
+    return if (level == 0) cursor.left else countLevels(ctx, cursor.def, cursor.left, level, level);
 }
 
 fn countLevels(ctx: Context, levels: Levels, n: usize, max_level: u16, value: u16) Error!usize {
@@ -696,7 +733,7 @@ noinline fn lendValues(step: Step, counts: Counts) Error!bool {
     const batch = step.batch;
     const cursor = step.cursor;
     try keepLent(step);
-    if (!step.ctx.borrow_values or cursor.encoding != .plain or counts.slots != counts.present or batch.value_count != 0) return false;
+    if (!step.ctx.borrow_values or cursor.encoding != .plain or cursor.has_lengths or counts.slots != counts.present or batch.value_count != 0) return false;
     const width = widthOf(step.ctx.column) orelse return false;
     const len = std.math.mul(usize, counts.present, width) catch return error.CorruptPage;
     if (len > cursor.body.len - cursor.pos) return error.CorruptPage;
@@ -849,10 +886,14 @@ fn fixedStep(step: Step, counts: Counts, validity: ?BitRange) Error!void {
     const region = try addSlice(ctx.allocator, &batch.value_bytes, slots * width);
     switch (cursor.encoding) {
         .plain => {
-            const len = std.math.mul(usize, present, width) catch return error.CorruptPage;
+            const stride = if (cursor.has_lengths) width + length_size else width;
+            const len = std.math.mul(usize, present, stride) catch return error.CorruptPage;
             if (len > cursor.body.len - cursor.pos) return error.CorruptPage;
-            scatterFixed(width, region, cursor.body[cursor.pos..][0..len], validity);
+            const stored = cursor.body[cursor.pos..][0..len];
             cursor.pos += len;
+            if (!cursor.has_lengths) return scatterFixed(width, region, stored, validity);
+            try dropLengths(region[0 .. present * width], stored, width);
+            if (validity) |range| expandDense(region, width, present, slots, range);
         },
         .delta_binary_packed => {
             switch (batch.physical_type) {
@@ -869,12 +910,12 @@ fn fixedStep(step: Step, counts: Counts, validity: ?BitRange) Error!void {
             }
         },
         .plain_dictionary, .rle_dictionary => try gatherDictionary(step, region, width, present, validity),
-        .delta_byte_array => {
+        .delta_length_byte_array, .delta_byte_array => {
             if (batch.physical_type != .fixed_len_byte_array) return error.UnsupportedEncoding;
             const temp = &ctx.shared.temp_bytes;
             temp.clearRetainingCapacity();
             try ctx.shared.temp_ends.resize(ctx.scratch_allocator, present);
-            try deltaArrays(step, temp, ctx.shared.temp_ends.items);
+            try storedArrays(step, ctx.shared.temp_ends.items, temp);
             for (ctx.shared.temp_ends.items, 1..) |end, count| if (end != count * width) return error.CorruptPage;
             @memcpy(region[0..temp.items.len], temp.items);
             if (validity) |range| expandDense(region, width, present, slots, range);
@@ -1971,6 +2012,60 @@ test "[unit] - [borrowed values]: a PLAIN step lends the page's values and a lat
 const three_entries = [_]u8{ 2, 0, 0, 0, 'a', 'b', 0, 0, 0, 0, 3, 0, 0, 0, 'c', 'd', 'e' };
 const three_entries_header = dictionaryHeader(3, .plain, three_entries.len);
 
+fn fixedPages(nullable: bool, width: u32) TestPages {
+    var pages: TestPages = .of(.fixed_len_byte_array, nullable, false);
+    pages.column.type_length = @intCast(width);
+    pages.batch.type_length = width;
+    return pages;
+}
+
+test "[unit] - [fixed-width values]: lengths before the values are no part of them, in every kind of page" {
+    const levels = sizedLevels(&levelRun(1, 2) ++ levelRun(0, 1) ++ levelRun(1, 1));
+    const entries = [_]u8{ 4, 0, 0, 0, 4, 0, 0, 0 } ++ [_]u8{ 4, 0, 0, 0, 'A', 'B', 'C', 'D' } ++ [_]u8{ 4, 0, 0, 0, 'w', 'x', 'y', 'z' };
+    const delta_lengths = [_]u8{ 0x80, 0x01, 4, 3, 8, 0, 0, 0, 0, 0 } ++ [_]u8{ 4, 0, 0, 0 } ++ "ABCDwxyz";
+    const indices = [_]u8{ 2, 3, 0b00_10_01_00, 0 };
+    const dense = "\x04\x00\x00\x00ABCDwxyz";
+    const spaced = "\x04\x00\x00\x00ABCD\x00\x00\x00\x00wxyz";
+    const Page = struct { encoding: metadata.Encoding, body: []const u8 };
+    const forms = [_]Page{ .{ .encoding = .plain, .body = &entries }, .{ .encoding = .delta_length_byte_array, .body = delta_lengths }, .{ .encoding = .rle_dictionary, .body = &indices } };
+    for (forms) |form| for (1..5) |step| for ([_]bool{ false, true }) |nullable| {
+        var pages = fixedPages(nullable, 4);
+        defer pages.deinit(gpa);
+        pages.borrow_values = true;
+        if (form.encoding == .rle_dictionary) try pages.readDictionary(gpa, dictionaryHeader(3, .plain, entries.len), &entries);
+        const body = try std.mem.concat(gpa, u8, &.{ if (nullable) &levels else "", form.body });
+        defer gpa.free(body);
+        try pages.read(gpa, dataHeader(if (nullable) 4 else 3, form.encoding, body.len), body, step);
+        try std.testing.expectEqualSlices(u8, if (nullable) spaced else dense, pages.batch.valueBytes());
+    };
+}
+
+test "[failure] - [fixed-width values]: a length that is not the width is corrupt" {
+    const entries = [_]u8{ 2, 0, 0, 0, 'a', 'b' } ++ [_]u8{ 3, 0, 0, 0, 'c', 'd' } ++ [_]u8{ 2, 0, 0, 0, 'e', 'f' };
+    var pages = fixedPages(false, 2);
+    defer pages.deinit(gpa);
+    try std.testing.expectError(error.CorruptPage, pages.readDictionary(gpa, dictionaryHeader(3, .plain, entries.len), &entries));
+    try std.testing.expectError(error.CorruptPage, pages.read(gpa, dataHeader(3, .plain, entries.len), &entries, 3));
+    const delta_lengths = [_]u8{ 0x80, 0x01, 4, 2, 6, 0, 0, 0, 0, 0 } ++ "abcdef";
+    try std.testing.expectError(error.CorruptPage, pages.read(gpa, dataHeader(2, .delta_length_byte_array, delta_lengths.len), delta_lengths, 2));
+}
+
+test "[edge] - [fixed-width values]: values that look like a length stay values" {
+    var pages = fixedPages(false, 1);
+    defer pages.deinit(gpa);
+    const padded = [_]u8{ 1, 0 } ++ fastparquet_padding;
+    try pages.read(gpa, dataHeader(2, .plain, padded.len), &padded, 2);
+    try std.testing.expectEqualSlices(u8, padded[0..2], pages.batch.valueBytes());
+
+    var wide = fixedPages(false, 4);
+    defer wide.deinit(gpa);
+    const widths = [_]u8{ 4, 0, 0, 0 } ** 2;
+    try wide.read(gpa, dataHeader(2, .plain, widths.len), &widths, 2);
+    try std.testing.expectEqualSlices(u8, &widths, wide.batch.valueBytes());
+    try wide.readDictionary(gpa, dictionaryHeader(2, .plain, widths.len + fastparquet_padding.len), &(widths ++ fastparquet_padding));
+    try std.testing.expectEqualSlices(u8, &widths, wide.scratch.dict_values.items);
+}
+
 fn readWindow(pages: *TestPages, allocator: std.mem.Allocator, step: usize) Error!void {
     const indices_0_2_1 = [_]u8{ 2, 3, 24, 0 };
     const third_is_null = sizedLevels(&(levelRun(1, 2) ++ levelRun(0, 1) ++ levelRun(1, 1))) ++ indices_0_2_1;
@@ -2121,23 +2216,28 @@ test "[unit] - [page reader]: a seek reads the index and dictionary pages before
     }
 }
 
-test "[unit] - [page reader]: a large Snappy page is never held whole, stored or decompressed" {
+fn writeOnePage(dir: std.Io.Dir, name: []const u8, values: *const ColumnChunk) !std.Io.File {
     const writer_mod = @import("writer.zig");
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const field: writer_mod.Field = .{ .name = "v", .physical_type = values.physical_type, .type_length = values.type_length, .nullable = false };
+    var writer = try writer_mod.Writer.init(gpa, &out.writer, &.{field}, .{ .compression = .snappy, .dictionary = .off, .max_page_rows = values.len });
+    defer writer.deinit();
+    try writer.writeBatch(&.{.{ .batch = values, .offset = 0, .len = values.len }});
+    try writer.finish();
+    try dir.writeFile(std.testing.io, .{ .sub_path = name, .data = out.written() });
+    return dir.openFile(std.testing.io, name, .{});
+}
+
+test "[unit] - [page reader]: a large Snappy page is never held whole, stored or decompressed" {
     const rows = 40_000;
-    var values: reader_mod.ColumnChunk = .{ .physical_type = .int64, .len = rows, .value_count = rows, .row_count = rows };
+    var values: ColumnChunk = .{ .physical_type = .int64, .len = rows, .value_count = rows, .row_count = rows };
     defer values.deinit(gpa);
     var prng: std.Random.DefaultPrng = .init(1);
     prng.random().bytes(try values.value_bytes.addManyAsSlice(gpa, rows * 8));
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    defer out.deinit();
-    var writer = try writer_mod.Writer.init(gpa, &out.writer, &.{.{ .name = "v", .physical_type = .int64, .nullable = false }}, .{ .compression = .snappy, .max_page_rows = rows });
-    defer writer.deinit();
-    try writer.writeBatch(&.{.{ .batch = &values, .offset = 0, .len = rows }});
-    try writer.finish();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "page.parquet", .data = out.written() });
-    const file = try tmp.dir.openFile(std.testing.io, "page.parquet", .{});
+    const file = try writeOnePage(tmp.dir, "page.parquet", &values);
     defer file.close(std.testing.io);
     var reader = try reader_mod.openFile(gpa, std.testing.io, file, .{});
     defer reader.deinit();
@@ -2151,4 +2251,33 @@ test "[unit] - [page reader]: a large Snappy page is never held whole, stored or
         try std.testing.expect(pages.scratch.decompressed.capacity <= snappy.window_capacity and reader.shared.stored.capacity <= piece_bytes);
     }
     try std.testing.expectEqual(@as(usize, rows), read);
+}
+
+test "[unit] - [page reader]: a large Snappy page leaves out the lengths before its fixed-width values" {
+    const rows = 40_000;
+    var stored: ColumnChunk = .{ .physical_type = .fixed_len_byte_array, .type_length = 12, .len = rows, .value_count = rows, .row_count = rows };
+    defer stored.deinit(gpa);
+    for (0..rows) |i| {
+        try stored.value_bytes.appendSlice(gpa, &.{ 8, 0, 0, 0 });
+        try stored.value_bytes.appendSlice(gpa, std.mem.asBytes(&std.mem.nativeToLittle(u64, i)));
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try writeOnePage(tmp.dir, "lengths.parquet", &stored);
+    defer file.close(std.testing.io);
+    var reader = try reader_mod.openFile(gpa, std.testing.io, file, .{});
+    defer reader.deinit();
+
+    var pages = try PageReader.init(&reader, 0, 0);
+    defer pages.deinit();
+    pages.chunk.column.type_length = 8;
+    var read: u64 = 0;
+    while (pages.pending() > 0) {
+        try pages.readWindow(testLimits(&reader.shared), 1000);
+        const values = pages.batch.valueBytes();
+        for (0..pages.batch.len) |i| try std.testing.expectEqual(read + i, std.mem.readInt(u64, values[8 * i ..][0..8], .little));
+        read += pages.batch.len;
+        try std.testing.expect(pages.scratch.decompressed.capacity <= snappy.window_capacity);
+    }
+    try std.testing.expectEqual(@as(u64, rows), read);
 }
