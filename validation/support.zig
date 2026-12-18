@@ -53,7 +53,7 @@ pub const Arguments = struct {
     pub fn take(args: *Arguments, comptime T: type) Error!T {
         if (@typeInfo(T) == .@"struct" and !@hasDecl(T, "parse")) {
             var taken: T = undefined;
-            inline for (@typeInfo(T).@"struct".fields) |field| @field(taken, field.name) = try args.take(field.type);
+            inline for (comptime std.meta.fieldNames(T)) |field| @field(taken, field) = try args.take(@FieldType(T, field));
             return taken;
         }
         const word = args.next() orelse return error.Usage;
@@ -82,9 +82,9 @@ pub const Arguments = struct {
                 try others.append(args.arena, word);
                 continue;
             };
-            inline for (@typeInfo(T).@"struct".fields) |field| {
-                if (names(name, field.name)) {
-                    try args.set(&@field(found, field.name));
+            inline for (comptime std.meta.fieldNames(T)) |field| {
+                if (names(name, field)) {
+                    try args.set(&@field(found, field));
                     break;
                 }
             } else return error.Usage;

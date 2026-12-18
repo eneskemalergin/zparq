@@ -1238,12 +1238,12 @@ const Builder = struct {
     }
 
     fn structs(builder: *Builder, comptime T: type, items: []const T) BuildError!usize {
-        const fields = @typeInfo(T).@"struct".fields;
+        const fields = comptime std.meta.fieldNames(T);
         try builder.pad(8, std.math.mul(usize, items.len, 8 * fields.len) catch return error.Overflow);
         var i = items.len;
         while (i > 0) {
             i -= 1;
-            inline for (1..fields.len + 1) |back| _ = try builder.scalar(@as(i64, @field(items[i], fields[fields.len - back].name)));
+            inline for (1..fields.len + 1) |back| _ = try builder.scalar(@as(i64, @field(items[i], fields[fields.len - back])));
         }
         return builder.scalar(std.math.cast(u32, items.len) orelse return error.Overflow);
     }
@@ -1327,11 +1327,11 @@ const Vector = struct {
 };
 
 fn readStructs(comptime T: type, allocator: std.mem.Allocator, vector: Vector) (ParseError || error{OutOfMemory})![]T {
-    const fields = @typeInfo(T).@"struct".fields;
+    const fields = comptime std.meta.fieldNames(T);
     try vector.requireExtent(8 * fields.len);
     const items = try allocator.alloc(T, vector.count);
     for (items, 0..) |*item, i| inline for (fields, 0..) |field, k| {
-        @field(item, field.name) = std.mem.readInt(i64, vector.bytes[vector.start + 8 * (fields.len * i + k) ..][0..8], .little);
+        @field(item, field) = std.mem.readInt(i64, vector.bytes[vector.start + 8 * (fields.len * i + k) ..][0..8], .little);
     };
     return items;
 }

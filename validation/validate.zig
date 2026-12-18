@@ -673,7 +673,7 @@ test "[unit] - [part]: a sweep's parts have each case once" {
 
 test "[unit] - [sweeps]: the points of a sweep rise, and the seeds reach all of them" {
     for (1..50) |size| for (1..size + 1) |points| {
-        var reached: std.StaticBitSet(50) = .initEmpty();
+        var reached: std.StaticBitSet(50) = .empty;
         for (0..size) |seed| {
             var previous: ?usize = null;
             for (0..points) |point| {
