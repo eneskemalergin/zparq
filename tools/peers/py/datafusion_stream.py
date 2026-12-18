@@ -1,11 +1,10 @@
 """DataFusion stream adapter: read_parquet into batches of 65,536 rows.
 
-The batches come from the DataFrame's Arrow C Stream, read by pyarrow. One
-partition unless --default-threads, which keeps DataFusion's default (one
-partition per CPU). DataFusion reads strings as string views by default, and
-that default is kept.
+The batches come from the DataFrame's Arrow C Stream, read by pyarrow, in one
+partition, which takes one thread. DataFusion reads strings as string views by
+default, and that default is kept.
 
-    peer-python datafusion_stream.py [--digest] [--default-threads] [--columns A,B] FILE
+    peer-python datafusion_stream.py [--digest] [--columns A,B] FILE
 """
 
 import os
@@ -21,9 +20,7 @@ from stream_common import BATCH_ROWS, Consumer, file_order, parse_args  # noqa: 
 
 def main():
     args = parse_args(sys.argv[1:], __doc__)
-    config = SessionConfig().with_batch_size(BATCH_ROWS)
-    if not args.default_threads:
-        config = config.with_target_partitions(1)
+    config = SessionConfig().with_batch_size(BATCH_ROWS).with_target_partitions(1)
     frame = SessionContext(config).read_parquet(args.path)
     names = file_order(frame.schema().names, args.columns)
     if args.columns is not None:

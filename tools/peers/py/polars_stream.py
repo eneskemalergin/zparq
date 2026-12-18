@@ -2,11 +2,10 @@
 
 The batches come from LazyFrame.sink_batches, the streaming API that calls a
 function with each ready DataFrame; each DataFrame is handed to Arrow as a
-pyarrow table and split into its batches. One thread unless --default-threads,
-which keeps Polars' own default (one thread per CPU). The thread limit is read
-from the environment when Polars loads, so it is set before the import.
+pyarrow table and split into its batches. The limit of one thread is read from
+the environment when Polars loads, so it is set before the import.
 
-    peer-python polars_stream.py [--digest] [--default-threads] [--columns A,B] [--rows A:B,C:D] FILE
+    peer-python polars_stream.py [--digest] [--columns A,B] [--rows A:B,C:D] FILE
 """
 
 import os
@@ -14,8 +13,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-if "--default-threads" not in sys.argv:
-    os.environ["POLARS_MAX_THREADS"] = "1"
+os.environ["POLARS_MAX_THREADS"] = "1"
 
 import polars as pl  # noqa: E402
 

@@ -5,10 +5,6 @@ edition = "2021"
 publish = false
 
 [[bin]]
-name = "parquet-rs-scan"
-path = "src/bin/parquet-rs-scan.rs"
-
-[[bin]]
 name = "parquet-rs-dump"
 path = "src/bin/parquet-rs-dump.rs"
 

@@ -1,11 +1,9 @@
-"""DuckDB stream adapter: read_parquet into Arrow record batches of 65,536 rows.
+"""DuckDB stream adapter: read_parquet into Arrow record batches of 65,536 rows, with one thread.
 
-DuckDB opens the path itself. One thread unless --default-threads, which keeps
-DuckDB's default (one thread per CPU). The batches come from
-to_arrow_reader, the Arrow export of the Python client. See stream_common.py
-for the output.
+DuckDB opens the path itself. The batches come from to_arrow_reader, the Arrow
+export of the Python client. See stream_common.py for the output.
 
-    peer-python duckdb_stream.py [--digest] [--default-threads] [--columns A,B] [--rows A:B,C:D] FILE
+    peer-python duckdb_stream.py [--digest] [--columns A,B] [--rows A:B,C:D] FILE
 """
 
 import os
@@ -25,8 +23,7 @@ def quote(name):
 def main():
     args = parse_args(sys.argv[1:], __doc__, rows=True)
     con = duckdb.connect()
-    if not args.default_threads:
-        con.execute("SET threads = 1")
+    con.execute("SET threads = 1")
     names = file_order([row[0] for row in con.execute("DESCRIBE SELECT * FROM read_parquet(?)", [args.path]).fetchall()], args.columns)
     sql = f"SELECT {', '.join(quote(name) for name in names)} FROM read_parquet(?)"
     if args.rows:

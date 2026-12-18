@@ -4,10 +4,9 @@
 // instead (the lines of stream_common.py): the same bytes as zparq-stream's
 // --digest output.
 //
-//   arrow-cpp-stream [--digest] [--default-threads] [--columns A,B,...] FILE
+//   arrow-cpp-stream [--digest] [--columns A,B,...] FILE
 //
-// Flat columns only. One thread unless --default-threads, which turns on the
-// reader's multithreaded mode as pyarrow's read_table does.
+// Flat columns only, and one thread.
 
 #include <arrow/api.h>
 #include <arrow/io/file.h>
@@ -121,15 +120,12 @@ void add_column(const arrow::Array& array, FieldDigest& field) {
 
 int main(int argc, char** argv) {
   bool digest = false;
-  bool default_threads = false;
   std::string columns;
   std::string path;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--digest") {
       digest = true;
-    } else if (arg == "--default-threads") {
-      default_threads = true;
     } else if (arg == "--columns" && i + 1 < argc) {
       columns = argv[++i];
     } else {
@@ -137,7 +133,7 @@ int main(int argc, char** argv) {
     }
   }
   if (path.empty()) {
-    std::cerr << "usage: arrow-cpp-stream [--digest] [--default-threads] [--columns A,B] FILE\n";
+    std::cerr << "usage: arrow-cpp-stream [--digest] [--columns A,B] FILE\n";
     return 2;
   }
   try {
@@ -146,7 +142,7 @@ int main(int argc, char** argv) {
     parquet::arrow::FileReaderBuilder builder;
     if (!builder.Open(input, properties).ok()) return 1;
     auto reader = builder.Build().ValueOrDie();
-    reader->set_use_threads(default_threads);
+    reader->set_use_threads(false);
     reader->set_batch_size(kBatchRows);
 
     std::shared_ptr<arrow::Schema> file_schema;

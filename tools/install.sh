@@ -20,7 +20,7 @@ source "$TOOLS_DIR/versions.sh"
 # shellcheck source=tools/recipes.sh
 source "$TOOLS_DIR/recipes.sh"
 
-HELPERS=(fetch fetch_rpms extract_rpms adapter_files copy_adapter smoke_run smoke_scanner pyarrow_dir peer_python stream_smoke_run zig_parquet_zig)
+HELPERS=(fetch fetch_rpms extract_rpms adapter_files copy_adapter pyarrow_dir peer_python stream_smoke_run zig_parquet_zig)
 
 known_peer() { local p; for p in "${PEERS[@]}"; do [[ $p == "$1" ]] && return 0; done; return 1; }
 

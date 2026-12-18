@@ -24,23 +24,6 @@ ZIG_PARQUET_SHA256=2809f202f7eed7096ceb04398bbd5d8282e985a3feb42471343989458a02b
 # The Zig release that builds zig-parquet and its adapter. Another release fails the build.
 ZIG_PARQUET_ZIG_VERSION=0.17.1
 
-PARQUET_GLIB_VERSION=23.0.1
-PARQUET_GLIB_RPMS=(
-  libarrow-23.0.1-1.fc44.x86_64
-  parquet-libs-23.0.1-1.fc44.x86_64
-  parquet-libs-devel-23.0.1-1.fc44.x86_64
-  libarrow-glib-libs-23.0.1-1.fc44.x86_64
-  libarrow-glib-devel-23.0.1-1.fc44.x86_64
-  parquet-glib-libs-23.0.1-1.fc44.x86_64
-  parquet-glib-devel-23.0.1-1.fc44.x86_64
-  libarrow-acero-libs-23.0.1-1.fc44.x86_64
-  libarrow-compute-libs-23.0.1-1.fc44.x86_64
-  liborc2-2.2.2-2.fc44.x86_64
-  thrift-0.20.0-9.fc44.x86_64
-  protobuf-3.19.6-20.fc44.x86_64
-  utf8proc-2.11.3-2.fc44.x86_64
-)
-
 # The conformance corpus: Apache's shared Parquet test files.
 PARQUET_TESTING_COMMIT=0e00127a431f83388d38eebb22cf644d06e86a15
 PARQUET_TESTING_SOURCE="https://github.com/apache/parquet-testing/archive/$PARQUET_TESTING_COMMIT.tar.gz"

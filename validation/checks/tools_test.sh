@@ -2,7 +2,8 @@
 # Checks tools/install.sh itself against a throwaway installation root, with
 # the parquet-testing peer, whose archive is already in the source cache:
 # missing peers, installation, reuse, a tampered receipt, a corrupted download,
-# a failing smoke step, and usage errors. Nothing outside the throwaway root is touched.
+# a failing smoke step, what changes an identity, and usage errors. Nothing outside
+# the throwaway root is touched.
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
@@ -13,9 +14,6 @@ source "$root/tools/versions.sh"
 
 archive="$root/tools/.local/sources/parquet-testing-$PARQUET_TESTING_COMMIT.tar.gz"
 [[ -f $archive ]] || { echo "unavailable: $archive is not cached; run: bash tools/install.sh build parquet-testing"; exit 3; }
-zig_parquet_archive="$root/tools/.local/sources/zig-parquet-$ZIG_PARQUET_COMMIT.tar.gz"
-[[ -f $zig_parquet_archive ]] || { echo "unavailable: $zig_parquet_archive is not cached; run: bash tools/install.sh build zig-parquet"; exit 3; }
-
 work_create tools-test scratch
 # Builds that fail on purpose keep their work directories; every installer run
 # below puts them under the scratch root, which is removed at the end.
@@ -36,7 +34,7 @@ seed() { mkdir -p "$scratch/$1/local/sources" && cp -- "$archive" "$scratch/$1/l
 
 seed a
 export -f install; export scratch root
-check 'status lists every peer as missing' bash -c '[[ $(install a status | grep -c " missing ") -eq 9 ]]'
+check 'status lists every peer as missing' bash -c '[[ $(install a status | grep -c " missing ") -eq 8 ]]'
 check 'check reports a missing peer and fails' bash -c '! install a check parquet-testing >"$scratch/out" 2>&1 && grep -q missing "$scratch/out"'
 check 'build installs and publishes the peer' bash -c 'install a build parquet-testing 2>"$scratch/out" && grep -q installed "$scratch/out"'
 check 'check passes after a build' bash -c 'install a check parquet-testing | grep -q "^parquet-testing *pass"'
@@ -62,7 +60,7 @@ check 'check fails an installation whose smoke step fails' bash -c '! install c 
 check 'a reused damaged installation still fails check' bash -c 'install c build parquet-testing 2>"$scratch/out" && grep -q reused "$scratch/out" && ! install c check parquet-testing >/dev/null 2>&1'
 rpm_pins_are_full_names() {
   local name
-  for name in "${PARQUET_GLIB_RPMS[@]}" "${KCOV_ELFUTILS_RPMS[@]}"; do
+  for name in "${KCOV_ELFUTILS_RPMS[@]}"; do
     [[ $name =~ ^[a-z0-9_+.-]+-[^-]+-[^-]+\.[a-z0-9_]+$ ]] || { printf 'not pinned by version and release: %s\n' "$name" >&2; return 1; }
   done
 }
@@ -90,72 +88,42 @@ real_data_pins_are_hashed() {
   (( count > 0 ))
 }
 check 'every real-data file is pinned by source and sha256' real_data_pins_are_hashed
-# A copy of the installer whose scanner sources can be broken without touching the tree.
+
+# The smoke check of the stream adapters compares every digest with PyArrow's.
+wrong_adapters_are_noticed() {
+  local python="$root/tools/bin/peer-python" smoke="$root/tools/peers/stream_smoke.py" adapter="$root/tools/peers/py/pyarrow_stream.py"
+  "$python" -B "$smoke" --fixture-dir "$scratch/right" --stream right "$python $adapter" >"$scratch/out" 2>&1 || return 1
+  printf '#!/bin/sh\n"%s" "%s" "$@" | sed "s/\\(FIELD 1 .*\\)[0-9a-f]$/\\1x/"\n' "$python" "$adapter" >"$scratch/wrong.sh"
+  ! "$python" -B "$smoke" --fixture-dir "$scratch/wrong" --stream wrong "sh $scratch/wrong.sh" >"$scratch/out" 2>&1 && grep -q "'amount' differs" "$scratch/out"
+}
+check 'a stream adapter that reads one value otherwise fails its smoke check' wrong_adapters_are_noticed
+
+# A copy of the installer that can be edited without touching the tree.
 copy_tools() {
   mkdir -p -- "$1/tools"
   cp -- "$root"/tools/*.sh "$root"/tools/python-requirements.txt "$1/tools/"
   cp -R -- "$root/tools/peers" "$1/tools/"
 }
-python_scanners_are_checked() {
-  if [[ -d $root/tools/.local/sources/pip ]]; then cp -R -- "$root/tools/.local/sources/pip" "$scratch/a/local/sources/"; fi
-  install a build python 2>"$scratch/out" || return 1
-  copy_tools "$scratch/broken"
-  printf 'print("rows=0 nulls=0 acc=0")\n' >"$scratch/broken/tools/peers/py/duckdb_scan.py"
-  ! ZPARQ_TOOLS_LOCAL="$scratch/a/local" ZPARQ_TOOLS_BIN="$scratch/a/bin" bash "$scratch/broken/tools/install.sh" check python >"$scratch/out" 2>&1 \
-    && grep -q 'python *smoke check failed' "$scratch/out"
-}
-check 'a python scanner that misreads its file fails the python check' python_scanners_are_checked
-
-# The PyArrow scanner sets one CPU thread and one I/O thread, then reads the file.
-pyarrow_scanner_uses_one_thread() {
-  "$scratch/a/bin/peer-python" -c '
-import pyarrow as pa, pyarrow.parquet as pq, runpy, sys
-path, script = sys.argv[1], sys.argv[2]
-pq.write_table(pa.table({"int64": [1, 2]}), path)
-sys.argv = [script, path, "int64", "1"]
-runpy.run_path(script, run_name="__main__")
-print(pa.cpu_count(), pa.io_thread_count())
-' "$scratch/threads.parquet" "$root/tools/peers/py/arrow_scan.py" | tail -1 | grep -qx '1 1'
-}
-check 'the pyarrow scanner runs with one cpu thread and one io thread' pyarrow_scanner_uses_one_thread
-
-arrow_scanners_are_checked() {
-  install a build arrow-cpp 2>"$scratch/out" || return 1
-  copy_tools "$scratch/broken"
-  sed -i 's/rows += batch->num_rows();/rows += batch->num_rows() + 1;/' "$scratch/broken/tools/peers/arrow-cpp/arrow_scan.cpp"
-  ! ZPARQ_TOOLS_LOCAL="$scratch/a/local" ZPARQ_TOOLS_BIN="$scratch/a/bin" bash "$scratch/broken/tools/install.sh" build arrow-cpp >/dev/null 2>"$scratch/out" \
-    && grep -q 'smoke check failed' "$scratch/out"
-}
-check 'an arrow-cpp batches record scan that miscounts fails the arrow-cpp build' arrow_scanners_are_checked
-
-# The smoke check reads some columns by their names, and compares every value with PyArrow's.
-zig_parquet_columns_by_name() {
-  cp -- "$zig_parquet_archive" "$scratch/a/local/sources/" || return 1
-  install a build zig-parquet 2>"$scratch/out" || return 1
-  grep -q 'installed' "$scratch/out"
-}
-check 'the zig-parquet stream program finds columns by name' zig_parquet_columns_by_name
-
 # The identity of one peer, computed by a shell that sources the installer at TOOLS_DIR.
 identity_of() { bash -c 'source "$1/install.sh"; identity "$2"' _ "$1" "$2"; }
 identities_follow_build_inputs() {
-  local base="$scratch/id/tools" python parquet_glib
+  local base="$scratch/id/tools" python arrow_cpp
   copy_tools "$scratch/id"
   python=$(identity_of "$base" python)
-  parquet_glib=$(identity_of "$base" parquet-glib)
-  printf '\n# edit\n' >>"$base/peers/py/duckdb_scan.py"
-  printf '\n# edit\n' >>"$base/peers/smoke.py"
-  [[ $(identity_of "$base" python) == "$python" ]] || { echo 'a python scanner edit changed the python identity' >&2; return 1; }
-  [[ $(identity_of "$base" parquet-glib) == "$parquet_glib" ]] || { echo 'a smoke.py edit changed the parquet-glib identity' >&2; return 1; }
-  printf '\n// edit\n' >>"$base/peers/parquet-glib/scan.c"
-  [[ $(identity_of "$base" parquet-glib) != "$parquet_glib" ]] || { echo 'an adapter source edit left the parquet-glib identity unchanged' >&2; return 1; }
+  arrow_cpp=$(identity_of "$base" arrow-cpp)
+  printf '\n# edit\n' >>"$base/peers/py/duckdb_stream.py"
+  printf '\n# edit\n' >>"$base/peers/stream_smoke.py"
+  [[ $(identity_of "$base" python) == "$python" ]] || { echo 'an edit of a Python adapter changed the python identity' >&2; return 1; }
+  [[ $(identity_of "$base" arrow-cpp) == "$arrow_cpp" ]] || { echo 'an edit of the smoke check changed the arrow-cpp identity' >&2; return 1; }
+  printf '\n// edit\n' >>"$base/peers/arrow-cpp/stream.cpp"
+  [[ $(identity_of "$base" arrow-cpp) != "$arrow_cpp" ]] || { echo 'an edit of its source left the arrow-cpp identity unchanged' >&2; return 1; }
 }
-check 'scanner and smoke edits leave identities unchanged; adapter sources change them' identities_follow_build_inputs
+check 'edits of scripts and smoke checks leave identities unchanged; those of a source change them' identities_follow_build_inputs
 
 # pyarrow_dir is called by the arrow-cpp recipe alone, so editing it changes that identity and no other.
 helper_edit_changes_its_users_only() {
   local base="$scratch/helper/tools" peer
-  local -a peers=(python parquet-rs arrow-cpp parquet-glib zig-parquet parquet-testing kcov)
+  local -a peers=(python parquet-rs arrow-cpp zig-parquet parquet-testing kcov)
   local -A before=()
   copy_tools "$scratch/helper"
   for peer in "${peers[@]}"; do before[$peer]=$(identity_of "$base" "$peer"); done
@@ -175,7 +143,7 @@ check 'an edit to a helper only one recipe calls changes only that peer identity
 # changes the identities of exactly its callers.
 shared_helper_edits_change_their_callers_only() {
   local base="$scratch/shared/tools" peer changed
-  local -a peers=(python parquet-rs arrow-cpp parquet-glib zig-parquet parquet-testing kcov)
+  local -a peers=(python parquet-rs arrow-cpp zig-parquet parquet-testing kcov)
   local -A before=()
   copy_tools "$scratch/shared"
   for peer in "${peers[@]}"; do before[$peer]=$(identity_of "$base" "$peer"); done
@@ -190,14 +158,14 @@ shared_helper_edits_change_their_callers_only() {
 }
 check 'edits to the shared smoke and zig helpers change their callers only' shared_helper_edits_change_their_callers_only
 
-pyarrow_pin_keeps_parquet_glib() {
-  local base="$scratch/pin/tools" parquet_glib
+pyarrow_pin_keeps_others() {
+  local base="$scratch/pin/tools" zig_parquet
   copy_tools "$scratch/pin"
-  parquet_glib=$(identity_of "$base" parquet-glib)
+  zig_parquet=$(identity_of "$base" zig-parquet)
   sed -i 's/^PYARROW_VERSION=.*/PYARROW_VERSION=0.0.0/' "$base/versions.sh"
-  [[ $(identity_of "$base" parquet-glib) == "$parquet_glib" ]]
+  [[ $(identity_of "$base" zig-parquet) == "$zig_parquet" ]]
 }
-check 'a pyarrow pin change leaves the parquet-glib identity unchanged' pyarrow_pin_keeps_parquet_glib
+check 'another pin of pyarrow leaves the zig-parquet identity unchanged' pyarrow_pin_keeps_others
 
 real_data_pin_changes_identity() {
   local base="$scratch/real/tools" before

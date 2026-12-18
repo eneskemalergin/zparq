@@ -7,7 +7,7 @@
 # Function names: recipe_<peer>_{version,depends,programs,adapter,pins,build,smoke},
 # with dashes in the peer name written as underscores.
 
-PEERS=(python parquet-rs arrow-cpp parquet-glib zig-parquet clickhouse parquet-testing kcov real-data)
+PEERS=(python parquet-rs arrow-cpp zig-parquet clickhouse parquet-testing kcov real-data)
 
 recipe_fn() { printf 'recipe_%s_%s' "${1//-/_}" "$2"; }
 recipe() { local fn; fn=$(recipe_fn "$1" "$2"); shift 2; "$fn" "$@"; }
@@ -27,20 +27,6 @@ copy_adapter() {
 
 pyarrow_dir() { "$(peer_python)" -c 'import pathlib, pyarrow; print(pathlib.Path(pyarrow.__file__).resolve().parent)'; }
 
-# Runs tools/peers/smoke.py with PYTHON; the trailing arguments select the scanners.
-smoke_run() {
-  local python=$1 work=$2 name=$3
-  shift 3
-  "$python" -B "$PEERS_DIR/smoke.py" --fixture-dir "$work/smoke-$name" "$@" >"$work/smoke-$name.log" 2>&1 \
-    || { cat -- "$work/smoke-$name.log" >&2; return 1; }
-}
-
-# Every scanner passes the hand-worked reductions of tools/peers/smoke.py.
-smoke_scanner() {
-  local work=$1 name=$2 command=$3
-  smoke_run "$(peer_python)" "$work" "$name" --scanner "$name" "$command"
-}
-
 # Runs tools/peers/stream_smoke.py with PYTHON: each --stream NAME COMMAND must
 # print the digests PyArrow gives for the same file (tools/peers/stream_smoke.py).
 stream_smoke_run() {
@@ -54,7 +40,7 @@ stream_smoke_run() {
 recipe_python_version() { printf 'pyarrow %s, duckdb %s' "$PYARROW_VERSION" "$DUCKDB_VERSION"; }
 recipe_python_depends() { :; }
 recipe_python_programs() { printf 'peer-python\n'; }
-# The scanners in peers/py run from the source tree when the smoke check runs them, not as build input.
+# The stream adapters in peers/py run from the source tree, and are no input of a build.
 recipe_python_adapter() { :; }
 recipe_python_pins() { printf '%s\n' "$PYARROW_VERSION" "$DUCKDB_VERSION"; "python$PYTHON_VERSION" --version; cat -- "$TOOLS_DIR/python-requirements.txt"; }
 recipe_python_build() {
@@ -79,13 +65,9 @@ assert duckdb.__version__ == want_duckdb, duckdb.__version__
 pq.write_table(pa.table({"x": [1, None, 3]}), path)
 assert duckdb.sql(f"select count(x), sum(x) from '{path}'").fetchone() == (2, 4)
 EOF
-  smoke_run "$prefix/bin/peer-python" "$work" python-scanners \
-    --scanner arrow-py "$prefix/bin/peer-python $PEERS_DIR/py/arrow_scan.py" \
-    --scanner duckdb-py "$prefix/bin/peer-python $PEERS_DIR/py/duckdb_scan.py" || return 1
   # The stream adapters of the real-data peers: PyArrow, DuckDB, Polars, and DataFusion, as Arrow batches.
   stream_smoke_run "$prefix/bin/peer-python" "$work" python-streams \
     --stream pyarrow "$prefix/bin/peer-python $PEERS_DIR/py/pyarrow_stream.py" \
-    --stream pyarrow-default-threads "$prefix/bin/peer-python $PEERS_DIR/py/pyarrow_stream.py --default-threads" \
     --stream duckdb "$prefix/bin/peer-python $PEERS_DIR/py/duckdb_stream.py" \
     --stream polars "$prefix/bin/peer-python $PEERS_DIR/py/polars_stream.py" \
     --stream datafusion "$prefix/bin/peer-python $PEERS_DIR/py/datafusion_stream.py"
@@ -95,7 +77,7 @@ EOF
 recipe_parquet_rs_version() { printf '%s' "$PARQUET_RS_VERSION"; }
 recipe_parquet_rs_depends() { :; }
 recipe_parquet_rs_check_depends() { printf 'python\n'; }
-recipe_parquet_rs_programs() { printf 'parquet-rs-scan\nparquet-rs-dump\nparquet-rs-stream\nparquet-rs-table\n'; }
+recipe_parquet_rs_programs() { printf 'parquet-rs-dump\nparquet-rs-stream\nparquet-rs-table\n'; }
 recipe_parquet_rs_adapter() { printf 'parquet-rs'; }
 recipe_parquet_rs_pins() { printf '%s\n' "$PARQUET_RS_VERSION"; rustc --version; }
 recipe_parquet_rs_build() {
@@ -106,11 +88,10 @@ recipe_parquet_rs_build() {
   copy_adapter parquet-rs "$work/adapter"
   (cd -- "$work/adapter" && CARGO_TARGET_DIR="$work/target" cargo build -q --release --locked -j "$JOBS")
   mkdir -p -- "$prefix/bin"
-  cp -- "$work/target/release/parquet-rs-scan" "$work/target/release/parquet-rs-dump" "$work/target/release/parquet-rs-stream" "$work/target/release/parquet-rs-table" "$prefix/bin/"
+  cp -- "$work/target/release/parquet-rs-dump" "$work/target/release/parquet-rs-stream" "$work/target/release/parquet-rs-table" "$prefix/bin/"
 }
 recipe_parquet_rs_smoke() {
   local prefix=$1 work=$2 out
-  smoke_scanner "$work" parquet-rs "$prefix/bin/parquet-rs-scan" || return 1
   stream_smoke_run "$(peer_python)" "$work" parquet-rs --stream parquet-rs "$prefix/bin/parquet-rs-stream" || return 1
   # The fixture is written here, so the check reads nothing from the source tree: eight plain-encoded INT32 values.
   "$(peer_python)" -B -c '
@@ -133,61 +114,20 @@ assert i32["values"] == ["01000000", "feffffff", "03000000", "fcffffff", "050000
 # --- arrow-cpp: Apache Arrow C++ libparquet from the PyArrow wheel.
 recipe_arrow_cpp_version() { printf 'libparquet %s' "$PYARROW_VERSION"; }
 recipe_arrow_cpp_depends() { printf 'python\n'; }
-recipe_arrow_cpp_programs() { printf 'arrow-cpp-scan\narrow-cpp-batches\narrow-cpp-rewrite\narrow-cpp-stream\n'; }
+recipe_arrow_cpp_programs() { printf 'arrow-cpp-stream\n'; }
 recipe_arrow_cpp_adapter() { printf 'arrow-cpp'; }
 recipe_arrow_cpp_pins() { printf '%s\n' "$PYARROW_VERSION"; g++ --version | head -1; }
 recipe_arrow_cpp_build() {
-  local prefix=$1 pyarrow source output
+  local prefix=$1 pyarrow
   require g++
   pyarrow=$(pyarrow_dir)
   mkdir -p -- "$prefix/bin"
-  for source in scan:arrow-cpp-scan arrow_scan:arrow-cpp-batches rewrite:arrow-cpp-rewrite stream:arrow-cpp-stream; do
-    output=${source#*:}
-    g++ -O3 -std=c++20 -DNDEBUG -I"$pyarrow/include" "$PEERS_DIR/arrow-cpp/${source%%:*}.cpp" -o "$prefix/bin/$output" \
-      -L"$pyarrow" -l:libparquet.so.2500 -l:libarrow.so.2500 -Wl,-rpath,"$pyarrow" -pthread
-  done
+  g++ -O3 -std=c++20 -DNDEBUG -I"$pyarrow/include" "$PEERS_DIR/arrow-cpp/stream.cpp" -o "$prefix/bin/arrow-cpp-stream" \
+    -L"$pyarrow" -l:libparquet.so.2500 -l:libarrow.so.2500 -Wl,-rpath,"$pyarrow" -pthread
 }
 recipe_arrow_cpp_smoke() {
-  local prefix=$1 work=$2 fixture="$2/smoke-arrow-cpp/benches_groups.parquet"
-  smoke_run "$(peer_python)" "$work" arrow-cpp \
-    --scanner arrow-cpp-scan "$prefix/bin/arrow-cpp-scan" \
-    --scanner arrow-cpp-batches "$prefix/bin/arrow-cpp-batches" \
-    --record-scanner arrow-cpp-batches "$prefix/bin/arrow-cpp-batches --records" || return 1
-  stream_smoke_run "$(peer_python)" "$work" arrow-cpp --stream arrow-cpp "$prefix/bin/arrow-cpp-stream" \
-    --stream arrow-cpp-default-threads "$prefix/bin/arrow-cpp-stream --default-threads" || return 1
-  "$prefix/bin/arrow-cpp-rewrite" "$fixture" "$work/rewritten.parquet" gzip || return 1
-  "$(peer_python)" -B -c '
-import sys
-import pyarrow.parquet as pq
-source, rewritten = sys.argv[1:]
-assert pq.read_table(source).equals(pq.read_table(rewritten))
-' "$fixture" "$work/rewritten.parquet"
-}
-
-# --- parquet-glib: Arrow 23's C API from Fedora packages.
-recipe_parquet_glib_version() { printf '%s' "$PARQUET_GLIB_VERSION"; }
-recipe_parquet_glib_depends() { :; }
-recipe_parquet_glib_check_depends() { printf 'python\n'; }
-recipe_parquet_glib_programs() { printf 'parquet-glib-scan\n'; }
-recipe_parquet_glib_adapter() { printf 'parquet-glib'; }
-recipe_parquet_glib_pins() { printf '%s\n' "${PARQUET_GLIB_RPMS[@]}"; gcc --version | head -1; }
-recipe_parquet_glib_build() {
-  local prefix=$1 usr
-  local -a rpms
-  require gcc pkg-config
-  mapfile -t rpms < <(fetch_rpms "${PARQUET_GLIB_RPMS[@]}")
-  extract_rpms "$prefix" "${rpms[@]}"
-  usr="$prefix/usr"
-  mkdir -p -- "$prefix/bin"
-  # An RPATH, not a RUNPATH: Arrow's own libraries resolve from the same directory.
-  # shellcheck disable=SC2046
-  gcc -O3 -std=c11 -I"$usr/include" $(pkg-config --cflags gobject-2.0) "$PEERS_DIR/parquet-glib/scan.c" -o "$prefix/bin/parquet-glib-scan" \
-    -L"$usr/lib64" -l:libparquet-glib.so.2300 -l:libarrow-glib.so.2300 -l:libarrow_acero.so.2300 -l:libarrow_compute.so.2300 \
-    -l:libparquet.so.2300 -l:libarrow.so.2300 $(pkg-config --libs gobject-2.0) -Wl,--disable-new-dtags,-rpath,"$usr/lib64" -pthread
-}
-recipe_parquet_glib_smoke() {
   local prefix=$1 work=$2
-  smoke_scanner "$work" parquet-glib "$prefix/bin/parquet-glib-scan"
+  stream_smoke_run "$(peer_python)" "$work" arrow-cpp --stream arrow-cpp "$prefix/bin/arrow-cpp-stream"
 }
 
 # --- zig-parquet: another Zig reader, with its C codecs, which it names for the most speed.
@@ -257,8 +197,7 @@ pq.write_table(pa.table({"x": [1, None, 3]}), sys.argv[1])
   answer=$("$prefix/bin/clickhouse-local" --query "SELECT count(), sum(x) FROM file('$path', Parquet)") || return 1
   [[ $answer == $'3\t4' ]] || { printf 'clickhouse-local answered %q\n' "$answer" >&2; return 1; }
   stream_smoke_run "$(peer_python)" "$work" clickhouse \
-    --stream clickhouse "$(peer_python) $PEERS_DIR/py/clickhouse_stream.py --clickhouse $prefix/bin/clickhouse-local" \
-    --stream clickhouse-default-threads "$(peer_python) $PEERS_DIR/py/clickhouse_stream.py --clickhouse $prefix/bin/clickhouse-local --default-threads"
+    --stream clickhouse "$(peer_python) $PEERS_DIR/py/clickhouse_stream.py --clickhouse $prefix/bin/clickhouse-local"
 }
 
 # --- parquet-testing: the conformance corpus; it publishes no program.
@@ -312,7 +251,7 @@ recipe_kcov_smoke() {
   compgen -G "$work/kcov-out/cov.*/coverage.json" >/dev/null
 }
 
-# --- real-data: the real-world corpus for validation's real mode and the
+# --- real-data: the real-world corpus for validation's real stages and the
 # benchmarks. Nothing is published in tools/bin. Downloads stay in sources/; the
 # installation links them, holds the generated files, and checks every file's
 # SHA-256 against corpus.tsv.

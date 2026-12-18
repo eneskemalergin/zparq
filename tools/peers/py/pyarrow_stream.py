@@ -1,9 +1,8 @@
-"""PyArrow stream adapter: pq.ParquetFile.iter_batches at 65,536 rows.
+"""PyArrow stream adapter: pq.ParquetFile.iter_batches at 65,536 rows, with one thread.
 
-One thread unless --default-threads, which keeps PyArrow's own default
-(use_threads on, one thread per CPU). See stream_common.py for the output.
+See stream_common.py for the output.
 
-    peer-python pyarrow_stream.py [--digest] [--default-threads] [--columns A,B] [--rows A:B,C:D] FILE
+    peer-python pyarrow_stream.py [--digest] [--columns A,B] [--rows A:B,C:D] FILE
 """
 
 import os
@@ -30,16 +29,15 @@ def at(reader, names, ranges):
 
 def main():
     args = parse_args(sys.argv[1:], __doc__, rows=True)
-    if not args.default_threads:
-        pa.set_cpu_count(1)
-        pa.set_io_thread_count(1)
+    pa.set_cpu_count(1)
+    pa.set_io_thread_count(1)
     reader = pq.ParquetFile(args.path)
     names = file_order(reader.schema_arrow.names, args.columns)
     consumer = Consumer(names, args.digest)
     if args.rows:
         batches = at(reader, names, args.rows)
     else:
-        batches = reader.iter_batches(batch_size=BATCH_ROWS, columns=names, use_threads=args.default_threads)
+        batches = reader.iter_batches(batch_size=BATCH_ROWS, columns=names, use_threads=False)
     for batch in batches:
         consumer.feed(batch)
     consumer.report()

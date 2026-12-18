@@ -4,8 +4,7 @@ A stream adapter reads every column of a Parquet file, or the columns named by
 --columns, as Arrow batches of 65,536 rows, and reads every byte that the rows of a
 batch have. Without --digest it prints ``pass rows=R batches=B bytes=N``. With
 --digest it also prints one ``FIELD`` line per column, as zparq-stream does
-(validation/adapters/stream.zig, and the digest definition in
-validation/checks/real_data.py): the validity, length, and value digests of the
+(validation/adapters/stream.zig): the validity, length, and value digests of the
 column's rows, so two readers can be compared by their output.
 
 With --rows, a reader that can seek reads only the rows at the given positions of the
@@ -21,8 +20,6 @@ import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
-
-from parquet_common import buffer_view
 
 BATCH_ROWS = 65_536
 
@@ -41,7 +38,6 @@ def parse_args(argv, description, rows=False):
     not given is None, or False for a switch."""
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--digest", action="store_true", help="print the FIELD digests")
-    parser.add_argument("--default-threads", action="store_true", help="leave the reader's own thread count")
     parser.add_argument("--columns", help="comma-separated column names; default all")
     if rows:
         parser.add_argument("--rows", type=row_ranges, help="the ranges A:B,C:D of rows, B and D not included")
@@ -58,6 +54,11 @@ def file_order(names, wanted):
     if unknown or not selected:
         raise SystemExit(f"unknown or empty column selection: {unknown or wanted!r}")
     return [name for name in names if name in selected]
+
+
+def buffer_view(buffer, size):
+    """The first bytes of an Arrow buffer, or none when there is no buffer."""
+    return memoryview(buffer)[:size] if buffer is not None and size else b""
 
 
 def _plain(array):
