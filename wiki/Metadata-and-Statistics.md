@@ -21,7 +21,7 @@ With the defaults (`statistics`), every column chunk carries its null count, for
 ```console
 $ ./zig-out/bin/examples copy tests/data/flat_plain.parquet zig-out/copy.parquet
 $ python3 examples/read_copy.py zig-out/copy.parquet tests/data/flat_plain.parquet | head -4
-created_by: zparq version 0.2.0
+created_by: zparq version 0.3.0
 i32 ZSTD PLAIN/RLE min -8 max 7 nulls 0
 i64 ZSTD PLAIN/RLE min -9223372036854775808 max 4611686018427387904 nulls 2
 s ZSTD PLAIN/RLE min  max été nulls 2

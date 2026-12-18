@@ -15,7 +15,7 @@
 <p align="center">
   <a href="https://ziglang.org/download/"><img src="https://img.shields.io/badge/zig-0.16.0%20and%200.17.1-F7A41D?style=flat-square&amp;logo=zig&amp;logoColor=white" alt="Zig 0.16.0 and 0.17.1"></a>
   <a href="#status-and-limits"><img src="https://img.shields.io/badge/status-early%20development-C17D10?style=flat-square" alt="Early development"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.0-8B5CF6?style=flat-square" alt="Version 0.2.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.3.0-8B5CF6?style=flat-square" alt="Version 0.3.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-4B9D6E?style=flat-square" alt="Apache 2.0"></a>
 </p>
 
@@ -159,7 +159,7 @@ For whole files, zparq takes this share of the time and the peak memory of the f
 
 ## Status and limits
 
-zparq is in early development: version 0.2.0, single-threaded, and checked on Linux x86_64 only. Before 1.0, any release may change the API, and [`CHANGELOG.md`](CHANGELOG.md) lists what each version changes; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A new version may change the bytes zparq writes, but never so that other readers stop reading back the same values.
+zparq is in early development: version 0.3.0, single-threaded, and checked on Linux x86_64 only. Before 1.0, any release may change the API, and [`CHANGELOG.md`](CHANGELOG.md) lists what each version changes; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A new version may change the bytes zparq writes, but never so that other readers stop reading back the same values.
 
 Not supported:
 
