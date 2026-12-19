@@ -19,6 +19,7 @@ use arrow_array::{Array, RecordBatch, RecordBatchReader};
 use arrow_schema::DataType;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection};
 use parquet::arrow::ProjectionMask;
+use parquet::file::metadata::PageIndexPolicy;
 use sha2::{Digest, Sha256};
 
 const BATCH_ROWS: usize = 65_536;
@@ -151,7 +152,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let path = path.ok_or(USAGE)?;
 
     let file = File::open(&path).map_err(|err| err.to_string())?;
-    let options = ArrowReaderOptions::new().with_page_index(!ranges.is_empty());
+    let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::from(!ranges.is_empty()));
     let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options).map_err(|err| err.to_string())?;
     let builder = if ranges.is_empty() {
         builder

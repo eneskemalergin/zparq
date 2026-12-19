@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(out) = paths.get(1) else { return Ok(()) };
 
     let before = reset_peak();
-    let properties = WriterProperties::builder().set_compression(codec(&name, level)?).set_max_row_group_size(GROUP_ROWS).build();
+    let properties = WriterProperties::builder().set_compression(codec(&name, level)?).set_max_row_group_row_count(Some(GROUP_ROWS)).build();
     let mut writer = ArrowWriter::try_new(File::create(out)?, table[0].schema(), Some(properties))?;
     for batch in &table {
         writer.write(batch)?;

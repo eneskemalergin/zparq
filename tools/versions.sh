@@ -12,7 +12,7 @@ PYARROW_VERSION=25.0.1
 DUCKDB_VERSION=1.5.5
 
 # parquet-rs is pinned by tools/peers/parquet-rs/Cargo.lock.
-PARQUET_RS_VERSION=57.3.1
+PARQUET_RS_VERSION=60.2.0
 
 # The Zig release that zparq is built with. bench/ warns when another one builds it.
 ZIG_VERSION=0.16.0
@@ -25,9 +25,9 @@ ZIG_PARQUET_SHA256=2809f202f7eed7096ceb04398bbd5d8282e985a3feb42471343989458a02b
 ZIG_PARQUET_ZIG_VERSION=0.17.1
 
 # The conformance corpus: Apache's shared Parquet test files.
-PARQUET_TESTING_COMMIT=0e00127a431f83388d38eebb22cf644d06e86a15
+PARQUET_TESTING_COMMIT=dd09f3582a7aa86ad6cc6d8445972c845b7b9698
 PARQUET_TESTING_SOURCE="https://github.com/apache/parquet-testing/archive/$PARQUET_TESTING_COMMIT.tar.gz"
-PARQUET_TESTING_SHA256=f7bebef4e76db1cd2ac0ef56f848450a719c36956af6d85d5b055a0fa150cb63
+PARQUET_TESTING_SHA256=309a7f3e060ce68a7335197f8e436adbc59a41f39e73e7ce2788fbb87eeae9c6
 
 # ClickHouse's local mode, from the release binary of an LTS line. The tarball's
 # published SHA-512 was checked against this download; the pin is its SHA-256.
