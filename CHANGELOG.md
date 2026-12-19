@@ -18,6 +18,10 @@ Two changes need action:
   - Lists stored in two levels are read. The Avro writer of parquet-java still stores them so by default.
   - A group with the annotation MAP_KEY_VALUE is a map, and a map without values is a list of its keys.
 
+### Changed
+
+- **Version 2 pages** (`page_version`): a page that the codec does not make smaller is stored without it, so files of version 2 pages can be a little smaller. DuckDB 2.0.1 fails on empty pages that are compressed with the old LZ4 codec, and reads these.
+
 ### Fixed
 
 - **Lists without an annotation** (`readRowGroup`, `RecordBatchReader`): a repeated field outside a LIST or a MAP is a list, and so is a column that has the older annotation LIST beside one that zparq does not know, such as FINITE_VECTOR.

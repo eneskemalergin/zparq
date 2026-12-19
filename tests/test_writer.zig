@@ -1303,6 +1303,28 @@ test "[regression] - [writer pages]: a version 2 page never splits a row, with o
     }
 }
 
+test "[unit] - [writer pages]: a version 2 page that its codec does not make smaller is stored as it is" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var prng: std.Random.DefaultPrng = .init(1);
+    var noise: [700]i64 = undefined;
+    prng.random().bytes(std.mem.asBytes(&noise));
+    var sparse: [noise.len]?i64 = @splat(null);
+    for (&sparse, noise, 0..) |*slot, value, i| if (i % 3 != 0) {
+        slot.* = value;
+    };
+    const table: Table = try .of(arena.allocator(), .{ .nulls = &@as([noise.len]?i32, @splat(null)), .noise = &noise, .sparse = &sparse, .same = &@as([noise.len]i64, @splat(1 << 40)) });
+    for ([_]Codec{ .snappy, .gzip, .brotli, .lz4_raw, .lz4, .zstd }) |codec| for ([_]Options{
+        .{ .compression = codec, .max_page_rows = 300, .page_version = .v2, .dictionary = .off },
+        .{ .compression = codec, .max_page_rows = 300, .page_version = .v2, .dictionary = .off, .encodings = .auto },
+    }) |options| {
+        var file = try File.holding(options, table);
+        defer file.deinit();
+        for (0..3) |column| try std.testing.expectEqual(file.chunk(column).total_uncompressed_size, file.chunk(column).total_compressed_size);
+        if (options.encodings.integer == .plain) try std.testing.expect(file.chunk(3).total_compressed_size < file.chunk(3).total_uncompressed_size);
+    };
+}
+
 test "[edge] - [writer pages]: a flat value may fill a page to its last byte and no further, open page or not" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();

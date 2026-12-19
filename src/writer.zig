@@ -1858,9 +1858,10 @@ const ChunkWriter = struct {
         const body = try chunk.build(out, indices, encoding);
         if (chunk.leaf.compression.codec == .uncompressed) return body.size;
         const stored = try chunk.compressed(out, body);
+        const size = if (out.options.page_version == .v2) @min(stored.len, body.size) else stored.len;
         const form = if (indices.len > 0) &out.kept.with else &out.kept.without;
-        if (stored.len < below) try form.keep(out.allocator, body, stored);
-        return stored.len;
+        if (size < below) try form.keep(out.allocator, body, stored);
+        return size;
     }
 
     fn build(chunk: *ChunkWriter, out: *FileOutput, indices: []const u32, encoding: metadata.Encoding) ChunkError!Body {
@@ -1917,10 +1918,12 @@ const ChunkWriter = struct {
         const encoding: metadata.Encoding = if (indices.len > 0) .rle_dictionary else if (chunk.indexed) .plain else chunk.encoding orelse .plain;
         const form = if (indices.len > 0) &out.kept.with else &out.kept.without;
         const kept = if (form.body) |body| body.encoding == encoding else false;
-        const body = if (kept) form.body.? else try chunk.build(out, indices, encoding);
-        if (indices.len > 0 and leaf.width() == null) page.plain.list.clearAndFree(out.allocator) else if (encoding != .plain) page.plain.list.clearRetainingCapacity();
-        const compresses = leaf.compression.codec != .uncompressed;
-        const stored: [2][]const u8 = if (kept) .{ form.stored.items, &.{} } else if (compresses) .{ try chunk.compressed(out, body), &.{} } else .{ out.payload.written(), page.plain.bytes() };
+        var body = if (kept) form.body.? else try chunk.build(out, indices, encoding);
+        if (indices.len > 0 and leaf.width() == null) page.plain.list.clearAndFree(out.allocator);
+        const packed_body: ?[]const u8 = if (kept) form.stored.items else if (leaf.compression.codec != .uncompressed) try chunk.compressed(out, body) else null;
+        const compresses = if (packed_body) |bytes| out.options.page_version == .v1 or bytes.len < body.size else false;
+        if (kept and !compresses) body = try chunk.build(out, indices, encoding);
+        const stored: [2][]const u8 = if (compresses) .{ packed_body.?, &.{} } else .{ out.payload.written(), if (encoding == .plain) page.plain.bytes() else &.{} };
         const header = try out.describe(PageHeader.write, .{PageHeader{
             .kind = if (out.options.page_version == .v2) .data_page_v2 else .data_page,
             .uncompressed = try pageSize(body.size),

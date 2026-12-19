@@ -143,6 +143,6 @@ A path that names no leaf, or an encoding or a dictionary that the leaf's type d
 
 ## The form of a page
 
-- **Data page v2** (`page_version`) stores the repetition and definition levels uncompressed, ahead of the values, which are compressed alone. Its header has the byte lengths of the levels, the null count, and the row count, so a reader can count rows without decompressing the page. Version 1 is the default, since readers that predate version 2 know it too.
+- **Data page v2** (`page_version`) stores the repetition and definition levels uncompressed, ahead of the values, which are compressed alone, and only when that makes them smaller. Its header has the byte lengths of the levels, the null count, and the row count, so a reader can count rows without decompressing the page. Version 1 is the default, since readers that predate version 2 know it too.
 - **Checksums** (`checksums`) cover the stored bytes of each page, and a reader that checks them finds a damaged page before it decodes it.
 - **Codec state.** Zstd keeps one context from the first page until `deinit`. Brotli creates an encoder for each page. Gzip writes one libdeflate level-1 member per page, and LZ4 one Hadoop frame per page.
