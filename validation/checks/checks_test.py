@@ -20,7 +20,7 @@ import pyarrow.parquet as pq
 
 import dumps
 import stage_key
-from arrow_values import comparable, int96, leaves
+from arrow_values import alone, comparable, int96, leaves
 from audit import audit
 from equality import difference, equal_values
 from filter_check import check as check_filters
@@ -83,6 +83,19 @@ class Leaves(Files):
             "s.l.list.element": (["78"], [4, 3, 0, 2], [0, 1, 0, 0]),
         })
         self.assertEqual(int96(struct.pack("<QI", 5, 2_440_589)), 86_400_000_000_005)
+
+    def test_leaf_read_alone(self):
+        def sure(name, kind):
+            return pa.field(name, kind, nullable=False)
+        pair = pa.struct([sure("a", pa.int32()), ("b", pa.string())])
+        fields = [("lists", pa.list_(sure("element", pa.list_(sure("element", pair))))), ("maps", pa.list_(sure("element", pa.map_(pa.string(), pair)))), sure("s", pa.struct([sure("p", pair), ("q", pa.list_(pa.int8(), 2))]))]
+        one, two = {"a": 1, "b": "x"}, {"a": 2, "b": None}
+        table = pa.table({"lists": [[[one, two], []], None], "maps": [[[("k", one), ("l", None)], []], []], "s": [{"p": two, "q": [1, None]}, {"p": one, "q": [3, 4]}]}, pa.schema(fields))
+        path = self.folder / "nested.parquet"
+        pq.write_table(table, path)
+        file = pq.ParquetFile(path)
+        whole = leaves(file.read_row_group(0), file.schema)
+        self.assertEqual([alone(file, 0, number) for number in range(len(whole))], whole)
 
     def test_verdicts(self):
         """PyArrow's verdict on a right column, a changed value, a moved null, and a column that it refuses."""

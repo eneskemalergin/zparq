@@ -59,14 +59,14 @@ class PyArrow:
 def column_verdicts(path, records):
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from arrow_values import comparable, leaves
+    from arrow_values import alone, comparable, leaves
 
-    def alone(group, number):
+    def by_itself(group, number):
         try:
-            found = leaves(file.read_row_group(group, columns=[file.schema.column(number).path]), file.schema, number)
+            found = alone(file, group, number)
         except Exception:
             return None
-        return found[0] if len(found) == 1 and found[0]["rows"] == file.metadata.row_group(group).num_rows else None
+        return found if found["rows"] == file.metadata.row_group(group).num_rows else None
 
     def verdict(group, record):
         # A damaged column can spoil the read of the others, and PyArrow takes the nulls of a struct from
@@ -76,7 +76,7 @@ def column_verdicts(path, records):
         whole = groups[group][record["column"]] if groups[group] else None
         if whole == ours:
             return "agree"
-        single = alone(group, record["column"])
+        single = by_itself(group, record["column"])
         if single == ours:
             return "agree"
         if source.exists() and written(group)[record["column"]] == ours:

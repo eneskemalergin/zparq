@@ -77,6 +77,31 @@ def leaves(table, schema, first=0, fields=None):
     return found
 
 
+def alone(file, group, number):
+    """The leaf `number` of a row group, read without the others."""
+    column = file.read_row_group(group, columns=[file.schema.column(number).path])
+    return leaves(column, file.schema, number, one_leaf(pa.field("", pa.struct(list(file.schema_arrow))), number).type)[0]
+
+
+def one_leaf(field, number):
+    """The field with its leaf `number` alone. PyArrow makes a list of a map that it reads so, and
+    forgets which elements are never null, so the nulls are those of the whole field."""
+    kind = plain_type(field.type)
+    if pa.types.is_map(kind):
+        kind = pa.list_(pa.field("entries", pa.struct([kind.key_field, kind.item_field]), nullable=False))
+    if pa.types.is_struct(kind):
+        children = [child for child in kind for _ in range(leaf_count(child.type))]
+        return field.with_type(pa.struct([one_leaf(children[number], number - children.index(children[number]))]))
+    if pa.types.is_nested(kind):
+        return field.with_type(pa.list_(one_leaf(kind.value_field, number), kind.list_size if pa.types.is_fixed_size_list(kind) else -1))
+    return field
+
+
+def leaf_count(kind):
+    kind = plain_type(kind)
+    return sum(leaf_count(kind.field(number).type) for number in range(kind.num_fields)) if pa.types.is_nested(kind) else 1
+
+
 def shred(field, array, entries, definition, repetition):
     """Each leaf below a field: its array, its entries, and its highest levels. An entry is a place
     in the array, or None below a null or an empty list, with its two levels."""
