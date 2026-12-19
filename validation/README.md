@@ -26,7 +26,7 @@ Each kind of file goes through the same few checks.
 - **Fixtures:** `tests/data/`, and the files given after `--`.
 - **Shapes:** about 130 small files by PyArrow, DuckDB, Polars, and ClickHouse (`checks/write_shapes.py`), with every type, nesting, codec, encoding, and page version of each writer, and with edges, such as no rows or a list longer than a page. They are written once, to `zig-out/shapes/`.
 - **Corpus:** the pinned Apache parquet-testing files.
-- **Random files:** random tables that PyArrow, DuckDB, and Polars write under random options (`checks/random_files.py`), with other seeds for each version of the library.
+- **Random files:** random tables that PyArrow, DuckDB, Polars, and parquet-rs write under random options (`checks/random_files.py`), with other seeds for each version of the library.
 - **Real files:** taxi trips, web logs, texts, orders, events, and time series, in three tiers (`tools/peers/real-data/corpus.tsv`).
 
 ## Stages that read

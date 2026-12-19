@@ -333,7 +333,7 @@ Before 1.0, any release may change the API; [`CHANGELOG.md`](../CHANGELOG.md) li
 
 - Parquet modular encryption (`Encrypted`), external column chunks (`ExternalColumnChunk`), remote object stores, and query or compute features.
 - Bloom filters: ignored on read, not written.
-- Encodings and codecs outside [Coverage](../wiki/Coverage.md), such as ALP (`UnsupportedEncoding`) and LZO (`UnsupportedCompression`).
+- Encodings and codecs outside [Coverage](../wiki/Coverage.md), such as dictionaries of BOOLEAN values (`UnsupportedEncoding`) and LZO (`UnsupportedCompression`). ALP is read and not written.
 - Zstd frames that need a dictionary (`UnsupportedCompression`), and dictionaries of numeric, decimal, or fixed-length values (`DictionaryUnsupported`).
 - Arrow types that fail with `UnsupportedType`: duration, interval, union, fixed-size list, run-end encoding, list view, and delta dictionaries. Null arrays fail with it in `RecordWriter` and in IPC.
 - Content changed at the same length after open is not detected.

@@ -68,7 +68,7 @@ unit_seeds() { # FIRST SEEDS ... PART
 # Random files of other writers, through every check of a file.
 foreign() { # DIR SEED CASES ... PART
   local python=("$bin/peer-python" -I -B) status=0
-  "${python[@]}" "$checks/random_files.py" --directory "$1" --seed "$2" --cases "$3" --part "${!#}" | tail -n 1 || return 1
+  "${python[@]}" "$checks/random_files.py" --directory "$1" --seed "$2" --cases "$3" --part "${!#}" --parquet-rs-table "$bin/parquet-rs-table" | tail -n 1 || return 1
   "$safe/bin/validate" paths "$1"/*.parquet >"$1/paths.log" || { grep -v '^pass' "$1/paths.log"; status=1; }
   # The last line of each says how many files there were, so grep always has one to show.
   "${python[@]}" "$checks/read_check.py" --zparq "$safe/bin/zparq-dump" --parquet-rs "$bin/parquet-rs-dump" "$1"/*.parquet | grep -v '^pass' || status=1
@@ -297,7 +297,7 @@ stage write-layout "${written[@]}" layout "${writes[@]}"
 split write-tables "${written[@]}" tables "${writes[@]}" "${fixtures[@]}" "${shape_files[@]}" "${real_written[@]}"
 split write-random "${written[@]}" random --validate "$validate" "${writes[@]}" --seed "$seed" --cases $(( 500 * times ))
 split random "$validate" random --seed "$seed" --cases $(( 4000 * times ))
-split foreign "${step[@]}" foreign DIR "$seed" $(( 800 * times )) "$safe/bin" "$safe/lib" "$checks" "$bin/parquet-rs-dump"
+split foreign "${step[@]}" foreign DIR "$seed" $(( 800 * times )) "$safe/bin" "$safe/lib" "$checks" "$bin/parquet-rs-dump" "$bin/parquet-rs-table"
 stage selftest "${step[@]}" selftest "$safe/bin"
 stage format "$zig" build fmt
 stage unit-budget "${step[@]}" unit_budget "$timing"

@@ -70,10 +70,11 @@ Reading a column gives physical values, whatever the annotation. The annotation 
 | DELTA_LENGTH_BYTE_ARRAY | yes         | yes   |
 | DELTA_BYTE_ARRAY        | yes         | yes   |
 | BYTE_STREAM_SPLIT       | yes         | yes   |
-| ALP                     | no          | no    |
+| ALP                     | yes         | no    |
 
 - PLAIN_DICTIONARY is the deprecated name of the same dictionary scheme. zparq writes RLE_DICTIONARY pages after a PLAIN dictionary page.
-- A BOOLEAN column's dictionary pages, in either dictionary encoding, and ALP pages are refused with `UnsupportedEncoding`.
+- A BOOLEAN column's dictionary pages, in either dictionary encoding, are refused with `UnsupportedEncoding`.
+- ALP stores FLOAT and DOUBLE values as decimal numbers. zparq gives them back bit for bit. parquet-rs 60 writes such pages, and PyArrow 25.0 and DuckDB 2.0 cannot read them.
 - arrow-rs up to 60.0.0 stored a length before each value of a FIXED_LEN_BYTE_ARRAY column that came from an Arrow dictionary. zparq recognizes such pages, DELTA_LENGTH_BYTE_ARRAY ones included, and gives the values without the lengths. It does not write them.
 - BIT_PACKED is read only as the deprecated level encoding. As a value encoding it is refused.
 - Which encodings a writer uses, and for which types, is in [Codecs and encodings](Codecs-and-Encodings#encodings).

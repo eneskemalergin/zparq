@@ -85,6 +85,7 @@ pub const Scratch = struct {
     level_bytes: std.ArrayList(u8) = .empty,
     slides: bool = false,
     dict_values: DecodeBuffer = .empty,
+    vector: DecodeBuffer = .empty,
     dict_ends: std.ArrayList(u32) = .empty,
     dict_count: usize = 0,
     dict_map: std.ArrayList(DictSlot) = .empty,
@@ -92,7 +93,7 @@ pub const Scratch = struct {
     previous: std.ArrayList(u8) = .empty,
 
     pub fn deinit(scratch: *Scratch, allocator: std.mem.Allocator) void {
-        inline for (.{ &scratch.decompressed, &scratch.level_bytes, &scratch.dict_values, &scratch.dict_ends, &scratch.dict_map, &scratch.previous }) |list| list.deinit(allocator);
+        inline for (.{ &scratch.decompressed, &scratch.level_bytes, &scratch.dict_values, &scratch.vector, &scratch.dict_ends, &scratch.dict_map, &scratch.previous }) |list| list.deinit(allocator);
         scratch.* = undefined;
     }
 
@@ -164,6 +165,8 @@ const Cursor = struct {
     values: encodings.DeltaDecoder = .{ .src = &.{} },
     lengths: encodings.DeltaDecoder = .{ .src = &.{} },
     prefixes: encodings.DeltaDecoder = .{ .src = &.{} },
+    alp: encodings.AlpDecoder = .{},
+    vector_pos: usize = 0,
     data_pos: usize = 0,
     window: ?snappy.Window = null,
     values_at: usize = 0,
@@ -260,6 +263,10 @@ fn checkEnd(cursor: *Cursor) Error!void {
             try cursor.lengths.finish();
         },
         .byte_stream_split => if (cursor.present_done != cursor.present_total) return error.CorruptPage,
+        .alp => {
+            if (cursor.alp.done != cursor.present_done) return error.CorruptPage;
+            try cursor.alp.finish();
+        },
         .plain => {
             const used = if (cursor.plain_bits) (cursor.pos + 7) / 8 else cursor.pos;
             if (used > cursor.body.len or !isPadding(cursor.body[used..])) return error.CorruptPage;
@@ -433,7 +440,7 @@ fn checkEncoding(physical: metadata.PhysicalType, encoding: metadata.Encoding) E
     const supported = switch (physical) {
         .boolean => encoding == .plain or encoding == .rle,
         .int32, .int64 => encoding == .plain or encoding == .plain_dictionary or encoding == .rle_dictionary or encoding == .delta_binary_packed or encoding == .byte_stream_split,
-        .float, .double => encoding == .plain or encoding == .plain_dictionary or encoding == .rle_dictionary or encoding == .byte_stream_split,
+        .float, .double => encoding == .plain or encoding == .plain_dictionary or encoding == .rle_dictionary or encoding == .byte_stream_split or encoding == .alp,
         .int96 => encoding == .plain or encoding == .plain_dictionary or encoding == .rle_dictionary,
         .byte_array => encoding == .plain or encoding == .plain_dictionary or encoding == .rle_dictionary or encoding == .delta_length_byte_array or encoding == .delta_byte_array,
         .fixed_len_byte_array => encoding == .plain or encoding == .plain_dictionary or encoding == .rle_dictionary or encoding == .delta_length_byte_array or encoding == .delta_byte_array or encoding == .byte_stream_split,
@@ -513,6 +520,10 @@ fn beginValues(ctx: Context, cursor: *Cursor, body: []const u8, encoding: metada
         .plain => {
             cursor.plain_bits = column.physical_type == .boolean;
             cursor.has_lengths = column.physical_type == .fixed_len_byte_array and try findLengths(ctx, cursor);
+        },
+        .alp => {
+            cursor.alp = try .init(body);
+            ctx.scratch.vector.clearRetainingCapacity();
         },
         .plain_dictionary, .rle_dictionary => if (body.len > 0 and body[0] > encodings.max_bit_width) return error.CorruptPage,
         .byte_stream_split => {
@@ -908,6 +919,10 @@ fn fixedStep(step: Step, counts: Counts, validity: ?BitRange) Error!void {
             }
             if (validity) |valid| expandDense(region, width, present, slots, valid);
         },
+        .alp => {
+            if (present > 0) if (width == 4) try alpValues(f32, step, region[0 .. present * 4]) else try alpValues(f64, step, region[0 .. present * 8]);
+            if (validity) |range| expandDense(region, width, present, slots, range);
+        },
         .byte_stream_split => {
             switch (width) {
                 inline 4, 8 => |known| splitStreams(known, region, cursor.body, cursor.present_total, cursor.present_done, present, validity),
@@ -926,6 +941,33 @@ fn fixedStep(step: Step, counts: Counts, validity: ?BitRange) Error!void {
             if (validity) |range| expandDense(region, width, present, slots, range);
         },
         else => return error.UnsupportedEncoding,
+    }
+}
+
+fn alpValues(comptime F: type, step: Step, region: []u8) Error!void {
+    const cursor = step.cursor;
+    const decoder = &cursor.alp;
+    const vector = &step.ctx.scratch.vector;
+    const out = @as([*]F, @ptrCast(@alignCast(region.ptr)))[0 .. region.len / @sizeOf(F)];
+    var filled: usize = 0;
+    while (filled < out.len) {
+        const held = std.mem.bytesAsSlice(F, vector.items)[cursor.vector_pos..];
+        const count = @min(if (held.len > 0) held.len else decoder.nextCount(), out.len - filled);
+        const values = out[filled..][0..count];
+        if (count == 0) return error.CorruptPage;
+        if (held.len > 0) {
+            @memcpy(values, held[0..count]);
+            cursor.vector_pos += count;
+        } else if (count == decoder.nextCount()) {
+            try decoder.next(F, values);
+        } else {
+            try takeRoom(step.ctx.scratch_allocator, vector, decoder.nextCount() * @sizeOf(F));
+            vector.items.len = decoder.nextCount() * @sizeOf(F);
+            cursor.vector_pos = 0;
+            try decoder.next(F, @ptrCast(@alignCast(std.mem.bytesAsSlice(F, vector.items))));
+            continue;
+        }
+        filled += count;
     }
 }
 
@@ -1814,7 +1856,44 @@ test "[edge] - [dictionary page]: bytes past the counted texts are ignored, as P
     try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, pages.scratch.dict_ends.items);
 }
 
-test "[failure] - [encodings]: refuses ALP pages and Boolean dictionaries by name" {
+test "[unit] - [alp]: any steps give the values of a page, with nulls and without" {
+    const page = [_]u8{ 0, 0, 3, 20, 0, 0, 0 } ++ [_]u8{ 12, 0, 0, 0, 25, 0, 0, 0, 38, 0, 0, 0 } ++
+        [_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 4, 0x10, 0x32, 0x54, 0x76 } ++ [_]u8{ 1, 0, 0, 0, 8, 0, 0, 0, 4, 0x10, 0x32, 0x54, 0x76 } ++ [_]u8{ 1, 0, 0, 0, 16, 0, 0, 0, 4, 0x10, 0x32 };
+    const levels = sizedLevels(&levelRun(1, 5) ++ levelRun(0, 3) ++ levelRun(1, 15));
+    var expected: [23]f32 = @splat(0);
+    for (0..20) |i| expected[if (i < 5) i else i + 3] = @as(f32, @floatFromInt(i)) * 0.1;
+    for ([_]bool{ false, true }) |nullable| for (1..24) |step| {
+        var pages: TestPages = .of(.float, nullable, false);
+        defer pages.deinit(gpa);
+        const body: []const u8 = if (nullable) &(levels ++ page) else &page;
+        const count: usize = if (nullable) 23 else 20;
+        try pages.read(gpa, dataHeader(@intCast(count), .alp, body.len), body, step);
+        const values = try pages.batch.values(f32);
+        for (values, 0..) |value, i| try std.testing.expectEqual(if (nullable) expected[i] else expected[if (i < 5) i else i + 3], value);
+        try std.testing.expect(pages.scratch.vector.capacity <= 32);
+        for ([_]usize{ count - 1, count + 1 }) |other| {
+            pages.batch.clear();
+            const other_levels = sizedLevels(&levelRun(1, 21));
+            const whole: []const u8 = if (nullable) &(other_levels ++ page) else &page;
+            try std.testing.expectError(error.CorruptPage, pages.read(gpa, dataHeader(if (nullable) 21 else @intCast(other), .alp, whole.len), whole, step));
+        }
+    };
+}
+
+test "[edge] - [alp]: a page without a value has only its header, or nothing" {
+    const levels = sizedLevels(&levelRun(0, 3));
+    for ([_][]const u8{ "", &.{ 0, 0, 10, 0, 0, 0, 0 } }) |page| {
+        const body = try std.mem.concat(gpa, u8, &.{ &levels, page });
+        defer gpa.free(body);
+        var pages: TestPages = .of(.double, true, false);
+        defer pages.deinit(gpa);
+        setColumn(&pages.batch, pages.column, .dense);
+        try pages.read(gpa, dataHeader(3, .alp, body.len), body, 1);
+        try std.testing.expectEqual(@as(usize, 3), pages.batch.null_entries);
+    }
+}
+
+test "[failure] - [encodings]: refuses ALP pages of other types and Boolean dictionaries by name" {
     var pages: TestPages = .of(.boolean, false, false);
     defer pages.deinit(gpa);
     for ([_]metadata.Encoding{ .alp, .rle_dictionary }) |encoding| {

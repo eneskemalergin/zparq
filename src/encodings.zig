@@ -1,10 +1,10 @@
 //! The encodings of values in a page: the RLE/bit-packed hybrid, PLAIN byte arrays, dictionaries,
-//! the delta encodings, and the writing of BYTE_STREAM_SPLIT. `decode.zig` reads values of a fixed
-//! width. Internal.
+//! the delta encodings, the reading of ALP, and the writing of BYTE_STREAM_SPLIT. `decode.zig`
+//! reads values of a fixed width. Internal.
 //!
-//! A decoder borrows its input and gives any number of values in a step. What it reads is checked
-//! against the bytes that remain, so input that ends early, a value wider than its bit width, and
-//! an index past the end of a dictionary fail with `CorruptPage`.
+//! A decoder borrows its input and gives any number of values in a step, or one vector in the case
+//! of ALP. What it reads is checked against the bytes that remain, so input that ends early, a
+//! value wider than its bit width, and an index past a dictionary's end fail with `CorruptPage`.
 //!
 //! An encoder takes the PLAIN bytes that the writer has collected, and assumes that they are well
 //! formed. `DictionaryBuilder` numbers the values of a chunk in the order of their first use. Two
@@ -1107,6 +1107,111 @@ fn commonPrefix(a: []const u8, b: []const u8) usize {
     return n;
 }
 
+// --- ALP ---
+
+const AlpError = error{ CorruptPage, UnsupportedEncoding };
+
+pub const AlpDecoder = struct {
+    vectors: []const u8 = &.{},
+    pos: usize = 0,
+    count: usize = 0,
+    done: usize = 0,
+    vector_values: usize = 1,
+
+    const header_size = 7;
+
+    pub fn init(body: []const u8) AlpError!AlpDecoder {
+        if (body.len == 0) return .{};
+        if (body.len < header_size) return error.CorruptPage;
+        if (body[0] != 0 or body[1] != 0) return error.UnsupportedEncoding;
+        if (body[2] < 3 or body[2] > 15) return error.CorruptPage;
+        const vector_values = @as(usize, 1) << @intCast(body[2]);
+        const count = std.math.cast(usize, std.mem.readInt(i32, body[3..7], .little)) orelse return error.CorruptPage;
+        const vectors = body[header_size..];
+        const offsets = 4 * (std.math.divCeil(usize, count, vector_values) catch unreachable);
+        if (offsets > vectors.len) return error.CorruptPage;
+        return .{ .vectors = vectors, .pos = offsets, .count = count, .vector_values = vector_values };
+    }
+
+    pub fn nextCount(d: *const AlpDecoder) usize {
+        return @min(d.vector_values, d.count - d.done);
+    }
+
+    pub fn next(d: *AlpDecoder, comptime F: type, out: []F) Error!void {
+        const U = @Int(.unsigned, @bitSizeOf(F));
+        const size = @sizeOf(F);
+        const head_size = 5 + size;
+        std.debug.assert(out.len == d.nextCount() and out.len > 0);
+        const offset = std.mem.readInt(u32, d.vectors[4 * (d.done / d.vector_values) ..][0..4], .little);
+        if (offset != d.pos or d.vectors.len - d.pos < head_size) return error.CorruptPage;
+        const head = d.vectors[d.pos..][0..head_size];
+        const exponent = head[0];
+        const factor = head[1];
+        const exceptions: usize = std.mem.readInt(u16, head[2..4], .little);
+        const base = std.mem.readInt(U, head[4..][0..size], .little);
+        const width = head[4 + size];
+        if (exponent >= tens(F).len or factor > exponent or width > @bitSizeOf(F) or exceptions > out.len) return error.CorruptPage;
+        const packed_size = (out.len * width + 7) / 8;
+        const body = d.vectors[d.pos + head_size ..];
+        if (body.len < packed_size + exceptions * (2 + size)) return error.CorruptPage;
+        unpackDecimals(F, out, body, width, base, tens(F)[factor], tenths(F)[exponent]);
+        const places = body[packed_size..][0 .. 2 * exceptions];
+        const values = body[packed_size + places.len ..][0 .. size * exceptions];
+        for (0..exceptions) |i| {
+            const place = std.mem.readInt(u16, places[2 * i ..][0..2], .little);
+            if (place >= out.len) return error.CorruptPage;
+            out[place] = @bitCast(std.mem.readInt(U, values[size * i ..][0..size], .little));
+        }
+        d.pos += head_size + packed_size + places.len + values.len;
+        d.done += out.len;
+    }
+
+    pub fn finish(d: *const AlpDecoder) Error!void {
+        if (d.done != d.count or d.pos != d.vectors.len) return error.CorruptPage;
+    }
+};
+
+fn tens(comptime F: type) []const F {
+    return if (F == f32) &.{ 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10 } else &.{ 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18 };
+}
+
+fn tenths(comptime F: type) []const F {
+    return if (F == f32) &.{ 1e0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10 } else &.{ 1e0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15, 1e-16, 1e-17, 1e-18 };
+}
+
+fn unpackDecimals(comptime F: type, out: []F, src: []const u8, width: usize, base: @Int(.unsigned, @bitSizeOf(F)), up: F, down: F) void {
+    const U = @TypeOf(base);
+    const block = 64;
+    const lanes = 8;
+    const Integers = @Vector(lanes, U);
+    const Floats = @Vector(lanes, F);
+    const mask: U = if (width == 0) 0 else @as(U, std.math.maxInt(U)) >> @intCast(@bitSizeOf(U) - width);
+    const magic: f64 = 0x1.8p52;
+    const is_small = if (F == f64) base +% (1 << 51) < 1 << 52 and base +% mask +% (1 << 51) < 1 << 52 and mask < 1 << 52 else false;
+    var decoder: RleDecoder = .{ .bytes = src, .bit_width = @intCast(@min(width, max_bit_width)) };
+    var narrow: [block]u32 = @splat(0);
+    var differences: [block]U = @splat(0);
+    var i: usize = 0;
+    while (i < out.len) : (i += block) {
+        const values = out[i..][0..@min(block, out.len - i)];
+        if (width <= max_bit_width) {
+            decoder.readPackedRun(u32, narrow[0..values.len]);
+        } else for (differences[0..values.len], i..) |*difference, k| difference.* = @truncate(bits.load64(src, k * width) & mask);
+        var j: usize = 0;
+        while (j < values.len) : (j += lanes) {
+            const offsets: Integers = if (width <= max_bit_width) @as(@Vector(lanes, u32), narrow[j..][0..lanes].*) else differences[j..][0..lanes].*;
+            const integers = offsets +% @as(Integers, @splat(base));
+            const floats: Floats = if (F == f64 and is_small)
+                @as(Floats, @bitCast(integers +% @as(Integers, @splat(@bitCast(magic))))) - @as(Floats, @splat(magic))
+            else
+                @floatFromInt(@as(@Vector(lanes, @Int(.signed, @bitSizeOf(F))), @bitCast(integers)));
+            const scaled: [lanes]F = floats * @as(Floats, @splat(up)) * @as(Floats, @splat(down));
+            const count = @min(lanes, values.len - j);
+            if (count == lanes) values[j..][0..lanes].* = scaled else @memcpy(values[j..], scaled[0..count]);
+        }
+    }
+}
+
 // --- Byte stream split ---
 
 pub fn encodeByteStreamSplit(allocator: std.mem.Allocator, out: *std.Io.Writer, plain: []const u8, width: usize) EncodeError!void {
@@ -2090,6 +2195,110 @@ fn putVarint(out: []u8, value: u64) usize {
         }
         out[n] = byte | 0x80;
         n += 1;
+    }
+}
+
+const alp_example = [_]u8{ 0, 0, 3, 4, 0, 0, 0, 4, 0, 0, 0 } ++ [_]u8{ 4, 3, 1, 0, 0x07, 0x0d, 0, 0, 0, 0, 0, 0, 15 } ++
+    [_]u8{ 0x91, 0xad, 0xc8, 0x56, 0x28, 0x15, 0, 0 } ++ [_]u8{ 1, 0 } ++ [_]u8{ 1, 0, 0, 0, 0, 0, 0xf8, 0x7f };
+
+test "[unit] - [alp]: decodes the worked example of the format, a NaN with its bits" {
+    var decoder: AlpDecoder = try .init(&alp_example);
+    try std.testing.expectEqual(@as(usize, 4), decoder.nextCount());
+    var out: [4]f64 = undefined;
+    try decoder.next(f64, &out);
+    try decoder.finish();
+    try std.testing.expectEqualSlices(u64, &.{ @bitCast(@as(f64, 1500.0)), 0x7ff8000000000001, @bitCast(@as(f64, 2500.0)), @bitCast(@as(f64, 333.5)) }, @ptrCast(&out));
+}
+
+test "[property] - [alp]: vectors of every width and power give the values that the format defines" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const random = prng.random();
+    inline for (.{ f32, f64 }) |F| {
+        const U = @Int(.unsigned, @bitSizeOf(F));
+        const I = @Int(.signed, @bitSizeOf(F));
+        for (0..@bitSizeOf(F) + 1) |width| for (0..3) |_| {
+            var page: std.ArrayList(u8) = .empty;
+            defer page.deinit(gpa);
+            const count = random.intRangeAtMost(usize, 1, 300);
+            const log = random.intRangeAtMost(u3, 3, 7);
+            const longest = @as(usize, 1) << log;
+            const vectors = std.math.divCeil(usize, count, longest) catch unreachable;
+            try page.appendSlice(gpa, &.{ 0, 0, log, @truncate(count), @intCast(count >> 8), 0, 0 });
+            try page.appendNTimes(gpa, 0, 4 * vectors);
+            var expected: [300]U = undefined;
+            for (0..vectors) |v| {
+                std.mem.writeInt(u32, page.items[7 + 4 * v ..][0..4], @intCast(page.items.len - 7), .little);
+                const values = expected[longest * v .. @min(count, longest * v + longest)];
+                const exponent: u8 = @intCast(random.uintLessThan(usize, tens(F).len));
+                const factor = random.uintAtMost(u8, exponent);
+                const base: U = @bitCast(random.int(I) >> random.int(std.math.Log2Int(U)));
+                const exceptions = random.uintAtMost(u8, 2);
+                var number: [8]u8 = undefined;
+                const up = try std.fmt.parseFloat(F, try std.fmt.bufPrint(&number, "1e{d}", .{factor}));
+                const down = try std.fmt.parseFloat(F, try std.fmt.bufPrint(&number, "1e-{d}", .{exponent}));
+                try page.appendSlice(gpa, &.{ exponent, factor, if (values.len < 2) 0 else exceptions, 0 });
+                try page.appendSlice(gpa, std.mem.asBytes(&std.mem.nativeToLittle(U, base)));
+                try page.append(gpa, @intCast(width));
+                var stored: [1024]u8 = @splat(0);
+                for (values, 0..) |*value, i| {
+                    const difference = if (width == 0) 0 else random.int(U) >> @intCast(@bitSizeOf(U) - width);
+                    for (0..width) |bit| stored[(i * width + bit) / 8] |= @as(u8, @truncate(difference >> @intCast(bit) & 1)) << @intCast((i * width + bit) % 8);
+                    const integer: F = @floatFromInt(@as(I, @bitCast(base +% difference)));
+                    value.* = @bitCast(integer * up * down);
+                }
+                try page.appendSlice(gpa, stored[0 .. (values.len * width + 7) / 8]);
+                if (values.len < 2) continue;
+                for (0..exceptions) |place| try page.appendSlice(gpa, &.{ @intCast(place), 0 });
+                for (values[0..exceptions]) |*value| {
+                    value.* = random.int(U);
+                    try page.appendSlice(gpa, std.mem.asBytes(&std.mem.nativeToLittle(U, value.*)));
+                }
+            }
+            var decoder: AlpDecoder = try .init(page.items);
+            var out: [300]F = undefined;
+            var done: usize = 0;
+            while (done < count) : (done += longest) try decoder.next(F, out[done..][0..decoder.nextCount()]);
+            try decoder.finish();
+            try std.testing.expectEqualSlices(U, expected[0..count], @as([*]const U, @ptrCast(&out))[0..count]);
+        };
+    }
+}
+
+fn decodeAlp(page: []const u8) AlpError!void {
+    var decoder: AlpDecoder = try .init(page);
+    var out: [8]f64 = undefined;
+    while (decoder.nextCount() > 0) try decoder.next(f64, out[0..decoder.nextCount()]);
+    try decoder.finish();
+}
+
+test "[edge] - [alp]: integers on both sides of 2^51 become the floats that a cast gives" {
+    const limit = 1 << 51;
+    for ([_]i64{ -limit - 1, -limit, -1, 0, limit - 8, limit - 7, limit, std.math.maxInt(i64) - 7, std.math.minInt(i64) }) |base| {
+        const src = [_]u8{ 0b10_001_000, 0b1_100_011_0, 0b111_110_10 } ++ [_]u8{0} ** 40;
+        var out: [8]f64 = undefined;
+        unpackDecimals(f64, &out, &src, 3, @bitCast(base), 1, 1);
+        for (out, 0..) |value, i| try std.testing.expectEqual(@as(f64, @floatFromInt(base + @as(i64, @intCast(i)))), value);
+    }
+}
+
+test "[failure] - [alp]: damaged pages are corrupt, and other kinds of ALP unsupported" {
+    try decodeAlp(&alp_example);
+    try decodeAlp(&.{});
+    try decodeAlp(&.{ 0, 0, 10, 0, 0, 0, 0 });
+    for (1..alp_example.len) |cut| try std.testing.expectError(error.CorruptPage, decodeAlp(alp_example[0..cut]));
+    try std.testing.expectError(error.CorruptPage, decodeAlp(&(alp_example ++ [_]u8{0})));
+    const Damage = struct { at: usize, byte: u8 };
+    for ([_]Damage{ .{ .at = 2, .byte = 2 }, .{ .at = 2, .byte = 16 }, .{ .at = 6, .byte = 0x80 }, .{ .at = 7, .byte = 5 }, .{ .at = 11, .byte = 19 }, .{ .at = 12, .byte = 5 }, .{ .at = 13, .byte = 5 }, .{ .at = 23, .byte = 65 }, .{ .at = 32, .byte = 4 } }) |damage| {
+        var page = alp_example;
+        page[damage.at] = damage.byte;
+        try std.testing.expectError(error.CorruptPage, decodeAlp(&page));
+    }
+    for (0..2) |at| {
+        var page = alp_example;
+        page[at] = 1;
+        try std.testing.expectError(error.UnsupportedEncoding, decodeAlp(&page));
     }
 }
 

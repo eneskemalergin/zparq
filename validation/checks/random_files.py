@@ -1,6 +1,6 @@
-"""Writes Parquet files of random tables by PyArrow, DuckDB, and Polars, under random options.
+"""Writes Parquet files of random tables by PyArrow, DuckDB, Polars, and parquet-rs, under random options.
 
-    random_files.py --directory DIR --seed N [--cases N] [--part K/N]
+    random_files.py --directory DIR --seed N --parquet-rs-table BIN [--cases N] [--part K/N]
 
 The seed and the number of a case, which its file names, make it again. The table of each file stands
 beside it as `.arrow`, for files that no other reader gets right. The tables are written in
@@ -48,6 +48,9 @@ def leaf_type(draw):
 def field_type(draw, writer, depth):
     """A leaf, or a struct, a list, or a map of types with one level less."""
     if depth == 0 or draw.random() < 0.55:
+        # Only parquet-rs writes ALP, the encoding of floating-point numbers.
+        if writer == "parquet-rs" and draw.random() < 0.4:
+            return draw.choice([pa.float32(), pa.float64()])
         kind = leaf_type(draw)
         # DuckDB cuts nanoseconds or writes them as text, and in a struct with nulls it writes
         # bytes of a fixed width that belong to no row.
@@ -113,7 +116,7 @@ class Values:
         if types.is_floating(kind):
             letter = {16: "e", 32: "f", 64: "d"}[kind.bit_width]
             if self.rises or draw.random() < 0.5:
-                return struct.unpack(letter, struct.pack(letter, self.integer(-60000, 60000) / 4))[0]
+                return struct.unpack(letter, struct.pack(letter, self.integer(-60000, 60000) / draw.choice([4, 100, 100])))[0]
             return struct.unpack(letter, draw.randbytes(kind.bit_width // 8))[0]
         if types.is_decimal(kind):
             most = 10**kind.precision - 1
@@ -226,7 +229,21 @@ def write_polars(draw, table, path):
     return options
 
 
-WRITERS = {"pyarrow": write_pyarrow, "duckdb": write_duckdb, "polars": write_polars}
+def write_parquet_rs(draw, table, path):
+    """By way of a file of PyArrow, since the program copies a file."""
+    options = ["--codec", draw.choice(["uncompressed", "snappy", "gzip", "brotli", "zstd", "lz4_raw"]), "--group-rows", str(draw.choice([100, 1000, 10**6])), "--page-rows", str(draw.choice([1, 20, 1000, 20_000]))]
+    options += ["--v2"] * draw.choice([0, 1]) + ["--alp"] * draw.choice([0, 1])
+    source = path.with_suffix(".source")
+    pq.write_table(table, source)
+    done = subprocess.run([PARQUET_RS_TABLE, source, path, *options], capture_output=True, check=False)
+    source.unlink()
+    if done.returncode:
+        raise OSError(done.stderr.decode())
+    return options
+
+
+PARQUET_RS_TABLE = None
+WRITERS = {"pyarrow": write_pyarrow, "duckdb": write_duckdb, "polars": write_polars, "parquet-rs": write_parquet_rs}
 # What a writer raises for a type, a value, or an option that it does not write.
 REFUSALS = (pa.ArrowException, duckdb.Error, pl.exceptions.PolarsError, pl.exceptions.PanicException, NotImplementedError, OverflowError, OSError)
 
@@ -235,7 +252,7 @@ def write_cases(directory, seed, numbers):
     decimal.getcontext().prec = 40
     for number in numbers:
         draw = random.Random(f"{seed}:{number}")
-        writer = draw.choice(["pyarrow", "pyarrow", "duckdb", "polars"])
+        writer = draw.choice(["pyarrow", "pyarrow", "duckdb", "polars", "parquet-rs"])
         length = draw.choice([0, 1, 9, 50, 300, 300, 1000, 3000])
         fields = []
         for name in "xyz"[:draw.randint(1, 3)]:
@@ -257,13 +274,16 @@ def write_cases(directory, seed, numbers):
 
 
 def main():
+    global PARQUET_RS_TABLE
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--seed", required=True)
+    parser.add_argument("--parquet-rs-table", required=True)
     parser.add_argument("--cases", type=int, default=500)
     parser.add_argument("--part", default="0/1", help="K/N: every Nth case from the Kth on")
     parser.add_argument("--write", action="store_true", help="writes in this process")
     args = parser.parse_args()
+    PARQUET_RS_TABLE = args.parquet_rs_table
     part, parts = map(int, args.part.split("/"))
     if args.write:
         write_cases(args.directory, args.seed, range(part, args.cases, parts))

@@ -13,6 +13,7 @@ Two changes need action:
 
 ### Added
 
+- **ALP pages**: zparq reads FLOAT and DOUBLE columns in this encoding, which parquet-rs 60 can write.
 - **Older lists and maps** (`readRowGroup`, `RecordBatchReader`): zparq reads the forms of older writers by the rules of the format.
   - Lists stored in two levels are read. The Avro writer of parquet-java still stores them so by default.
   - A group with the annotation MAP_KEY_VALUE is a map, and a map without values is a list of its keys.
