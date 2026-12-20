@@ -3,10 +3,10 @@
 Checks of zparq beyond its unit tests: whole files against independent readers and writers, damaged input, failed allocations, real files, and the package as a dependency. The unit tests are in `tests/` and beside the code. Validation is a developer tool: the root `build.zig` knows nothing of it, and the package does not contain it.
 
 ```bash
-bash tools/install.sh build python parquet-rs clickhouse parquet-testing real-data kcov
-bash validation/run.sh                      # every stage but coverage, tools, and peers
+bash tools/install.sh build python parquet-rs clickhouse parquet-testing real-data kcov arm64
+bash validation/run.sh                      # every stage but arm64, coverage, tools, and peers
 bash validation/run.sh read paths           # the stages whose names start with these words
-bash validation/run.sh release              # with coverage and tools, and more of the real files
+bash validation/run.sh release              # with arm64, coverage, and tools, and more of the real files
 bash validation/run.sh -- extra.parquet     # with more files beside the fixtures
 ```
 
@@ -63,6 +63,8 @@ Each kind of file goes through the same few checks.
 
 - **`unit-budget`:** the unit tests in Debug, each under 250 ms of processor time.
 - **`unit-fast`, `unit-baseline`, `unit-seeds`:** the unit tests in the fast mode and for a processor without AVX2, whose vector code is other code, and the property tests with 30 more seeds.
+- **`arm64-unit`, `arm64-unit-fast`:** the unit tests as ARM64 programs in both modes, run under the emulator QEMU with the libraries of `tools/`.
+- **`arm64-values`:** such a program must read the same values from the fixtures and the quick real files as the one for x86-64, write the same bytes, and read back 100 random tables. Only uncompressed and Snappy files are compared, since the codec libraries of the two systems may differ in version.
 - **`selftest`:** the checks must notice what they are there for (`checks/checks_test.py`).
 - **`format`, `bench-report`:** the format of the sources, and the benchmark tables in the documents against the stored results.
 - **`consumer`:** a project fetches the package, which holds exactly the files that `build.zig.zon` names, and builds and reads.
@@ -71,7 +73,7 @@ Each kind of file goes through the same few checks.
 
 ## A run
 
-Stages run side by side, `--jobs` at a time, each with one core and its share of `--memory`. A run leaves a folder in `tmp/validation/` with `stages.tsv` and a log for each stage, and what a failed stage wrote. The programs are built ReleaseSafe, so undefined behavior ends a program instead of passing unseen. Only `real-work` and `peers` use the fast mode. `bash validation/run.sh --help` lists the options.
+Stages run side by side, `--jobs` at a time, each with one core and its share of `--memory`, 4 GiB by default, which is also the most that a build takes. A run leaves a folder in `tmp/validation/` with `stages.tsv` and a log for each stage, and what a failed stage wrote. The programs are built ReleaseSafe, so undefined behavior ends a program instead of passing unseen. Only `real-work` and `peers` use the fast mode. `bash validation/run.sh --help` lists the options.
 
 A stage that passed is known by a key of everything that it reads (`checks/stage_key.py`), and shows as passed, with the date, while the key stays the same.
 

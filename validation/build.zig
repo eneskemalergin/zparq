@@ -5,7 +5,8 @@
 //! The program is compiled once and installed under each name that it runs as, which `program.zig`
 //! reads. The unit tests have the roots of the root `build.zig`, so a change to one is made in
 //! both. The timed ones have a runner of their own, and kcov reads the line tables of the LLVM
-//! backend.
+//! backend. LLVM builds them for every processor but x86-64, because Zig's own backend for ARM64
+//! takes memory without end.
 
 const std = @import("std");
 
@@ -54,20 +55,21 @@ pub fn build(b: *std.Build) void {
     b.step("validate-test", "Run the tests of the program").dependOn(&b.addRunArtifact(validator_tests).step);
 
     const timing = b.step("unit-timing", "Install the unit tests built with the timing runner");
-    const coverage = b.step("unit-coverage", "Install the unit tests built for kcov");
+    const coverage = b.step("unit-coverage", "Install the unit tests built by LLVM, for kcov and for other processors");
     const runner: std.Build.Step.Compile.TestRunner = .{ .path = b.path("unit/timing_runner.zig"), .mode = .simple };
     for ([_]bool{ false, true }) |for_coverage| {
+        const use_llvm = for_coverage or target.result.cpu.arch != .x86_64;
         const internal = b.addTest(.{
             .name = "internal",
             .root_module = zparq,
             .test_runner = if (for_coverage) null else runner,
-            .use_llvm = for_coverage,
+            .use_llvm = use_llvm,
         });
         const public = b.addTest(.{
             .name = "public",
             .root_module = b.createModule(.{ .root_source_file = dependency.path("tests/root.zig"), .target = target, .optimize = optimize, .imports = &imports }),
             .test_runner = if (for_coverage) null else runner,
-            .use_llvm = for_coverage,
+            .use_llvm = use_llvm,
         });
         const step = if (for_coverage) coverage else timing;
         const directory: std.Build.InstallDir = .{ .custom = if (for_coverage) "coverage" else "timing" };

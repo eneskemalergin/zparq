@@ -4,8 +4,8 @@
 #
 #   bash validation/run.sh [release | STAGE...] [OPTION...] [-- FILE.parquet...]
 #
-# Every stage runs but coverage, tools, and peers. `release` adds the first two and reads more of the
-# real files. STAGE is the name of a stage or its start, so `read` runs all that begins with it.
+# Every stage runs but arm64, coverage, tools, and peers. `release` adds the first three and reads more
+# of the real files. STAGE is the name of a stage or its start, so `read` runs all that begins with it.
 # The files after -- join the fixtures.
 #
 #   --seed N      seed of the random tables and of the damage (default: one drawn from the programs,
@@ -13,7 +13,7 @@
 #   --times N     N times as many random cases, damaged bytes, and seconds of fuzzing
 #   --tier TIER   real files: quick (default), standard (default for a release), or full
 #   --jobs N      stages that run side by side, with one core each (default 2)
-#   --memory GIB  memory that they share (default 6)
+#   --memory GIB  memory that they share, and the most that a build takes (default 4)
 #   --fresh       runs the stages, too, that passed with the same inputs
 #   --bless       records the outcome of corpus files that have none
 #   --output DIR  the logs and stages.tsv (default: a new folder in tmp/validation/)
@@ -130,6 +130,44 @@ for file in report["files"]:
 print("line coverage of src/ by the unit tests:", report["percent_covered"], "%")' "$1/merged"
 }
 
+# ARM64 programs, which run under QEMU with the libraries of tools/. LLVM builds them all, for the
+# reason that build.zig gives.
+arm64_build() { # LIBRARIES FOLDER OPTION...
+  command -v qemu-aarch64-static >/dev/null || { echo "qemu-aarch64-static is not installed"; return 3; }
+  (cd "$validation" && "$zig" build -Dtarget=aarch64-linux-gnu.2.43 -Dcpu=baseline --search-prefix "$1" -p "$validation/zig-out/arm64/$2" -j1 "${@:3}")
+}
+
+arm64_unit() { # LIBRARIES RUN FOLDER OPTION...
+  local suite built="$validation/zig-out/arm64/$3" failures=0
+  arm64_build "$1" "$3" unit-coverage "${@:4}" || return
+  for suite in internal public; do
+    "$2" "$built/coverage/$suite" >"$built/$suite.log" 2>&1 || { failures=$((failures + 1)); printf 'FAIL\t%s\n' "$suite"; grep -v 'OK$' "$built/$suite.log" | head -40; }
+  done
+  echo "on ARM64: $(grep -h 'tests passed' "$built"/{internal,public}.log | paste -sd ' ') failures=$failures"
+  (( failures == 0 ))
+}
+
+# Both processors must read the same values and write the same bytes. The files are written with the
+# codecs that are part of zparq, since the libraries of the two may differ in their version.
+arm64_values() { # DIR LIBRARIES RUN PROGRAMS SEED FILE...
+  local own="$validation/zig-out/arm64/safe/bin" file options read=0 written=0 failures=0
+  arm64_build "$2" safe -Doptimize="${modes[0]}" || return
+  mkdir -p "$1"
+  for file in "${@:6}"; do
+    read=$((read + 1))
+    diff <("$4/zparq-stream" --digest "$file" 2>&1) <("$3" "$own/zparq-stream" --digest "$file" 2>&1) || { failures=$((failures + 1)); printf 'FAIL\t%s has other values on ARM64\n' "$file"; }
+    for options in "--uncompressed --auto-encodings" "--snappy --dictionaries --v2"; do
+      rm -f -- "$1/here" "$1/there"
+      # shellcheck disable=SC2086
+      "$4/zparq-record-write" "$file" "$1/here" $options >/dev/null && "$3" "$own/zparq-record-write" "$file" "$1/there" $options >/dev/null && cmp "$1/here" "$1/there" &&
+        written=$((written + 1)) || { failures=$((failures + 1)); printf 'FAIL\t%s is written otherwise on ARM64: %s\n' "$file" "$options"; }
+    done
+  done
+  "$3" "$own/validate" random --seed "$5" --cases 100 || failures=$((failures + 1))
+  echo "files read=$read written=$written failures=$failures"
+  (( failures == 0 ))
+}
+
 if [[ ${1-} == --step ]]; then
   shift
   "$@"
@@ -138,7 +176,7 @@ fi
 
 # --- Arguments ---
 
-output="" seed="" times=1 tier="" jobs=2 memory=6 fresh=0 bless=() release=0 wanted=() inputs=()
+output="" seed="" times=1 tier="" jobs=2 memory=4 fresh=0 bless=() release=0 wanted=() inputs=()
 while (( $# )); do
   case $1 in
     --output | --seed | --times | --tier | --jobs | --memory) declare "${1#--}=${2?"$1 takes a value"}"; shift 2 ;;
@@ -169,7 +207,7 @@ stages="$output/stages.tsv" python=("$bin/peer-python" -I -B) step=(bash "$valid
 # What stages read that is no file in their command.
 declare -A sources=(
   [selftest]="src tests validation" [format]="src tests examples validation build.zig"
-  [unit-fast]="src tests build.zig build.zig.zon" [unit-baseline]="src tests build.zig build.zig.zon" [coverage]="src tests validation build.zig build.zig.zon"
+  [unit-fast]="src tests build.zig build.zig.zon" [unit-baseline]="src tests build.zig build.zig.zon" [arm64-values]="src" [arm64-unit]="src tests validation/build.zig build.zig build.zig.zon" [arm64-unit-fast]="src tests validation/build.zig build.zig build.zig.zon" [coverage]="src tests validation build.zig build.zig.zon"
   [consumer]="src docs build.zig build.zig.zon CHANGELOG.md LICENSE NOTICE README.md validation/consumer"
   [bench-report]="bench README.md wiki" [tools-check]="tools" [tools-test]="tools" [peers]="tools/peers/py"
 )
@@ -178,7 +216,7 @@ is_wanted() { # STAGE
   local word
   declared+=("$1")
   if (( ${#wanted[@]} == 0 )); then
-    [[ $1 != peers ]] && { (( release )) || [[ $1 != coverage && $1 != tools* ]]; }
+    [[ $1 != peers ]] && { (( release )) || [[ $1 != arm64* && $1 != coverage && $1 != tools* ]]; }
     return
   fi
   for word in "${wanted[@]}"; do [[ $1 == "$word"* ]] && return; done
@@ -211,7 +249,7 @@ run_stage() { # NAME NAME COMMAND...
     report "$name" pass "$(date -r "$kept" +%m-%d)" "$(grep '^Build Summary' "$log" || tail -n 1 "$log")"
     return
   fi
-  systemd-run --user --scope -q -p "MemoryMax=$(( memory * 1024 / jobs ))M" -p CPUQuota=100% -- "$@" >"$log" 2>&1
+  systemd-run --user --scope -q -p "MemoryMax=$(( memory * 1024 / jobs ))M" -p MemorySwapMax=0 -p CPUQuota=100% -- "$@" >"$log" 2>&1
   case $? in 0) state=pass ;; 3) state=unavailable ;; *) state=FAIL ;; esac
   report "$name" "$state" "$(( EPOCHSECONDS - started )) s" "$(grep -m 1 $'^FAIL\t' "$log" || grep '^Build Summary' "$log" || tail -n 1 "$log")"
   if [[ $state == pass ]]; then
@@ -243,7 +281,7 @@ listed() { # TABLE DIR: the files that a table of outcomes records as read by al
 corpus=$(realpath -m -- "$installs/parquet-testing/current") real=$(realpath -m -- "${ZPARQ_REAL_DATA:-$installs/real-data/current}")
 fixtures=("$root"/tests/data/*.parquet "${inputs[@]}")
 # The files of the corpus, or its folder when it is not installed, which then is what a stage misses.
-corpus_files=("$corpus") corpus_read=("$corpus") corpus_arrow=("$corpus") shapes="$validation/zig-out/shapes/none" shape_files=("$shapes") real_files=("$real/corpus.tsv") real_written=("$real/corpus.tsv")
+corpus_files=("$corpus") corpus_read=("$corpus") corpus_arrow=("$corpus") shapes="$validation/zig-out/shapes/none" shape_files=("$shapes") real_files=("$real/corpus.tsv") real_written=("$real/corpus.tsv") arm64_files=("$real/corpus.tsv")
 if [[ -d $corpus ]]; then
   mapfile -t corpus_files < <(find "$corpus" -name '*.parquet' | LC_ALL=C sort)
   mapfile -t corpus_read < <(listed "$validation/conformance/expected.tsv" "$corpus")
@@ -268,6 +306,7 @@ if [[ -f $real/corpus.tsv ]]; then
     full) mapfile -t real_files < <(of_tier 'quick standard full' '^$') ;;
     *) echo "--tier takes quick, standard, or full" >&2; exit 2 ;;
   esac
+  mapfile -t arm64_files < <(of_tier quick '^$')
   mapfile -t real_written < <(of_tier quick '^matrix-(snappy|gzip|brotli|lz4|zstd)')
 fi
 
@@ -277,7 +316,7 @@ is_wanted real-work || is_wanted peers
 share_fast=$(( ! $? ))
 started=$EPOCHSECONDS
 printf '# zparq %s with %s changed files, zig %s, tier %s\n' "$(git rev-parse --short HEAD)" "$(git status --porcelain | wc -l)" "$("$zig" version)" "$tier" | tee "$stages"
-systemd-run --user --scope -q -p "MemoryMax=${memory}G" -p "CPUQuota=$(( jobs * 100 ))%" -- "${step[@]}" build "$jobs" "$share_fast" >"$output/build.log" 2>&1 || { tail -n 30 "$output/build.log"; report build FAIL "$(( EPOCHSECONDS - started )) s" "see $output/build.log"; exit 1; }
+systemd-run --user --scope -q -p "MemoryMax=${memory}G" -p MemorySwapMax=0 -p "CPUQuota=$(( jobs * 100 ))%" -- "${step[@]}" build "$jobs" "$share_fast" >"$output/build.log" 2>&1 || { tail -n 30 "$output/build.log"; report build FAIL "$(( EPOCHSECONDS - started )) s" "see $output/build.log"; exit 1; }
 report build pass "$(( EPOCHSECONDS - started )) s" ""
 seed=${seed:-$(( $(cksum <"$safe/bin/validate" | cut -d' ' -f1) % 1000000 ))}
 echo "# seed $seed" | tee -a "$stages"
@@ -316,6 +355,10 @@ stage real-filter "${python[@]}" "$checks/filter_check.py" --validate "$validate
 stage real-work "${python[@]}" "$checks/work.py" --bin "$fast/bin" --real "$real" --table "$validation/real/work.tsv"
 stage consumer "${step[@]}" consumer DIR
 stage bench-report "${python[@]}" bench/report.py --check
+arm=("$installs/arm64/current" "$bin/arm64-run")
+stage arm64-unit "${step[@]}" arm64_unit "${arm[@]}" unit
+stage arm64-unit-fast "${step[@]}" arm64_unit "${arm[@]}" unit-fast -Doptimize="${modes[1]}"
+stage arm64-values "${step[@]}" arm64_values DIR "${arm[@]}" "$safe/bin" "$seed" "${fixtures[@]}" "${arm64_files[@]}"
 stage coverage "${step[@]}" coverage DIR
 stage tools-check bash "$root/tools/install.sh" check all
 stage tools-test bash "$checks/tools_test.sh"
