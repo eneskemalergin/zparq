@@ -7,7 +7,7 @@
 # Function names: recipe_<peer>_{version,depends,programs,adapter,pins,build,smoke},
 # with dashes in the peer name written as underscores.
 
-PEERS=(python parquet-rs arrow-cpp zig-parquet clickhouse parquet-testing kcov real-data)
+PEERS=(python parquet-rs arrow-cpp zig-parquet clickhouse parquet-testing kcov arm64 real-data)
 
 recipe_fn() { printf 'recipe_%s_%s' "${1//-/_}" "$2"; }
 recipe() { local fn; fn=$(recipe_fn "$1" "$2"); shift 2; "$fn" "$@"; }
@@ -249,6 +249,35 @@ recipe_kcov_smoke() {
   gcc -g -O0 "$work/cov.c" -o "$work/cov" || return 1
   "$prefix/bin/kcov" --include-path="$work" "$work/kcov-out" "$work/cov" >/dev/null 2>&1 || return 1
   compgen -G "$work/kcov-out/cov.*/coverage.json" >/dev/null
+}
+
+# --- arm64: the libraries that zparq links, for ARM64, and `arm64-run`, which runs a program of that
+# processor with them under QEMU. The installation is the search prefix of a build.
+recipe_arm64_version() { printf 'fedora %s' "$(sed 's/.*\.fc\([0-9]*\)\..*/\1/' <<<"${ARM64_RPMS[0]}")"; }
+recipe_arm64_depends() { :; }
+recipe_arm64_programs() { printf 'arm64-run\n'; }
+recipe_arm64_adapter() { :; }
+recipe_arm64_pins() { printf '%s\n' "${ARM64_RPMS[@]}"; }
+recipe_arm64_build() {
+  local prefix=$1
+  local -a rpms
+  mapfile -t rpms < <(fetch_rpms "${ARM64_RPMS[@]}")
+  (( ${#rpms[@]} == ${#ARM64_RPMS[@]} )) || return 1
+  extract_rpms "$prefix/root" "${rpms[@]}"
+  ln -s usr/lib "$prefix/root/lib"
+  ln -s usr/lib64 "$prefix/root/lib64"
+  ln -s root/usr/lib64 "$prefix/lib"
+  ln -s root/usr/include "$prefix/include"
+  mkdir -p -- "$prefix/bin"
+  printf '#!/bin/sh\nexec qemu-aarch64-static -L "%s/root" "$@"\n' "$prefix" >"$prefix/bin/arm64-run"
+  chmod +x "$prefix/bin/arm64-run"
+}
+recipe_arm64_smoke() {
+  local prefix=$1 library
+  require qemu-aarch64-static
+  for library in libzstd.so.1 libbrotlidec.so.1 libbrotlienc.so.1 libdeflate.so.0 liblz4.so.1; do
+    "$prefix/bin/arm64-run" "$prefix/root/lib/ld-linux-aarch64.so.1" --list "$prefix/lib/$library" >/dev/null || return 1
+  done
 }
 
 # --- real-data: the real-world corpus for validation's real stages and the

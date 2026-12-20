@@ -34,7 +34,7 @@ seed() { mkdir -p "$scratch/$1/local/sources" && cp -- "$archive" "$scratch/$1/l
 
 seed a
 export -f install; export scratch root
-check 'status lists every peer as missing' bash -c '[[ $(install a status | grep -c " missing ") -eq 8 ]]'
+check 'status lists every peer as missing' bash -c '[[ $(install a status | grep -c " missing ") -eq 9 ]]'
 check 'check reports a missing peer and fails' bash -c '! install a check parquet-testing >"$scratch/out" 2>&1 && grep -q missing "$scratch/out"'
 check 'build installs and publishes the peer' bash -c 'install a build parquet-testing 2>"$scratch/out" && grep -q installed "$scratch/out"'
 check 'check passes after a build' bash -c 'install a check parquet-testing | grep -q "^parquet-testing *pass"'

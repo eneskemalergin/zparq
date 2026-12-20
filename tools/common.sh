@@ -92,10 +92,10 @@ fetch() {
   printf '%s' "$target"
 }
 
-# Fedora packages are named by name-version-release.arch, downloaded once, and
-# checked against the system's keys.
+# Fedora packages are named by name-version-release.fcN.arch, downloaded once, and
+# checked against the system's keys. Those of one call are of one release and processor.
 fetch_rpms() {
-  local directory="$SOURCES_DIR/rpms" name file
+  local directory="$SOURCES_DIR/rpms" name file release=${1##*.fc}
   local -a missing=()
   require dnf rpmkeys
   mkdir -p -- "$directory"
@@ -103,7 +103,7 @@ fetch_rpms() {
     [[ -f $directory/$name.rpm ]] || missing+=("$name")
   done
   if (( ${#missing[@]} )); then
-    dnf download -q -y --arch x86_64 --arch noarch --destdir "$directory" "${missing[@]}" >&2 || fail "dnf download failed: ${missing[*]}"
+    dnf download -q -y --releasever "${release%.*}" --forcearch "${release#*.}" --destdir "$directory" "${missing[@]}" >&2 || fail "dnf download failed: ${missing[*]}"
   fi
   for name in "$@"; do
     file="$directory/$name.rpm"
@@ -119,7 +119,8 @@ extract_rpms() {
   require rpm2cpio cpio
   mkdir -p -- "$destination"
   for file in "$@"; do
-    rpm2cpio "$file" | (cd -- "$destination" && cpio -idmu --quiet) || fail "extraction failed: $file"
+    # cpio stops at the end of the archive, and what follows has to be read for rpm2cpio to end well.
+    rpm2cpio "$file" | (cd -- "$destination" && cpio -idmu --quiet && cat >/dev/null) || fail "extraction failed: $file"
   done
 }
 

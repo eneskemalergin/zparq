@@ -45,4 +45,18 @@ KCOV_ELFUTILS_RPMS=(
   elfutils-libelf-devel-0.197-1.fc44.x86_64
 )
 
+# The codec libraries of Fedora for ARM64, and the C library that they run with. The versions are
+# those of the release repository, which keeps them.
+ARM64_RPMS=(
+  brotli-devel-1.2.1-1.fc45.aarch64
+  glibc-2.44-1.fc45.aarch64
+  libbrotli-1.2.1-1.fc45.aarch64
+  libdeflate-1.26-1.fc45.aarch64
+  libdeflate-devel-1.26-1.fc45.aarch64
+  libzstd-1.5.7-6.fc45.aarch64
+  libzstd-devel-1.5.7-6.fc45.aarch64
+  lz4-devel-1.10.0-5.fc45.aarch64
+  lz4-libs-1.10.0-5.fc45.aarch64
+)
+
 # The real-world corpus (its files, pins, and tiers) is tools/peers/real-data/corpus.tsv.

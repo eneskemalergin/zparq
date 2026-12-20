@@ -17,6 +17,7 @@ bash tools/install.sh check all              # receipts, links, and smoke checks
 - `zig-parquet`: `zig-parquet-stream`, which reads columns as record batches with its C codecs.
 - `parquet-testing`: the Apache Parquet test files, validation's conformance corpus.
 - `kcov`: line coverage of the unit tests, built against the system's libdw.
+- `arm64`: the codec libraries and the C library of Fedora for ARM64, and `arm64-run PROGRAM`, which runs a program of that processor under QEMU. `tools/.local/installs/arm64/current` is the `--search-prefix` of a build for it.
 - `real-data`: the real-world corpus, not programs. `peers/real-data/corpus.tsv` lists every file with its source, SHA-256, tier, use case, writer, codec, and row and field counts. Downloads (NYC TLC trips, ClickBench `hits` partitions, a text dataset with a revision-pinned URL) are fetched and checked against their pins. Generated files are written deterministically by `peers/real-data/corpus.py` with the pinned PyArrow and DuckDB (nested events, time series, a codec and page matrix, column counts, TPC-H lineitem and orders at scale factors 0.1 and 1, lineitem at 10, and a 100-million-row stream), and each is checked against its pin; `hits_1x6.parquet` is `hits_1` written six times by `make_long.py`. The files are linked from `.local/installs/real-data/current/`; `shape.py` checks each file's rows and fields. Validation's `real` stages and the benchmarks read them from there.
 
 The stream adapters use one thread. They read every column (or `--columns A,B`) as Arrow batches of 65,536 rows, and read every byte of a batch's rows once. A batch can be a slice of a larger array or share its strings with the batch before, and what belongs to other rows is not read. Those of the readers that can seek take `--rows A:B,C:D` as well, ranges of rows counted over the whole file. They print `pass rows=N batches=N`, and the Python ones the bytes they read; with `--digest` they also print one `FIELD` line per column, with the digests of `zparq-stream`, so that their output can be compared. `stream_smoke.py` checks each adapter against PyArrow's digests on a fixture of two row groups.
@@ -39,7 +40,7 @@ The adapter sources are identified by their SHA-256 digests. The alternatives mi
 
 ## Requirements
 
-Bash, GNU coreutils, util-linux (`flock`), curl, and tar for every peer. Per peer: CPython 3.14 as `python3.14` (`python`, `real-data`), Cargo and Rust (`parquet-rs`), g++ (`arrow-cpp`), Zig 0.17.1 as `zig` or `zig017` (`zig-parquet`), and CMake, make, g++, gcc, dnf, rpmkeys, rpm2cpio, and cpio, with the system libdw and libelf from `elfutils-libs` (`kcov`).
+Bash, GNU coreutils, util-linux (`flock`), curl, and tar for every peer. Per peer: CPython 3.14 as `python3.14` (`python`, `real-data`), Cargo and Rust (`parquet-rs`), g++ (`arrow-cpp`), Zig 0.17.1 as `zig` or `zig017` (`zig-parquet`), and CMake, make, g++, gcc, dnf, rpmkeys, rpm2cpio, and cpio, with the system libdw and libelf from `elfutils-libs` (`kcov`). `arm64` needs dnf, rpmkeys, rpm2cpio, cpio, and `qemu-aarch64-static` (Fedora's `qemu-user-static-aarch64`).
 
 ## Layout
 
