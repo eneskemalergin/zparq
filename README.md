@@ -159,7 +159,7 @@ For whole files, zparq takes this share of the time and the peak memory of the f
 
 ## Status and limits
 
-zparq is in early development: version 0.3.0, single-threaded, and checked on Linux x86_64 only. Before 1.0, any release may change the API, and [`CHANGELOG.md`](CHANGELOG.md) lists what each version changes; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A new version may change the bytes zparq writes, but never so that other readers stop reading back the same values.
+zparq is in early development: version 0.3.0, single-threaded, and checked on Linux, on x86-64 and, under an emulator, on ARM64. Before 1.0, any release may change the API, and [`CHANGELOG.md`](CHANGELOG.md) lists what each version changes; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A new version may change the bytes zparq writes, but never so that other readers stop reading back the same values.
 
 Not supported:
 
@@ -167,7 +167,7 @@ Not supported:
 - Bloom filters, ignored when reading and not written.
 - INTERVAL columns, and decimal256 arrays outside Arrow IPC.
 - Remote object stores, and query or compute features.
-- Targets other than Linux x86_64.
+- Systems other than Linux, and processors other than x86-64 and ARM64.
 
 [Coverage](wiki/Coverage.md) lists every physical type, annotation, encoding, codec, and Arrow type zparq reads and writes, and what it refuses.
 

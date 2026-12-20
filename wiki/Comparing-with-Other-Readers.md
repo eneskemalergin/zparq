@@ -22,7 +22,7 @@ flowchart TD
 - **Files that are not on this machine.** zparq reads a file or a buffer. PyArrow, DuckDB, and parquet-rs also read from object stores.
 - **Encrypted files.** zparq refuses them by name. Arrow C++ and parquet-rs decrypt them, given the keys.
 - **Zig without C libraries.** zig-parquet, the other Parquet library in Zig, has all its codecs in Zig, and C ones as an option. It also builds for WebAssembly, reads and writes one record at a time, and can decode on several threads.
-- **Other platforms.** zparq is tested on Linux x86-64 alone, and the others on many.
+- **Other platforms.** zparq is tested on Linux alone, on x86-64 and under an emulator on ARM64, and the others on many.
 - **An API that does not move.** Before 1.0, any release of zparq may change its API.
 
 What zparq has for it: [memory](Memory-and-Limits) that stays small and has a limit with a name for every part, no thread that you did not start, and values that are [compared with those of other readers](Coverage#how-it-is-checked) on every kind of file it claims to read.

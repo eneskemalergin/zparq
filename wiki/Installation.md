@@ -5,7 +5,7 @@ zparq is a Zig package. It compiles into your program from source, and four C li
 ## What it needs
 
 - Zig 0.16.0 or 0.17.1.
-- Linux on x86-64. It is the platform that zparq is tested on.
+- Linux on x86-64 or ARM64. zparq is tested on x86-64 machines, and as an ARM64 program under the emulator QEMU: its unit tests, the values that it reads, and the bytes that it writes.
 - The development packages of the codec libraries:
 
   | Library    | Fedora             | Debian and Ubuntu | For                     |
@@ -74,6 +74,8 @@ zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux -Dcpu=x86_64_v3
 ```
 
 `x86_64_v3` is every processor with AVX2, which means most of them since 2015. `-Dcpu=baseline` runs on any x86-64 processor. zparq then reads files in 4 to 10% more time, since its loops use the widest vectors that the processor has.
+
+`-Dtarget=aarch64-linux` builds for ARM64. On another machine it needs the codec libraries of that processor, in a folder that `--search-prefix` names. Keep LLVM for such a build, as Zig does by default: with `use_llvm = false`, the compiler of Zig 0.16 took more memory for the unit tests of zparq than a machine with 125 GB has.
 
 ## Check it
 
