@@ -11,6 +11,7 @@ bash tools/install.sh check all              # receipts, links, and smoke checks
 ## Peers
 
 - `python`: PyArrow, DuckDB, Polars, and DataFusion in a virtual environment on CPython 3.14; `tools/bin/peer-python` runs it. The reference readers, the writers of the test and benchmark inputs, the Python stream adapters (`peers/py/*_stream.py`), and the writers that the benchmarks time (`peers/py/table_write.py`). Every wheel is pinned by its SHA-256 in `python-requirements.txt`.
+- `check-python`: the newest PyArrow, DuckDB, Polars, and DataFusion in an environment of their own (`check-requirements.txt`), run by `tools/bin/check-python`. The checks of validation use it. The generated files and the benchmarks stay with `python`, since a new version writes other bytes and has another speed.
 - `parquet-rs`: `parquet-rs-dump`, `parquet-rs-stream`, and `parquet-rs-table`, built from `peers/parquet-rs` with its `Cargo.lock`. The dump is validation's second, independent value oracle; the stream adapter reads columns as record batches, and the table program writes a table from memory.
 - `arrow-cpp`: `arrow-cpp-stream`, built against the libparquet of the PyArrow wheel.
 - `clickhouse`: `clickhouse-local`, the release binary of a pinned ClickHouse LTS line, checked against its SHA-256 pin.

@@ -3,7 +3,7 @@
 Checks of zparq beyond its unit tests: whole files against independent readers and writers, damaged input, failed allocations, real files, and the package as a dependency. The unit tests are in `tests/` and beside the code. Validation is a developer tool: the root `build.zig` knows nothing of it, and the package does not contain it.
 
 ```bash
-bash tools/install.sh build python parquet-rs clickhouse parquet-testing real-data kcov arm64
+bash tools/install.sh build check-python parquet-rs clickhouse parquet-testing real-data kcov arm64
 bash validation/run.sh                      # every stage but arm64, coverage, tools, and peers
 bash validation/run.sh read paths           # the stages whose names start with these words
 bash validation/run.sh release              # with arm64, coverage, and tools, and more of the real files

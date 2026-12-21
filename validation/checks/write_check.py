@@ -38,7 +38,7 @@ import dumps
 from audit import audit
 from equality import equal_values, holds, plain_leaf
 
-DUCKDB_REFUSES = ('Unsupported compression codec "LZ4"', "BYTE_STREAM_SPLIT encoding is only supported for FLOAT or DOUBLE data")
+DUCKDB_REFUSES = ('Unsupported compression codec "LZ4"', "BYTE_STREAM_SPLIT encoding is only supported for FLOAT, DOUBLE, INT32 or INT64 data")
 AUDITED_VALUES = 300_000
 # DuckDB sorts whole tables in memory to compare them.
 MOST_SORTED_BYTES = 1 << 20

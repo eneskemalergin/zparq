@@ -7,7 +7,7 @@
 # Function names: recipe_<peer>_{version,depends,programs,adapter,pins,build,smoke},
 # with dashes in the peer name written as underscores.
 
-PEERS=(python parquet-rs arrow-cpp zig-parquet clickhouse parquet-testing kcov arm64 real-data)
+PEERS=(python check-python parquet-rs arrow-cpp zig-parquet clickhouse parquet-testing kcov arm64 real-data)
 
 recipe_fn() { printf 'recipe_%s_%s' "${1//-/_}" "$2"; }
 recipe() { local fn; fn=$(recipe_fn "$1" "$2"); shift 2; "$fn" "$@"; }
@@ -71,6 +71,34 @@ EOF
     --stream duckdb "$prefix/bin/peer-python $PEERS_DIR/py/duckdb_stream.py" \
     --stream polars "$prefix/bin/peer-python $PEERS_DIR/py/polars_stream.py" \
     --stream datafusion "$prefix/bin/peer-python $PEERS_DIR/py/datafusion_stream.py"
+}
+
+# --- check-python: newer releases of the same libraries, for the checks alone. The generated files
+# and the benchmarks keep those of `python`, on which their digests and numbers depend.
+recipe_check_python_version() { sed -n 's/^\(pyarrow\|duckdb\|polars\|datafusion\)==\([^ ]*\).*/\1 \2/p' "$TOOLS_DIR/check-requirements.txt" | paste -sd ' '; }
+recipe_check_python_depends() { :; }
+recipe_check_python_programs() { printf 'check-python\n'; }
+recipe_check_python_adapter() { :; }
+recipe_check_python_pins() { "python$PYTHON_VERSION" --version; cat -- "$TOOLS_DIR/check-requirements.txt"; }
+recipe_check_python_build() {
+  local prefix=$1 python=python$PYTHON_VERSION
+  require "$python"
+  "$python" -m venv "$prefix/venv"
+  PIP_CACHE_DIR="$SOURCES_DIR/pip" "$prefix/venv/bin/python" -m pip install -q --disable-pip-version-check --no-input \
+    --require-hashes -r "$TOOLS_DIR/check-requirements.txt"
+  mkdir -p -- "$prefix/bin"
+  printf '#!/bin/sh\nexec "%s/venv/bin/python" "$@"\n' "$prefix" >"$prefix/bin/check-python"
+  chmod +x "$prefix/bin/check-python"
+}
+recipe_check_python_smoke() {
+  local prefix=$1 work=$2
+  "$prefix/bin/check-python" -B - "$work/check-python.parquet" <<'EOF'
+import sys
+import duckdb, polars as pl, pyarrow as pa, pyarrow.parquet as pq
+pq.write_table(pa.table({"x": [1, None, 3]}), sys.argv[1])
+assert duckdb.execute(f"select count(x), sum(x) from '{sys.argv[1]}'").fetchone() == (2, 4)
+assert pl.read_parquet(sys.argv[1])["x"].to_list() == [1, None, 3]
+EOF
 }
 
 # --- parquet-rs: an independent decoder, the second value oracle.

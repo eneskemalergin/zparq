@@ -45,7 +45,7 @@ build() { # JOBS FAST
 }
 
 selftest() {
-  "$bin/peer-python" -I -B "$checks/checks_test.py" --record-write "$safe/bin/zparq-record-write" && (cd "$validation" && "$zig" build validate-test --summary all -j1)
+  "$bin/check-python" -I -B "$checks/checks_test.py" --record-write "$safe/bin/zparq-record-write" && (cd "$validation" && "$zig" build validate-test --summary all -j1)
 }
 
 unit_budget() {
@@ -67,7 +67,7 @@ unit_seeds() { # FIRST SEEDS ... PART
 
 # Random files of other writers, through every check of a file.
 foreign() { # DIR SEED CASES ... PART
-  local python=("$bin/peer-python" -I -B) status=0
+  local python=("$bin/check-python" -I -B) status=0
   "${python[@]}" "$checks/random_files.py" --directory "$1" --seed "$2" --cases "$3" --part "${!#}" --parquet-rs-table "$bin/parquet-rs-table" | tail -n 1 || return 1
   "$safe/bin/validate" paths "$1"/*.parquet >"$1/paths.log" || { grep -v '^pass' "$1/paths.log"; status=1; }
   # The last line of each says how many files there were, so grep always has one to show.
@@ -122,7 +122,7 @@ coverage() { # DIR
     "$bin/kcov" --clean --include-path="$root/src" "$data/$suite" "$validation/zig-out/coverage/coverage/$suite" >/dev/null || return 1
   done
   "$bin/kcov" --merge "$1/merged" "$data/internal" "$data/public" >/dev/null || return 1
-  "$bin/peer-python" -I -c '
+  "$bin/check-python" -I -c '
 import json, pathlib, sys
 report = json.loads(next(pathlib.Path(sys.argv[1]).rglob("coverage.json")).read_text())
 for file in report["files"]:
@@ -200,7 +200,7 @@ elif [[ -e $output ]]; then
   exit 2
 fi
 mkdir -p "$output" && output=$(realpath "$output")
-stages="$output/stages.tsv" python=("$bin/peer-python" -I -B) step=(bash "$validation/run.sh" --step) declared=()
+stages="$output/stages.tsv" python=("$bin/check-python" -I -B) step=(bash "$validation/run.sh" --step) declared=()
 
 # --- Running ---
 
@@ -292,7 +292,7 @@ fi
 if [[ -x ${python[0]} && -x $bin/clickhouse-local ]]; then
   shapes="$validation/zig-out/shapes/$({ cat "$checks/write_shapes.py"; realpath -- "${python[0]}" "$bin/clickhouse-local"; } | sha256sum | cut -c1-12)"
   if [[ ! -f $shapes/complete ]]; then
-    mkdir -p "$shapes" && "$bin/peer-python" -B "$checks/write_shapes.py" --clickhouse "$bin/clickhouse-local" "$shapes" && : >"$shapes/complete" || exit 1
+    mkdir -p "$shapes" && "$bin/check-python" -B "$checks/write_shapes.py" --clickhouse "$bin/clickhouse-local" "$shapes" && : >"$shapes/complete" || exit 1
     for old in "$validation"/zig-out/shapes/*/; do [[ $old == "$shapes/" ]] || forget "${old%/}"; done
   fi
   mapfile -t shape_files < <(listed "$validation/shapes/expected.tsv" "$shapes" | grep -v columns-only)
