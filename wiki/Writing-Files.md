@@ -7,20 +7,22 @@ Pick the writer by the shape of the data you hold. Each one writes standard Parq
 | `Writer`         | column views        | at your call   |
 | `BufferedWriter` | primitive batches   | at a row limit |
 | `RecordWriter`   | Arrow struct arrays | at a row limit |
+| `TableWriter`    | rows of a struct    | at a row limit |
 
-`BufferedWriter` and `RecordWriter` also end a group at a byte limit and on `flush()`. All three write to a `*std.Io.Writer` that they borrow until `deinit`, and each ends with a `finish()` that writes the footer.
+All but `Writer` also end a group at a byte limit and on `flush()`. All four write to a `*std.Io.Writer` that they borrow until `deinit`, and each ends with a `finish()` that writes the footer.
 
 ```mermaid
 flowchart LR
     V["column views<br/>(readColumnInto output)"] --> W["Writer<br/>beginRowGroup, appendColumn, endColumn"]
     P["primitive batches"] --> B["BufferedWriter<br/>cuts rows into groups"]
     A["Arrow struct arrays<br/>or an Arrow C stream"] --> R["RecordWriter<br/>derives the Parquet schema"]
+    S["rows of a Zig struct"] --> T["TableWriter<br/>makes a column of each field"] --> R
     W --> F[("Parquet file")]
     B --> F
     R --> F
 ```
 
-<p align="center"><sub><b>Figure 1.</b> The three writers and what each takes. Each writes its row groups to the same file layout.</sub></p>
+<p align="center"><sub><b>Figure 1.</b> The writers and what each takes. Each writes its row groups to the same file layout.</sub></p>
 
 ## A first file
 
@@ -59,6 +61,33 @@ same as the source columns: True
 - `created_by` names the release that wrote the file. Apart from that standard field, the file holds no zparq-specific metadata.
 - Every column is PLAIN, because no value in this small file repeats enough for a dictionary to pay ([Options](#options)). A column with one would name `RLE_DICTIONARY` as well. `RLE` is the encoding of the levels.
 - The string column's minimum is the empty string and its maximum is `été`, not the run of `x`. Byte arrays compare as unsigned bytes, and `é` starts with the byte `0xC3`, above `x` (`0x78`).
+
+## Rows of a struct: TableWriter
+
+The shortest way to a file is a struct with a field for each column. This writes two rows with four columns, one of them a list:
+
+```zig
+const Reading = struct {
+    time: i64,
+    sensor: []const u8,
+    temperature: ?f64,
+    peaks: []const f32,
+};
+
+var table: zparq.writer.TableWriter(Reading) = try .init(gpa, &sink.interface, .{});
+defer table.deinit();
+try table.append(.{ .time = 1, .sensor = "north", .temperature = 20.5, .peaks = &.{ 1.5, 2.5 } });
+try table.append(.{ .time = 2, .sensor = "south", .temperature = null, .peaks = &.{} });
+try table.finish();
+```
+
+- An optional field may be null, `[]const u8` is text, an enum is stored as its name, and structs and slices nest to any depth. `docs/api.md` lists the types.
+- A field gives its column its name. A name that Zig would not accept goes in `@"..."`, such as `@"protein group": []const u8`.
+- A program can reuse the memory of a row as soon as the call returns.
+- Rows that are in memory already are written faster as a slice, with `appendSlice(rows)`: it reads them where they lie, without a copy.
+- A program that has its columns already hands them over with `appendColumns`, one slice for each field: `try table.appendColumns(.{ .time = times, .sensor = sensors, .temperature = temperatures, .peaks = peaks })`. This is the fastest way.
+- The options are those of `RecordWriter`, and so is the file.
+- Dates, timestamps, and decimals have no Zig type of their own here. A column that has to say what it means takes a `RecordWriter`.
 
 ## Column views: Writer
 

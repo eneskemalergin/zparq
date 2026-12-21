@@ -179,7 +179,7 @@ writer.deinit() void
 - **Borrows** the sink, the field list, and `sorting_columns` until `deinit`. An append borrows its input only during the call.
 - `beginRowGroup` takes a positive row count. `endColumn` follows exactly that many rows, for each column in schema order.
 - `writeBatch` with no rows writes no row group.
-- `setKeyValue` **copies** a pair into the footer's key-value metadata, replacing the value of a key set before. It fails with `InvalidOptions` for text that is not UTF-8. `BufferedWriter` and `RecordWriter` have it too.
+- `setKeyValue` **copies** a pair into the footer's key-value metadata, replacing the value of a key set before. It fails with `InvalidOptions` for text that is not UTF-8. `BufferedWriter`, `RecordWriter`, and `TableWriter` have it too.
 - `WriterOptions` sets the bytes of the file, beside its [limits](#limits):
   - `compression` is a `Codec`, default `.zstd`. `compression_level` is `?i32`: a Zstd level or a Brotli quality, or null for the codec's default, 3 and 4.
   - `page_version` is a `PageVersion`, `.v1` (default) or `.v2`.
@@ -213,6 +213,26 @@ rw.flush() / rw.finish() / rw.deinit()
 
 - **Copies** the schema, so the caller may release it after `init`. An array is borrowed only during `writeArray`, which encodes its rows into the open row group. `writeStream` leaves the stream to the caller.
 - **Fails with** `UnsupportedType` at `init` for an Arrow type it does not write, and `InvalidArray` for a null in a required child.
+
+```zig
+writer.TableWriter(Row).init(allocator, sink: *std.Io.Writer, options: RecordWriterOptions) RecordWriteError!TableWriter(Row)
+table.append(row: Row) RecordWriteError!void
+table.appendSlice(rows: []const Row) RecordWriteError!void
+table.appendColumns(columns: Columns(Row)) RecordWriteError!void
+table.flush() / table.finish() / table.deinit()
+```
+
+- `Row` is a struct with a field for each column, which has the field's name. A field may be:
+  - an integer of 8, 16, 32, or 64 bits, `f32`, `f64`, or `bool`;
+  - `[]const u8`, which is text, or an `enum`, which is stored as the text of its name;
+  - `Binary`, whose `.bytes` are not text;
+  - a struct with fields, which is a group of columns, or a slice `[]const T`, which is a list. Both may hold any of these types, to any depth. `ByteList` is the list of `u8`, since `[]const u8` is text;
+  - `?T` of any of these, which may be null. Any other column is declared as one without nulls.
+- Any other type fails to compile, with a message that names it.
+- `Columns(Row)` is a struct with a slice for each field of `Row`, such as the items of a `std.MultiArrayList`. The slices must have one length: others fail with `RowCountMismatch`, and nothing is written.
+- **Borrows** what it is given during the call only, texts and lists included. `appendSlice` and `appendColumns` encode rows from the caller's memory. `append` copies its row into a buffer of 1,024 rows and 128 KiB of texts and lists, which is encoded when it is full; so does `appendSlice` with fewer than 128 rows.
+- The file is the one that a `RecordWriter` makes of the same rows, whichever way they come.
+- **Fails with** `InvalidBatch` for a text that is not UTF-8. After any error but `RowCountMismatch` the table takes no more rows.
 
 See [Writing files](../wiki/Writing-Files.md), [Codecs and encodings](../wiki/Codecs-and-Encodings.md), and [Metadata and statistics](../wiki/Metadata-and-Statistics.md).
 

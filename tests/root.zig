@@ -8,6 +8,7 @@ test {
     _ = @import("test_filters.zig");
     _ = @import("test_writer.zig");
     _ = @import("test_record_writer.zig");
+    _ = @import("test_table.zig");
     _ = @import("test_arrow.zig");
     _ = @import("test_ipc.zig");
 }

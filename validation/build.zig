@@ -52,7 +52,30 @@ pub fn build(b: *std.Build) void {
     const validator_tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = b.path("program.zig"), .target = target, .optimize = optimize, .imports = &imports }),
     });
-    b.step("validate-test", "Run the tests of the program").dependOn(&b.addRunArtifact(validator_tests).step);
+    const validate_test = b.step("validate-test", "Run the tests of the program, and compile the structs that must be refused");
+    validate_test.dependOn(&b.addRunArtifact(validator_tests).step);
+    for ([_][2][]const u8{
+        .{ "itself", "Tree holds itself" },
+        .{ "each_other", "Husband holds itself" },
+        .{ "flags", "the fields of a packed struct share bytes, so refused.Flags has no columns; an integer of its size does" },
+        .{ "unaligned", "the field b of refused.Unaligned lacks the alignment of its type" },
+        .{ "odd_integer", "no column holds the type u7; docs/api.md lists those that have one" },
+        .{ "writable", "no column holds the type []u8; docs/api.md lists those that have one" },
+        .{ "array", "no column holds the type [3]f32; docs/api.md lists those that have one" },
+        .{ "open_enum", "no column holds the type refused.Open; docs/api.md lists those that have one" },
+        .{ "nothing", "no column holds the type refused.Nothing; docs/api.md lists those that have one" },
+        .{ "number", "a row is a struct with a field for each column, not i32" },
+    }) |refusal| {
+        const options = b.addOptions();
+        options.addOption([]const u8, "row", refusal[0]);
+        const table = b.addObject(.{
+            .name = refusal[0],
+            .root_module = b.createModule(.{ .root_source_file = b.path("unit/refused.zig"), .target = target, .optimize = optimize, .imports = &imports }),
+        });
+        table.root_module.addOptions("options", options);
+        table.expect_errors = .{ .contains = refusal[1] };
+        validate_test.dependOn(&table.step);
+    }
 
     const timing = b.step("unit-timing", "Install the unit tests built with the timing runner");
     const coverage = b.step("unit-coverage", "Install the unit tests built by LLVM, for kcov and for other processors");

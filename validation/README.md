@@ -65,7 +65,7 @@ Each kind of file goes through the same few checks.
 - **`unit-fast`, `unit-baseline`, `unit-seeds`:** the unit tests in the fast mode and for a processor without AVX2, whose vector code is other code, and the property tests with 30 more seeds.
 - **`arm64-unit`, `arm64-unit-fast`:** the unit tests as ARM64 programs in both modes, run under the emulator QEMU with the libraries of `tools/`.
 - **`arm64-values`:** such a program must read the same values from the fixtures and the quick real files as the one for x86-64, write the same bytes, and read back 100 random tables. Only uncompressed and Snappy files are compared, since the codec libraries of the two systems may differ in version.
-- **`selftest`:** the checks must notice what they are there for (`checks/checks_test.py`).
+- **`selftest`:** the checks must notice what they are there for (`checks/checks_test.py`), and the structs that no table can hold must be refused by the compiler, each with its message (`unit/refused.zig`).
 - **`format`, `bench-report`:** the format of the sources, and the benchmark tables in the documents against the stored results.
 - **`consumer`:** a project fetches the package, which holds exactly the files that `build.zig.zon` names, and builds and reads.
 - **`coverage`:** the lines of `src/` that the unit tests reach, by kcov.

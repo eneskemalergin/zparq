@@ -540,6 +540,7 @@ pub const FlatRows = struct {
         fixed: []const u8,
         boolean: struct { bitmap: []const u8, start: usize },
         bytes: struct { offsets: []align(1) const u32, data: []const u8 },
+        slices: struct { offsets: []const u32, values: []const []const u8, unchecked_text: bool },
     },
 
     pub fn of(batch: *const ColumnChunk, offset: usize, len: usize) FlatRows {
@@ -570,6 +571,10 @@ pub const FlatRows = struct {
             .fixed => |*slots| slots.* = slots.*[from * width ..][0 .. len * width],
             .boolean => |*run| run.start += from,
             .bytes => |*run| run.offsets = run.offsets[from..][0 .. len + 1],
+            .slices => |*run| {
+                run.offsets = run.offsets[from..][0 .. len + 1];
+                run.values = run.values[from..][0..len];
+            },
         }
         return result;
     }
@@ -611,6 +616,7 @@ pub const FlatRows = struct {
                 for (try result.offsets.addManyAsSlice(allocator, rows.len + 1), run.offsets[0 .. rows.len + 1]) |*offset, from| offset.* = from - start;
                 try result.bytes.appendSlice(allocator, run.data[start..run.offsets[rows.len]]);
             },
+            .slices => unreachable,
         }
         return result;
     }
@@ -620,7 +626,7 @@ pub const FlatRows = struct {
     }
 
     pub fn nullBytes(rows: FlatRows, from: usize, len: usize, nulls: usize) usize {
-        if (nulls == 0) return 0;
+        if (nulls == 0 or rows.values == .slices) return 0;
         const offsets = rows.values.bytes.offsets[from..];
         var total: usize = 0;
         var at: usize = 0;
@@ -639,7 +645,7 @@ pub const FlatRows = struct {
         return 3 * @as(usize, @intFromBool(nullable)) * rows.len + switch (rows.values) {
             .fixed => |slots| slots.len,
             .boolean => rows.len,
-            .bytes => |run| 4 * rows.len + (run.offsets[rows.len] - run.offsets[0] - rows.nullBytes(0, rows.len, rows.nulls)),
+            inline .bytes, .slices => |run| 4 * rows.len + (run.offsets[rows.len] - run.offsets[0] - rows.nullBytes(0, rows.len, rows.nulls)),
         };
     }
 };

@@ -14,6 +14,7 @@ const metadata_mod = @import("metadata.zig");
 const reader = @import("reader.zig");
 const records = @import("records.zig");
 const snappy = @import("snappy.zig");
+const table = @import("table.zig");
 const thrift = @import("thrift.zig");
 const writer_mod = @import("writer.zig");
 
@@ -84,6 +85,7 @@ pub const writer = struct {
     pub const RecordWriter = writer_mod.RecordWriter;
     pub const RecordWriterOptions = writer_mod.RecordWriterOptions;
     pub const RecordWriteError = writer_mod.RecordWriteError;
+    pub const TableWriter = table.TableWriter;
 };
 
 pub const Reader = reader.Reader;
@@ -110,6 +112,10 @@ pub const RecordBatchError = records.Error;
 pub const readRowGroup = records.readRowGroup;
 pub const readRowGroupFields = records.readRowGroupFields;
 
+pub const Binary = table.Binary;
+pub const ByteList = table.ByteList;
+pub const Columns = table.Columns;
+
 pub const PhysicalType = metadata_mod.PhysicalType;
 pub const LogicalType = metadata_mod.LogicalType;
 pub const ConvertedType = metadata_mod.ConvertedType;
@@ -130,6 +136,7 @@ test {
     std.testing.refAllDecls(reader);
     std.testing.refAllDecls(records);
     std.testing.refAllDecls(snappy);
+    std.testing.refAllDecls(table);
     std.testing.refAllDecls(thrift);
     std.testing.refAllDecls(writer_mod);
 }

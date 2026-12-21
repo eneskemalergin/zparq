@@ -598,7 +598,7 @@ const Groups = struct {
         if (options.max_group_rows == 0 or options.max_group_rows > std.math.maxInt(i64) or options.max_group_bytes == 0) return error.InvalidOptions;
     }
 
-    fn fill(groups: *Groups, rows: usize, source: anytype) !void {
+    pub fn fill(groups: *Groups, rows: usize, source: anytype) !void {
         errdefer groups.state = .failed;
         var row: usize = 0;
         var step = rows;
@@ -790,7 +790,7 @@ const Builder = encodings.DictionaryBuilder;
 const FlatRows = reader.FlatRows;
 const NestedRows = reader.NestedRows;
 
-const ChunkError = std.Io.Writer.Error || error{ OutOfMemory, PageTooLarge, FooterTooLarge, CompressionFailed, UnsupportedCompression };
+pub const ChunkError = std.Io.Writer.Error || error{ OutOfMemory, PageTooLarge, FooterTooLarge, CompressionFailed, UnsupportedCompression, InvalidBatch };
 
 const Learned = struct {
     chunks: u8 = 0,
@@ -1027,7 +1027,7 @@ const PageStore = struct {
     }
 };
 
-const FileOutput = struct {
+pub const FileOutput = struct {
     allocator: std.mem.Allocator,
     sink: *std.Io.Writer,
     options: WriterOptions,
@@ -1277,7 +1277,7 @@ const Fit = struct {
     last: bool = false,
 };
 
-const ChunkWriter = struct {
+pub const ChunkWriter = struct {
     leaf: Leaf = .{},
     rows: u64 = 0,
     values: u64 = 0,
@@ -1463,7 +1463,7 @@ const ChunkWriter = struct {
         const least = chunk.leastWidth();
         const plain, const values = switch (rows.values) {
             .fixed, .boolean => .{ present *| chunk.leaf.width().?, present *| @max(chunk.leaf.width().?, least) },
-            .bytes => |run| @as([2]usize, @splat(4 * present + (run.offsets[from + len] - run.offsets[from] - rows.nullBytes(from, len, nulls)))),
+            inline .bytes, .slices => |run| @as([2]usize, @splat(4 * present + (run.offsets[from + len] - run.offsets[from] - rows.nullBytes(from, len, nulls)))),
         };
         return .{ .entries = len, .rows = len, .values = present, .plain = plain, .cost = values +| present * level + nulls * (least + level) };
     }
@@ -1489,19 +1489,21 @@ const ChunkWriter = struct {
                 const values = try page.plain.add(allocator, present * width, chunk.mostPlain(out));
                 if (rows.nulls == 0) @memcpy(values, slots) else packPresent(values, slots, width, rows.validity, rows.validity_start, rows.len);
             },
-            .bytes => |run| {
-                var held: Held = .{ .indices = &page.indices };
+            inline .bytes, .slices => |run, form| {
+                const unchecked = form == .slices and run.unchecked_text;
+                var held: Held = .{ .indices = &page.indices, .unchecked_text = unchecked, .shares = form == .slices };
                 const total = run.offsets[rows.len] - run.offsets[0] - rows.nullBytes(0, rows.len, rows.nulls);
                 const values: []u8 = if (chunk.indexed) &.{} else try page.plain.add(allocator, 4 * present + total, chunk.mostPlain(out));
                 var at: usize = 0;
                 for (0..rows.len) |i| {
                     if (rows.isNull(i)) continue;
-                    const value = run.data[run.offsets[i]..run.offsets[i + 1]];
+                    const value = if (form == .slices) run.values[i] else run.data[run.offsets[i]..run.offsets[i + 1]];
                     if (chunk.indexed) {
                         try held.add(chunk, out, value);
                         continue;
                     }
                     if (value.len > std.math.maxInt(i32)) return error.PageTooLarge;
+                    if (unchecked and !bits.isAscii(value) and !bits.isUtf8(value)) return error.InvalidBatch;
                     std.mem.writeInt(u32, values[at..][0..4], @intCast(value.len), .little);
                     encodings.copyBytes(values[at + 4 ..][0..value.len], value);
                     at += 4 + value.len;
@@ -1702,6 +1704,8 @@ const ChunkWriter = struct {
         indices: *std.ArrayList(u32),
         values: [Builder.block][]const u8 = undefined,
         len: usize = 0,
+        unchecked_text: bool = false,
+        shares: bool = false,
 
         inline fn add(held: *Held, chunk: *ChunkWriter, out: *FileOutput, value: []const u8) ChunkError!void {
             held.values[held.len] = value;
@@ -1711,19 +1715,43 @@ const ChunkWriter = struct {
 
         fn flush(held: *Held, chunk: *ChunkWriter, out: *FileOutput) ChunkError!void {
             if (held.len == 0) return;
-            const values = held.values[0..held.len];
+            const len = held.len;
             held.len = 0;
             const page = &chunk.page;
             const order = chunk.leaf.order;
+            var places: [Builder.block]u16 = undefined;
+            const distinct = if (held.shares) held.dropRepeats(places[0..len]) else len;
+            const values = held.values[0..distinct];
+            held.shares = distinct < len;
             var found: [Builder.block]Builder.Found = undefined;
-            try chunk.dictionary.find(out.allocator, values, found[0..values.len]);
-            try grow(u32, held.indices, out.allocator, held.indices.items.len + values.len, out.options.max_page_rows);
-            const indices = held.indices.addManyAsSliceAssumeCapacity(values.len);
+            try chunk.dictionary.find(out.allocator, values, found[0..distinct]);
+            try grow(u32, held.indices, out.allocator, held.indices.items.len + len, out.options.max_page_rows);
+            const indices = held.indices.addManyAsSliceAssumeCapacity(len);
             const counts = out.tracksBounds() and (order == .bytes or order == .decimal_bytes);
-            for (values, found[0..values.len], indices) |value, one, *index| {
+            for (values, found[0..distinct], indices[0..distinct]) |value, one, *index| {
                 index.* = one.index;
+                if (held.unchecked_text and !one.on_page and !bits.isUtf8(value)) return error.InvalidBatch;
                 if (one.on_page and counts) page.bounds.values.count += 1 else try chunk.observe(out, value);
             }
+            if (distinct == len) return;
+            if (counts) page.bounds.values.count += len - distinct;
+            for (indices, places[0..len]) |*index, at| index.* = found[at].index;
+        }
+
+        fn dropRepeats(held: *Held, places: []u16) usize {
+            var last: [64]u16 = @splat(0);
+            var kept: usize = 0;
+            for (held.values[0..places.len], places) |value, *at| {
+                const slot = &last[(@intFromPtr(value.ptr) >> 3 ^ value.len) % last.len];
+                const seen = held.values[slot.*];
+                if (slot.* >= kept or seen.ptr != value.ptr or seen.len != value.len) {
+                    held.values[kept] = value;
+                    slot.* = @intCast(kept);
+                    kept += 1;
+                }
+                at.* = slot.*;
+            }
+            return kept;
         }
     };
 
