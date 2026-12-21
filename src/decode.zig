@@ -1835,7 +1835,7 @@ test "[failure] - [dictionary page]: nothing but eight zero bytes may follow fix
         var pages = fixedPages(false, 4);
         defer pages.deinit(gpa);
         pages.column.physical_type = physical;
-        for ([_][]const u8{ "", &fastparquet_padding, &.{0}, &([_]u8{0} ** 7 ++ [_]u8{1}), &([_]u8{0} ** 9) }, 0..) |rest, i| {
+        for ([_][]const u8{ "", &fastparquet_padding, &.{0}, &.{ 0, 0, 0, 0, 0, 0, 0, 1 }, &@as([9]u8, @splat(0)) }, 0..) |rest, i| {
             const body = try std.mem.concat(gpa, u8, &.{ &entries, rest });
             defer gpa.free(body);
             const result = pages.readDictionary(gpa, dictionaryHeader(2, .plain, body.len), body);
@@ -1850,7 +1850,7 @@ test "[failure] - [dictionary page]: nothing but eight zero bytes may follow fix
 test "[edge] - [dictionary page]: bytes past the counted texts are ignored, as PyArrow leaves them for a repeated text" {
     var pages: TestPages = .of(.byte_array, false, false);
     defer pages.deinit(gpa);
-    const body = [_]u8{ 1, 0, 0, 0, 'a', 1, 0, 0, 0, 'b' } ++ [_]u8{0} ** 5;
+    const body = [_]u8{ 1, 0, 0, 0, 'a', 1, 0, 0, 0, 'b', 0, 0, 0, 0, 0 };
     try pages.readDictionary(gpa, dictionaryHeader(2, .plain, body.len), &body);
     try std.testing.expectEqualSlices(u8, "ab", pages.scratch.dict_values.items);
     try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, pages.scratch.dict_ends.items);
@@ -2170,7 +2170,7 @@ test "[edge] - [fixed-width values]: values that look like a length stay values"
 
     var wide = fixedPages(false, 4);
     defer wide.deinit(gpa);
-    const widths = [_]u8{ 4, 0, 0, 0 } ** 2;
+    const widths = [_]u8{ 4, 0, 0, 0, 4, 0, 0, 0 };
     try wide.read(gpa, dataHeader(2, .plain, widths.len), &widths, 2);
     try std.testing.expectEqualSlices(u8, &widths, wide.batch.valueBytes());
     try wide.readDictionary(gpa, dictionaryHeader(2, .plain, widths.len + fastparquet_padding.len), &(widths ++ fastparquet_padding));

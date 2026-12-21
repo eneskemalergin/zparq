@@ -2276,7 +2276,7 @@ fn decodeAlp(page: []const u8) AlpError!void {
 test "[edge] - [alp]: integers on both sides of 2^51 become the floats that a cast gives" {
     const limit = 1 << 51;
     for ([_]i64{ -limit - 1, -limit, -1, 0, limit - 8, limit - 7, limit, std.math.maxInt(i64) - 7, std.math.minInt(i64) }) |base| {
-        const src = [_]u8{ 0b10_001_000, 0b1_100_011_0, 0b111_110_10 } ++ [_]u8{0} ** 40;
+        const src = [_]u8{ 0b10_001_000, 0b1_100_011_0, 0b111_110_10 } ++ @as([40]u8, @splat(0));
         var out: [8]f64 = undefined;
         unpackDecimals(f64, &out, &src, 3, @bitCast(base), 1, 1);
         for (out, 0..) |value, i| try std.testing.expectEqual(@as(f64, @floatFromInt(base + @as(i64, @intCast(i)))), value);
