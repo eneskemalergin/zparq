@@ -13,7 +13,7 @@ const std = @import("std");
 
 const support = @import("support.zig");
 
-const commands = @import("adapters/dump.zig").commands ++ @import("adapters/records.zig").commands ++ @import("adapters/stream.zig").commands ++
+const commands = @import("adapters/dump.zig").commands ++ @import("adapters/records.zig").commands ++ @import("adapters/stream.zig").commands ++ @import("adapters/structs.zig").commands ++
     @import("validate.zig").commands ++ @import("fuzz.zig").commands ++ @import("random.zig").commands;
 
 comptime {

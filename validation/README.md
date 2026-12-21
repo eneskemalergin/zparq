@@ -56,7 +56,7 @@ Each kind of file goes through the same few checks.
 
 - **`real-streams`:** the streams of the tier's files hold what PyArrow reads, with byte arrays as plain values, dictionaries, and views.
 - **`real-filter`:** filters on the same files.
-- **`real-work`:** the instructions and the peak memory of 49 reads and writes against `real/work.tsv` (`checks/work.py`), and each read's peak against the bound of the wiki's memory formula. The counts repeat however busy the machine is. They belong to one compiler and one processor, and on another nothing is compared. After a change that is meant to cost or save work, `work.py --record` writes the table anew.
+- **`real-work`:** the instructions and the peak memory of 51 reads and writes against `real/work.tsv` (`checks/work.py`), and each read's peak against the bound of the wiki's memory formula. The counts repeat however busy the machine is. They belong to one compiler and one processor, and on another nothing is compared. After a change that is meant to cost or save work, `work.py --record` writes the table anew.
 - **`peers`:** seven other readers stream the tier's files, and the digests of every column are compared with zparq's (`real/peers.tsv`).
 
 ## Other stages
