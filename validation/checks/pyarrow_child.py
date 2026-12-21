@@ -56,6 +56,10 @@ class PyArrow:
             self.process = None
 
 
+# The bytes of a row group that is read at once. Its values take many times as much as a dump.
+WHOLE = 1 << 26
+
+
 def column_verdicts(path, records):
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -98,7 +102,8 @@ def column_verdicts(path, records):
     for record in records:
         if record["group"] not in groups:
             try:
-                groups[record["group"]] = leaves(file.read_row_group(record["group"]), file.schema)
+                whole = file.metadata.row_group(record["group"]).total_byte_size <= WHOLE
+                groups[record["group"]] = leaves(file.read_row_group(record["group"]), file.schema) if whole else None
             except Exception:
                 groups[record["group"]] = None
     return [verdict(record["group"], record) for record in records]
