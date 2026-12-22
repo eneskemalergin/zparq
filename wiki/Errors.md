@@ -47,7 +47,8 @@ The arguments, the options, or the order of calls break the contract.
 
 - `InvalidOptions`: an option of a reader or a writer that is out of its range, names a column that is not there, or asks for what its column does not have, and a field listed twice.
 - `ColumnOutOfRange`, `RowGroupOutOfRange`, `RowOutOfRange`, `InvalidPredicate`: indices or filter terms that cannot apply to this file.
-- `TypeMismatch`: `values(T)` with a `T` that is not the column's physical type. `NotRepeated`: `listView` on a flat column.
+- `TypeMismatch`: `values(T)` with a `T` that is not the column's physical type, or a field of a `TableReader` that its column does not fit. `NotRepeated`: `listView` on a flat column.
+- `NoSuchColumn`, `UnexpectedNull`, `UnknownName`: a field of a `TableReader` has no column of its name, a null where it is not optional, or a text that is no name of its enum ([Record batches](Record-Batches#rows-of-a-struct)).
 - `InvalidArray`, `InvalidBatch`, `InvalidSchema`: input to a writer that does not match its schema, such as a null in a required column or a string that is not UTF-8.
 - `InvalidState`, `RowCountMismatch`: writer calls out of order, a call after a failure, or a column that ended after the wrong number of rows.
 - `OffsetOverflow`: the byte arrays of an Arrow array, or the rows written at a time, take more bytes than their 32-bit offsets reach. `DictionaryTooLarge`: a batch of a field read as a dictionary has more values than 32-bit indices.

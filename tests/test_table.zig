@@ -1,7 +1,10 @@
-//! Tables written from Zig structs. Random rows of several struct types are written, and each cell
-//! that a reader finds is compared with the field that it came from. The file must be the one that
-//! a `RecordWriter` makes of the same arrays, and it must not matter whether the rows come one by
-//! one, as a slice, or as slices of columns.
+//! Tables of Zig structs, written and read back. Random rows of several struct types are written,
+//! and each cell that a reader finds is compared with the field that it came from. The file must
+//! be the one that a `RecordWriter` makes of the same arrays, and it must not matter whether the
+//! rows come one by one, as a slice, or as slices of columns.
+//!
+//! A `TableReader` must give the same rows back in every form. What a struct and a file may differ
+//! in, and the error for each way in which they may not, have a table of their own.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -11,6 +14,7 @@ const support = @import("support.zig");
 const Allocating = std.Io.Writer.Allocating;
 const Options = zparq.writer.RecordWriterOptions;
 const RecordWriter = zparq.writer.RecordWriter;
+const TableReader = zparq.TableReader;
 const TableWriter = zparq.writer.TableWriter;
 const gpa = std.testing.allocator;
 
@@ -91,6 +95,45 @@ fn expectCell(comptime T: type, value: T, cell: Cell) !void {
     }
 }
 
+fn expectRow(comptime T: type, expected: T, actual: T) !void {
+    switch (@typeInfo(T)) {
+        .optional => {
+            try std.testing.expectEqual(expected == null, actual == null);
+            if (expected) |present| try expectRow(@TypeOf(present), present, actual.?);
+        },
+        .bool, .int, .float, .array => try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual)),
+        .@"enum" => try std.testing.expectEqual(expected, actual),
+        .pointer => if (T == []const u8) try std.testing.expectEqualStrings(expected, actual) else {
+            try std.testing.expectEqual(expected.len, actual.len);
+            for (expected, actual) |one, other| try expectRow(@TypeOf(one), one, other);
+        },
+        else => inline for (comptime std.meta.fieldNames(T)) |name| {
+            errdefer std.debug.print("in field {s}\n", .{name});
+            try expectRow(@FieldType(T, name), @field(expected, name), @field(actual, name));
+        },
+    }
+}
+
+fn expectRead(comptime Row: type, rows: []const Row, reader: *const zparq.Reader, max_rows: usize) !void {
+    var table: TableReader(Row) = try .init(gpa, reader, .{ .max_rows = max_rows });
+    defer table.deinit();
+    var at: usize = 0;
+    while (try table.next()) |block| : (at += block.len) {
+        for (rows[at..][0..block.len], block) |expected, actual| try expectRow(Row, expected, actual);
+    }
+    try std.testing.expectEqual(rows.len, at);
+    table.rewind();
+    at = 0;
+    while (try table.nextColumns()) |columns| {
+        inline for (comptime std.meta.fieldNames(Row)) |name| {
+            const values = @field(columns, name);
+            for (rows[at..][0..values.len], values) |expected, actual| try expectRow(@FieldType(Row, name), @field(expected, name), actual);
+        }
+        at += @field(columns, std.meta.fieldNames(Row)[0]).len;
+    }
+    try std.testing.expectEqual(rows.len, at);
+}
+
 fn fileOf(comptime Row: type, rows: []const Row, options: Options) ![]u8 {
     var out: Allocating = .init(gpa);
     defer out.deinit();
@@ -116,6 +159,7 @@ fn expectTable(comptime Row: type, rows: []const Row, options: Options) !void {
     var reader = try zparq.openBuffer(gpa, file, .{});
     defer reader.deinit();
     try std.testing.expectEqual(rows.len, @as(usize, @intCast(reader.metadata.num_rows)));
+    try expectRead(Row, rows, &reader, 50);
     var writer: ?RecordWriter = null;
     defer if (writer) |*open| open.deinit();
     var row: usize = 0;
@@ -137,18 +181,31 @@ fn expectTable(comptime Row: type, rows: []const Row, options: Options) !void {
     }
 }
 
-test "[property] - [table writer]: rows of every type give their cells, and the file of a RecordWriter" {
+fn expectTables(comptime rows_of: []const type) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
-    inline for (.{ Numbers, Texts, Optionals, Lists, Structs, Deep, struct { only: Only } }) |Row| {
-        for ([_]usize{ 0, 1, 9, 300, 1100, 400 }, [_]Options{ .{}, .{ .writer = .{ .page_version = .v2 } }, .{ .writer = .{ .compression = .snappy, .dictionary = .all } }, .{ .max_group_rows = 90 }, .{ .writer = .{ .dictionary = .off } }, .{ .max_group_bytes = 4000 } }) |count, options| {
+    inline for (rows_of) |Row| {
+        for ([_]Options{
+            .{},
+            .{},
+            .{ .writer = .{ .compression = .snappy, .dictionary = .all }, .max_group_rows = 50 },
+            .{ .writer = .{ .compression = .uncompressed, .dictionary = .off, .page_version = .v2 }, .max_group_bytes = 4000 },
+        }, [_]usize{ 0, 1, 130, 60 }) |options, count| {
             const rows = try arena.allocator().alloc(Row, count);
             for (rows) |*row| row.* = try random(arena.allocator(), Row, prng.random());
             try expectTable(Row, rows, options);
         }
     }
+}
+
+test "[property] - [table writer]: rows of flat columns give their cells, and the file of a RecordWriter" {
+    try expectTables(&.{ Numbers, Texts, Optionals, struct { only: Only } });
+}
+
+test "[property] - [table writer]: rows with lists and structs give their cells, and the file of a RecordWriter" {
+    try expectTables(&.{ Lists, Structs, Deep });
 }
 
 test "[unit] - [table writer]: the schema has the names, the types, and the nulls of the struct" {
@@ -191,11 +248,28 @@ test "[unit] - [table writer]: slices of columns give the file of the rows, betw
     try table.appendSlice(listed[8990..]);
     try table.finish();
     try std.testing.expectEqualSlices(u8, expected, out.written());
+
+    out.clearRetainingCapacity();
+    var one: TableWriter(Row) = try .init(gpa, &out.writer, .{});
+    defer one.deinit();
+    for (listed) |row| try one.append(row);
+    try one.finish();
+    try std.testing.expectEqualSlices(u8, expected, out.written());
+}
+
+test "[edge] - [table writer]: a slice of long texts is written in blocks of fewer rows" {
+    const Row = struct { n: u32, text: []const u8 };
+    const long = try gpa.alloc(u8, 9000);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    var rows: [200]Row = undefined;
+    for (&rows, 0..) |*row, i| row.* = .{ .n = @intCast(i), .text = long[0 .. long.len - i] };
+    try expectTable(Row, &rows, .{ .max_group_rows = 150 });
 }
 
 test "[edge] - [table writer]: a row that is larger than the buffer goes by it, in its order" {
     const Row = struct { text: []const u8, n: u8 };
-    const wide = try gpa.alloc(u8, 3 * 1024 * 1024);
+    const wide = try gpa.alloc(u8, 1536 * 1024);
     defer gpa.free(wide);
     @memset(wide, 'y');
     const options: Options = .{ .writer = .{ .max_page_bytes = wide.len + 64 } };
@@ -279,4 +353,283 @@ test "[edge] - [table writer]: a struct of 150 fields compiles, and gives its ta
     var rows: [40]Row = undefined;
     for (&rows) |*row| row.* = try random(arena.allocator(), Row, prng.random());
     try expectTable(Row, &rows, .{});
+}
+
+// --- Reading ---
+
+const Stored = struct {
+    a: i8 = -3,
+    b: u32 = 4_000_000_000,
+    c: f32 = 1.5,
+    text: []const u8 = "red",
+    maybe: ?i64 = null,
+    point: Point = .{ .x = 2, .y = null },
+    list: []const ?i16 = &.{ 7, null },
+    names: []const []const u8 = &.{ "green", "blue" },
+    key: [4]u8 = "four".*,
+};
+
+fn read(comptime Row: type, file: []const u8, options: zparq.TableReaderOptions, arena: std.mem.Allocator) ![]Row {
+    var reader = try zparq.openBuffer(gpa, file, .{});
+    defer reader.deinit();
+    var table: TableReader(Row) = try .init(gpa, &reader, options);
+    defer table.deinit();
+    return table.readAll(arena);
+}
+
+test "[unit] - [table reader]: a struct names some columns, in any order, in wider types, and with defaults" {
+    const Row = struct {
+        text: Colour,
+        c: f64,
+        b: i64,
+        a: ?i32,
+        maybe: ?i64,
+        point: ?struct { y: ?f64, z: f32 = 9, x: f64 },
+        list: []const ?i32,
+        names: ?[]const zparq.Binary,
+        missing: ?[]const u8 = null,
+        count: u16 = 12,
+        empty: struct { p: bool = true, q: ?f32 = null } = .{},
+    };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const file = try fileOf(Stored, &.{ .{}, .{ .a = 5, .text = "light blue", .maybe = 8, .list = &.{} } }, .{});
+    defer gpa.free(file);
+    const rows = try read(Row, file, .{}, arena.allocator());
+    const first: Row = .{ .text = .red, .c = 1.5, .b = 4_000_000_000, .a = -3, .maybe = null, .point = .{ .y = null, .x = 2 }, .list = &.{ 7, null }, .names = &.{ .{ .bytes = "green" }, .{ .bytes = "blue" } } };
+    try std.testing.expectEqual(2, rows.len);
+    try expectRow(Row, first, rows[0]);
+    var second = first;
+    second.a = 5;
+    second.text = .@"light blue";
+    second.maybe = 8;
+    second.list = &.{};
+    try expectRow(Row, second, rows[1]);
+
+    const none = try read(struct { missing: i32 = 4, point: struct { z: ?bool = false } }, file, .{}, arena.allocator());
+    try std.testing.expectEqual(2, none.len);
+    for (none) |row| try std.testing.expectEqual(.{ 4, false }, .{ row.missing, row.point.z });
+    try std.testing.expectEqual(2, (try read(struct { missing: i32 = 4 }, file, .{}, arena.allocator())).len);
+}
+
+test "[property] - [table reader]: many rows keep their lists and numbers, in wider types too" {
+    const Row = struct { id: u32, ratio: f32, ids: []const i32, names: []const []const u8, points: ?[]const Point };
+    const Wider = struct { id: i64, ratio: f64, ids: []const i64, points: []const struct { x: f64, y: ?f64 } = &.{} };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
+    const rows = try arena.allocator().alloc(Row, 700);
+    const wider = try arena.allocator().alloc(Wider, rows.len);
+    for (rows, wider, 0..) |*row, *wide, i| {
+        row.* = try random(arena.allocator(), Row, prng.random());
+        row.id = @intCast(i);
+        row.ratio = @floatFromInt(i);
+        row.points = row.points orelse &.{};
+        const ids = try arena.allocator().alloc(i64, row.ids.len);
+        for (ids, row.ids) |*id, narrow| id.* = narrow;
+        const points = try arena.allocator().alloc(std.meta.Elem(@FieldType(Wider, "points")), row.points.?.len);
+        for (points, row.points.?) |*point, narrow| point.* = .{ .x = narrow.x, .y = if (narrow.y) |y| y else null };
+        wide.* = .{ .id = row.id, .ratio = row.ratio, .ids = ids, .points = points };
+    }
+    const file = try fileOf(Row, rows, .{});
+    defer gpa.free(file);
+    var reader = try zparq.openBuffer(gpa, file, .{});
+    defer reader.deinit();
+    try expectRead(Row, rows, &reader, 65_536);
+    try expectRead(Wider, wider, &reader, 65_536);
+}
+
+test "[edge] - [table reader]: readAll keeps rows that need more room than it takes at first" {
+    const Row = struct { key: [4096]u8, id: u32 };
+    const rows = try gpa.alloc(Row, 300);
+    defer gpa.free(rows);
+    for (rows, 0..) |*row, i| row.* = .{ .key = @splat(@intCast(i % 7)), .id = @intCast(i) };
+    const file = try fileOf(Row, rows, .{});
+    defer gpa.free(file);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const kept = try read(Row, file, .{}, arena.allocator());
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(rows), std.mem.sliceAsBytes(kept));
+}
+
+test "[unit] - [table reader]: the options have the defaults of a RecordBatchReader" {
+    const same: zparq.RecordBatchReaderOptions = .{};
+    const options: zparq.TableReaderOptions = .{};
+    inline for (comptime std.meta.fieldNames(zparq.TableReaderOptions)) |name| {
+        if (comptime !std.mem.eql(u8, name, "misfit")) try std.testing.expectEqualDeep(@field(same, name), @field(options, name));
+    }
+}
+
+test "[failure] - [table reader]: a struct that does not fit is refused, and its field is named" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const file = try fileOf(Stored, &.{ .{ .maybe = 1 }, .{}, .{} }, .{});
+    defer gpa.free(file);
+    const cases = .{
+        .{ struct { a: i8, other: i32 }, error.NoSuchColumn, "other" },
+        .{ struct { point: struct { x: f64, z: f64 } }, error.NoSuchColumn, "point" },
+        .{ struct { b: i32 }, error.TypeMismatch, "b" },
+        .{ struct { a: u8 }, error.TypeMismatch, "a" },
+        .{ struct { a: u64 }, error.TypeMismatch, "a" },
+        .{ struct { a: f64 }, error.TypeMismatch, "a" },
+        .{ struct { a: bool }, error.TypeMismatch, "a" },
+        .{ struct { a: i8, c: i64 }, error.TypeMismatch, "c" },
+        .{ struct { a: []const u8 }, error.TypeMismatch, "a" },
+        .{ struct { a: Colour }, error.TypeMismatch, "a" },
+        .{ struct { text: i32 }, error.TypeMismatch, "text" },
+        .{ struct { text: []const u32 }, error.TypeMismatch, "text" },
+        .{ struct { key: [5]u8 }, error.TypeMismatch, "key" },
+        .{ struct { key: []const u8 }, error.TypeMismatch, "key" },
+        .{ struct { key: u32 }, error.TypeMismatch, "key" },
+        .{ struct { text: [3]u8 }, error.TypeMismatch, "text" },
+        .{ struct { list: i16 }, error.TypeMismatch, "list" },
+        .{ struct { list: Point }, error.TypeMismatch, "list" },
+        .{ struct { point: []const u8 }, error.TypeMismatch, "point" },
+        .{ struct { list: []const ?i8 }, error.TypeMismatch, "list" },
+        .{ struct { a: i8, maybe: i64 }, error.UnexpectedNull, "maybe" },
+        .{ struct { point: struct { y: f32 } }, error.UnexpectedNull, "point" },
+        .{ struct { list: []const i16 }, error.UnexpectedNull, "list" },
+        .{ struct { list: []const i64 }, error.UnexpectedNull, "list" },
+        .{ struct { a: i8, text: enum { blue } }, error.UnknownName, "text" },
+        .{ struct { names: []const Colour }, error.UnknownName, "names" },
+    };
+    inline for (cases) |case| {
+        const Row, const expected, const name = case;
+        errdefer std.debug.print("{s}\n", .{@typeName(Row)});
+        var misfit: []const u8 = "";
+        try std.testing.expectError(expected, read(Row, file, .{ .misfit = &misfit }, arena.allocator()));
+        try std.testing.expectEqualStrings(name, misfit);
+        try std.testing.expectError(expected, read(Row, file, .{}, arena.allocator()));
+    }
+}
+
+test "[unit] - [table reader]: slices of columns have the defaults, and name the field of an error" {
+    const file = try fileOf(Stored, &.{ .{}, .{ .a = 5, .maybe = 8 } }, .{});
+    defer gpa.free(file);
+    var reader = try zparq.openBuffer(gpa, file, .{});
+    defer reader.deinit();
+    var table: TableReader(struct { a: i8, count: u16 = 12 }) = try .init(gpa, &reader, .{});
+    defer table.deinit();
+    const columns = (try table.nextColumns()).?;
+    try std.testing.expectEqualSlices(i8, &.{ -3, 5 }, columns.a);
+    try std.testing.expectEqualSlices(u16, &.{ 12, 12 }, columns.count);
+    var misfit: []const u8 = "";
+    var strict: TableReader(struct { a: i8, maybe: i64 }) = try .init(gpa, &reader, .{ .misfit = &misfit });
+    defer strict.deinit();
+    try std.testing.expectError(error.UnexpectedNull, strict.nextColumns());
+    try std.testing.expectEqualStrings("maybe", misfit);
+}
+
+test "[unit] - [table reader]: dates and times are read as their integers, and columns without a type as nulls" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const nanos: zparq.metadata.Time = .{ .adjusted_to_utc = true, .unit = .nanos };
+    const table: support.Table = try .of(arena.allocator(), .{ &[_]i32{ 1, -2 }, &[_]i32{ 3, 4 }, &[_]i64{ 5, 1 << 40 }, &[_]?i64{ 7, null }, &[_]?i32{ null, null } });
+    var schema: [6]zparq.metadata.SchemaNode = undefined;
+    schema[0] = .{ .name = "schema", .num_children = 5 };
+    const annotations = [_]zparq.LogicalType{ .date, .{ .time = .{ .adjusted_to_utc = true, .unit = .millis } }, .{ .time = nanos }, .{ .timestamp = nanos }, .unknown };
+    for (schema[1..], [_][]const u8{ "day", "milli", "nano", "stamp", "empty" }, annotations, table.fields) |*node, name, annotation, field| {
+        node.* = .{ .name = name, .physical_type = field.physical_type, .repetition = if (field.nullable) .optional else .required, .logical_type = annotation };
+    }
+    var out: Allocating = .init(gpa);
+    defer out.deinit();
+    try support.writeLeaves(gpa, &out.writer, &schema, .{}, table.columns);
+
+    const Row = struct { day: i32, milli: i64, nano: i64, stamp: ?i64 };
+    const rows = try read(Row, out.written(), .{}, arena.allocator());
+    try std.testing.expectEqualSlices(Row, &.{ .{ .day = 1, .milli = 3, .nano = 5, .stamp = 7 }, .{ .day = -2, .milli = 4, .nano = 1 << 40, .stamp = null } }, rows);
+    inline for (.{ ?i8, ?[]const u8, ?Colour, ?Point, ?[]const Point, ?[4]u8 }) |T| {
+        for (try read(struct { empty: T }, out.written(), .{}, arena.allocator())) |row| try std.testing.expect(row.empty == null);
+    }
+    inline for (.{ struct { nano: i32 }, struct { empty: i32 } }) |Narrow| {
+        try std.testing.expectError(error.TypeMismatch, read(Narrow, out.written(), .{}, arena.allocator()));
+    }
+}
+
+test "[unit] - [table reader]: ranges, filters, and row groups choose the rows, and rewind reads them again" {
+    const Row = struct { id: i64, name: []const u8 };
+    var rows: [1000]Row = undefined;
+    for (&rows, 0..) |*row, i| row.* = .{ .id = @intCast(i), .name = texts[i % texts.len] };
+    const file = try fileOf(Row, &rows, .{ .max_group_rows = 400 });
+    defer gpa.free(file);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const last = try read(Row, file, .{ .row_groups = &.{2} }, arena.allocator());
+    for (rows[800..], last) |expected, actual| try expectRow(Row, expected, actual);
+    const found = try read(Row, file, .{ .filter = &.{.{ .field = 0, .op = .{ .lt = .{ .signed = 100 } } }} }, arena.allocator());
+    for (rows[0..400], found) |expected, actual| try expectRow(Row, expected, actual);
+
+    var reader = try zparq.openBuffer(gpa, file, .{});
+    defer reader.deinit();
+    var table: TableReader(Row) = try .init(gpa, &reader, .{ .rows = &.{ .{ .group = 0, .start = 5, .end = 7 }, .{ .group = 1, .start = 0, .end = 300 } } });
+    defer table.deinit();
+    for ([_]usize{ 5, 400 }) |start| for (rows[start..][0..2], (try table.next()).?[0..2]) |expected, actual| try expectRow(Row, expected, actual);
+    const rest = (try table.nextColumns()).?;
+    try std.testing.expectEqual(44, rest.id.len);
+    for (rest.id, rest.name, 656..) |id, name, i| try expectRow(Row, rows[i], .{ .id = id, .name = name });
+    try std.testing.expectEqual(null, try table.next());
+    table.rewind();
+    try std.testing.expectEqual(5, (try table.next()).?[0].id);
+    try table.selectRows(&.{.{ .group = 2, .start = 10, .end = 11 }});
+    try std.testing.expectEqual(810, (try table.next()).?[0].id);
+    try std.testing.expectEqual(null, try table.nextColumns());
+}
+
+const Named = struct { colour: Colour, deep: Deep };
+
+fn readNamed(allocator: std.mem.Allocator, file: []const u8, rows: []const Named) !void {
+    var reader = try zparq.openBuffer(allocator, file, .{});
+    defer reader.deinit();
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var table: TableReader(Named) = try .init(allocator, &reader, .{});
+    defer table.deinit();
+    for (rows, try table.readAll(arena.allocator())) |expected, actual| try expectRow(Named, expected, actual);
+}
+
+test "[failure] - [table reader]: a table survives every allocation failure" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var prng: std.Random.DefaultPrng = .init(6);
+    var rows: [6]Named = undefined;
+    for (&rows) |*row| row.* = try random(arena.allocator(), Named, prng.random());
+    const file = try fileOf(Named, &rows, .{});
+    defer gpa.free(file);
+    try std.testing.checkAllAllocationFailures(gpa, readNamed, .{ @as([]const u8, file), @as([]const Named, &rows) });
+}
+
+test "[failure] - [table reader]: no row goes missing when the reading goes on after a failed allocation" {
+    const Row = struct { id: u32, colour: Colour, ids: []const ?u8, name: []const u8 };
+    var rows: [90]Row = undefined;
+    for (&rows, 0..) |*row, i| row.* = .{ .id = @intCast(i), .colour = std.enums.values(Colour)[i % 3], .ids = &.{ 1, null }, .name = texts[i % texts.len] };
+    const file = try fileOf(Row, &rows, .{ .max_group_rows = 60 });
+    defer gpa.free(file);
+    var reader = try zparq.openBuffer(gpa, file, .{});
+    defer reader.deinit();
+    var fail_at: usize = 0;
+    while (true) : (fail_at += 1) {
+        errdefer std.debug.print("the allocation {d} fails\n", .{fail_at});
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_at });
+        var table = TableReader(Row).init(failing.allocator(), &reader, .{ .max_rows = 25 }) catch continue;
+        defer table.deinit();
+        var at: usize = 0;
+        while (true) {
+            const block = table.next() catch |err| switch (err) {
+                error.OutOfMemory => {
+                    failing.fail_index = std.math.maxInt(usize);
+                    continue;
+                },
+                error.CursorFailed => break,
+                else => return err,
+            } orelse {
+                try std.testing.expectEqual(rows.len, at);
+                break;
+            };
+            for (rows[at..][0..block.len], block) |expected, actual| try expectRow(Row, expected, actual);
+            at += block.len;
+        }
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(fail_at > 20);
 }

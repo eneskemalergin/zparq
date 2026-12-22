@@ -33,7 +33,7 @@ New here? [Install zparq](Installation), then follow [Getting started](Getting-S
 
 **Write**
 
-- [Writing files](Writing-Files): the three writers, and which one takes what you have.
+- [Writing files](Writing-Files): the four writers, and which one takes what you have.
 - [Codecs and encodings](Codecs-and-Encodings): make files smaller, or faster to read.
 - [Metadata and statistics](Metadata-and-Statistics): what a file says about itself, and how readers use it.
 

@@ -83,4 +83,4 @@ The file is a standard one: PyArrow, DuckDB, Polars, and parquet-rs read it to t
 - [Recipes](Recipes): a program for each common job, such as rows by position, a file inside a ZIP archive, or the rows in Python.
 - [Record batches](Record-Batches): several columns read together as rows, which most programs want.
 - [Filters and pruning](Filters-and-Pruning): skipping row groups and pages that a filter rules out.
-- [Writing files](Writing-Files): the three writers, and which one takes what you have.
+- [Writing files](Writing-Files): the four writers, and which one takes what you have.

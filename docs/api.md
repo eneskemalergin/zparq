@@ -214,27 +214,48 @@ rw.flush() / rw.finish() / rw.deinit()
 - **Copies** the schema, so the caller may release it after `init`. An array is borrowed only during `writeArray`, which encodes its rows into the open row group. `writeStream` leaves the stream to the caller.
 - **Fails with** `UnsupportedType` at `init` for an Arrow type it does not write, and `InvalidArray` for a null in a required child.
 
+See [Writing files](../wiki/Writing-Files.md), [Codecs and encodings](../wiki/Codecs-and-Encodings.md), and [Metadata and statistics](../wiki/Metadata-and-Statistics.md).
+
+## Tables of structs
+
 ```zig
 writer.TableWriter(Row).init(allocator, sink: *std.Io.Writer, options: RecordWriterOptions) RecordWriteError!TableWriter(Row)
 table.append(row: Row) RecordWriteError!void
 table.appendSlice(rows: []const Row) RecordWriteError!void
 table.appendColumns(columns: Columns(Row)) RecordWriteError!void
 table.flush() / table.finish() / table.deinit()
+
+TableReader(Row).init(allocator, reader: *const Reader, options: TableReaderOptions) TableReadError!TableReader(Row)
+table.next() TableReadError!?[]const Row
+table.nextColumns() TableReadError!?Columns(Row)
+table.readAll(arena: std.mem.Allocator) TableReadError![]Row
+table.selectRows(rows: []const RowRange) TableReadError!void
+table.rewind() / table.deinit()
 ```
 
 - `Row` is a struct with a field for each column, which has the field's name. A field may be:
   - an integer of 8, 16, 32, or 64 bits, `f32`, `f64`, or `bool`;
   - `[]const u8`, which is text, or an `enum`, which is stored as the text of its name;
-  - `Binary`, whose `.bytes` are not text;
+  - `Binary`, whose `.bytes` are not text, or `[N]u8`, which is a FIXED_LEN_BYTE_ARRAY of `N` bytes, such as a UUID or a hash;
   - a struct with fields, which is a group of columns, or a slice `[]const T`, which is a list. Both may hold any of these types, to any depth. `ByteList` is the list of `u8`, since `[]const u8` is text;
   - `?T` of any of these, which may be null. Any other column is declared as one without nulls.
-- Any other type fails to compile, with a message that names it.
-- `Columns(Row)` is a struct with a slice for each field of `Row`, such as the items of a `std.MultiArrayList`. The slices must have one length: others fail with `RowCountMismatch`, and nothing is written.
-- **Borrows** what it is given during the call only, texts and lists included. `appendSlice` and `appendColumns` encode rows from the caller's memory. `append` copies its row into a buffer of 1,024 rows and 128 KiB of texts and lists, which is encoded when it is full; so does `appendSlice` with fewer than 128 rows.
-- The file is the one that a `RecordWriter` makes of the same rows, whichever way they come.
-- **Fails with** `InvalidBatch` for a text that is not UTF-8. After any error but `RowCountMismatch` the table takes no more rows.
+- Any other type fails to compile, with a message that names it. So does a packed struct, whose fields share bytes, and a struct that holds itself.
+- `Columns(Row)` is a struct with a slice for each field of `Row`, such as the items of a `std.MultiArrayList`.
 
-See [Writing files](../wiki/Writing-Files.md), [Codecs and encodings](../wiki/Codecs-and-Encodings.md), and [Metadata and statistics](../wiki/Metadata-and-Statistics.md).
+`TableWriter` makes the file that a `RecordWriter` makes of the same rows, whichever way they come.
+
+- **Borrows** what it is given during the call only, texts and lists included. `appendSlice` and `appendColumns` encode rows from the caller's memory. `append` copies its row into a buffer, which is encoded when it is full: 1,024 rows, or 256 KiB of them if that is less, and 128 KiB of texts and lists. `appendSlice` does the same with a few rows.
+- **Fails with** `RowCountMismatch` for slices of different lengths, and then writes nothing, and with `InvalidBatch` for a text that is not UTF-8. After any error but the first the table takes no more rows.
+
+`TableReader` reads the columns that `Row` names, in any order, and no others.
+
+- A column fits a field of its own type, and a wider one: an integer with a larger range, or `f64` for `f32`. Dates and times fit the integers that they are stored as, in the unit of the file, which `metadata.SchemaNode.logical_type` names. BYTE_ARRAY columns fit `[]const u8`, `Binary`, and enums, with or without a text annotation. A map is a list of structs with the fields `key` and `value`. A column without a type, which holds nulls alone, fits every optional field.
+- A field with a default value may have no column, and then has that value in every row.
+- `next` gives up to 256 rows, and `nextColumns` the same rows as slices of their fields. **Borrows** what they return until the next call. `readAll` gives all rows that are left, and **copies** them with their texts and lists into the memory of `arena`.
+- `TableReaderOptions` are the options of `RecordBatchReaderOptions` that choose rows and set limits. If `misfit` is set, it points to the text that gets the name of the field that an error is about.
+- **Fails with** `NoSuchColumn` or `TypeMismatch` at `init`, and later with `UnexpectedNull` for a null in a field that is not optional, or `UnknownName` for a text that is no name of the enum.
+
+See [Record batches](../wiki/Record-Batches.md#rows-of-a-struct) and [Writing files](../wiki/Writing-Files.md#rows-of-a-struct-tablewriter).
 
 ## Arrow
 

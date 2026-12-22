@@ -134,6 +134,12 @@ const Capacity = struct {
     }
 };
 
+pub fn schemaOf(allocator: std.mem.Allocator, reader: *const reader_mod.Reader) Error!arrow.Schema {
+    var plan: Plan = try .init(allocator, reader.metadata.schema, reader.metadata.columns.len, .{});
+    defer plan.deinit();
+    return plan.exportSchema(allocator);
+}
+
 pub const RecordBatchReader = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,

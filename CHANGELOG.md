@@ -13,7 +13,9 @@ Two changes need action:
 
 ### Added
 
-- **Tables from Zig structs** (`writer.TableWriter`): a program names a struct, and appends rows of it or slices of its columns. Every field becomes a column, with the lists and structs inside it.
+- **Tables of Zig structs** (`writer.TableWriter`, `TableReader`): a program names a struct, and zparq writes rows of it to a file, or reads them from one. Every field is a column, with the lists and structs inside it.
+  - The writer takes rows one by one, as slices, or as slices of their columns.
+  - The reader finds the columns by name, in any order. A field may have a wider type than its column, and one with a default value may have no column.
 - **ALP pages**: zparq reads FLOAT and DOUBLE columns in this encoding, which parquet-rs 60 can write.
 - **Linux on ARM64**: zparq is tested as an ARM64 program too, under the emulator QEMU. It reads the same values as on x86-64, and writes uncompressed and Snappy files that are the same byte for byte.
 - **Older lists and maps** (`readRowGroup`, `RecordBatchReader`): zparq reads the forms of older writers by the rules of the format.

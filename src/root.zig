@@ -112,6 +112,9 @@ pub const RecordBatchError = records.Error;
 pub const readRowGroup = records.readRowGroup;
 pub const readRowGroupFields = records.readRowGroupFields;
 
+pub const TableReader = table.TableReader;
+pub const TableReaderOptions = table.TableReaderOptions;
+pub const TableReadError = table.TableReadError;
 pub const Binary = table.Binary;
 pub const ByteList = table.ByteList;
 pub const Columns = table.Columns;

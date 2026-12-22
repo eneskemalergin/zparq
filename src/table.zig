@@ -1,13 +1,14 @@
-//! Tables of Zig structs: `TableWriter` makes a column of each field of a struct, and writes rows
-//! of it or slices of its fields.
+//! Tables of Zig structs: `TableWriter` makes a column of each field of a struct, and `TableReader`
+//! makes rows of it from the columns of those names.
 //!
 //! All about a type is settled when the program is compiled. `kindOf` says what a type is stored
 //! as, or refuses it, `Description` holds its Arrow schema, and a leaf column is the path of
 //! fields that leads to it. A `Source` hands the column writers one block of rows of one column at
-//! a time, read from the memory of the program. A list or a struct inside a row gives its levels
-//! on the way, so nothing is built in between.
+//! a time, read from the memory of the program. Only `append` copies rows, into a small buffer.
 //!
-//! Only `append` copies rows, into a buffer of fixed size.
+//! The reader works on Arrow arrays. A `Column` knows where the file holds a field and in which
+//! type, and fills that field in a block of rows. Texts stay where the arrays have them, and so do
+//! lists of numbers that the file stores in the type of the struct.
 
 const std = @import("std");
 
@@ -16,6 +17,7 @@ const bits = @import("bits.zig");
 const compat = @import("compat.zig");
 const encodings = @import("encodings.zig");
 const reader_mod = @import("reader.zig");
+const records = @import("records.zig");
 const writer_mod = @import("writer.zig");
 
 const namesOf = std.meta.fieldNames;
@@ -679,6 +681,464 @@ pub fn TableWriter(comptime Row: type) type {
 
         fn rowBytes(table: *const Self) usize {
             return table.writer.shredder.records.flat_row_bytes;
+        }
+    };
+}
+
+// --- Matching ---
+
+pub const TableReadError = records.Error || error{ NoSuchColumn, TypeMismatch, UnexpectedNull, UnknownName };
+
+const MatchError = error{ NoSuchColumn, TypeMismatch };
+
+fn leafCount(node: *const arrow.Schema) usize {
+    if (node.n_children == 0) return 1;
+    var count: usize = 0;
+    for (node.children.?[0..@intCast(node.n_children)]) |child| count += leafCount(child);
+    return count;
+}
+
+fn hasName(node: *const arrow.Schema, name: []const u8) bool {
+    const given = node.name.?;
+    return for (name, 0..) |character, i| {
+        if (given[i] != character) break false;
+    } else given[name.len] == 0;
+}
+
+fn isOneOf(format: []const u8, comptime formats: []const []const u8) bool {
+    return for (formats) |each| {
+        if (std.mem.eql(u8, format, each)) break true;
+    } else false;
+}
+
+fn storedFormat(format: []const u8) u8 {
+    if (isOneOf(format, &.{ "tdD", "tts", "ttm" })) return 'i';
+    return if (format[0] == 't') 'l' else format[0];
+}
+
+fn Number(comptime format: u8) type {
+    return switch (format) {
+        'c' => i8,
+        'C' => u8,
+        's' => i16,
+        'S' => u16,
+        'i' => i32,
+        'I' => u32,
+        'l' => i64,
+        'L' => u64,
+        'f' => f32,
+        'g' => f64,
+        else => unreachable,
+    };
+}
+
+fn holds(comptime Wide: type, comptime Narrow: type) bool {
+    const floats = @as(u2, @intFromBool(@typeInfo(Wide) == .float)) + @intFromBool(@typeInfo(Narrow) == .float);
+    if (floats > 0) return floats == 2 and @bitSizeOf(Wide) >= @bitSizeOf(Narrow);
+    return std.math.minInt(Wide) <= std.math.minInt(Narrow) and std.math.maxInt(Wide) >= std.math.maxInt(Narrow);
+}
+
+// --- Reading ---
+
+const FillError = error{ OutOfMemory, UnexpectedNull, UnknownName };
+
+fn Slots(comptime T: type) type {
+    return struct {
+        first: [*]u8,
+        step: usize = @sizeOf(T),
+
+        inline fn at(slots: @This(), i: usize) *T {
+            return @ptrCast(@alignCast(slots.first + i * slots.step));
+        }
+
+        fn inside(slots: @This(), comptime name: []const u8) Slots(@FieldType(T, name)) {
+            return .{ .first = slots.first + @offsetOf(T, name), .step = slots.step };
+        }
+    };
+}
+
+fn Fixed(comptime From: type, comptime Value: type) type {
+    return struct {
+        values: [*]align(1) const From,
+
+        inline fn at(fixed: @This(), i: usize) FillError!Value {
+            return fixed.values[i];
+        }
+    };
+}
+
+const Booleans = struct {
+    bitmap: [*]const u8,
+
+    inline fn at(booleans: Booleans, i: usize) FillError!bool {
+        return isSet(booleans.bitmap, i);
+    }
+};
+
+fn Texts(comptime Value: type) type {
+    return struct {
+        ends: [*]align(1) const i32,
+        bytes: [*]const u8,
+
+        fn of(array: *const arrow.Array) @This() {
+            return .{ .ends = @ptrCast(array.buffers.?[1].?), .bytes = @ptrCast(array.buffers.?[2].?) };
+        }
+
+        inline fn at(texts: @This(), i: usize) FillError!Value {
+            const text = texts.bytes[@intCast(texts.ends[i])..@intCast(texts.ends[i + 1])];
+            if (Value == Binary) return .{ .bytes = text };
+            return if (Value == []const u8) text else std.meta.stringToEnum(Value, text) orelse error.UnknownName;
+        }
+    };
+}
+
+fn Names(comptime E: type) type {
+    return struct {
+        codes: [*]align(1) const u32,
+        names: []const ?E,
+
+        inline fn at(names: @This(), i: usize) FillError!E {
+            return names.names[names.codes[i]] orelse error.UnknownName;
+        }
+    };
+}
+
+fn Lists(comptime List: type) type {
+    return struct {
+        ends: [*]align(1) const i32,
+        first: usize,
+        items: []const Item(List),
+
+        inline fn at(lists: @This(), i: usize) FillError!List {
+            const start = @as(usize, @intCast(lists.ends[i])) - lists.first;
+            const items = lists.items[start .. @as(usize, @intCast(lists.ends[i + 1])) - lists.first];
+            return if (List == ByteList) .{ .items = items } else items;
+        }
+    };
+}
+
+inline fn isSet(bitmap: [*]const u8, i: usize) bool {
+    return bitmap[i / 8] >> @intCast(i % 8) & 1 != 0;
+}
+
+fn Column(comptime T: type) type {
+    @setEvalBranchQuota(quota);
+    const Value = Present(T);
+    const kind = kindOf(Value);
+    return struct {
+        const Self = @This();
+        const named = @typeInfo(Value) == .@"enum";
+        const Below = switch (kind) {
+            .list => Column(Item(Value)),
+            .group => ForEachField(Value, Column),
+            else => void,
+        };
+
+        format: u8 = 0,
+        below: Below = undefined,
+        names: if (named) []const ?Value else void = undefined,
+        places: [if (kind == .group) childCount(Value) else 0]?usize = undefined,
+
+        fn match(column: *Self, node: *const arrow.Schema, leaf: usize, leaves: *std.ArrayList(usize)) MatchError!void {
+            @setEvalBranchQuota(quota);
+            const format = std.mem.span(node.format.?);
+            column.format = storedFormat(format);
+            if (T != Value and column.format == 'n') return leaves.appendAssumeCapacity(leaf);
+            const fits = switch (kind) {
+                .boolean => isOneOf(format, &.{"b"}),
+                .bytes => isOneOf(if (node.dictionary) |dictionary| std.mem.span(dictionary.format.?) else format, &.{ "u", "z" }),
+                .fixed => if (@typeInfo(Value) == .array) isOneOf(format, &.{formatOf(Value)}) else switch (column.format) {
+                    inline 'c', 'C', 's', 'S', 'i', 'I', 'l', 'L', 'f', 'g' => |each| comptime holds(Value, Number(each)),
+                    else => false,
+                },
+                .list => isOneOf(format, &.{ "+l", "+m" }),
+                .group => isOneOf(format, &.{"+s"}),
+            };
+            if (!fits) return error.TypeMismatch;
+            switch (kind) {
+                .list => try column.below.match(node.children.?[0], leaf, leaves),
+                .group => try column.matchFields(node, leaf, leaves, null),
+                else => leaves.appendAssumeCapacity(leaf),
+            }
+        }
+
+        fn matchFields(column: *Self, node: *const arrow.Schema, first: usize, leaves: *std.ArrayList(usize), misfit: ?*[]const u8) MatchError!void {
+            @setEvalBranchQuota(quota);
+            const before = leaves.items.len;
+            inline for (comptime namesOf(Value), &column.below, &column.places) |name, *below, *place| {
+                errdefer if (misfit) |field| {
+                    field.* = name;
+                };
+                place.* = null;
+                var leaf = first;
+                for (node.children.?[0..@intCast(node.n_children)], 0..) |child, i| {
+                    if (hasName(child, name)) {
+                        place.* = i;
+                        try below.match(child, leaf, leaves);
+                        break;
+                    }
+                    leaf += leafCount(child);
+                } else if (comptime compat.defaultOf(Value, name) == null) return error.NoSuchColumn;
+            }
+            if (leaves.items.len == before and node.n_children > 0) leaves.appendAssumeCapacity(first);
+        }
+
+        fn fill(column: *const Self, arena: std.mem.Allocator, array: *const arrow.Array, from: usize, len: usize, out: Slots(T)) FillError!void {
+            @setEvalBranchQuota(quota);
+            if (T != Value and array.null_count == array.length) {
+                for (0..len) |i| out.at(i).* = null;
+                return;
+            }
+            const marks = marksOf(array);
+            if (T == Value) try expectNoNulls(marks, from, len);
+            const buffers = array.buffers.?;
+            switch (kind) {
+                .boolean => try put(Booleans{ .bitmap = @ptrCast(buffers[1].?) }, marks, from, len, out),
+                .fixed => if (@typeInfo(Value) == .array) {
+                    try put(Fixed(Value, Value){ .values = @ptrCast(buffers[1].?) }, marks, from, len, out);
+                } else switch (column.format) {
+                    inline 'c', 'C', 's', 'S', 'i', 'I', 'l', 'L', 'f', 'g' => |format| if (comptime holds(Value, Number(format))) {
+                        try put(Fixed(Number(format), Value){ .values = @ptrCast(buffers[1].?) }, marks, from, len, out);
+                    } else unreachable,
+                    else => unreachable,
+                },
+                .bytes => {
+                    if (named and array.dictionary != null) return put(Names(Value){ .codes = @ptrCast(buffers[1].?), .names = column.names }, marks, from, len, out);
+                    try put(Texts(Value).of(array), marks, from, len, out);
+                },
+                .list => {
+                    const ends: [*]align(1) const i32 = @ptrCast(buffers[1].?);
+                    const first: usize = @intCast(ends[from]);
+                    const items = try column.below.slice(arena, array.children.?[0], first, @as(usize, @intCast(ends[from + len])) - first);
+                    try put(Lists(Value){ .ends = ends, .first = first, .items = items }, marks, from, len, out);
+                },
+                .group => if (T == Value) try column.fillFields(arena, array, from, len, out) else try column.fillPresent(arena, array, from, len, out),
+            }
+        }
+
+        fn learnNames(column: *Self, arena: std.mem.Allocator, dictionary: *const arrow.Array) error{OutOfMemory}!void {
+            const names = try arena.alloc(?Value, @intCast(dictionary.length));
+            const texts: Texts([]const u8) = .of(dictionary);
+            for (names, 0..) |*name, i| name.* = std.meta.stringToEnum(Value, texts.at(i) catch unreachable);
+            column.names = names;
+        }
+
+        fn put(source: anytype, marks: ?[*]const u8, from: usize, len: usize, out: Slots(T)) FillError!void {
+            if (T != Value) if (marks) |bitmap| {
+                for (0..len) |i| {
+                    const slot = out.at(i);
+                    if (named) {
+                        slot.* = if (isSet(bitmap, from + i)) try source.at(from + i) else null;
+                    } else {
+                        slot.* = try source.at(from + i);
+                        if (!isSet(bitmap, from + i)) slot.* = null;
+                    }
+                }
+                return;
+            };
+            for (0..len) |i| out.at(i).* = try source.at(from + i);
+        }
+
+        fn fillPresent(column: *const Self, arena: std.mem.Allocator, array: *const arrow.Array, from: usize, len: usize, out: Slots(T)) FillError!void {
+            const marks = marksOf(array);
+            var at: usize = 0;
+            while (at < len) {
+                const present = marks == null or isSet(marks.?, from + at);
+                var end = at + 1;
+                while (end < len and (marks == null or isSet(marks.?, from + end)) == present) end += 1;
+                for (at..end) |i| out.at(i).* = if (present) @as(Value, undefined) else null;
+                if (present) try column.fillFields(arena, array, from + at, end - at, .{ .first = @ptrCast(&out.at(at).*.?), .step = out.step });
+                at = end;
+            }
+        }
+
+        fn fillFields(column: *const Self, arena: std.mem.Allocator, array: *const arrow.Array, from: usize, len: usize, out: Slots(Value)) FillError!void {
+            @setEvalBranchQuota(quota);
+            inline for (comptime namesOf(Value), &column.below, column.places) |name, *below, place| {
+                try fillField(name, below, place, arena, array, from, len, out.inside(name));
+            }
+        }
+
+        fn fillField(comptime name: []const u8, below: anytype, place: ?usize, arena: std.mem.Allocator, array: *const arrow.Array, from: usize, len: usize, out: Slots(@FieldType(Value, name))) FillError!void {
+            if (place) |index| return below.fill(arena, array.children.?[index], from, len, out);
+            if (comptime compat.defaultOf(Value, name)) |value| {
+                for (0..len) |i| out.at(i).* = value;
+            } else unreachable;
+        }
+
+        fn slice(column: *const Self, arena: std.mem.Allocator, array: *const arrow.Array, from: usize, len: usize) FillError![]const T {
+            if (comptime isPlain(T)) if (column.format == formatOf(T)[0]) {
+                try expectNoNulls(marksOf(array), from, len);
+                return @as([*]const T, @ptrCast(@alignCast(array.buffers.?[1].?)))[from..][0..len];
+            };
+            const made = try arena.alloc(T, len);
+            try column.fill(arena, array, from, len, .{ .first = @ptrCast(made.ptr) });
+            return made;
+        }
+    };
+}
+
+fn marksOf(array: *const arrow.Array) ?[*]const u8 {
+    return if (array.null_count == 0) null else @ptrCast(array.buffers.?[0]);
+}
+
+fn expectNoNulls(marks: ?[*]const u8, from: usize, len: usize) error{UnexpectedNull}!void {
+    const bitmap = marks orelse return;
+    if (bits.count(bitmap[0 .. (from + len + 7) / 8], from, len) < len) return error.UnexpectedNull;
+}
+
+pub const TableReaderOptions = struct {
+    row_groups: ?[]const usize = null,
+    rows: ?[]const records.RowRange = null,
+    gather: bool = false,
+    filter: []const records.Term = &.{},
+    max_rows: usize = 65_536,
+    max_output_bytes: usize = 8 * 1024 * 1024,
+    max_stored_page_bytes: usize = 64 * 1024 * 1024,
+    max_header_bytes: usize = 16 * 1024 * 1024,
+    max_decode_bytes: ?usize = null,
+    misfit: ?*[]const u8 = null,
+};
+
+pub fn TableReader(comptime Row: type) type {
+    comptime checkRow(Row);
+    const names = namesOf(Row);
+    return struct {
+        const Self = @This();
+        const read_rows = rowsWithin(Row, 256);
+        const first_rows = 1024 * 1024 / @max(1, @sizeOf(Row));
+
+        stream: records.RecordBatchReader,
+        columns: Column(Row),
+        arena: std.heap.ArenaAllocator,
+        batch_arena: std.heap.ArenaAllocator,
+        rows: []Row = &.{},
+        batch: ?arrow.Array = null,
+        at: usize = 0,
+        misfit: ?*[]const u8,
+
+        pub fn init(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: TableReaderOptions) TableReadError!Self {
+            @setEvalBranchQuota(quota);
+            var leaves: std.ArrayList(usize) = try .initCapacity(allocator, reader.metadata.columns.len);
+            defer leaves.deinit(allocator);
+            var columns: Column(Row) = .{};
+            var schema = try records.schemaOf(allocator, reader);
+            defer arrow.release(&schema);
+            try columns.matchFields(&schema, 0, &leaves, options.misfit);
+
+            var enums: [names.len]usize = undefined;
+            var enum_count: usize = 0;
+            inline for (columns.below, columns.places) |below, place| if (@TypeOf(below).named) if (place) |field| if (below.format != 'n') {
+                enums[enum_count] = field;
+                enum_count += 1;
+            };
+            var asked: records.RecordBatchReaderOptions = .{ .columns = leaves.items, .dictionary_fields = enums[0..enum_count] };
+            inline for (comptime namesOf(TableReaderOptions)) |name| if (comptime !std.mem.eql(u8, name, "misfit")) {
+                @field(asked, name) = @field(options, name);
+            };
+            var stream: records.RecordBatchReader = try .init(allocator, reader, asked);
+            errdefer stream.deinit();
+            var kept = try stream.arrowSchema();
+            defer arrow.release(&kept);
+            leaves.clearRetainingCapacity();
+            try columns.matchFields(&kept, 0, &leaves, options.misfit);
+            return .{ .stream = stream, .columns = columns, .arena = .init(allocator), .batch_arena = .init(allocator), .misfit = options.misfit };
+        }
+
+        pub fn deinit(table: *Self) void {
+            table.drop();
+            table.stream.allocator.free(table.rows);
+            table.arena.deinit();
+            table.batch_arena.deinit();
+            table.stream.deinit();
+            table.* = undefined;
+        }
+
+        pub fn next(table: *Self) TableReadError!?[]const Row {
+            @setEvalBranchQuota(quota);
+            const len = try table.advance() orelse return null;
+            if (table.rows.len == 0) table.rows = try table.stream.allocator.alloc(Row, read_rows);
+            const rows = table.rows[0..len];
+            const slots: Slots(Row) = .{ .first = @ptrCast(rows.ptr) };
+            inline for (names, &table.columns.below, table.columns.places) |name, *below, place| {
+                errdefer table.blame(name);
+                try Column(Row).fillField(name, below, place, table.arena.allocator(), &table.batch.?, table.at, len, slots.inside(name));
+            }
+            table.at += len;
+            return rows;
+        }
+
+        pub fn nextColumns(table: *Self) TableReadError!?Columns(Row) {
+            @setEvalBranchQuota(quota);
+            const len = try table.advance() orelse return null;
+            const arena = table.arena.allocator();
+            var columns: Columns(Row) = undefined;
+            inline for (names, &table.columns.below, table.columns.places) |name, *below, place| {
+                errdefer table.blame(name);
+                @field(columns, name) = if (place) |index| try below.slice(arena, table.batch.?.children.?[index], table.at, len) else blk: {
+                    const made = try arena.alloc(@FieldType(Row, name), len);
+                    if (comptime compat.defaultOf(Row, name)) |value| @memset(made, value) else unreachable;
+                    break :blk made;
+                };
+            }
+            table.at += len;
+            return columns;
+        }
+
+        pub fn readAll(table: *Self, arena: std.mem.Allocator) TableReadError![]Row {
+            var most: usize = 0;
+            for (table.stream.selection.items) |range| most +|= std.math.lossyCast(usize, range.end - range.start);
+            var rows: std.ArrayList(Row) = .empty;
+            while (try table.next()) |block| {
+                const count = rows.items.len + block.len;
+                if (count > rows.capacity) try rows.ensureTotalCapacityPrecise(arena, @max(count, @min(most, @max(8 * rows.capacity, first_rows))));
+                var space: usize = 0;
+                for (block) |*row| space += spaceOf(Row, row);
+                var room: std.heap.FixedBufferAllocator = .init(try arena.alloc(u8, space));
+                for (rows.addManyAsSliceAssumeCapacity(block.len), block) |*kept, row| {
+                    kept.* = row;
+                    moveInto(Row, kept, &room);
+                }
+            }
+            return rows.items;
+        }
+
+        pub fn selectRows(table: *Self, rows: []const records.RowRange) TableReadError!void {
+            table.drop();
+            try table.stream.selectRows(rows);
+        }
+
+        pub fn rewind(table: *Self) void {
+            table.drop();
+            table.stream.rewind();
+        }
+
+        fn blame(table: *const Self, name: []const u8) void {
+            if (table.misfit) |field| field.* = name;
+        }
+
+        fn drop(table: *Self) void {
+            if (table.batch) |*batch| arrow.release(batch);
+            table.batch = null;
+            table.at = 0;
+        }
+
+        fn advance(table: *Self) TableReadError!?usize {
+            @setEvalBranchQuota(quota);
+            if (table.batch) |batch| if (table.at == batch.length) table.drop();
+            if (table.batch == null) {
+                table.batch = try table.stream.nextArray() orelse return null;
+                errdefer {
+                    table.drop();
+                    table.stream.failed = true;
+                }
+                _ = table.batch_arena.reset(.retain_capacity);
+                inline for (&table.columns.below, table.columns.places) |*below, place| if (@TypeOf(below.*).named) if (place) |index| {
+                    if (table.batch.?.children.?[index].dictionary) |dictionary| try below.learnNames(table.batch_arena.allocator(), dictionary);
+                };
+            }
+            _ = table.arena.reset(.retain_capacity);
+            return @min(read_rows, @as(usize, @intCast(table.batch.?.length)) - table.at);
         }
     };
 }
