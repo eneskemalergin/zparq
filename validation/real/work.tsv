@@ -53,3 +53,5 @@ write-snappy	lineitem_sf0_1_duckdb	1560.4	29.3
 write-snappy	orders_sf1_duckdb	3117.3	31.3
 structs	rows	2514.0	29.1
 structs	columns	2502.0	29.0
+structs-read	yellow_tripdata_2024-01	1846.7	22.9
+structs-read	events-nested-1m	1061.7	14.4

@@ -1,10 +1,13 @@
-//! A command that writes one table in three ways: from Zig structs, from slices of their fields,
-//! and from Arrow arrays that are ready, which is the work of a `RecordWriter` alone. What a
-//! `TableWriter` costs is the difference.
+//! Commands for tables of Zig structs.
 //!
-//! The rows are those of a protein table: names that come again, numbers with nulls, and a state.
-//! A block of them is made before the write, and written as often as `--blocks` says. All three
-//! ways give the same bytes, so the size that the command prints is the same.
+//! `struct-write` writes one table in three ways: from structs, from slices of their fields, and
+//! from Arrow arrays that are ready, which is the work of a `RecordWriter` alone. What a
+//! `TableWriter` costs is the difference. The rows are those of a protein table: names that come
+//! again, numbers with nulls, and a state. A block of them is made before the write, and written
+//! as often as `--blocks` says. All three ways give the same bytes.
+//!
+//! `struct-read` reads one of two real files into the struct of its rows: taxi trips, which are
+//! flat, or events with lists, a map, and structs.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -13,6 +16,7 @@ const support = @import("../support.zig");
 
 pub const commands = [_]support.Command{
     .{ .name = "struct-write", .run = write, .usage = "rows|columns|arrays [--blocks N]" },
+    .{ .name = "struct-read", .run = read, .usage = "trips|events FILE" },
 };
 
 const Quant = struct {
@@ -24,6 +28,37 @@ const Quant = struct {
     state: enum { measured, transferred, missing },
     evidence: i64,
     direct: bool,
+};
+
+const Trip = struct {
+    VendorID: ?i32,
+    tpep_pickup_datetime: ?i64,
+    tpep_dropoff_datetime: ?i64,
+    passenger_count: ?i64,
+    trip_distance: ?f64,
+    RatecodeID: ?i64,
+    store_and_fwd_flag: ?enum { Y, N },
+    PULocationID: ?i32,
+    DOLocationID: ?i32,
+    payment_type: ?i64,
+    fare_amount: ?f64,
+    extra: ?f64,
+    mta_tax: ?f64,
+    tip_amount: ?f64,
+    tolls_amount: ?f64,
+    improvement_surcharge: ?f64,
+    total_amount: ?f64,
+    congestion_surcharge: ?f64,
+    Airport_fee: ?f64,
+};
+
+const Event = struct {
+    event_id: ?i64,
+    ts: ?i64,
+    tags: ?[]const ?[]const u8,
+    attributes: ?[]const struct { key: []const u8, value: ?[]const u8 },
+    user: ?struct { id: ?i64, country: ?[]const u8, score: ?f64 },
+    items: ?[]const ?struct { sku: ?[]const u8, qty: ?i32 },
 };
 
 const block_rows = 65_536;
@@ -85,6 +120,23 @@ fn writeArrays(init: std.process.Init, rows: []const Quant, blocks: usize, out: 
     try writer.finish();
     try out.print("bytes={d}\n", .{sink.fullCount()});
     return 0;
+}
+
+fn read(init: std.process.Init, args: *support.Arguments, out: *std.Io.Writer) !u8 {
+    const table = try args.take([]const u8);
+    var input: support.Input = try .open(init, try args.take([]const u8));
+    defer input.close();
+    const rows = if (support.is(table, "trips")) try count(Trip, init.gpa, &input.reader) else if (support.is(table, "events")) try count(Event, init.gpa, &input.reader) else return error.Usage;
+    try out.print("rows={d}\n", .{rows});
+    return 0;
+}
+
+fn count(comptime Row: type, gpa: std.mem.Allocator, reader: *const zparq.Reader) !usize {
+    var table: zparq.TableReader(Row) = try .init(gpa, reader, .{});
+    defer table.deinit();
+    var rows: usize = 0;
+    while (try table.next()) |block| rows += block.len;
+    return rows;
 }
 
 fn quant(arena: std.mem.Allocator, random: std.Random, i: usize) !Quant {

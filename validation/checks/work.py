@@ -20,6 +20,7 @@ defaults (write), with the smallest encoding of every column chunk (write-encodi
 without a codec (write-uncompressed), and with Snappy and a dictionary on every column
 (write-snappy), which is how PyArrow writes unless it is told otherwise.
 The mode structs has no file: it writes a table from Zig structs, by rows or by columns.
+The mode structs-read reads the records of a file into Zig structs.
 """
 
 import argparse
@@ -47,8 +48,9 @@ WRITE = ["hits_1", "events-nested-1m", "timeseries-1m", "columns-1000", "lineite
 ENCODINGS = ["timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb"]
 UNCOMPRESSED = ["yellow_tripdata_2024-01", "imdb_train", "events-nested-200k", "timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb", "matrix-none-v1"]
 SNAPPY = ["yellow_tripdata_2024-01", "hits_1", "imdb_train", "events-nested-1m", "timeseries-1m", "columns-1000", "lineitem_sf0_1_duckdb", "orders_sf1_duckdb"]
+ROWS = {"yellow_tripdata_2024-01": "trips", "events-nested-1m": "events"}
 WRITER_OPTIONS = {"write": [], "write-encodings": ["--auto-encodings"], "write-uncompressed": ["--uncompressed"], "write-snappy": ["--snappy", "--dictionaries"]}
-CASES = [("read", name) for name in READ] + [(mode, name) for mode in ("dictionary", "views") for name in STRINGS] + [("write", name) for name in WRITE] + [("write-encodings", name) for name in ENCODINGS] + [("write-uncompressed", name) for name in UNCOMPRESSED] + [("write-snappy", name) for name in SNAPPY] + [("structs", way) for way in ("rows", "columns")]
+CASES = [("read", name) for name in READ] + [(mode, name) for mode in ("dictionary", "views") for name in STRINGS] + [("write", name) for name in WRITE] + [("write-encodings", name) for name in ENCODINGS] + [("write-uncompressed", name) for name in UNCOMPRESSED] + [("write-snappy", name) for name in SNAPPY] + [("structs", way) for way in ("rows", "columns")] + [("structs-read", name) for name in ROWS]
 MORE_WORK = 1.02
 MORE_MEMORY = 1.05
 # In bytes: the default limits on decoded pages and on the output of a batch, the longest page header
@@ -61,6 +63,8 @@ def command(args, mode, name):
     if mode == "structs":
         return [args.bin / "validate", "struct-write", name]
     path = args.real / f"{name}.parquet"
+    if mode == "structs-read":
+        return [args.bin / "validate", "struct-read", ROWS[name], path]
     if mode.startswith("write"):
         return [args.bin / "zparq-record-write", path, "--discard", *WRITER_OPTIONS[mode]]
     if mode == "read":
