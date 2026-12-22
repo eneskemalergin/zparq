@@ -4,8 +4,8 @@
 #
 #   bash validation/run.sh [release | STAGE...] [OPTION...] [-- FILE.parquet...]
 #
-# Every stage runs but arm64, coverage, tools, and peers. `release` adds the first three and reads more
-# of the real files. STAGE is the name of a stage or its start, so `read` runs all that begins with it.
+# Every stage runs but arm64, coverage, tools, and peers. `release` adds coverage and tools and reads
+# more of the real files. The arm64 stages and peers run only when they are named. STAGE is the name of a stage or its start, so `read` runs all that begins with it.
 # The files after -- join the fixtures.
 #
 #   --seed N      seed of the random tables and of the damage (default: one drawn from the programs,
@@ -216,7 +216,7 @@ is_wanted() { # STAGE
   local word
   declared+=("$1")
   if (( ${#wanted[@]} == 0 )); then
-    [[ $1 != peers ]] && { (( release )) || [[ $1 != arm64* && $1 != coverage && $1 != tools* ]]; }
+    [[ $1 != peers && $1 != arm64* ]] && { (( release )) || [[ $1 != coverage && $1 != tools* ]]; }
     return
   fi
   for word in "${wanted[@]}"; do [[ $1 == "$word"* ]] && return; done

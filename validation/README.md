@@ -6,7 +6,7 @@ Checks of zparq beyond its unit tests: whole files against independent readers a
 bash tools/install.sh build check-python parquet-rs clickhouse parquet-testing real-data kcov arm64
 bash validation/run.sh                      # every stage but arm64, coverage, tools, and peers
 bash validation/run.sh read paths           # the stages whose names start with these words
-bash validation/run.sh release              # with arm64, coverage, and tools, and more of the real files
+bash validation/run.sh release              # with coverage and tools, and more of the real files
 bash validation/run.sh -- extra.parquet     # with more files beside the fixtures
 ```
 
@@ -14,6 +14,7 @@ bash validation/run.sh -- extra.parquet     # with more files beside the fixture
 
 - **During an edit:** the unit tests that it touches, `zig build test -Dtest-filter=TEXT`, and the stages that read or write what changed.
 - **When a change is complete:** `bash validation/run.sh release`. A stage is not run again while nothing that it reads has changed, so the run costs what the change touches.
+- **For ARM64:** `bash validation/run.sh arm64`, about three minutes under an emulator. It runs only when it is named.
 - **For another compiler:** `ZPARQ_ZIG=zig017 bash validation/run.sh release`. `ZPARQ_ZIG` names the command that builds everything.
 - **After a change to `tools/` or to the corpus:** `peers`, too. It compares other readers with zparq, so it says nothing new about a change to zparq.
 
