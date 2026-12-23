@@ -74,8 +74,6 @@ pub const WriterOptions = struct {
     coalesce_pages: bool = false,
     max_page_rows: usize = 8192,
     max_page_bytes: usize = 1024 * 1024,
-    max_row_groups: usize = 65_536,
-    max_footer_bytes: usize = 64 * 1024 * 1024,
     checksums: bool = true,
     statistics: bool = true,
     page_index: bool = true,
@@ -135,15 +133,12 @@ pub const Writer = struct {
 
     fn open(arena: *std.heap.ArenaAllocator, sink: *std.Io.Writer, schema: []const metadata.SchemaNode, options: WriterOptions) WriteError!Writer {
         const most = std.math.maxInt(i32);
-        if (options.max_page_rows == 0 or options.max_page_rows > most or options.max_page_bytes > most) return error.InvalidOptions;
+        if (options.max_page_rows == 0 or options.max_page_rows > most or options.max_page_bytes == 0 or options.max_page_bytes > most) return error.InvalidOptions;
         if (options.max_dictionary_page_bytes == 0 or options.max_dictionary_page_bytes > most or options.truncate_bounds == 0) return error.InvalidOptions;
-        const leaves = metadata.buildColumns(arena.allocator(), schema, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSchema;
+        const leaves = metadata.buildColumns(arena.allocator(), schema, metadata.max_nesting) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSchema;
         if (leaves.len == 0) return error.InvalidSchema;
         const columns = try arena.allocator().alloc(Leaf, leaves.len);
-        for (columns, leaves) |*column, leaf| {
-            column.* = try .of(schema[leaf.node], leaf, options);
-            if (options.max_page_bytes < 14 + @max(4, column.width() orelse 4)) return error.InvalidOptions;
-        }
+        for (columns, leaves) |*column, leaf| column.* = try .of(schema[leaf.node], leaf, options);
         for (options.columns, 0..) |column, i| {
             for (options.columns[0..i]) |earlier| if (std.mem.eql(u8, earlier.path, column.path)) return error.InvalidOptions;
             const index = metadata.findColumn(leaves, column.path) orelse return error.InvalidOptions;
@@ -176,7 +171,7 @@ pub const Writer = struct {
         if (writer.state != .ready and writer.state != .group) return error.InvalidState;
         const text = value orelse "";
         if (!bits.isUtf8(key) or !bits.isUtf8(text)) return error.InvalidOptions;
-        if (key.len +| text.len > writer.output.options.max_footer_bytes) return error.FooterTooLarge;
+        if (key.len > std.math.maxInt(i32) or text.len > std.math.maxInt(i32)) return error.FooterTooLarge;
         const copied = if (value != null) try allocator.dupe(u8, text) else null;
         errdefer if (copied) |bytes| allocator.free(bytes);
         for (writer.key_values.items) |*pair| if (std.mem.eql(u8, pair.key, key)) {
@@ -305,7 +300,6 @@ pub const Writer = struct {
         var counted: std.Io.Writer.Discarding = .init(&buffer);
         try writer.writeFooter(&counted.writer, rows);
         const size = std.math.cast(u32, counted.fullCount()) orelse return error.FooterTooLarge;
-        if (size > out.options.max_footer_bytes) return error.FooterTooLarge;
         out.header.clearRetainingCapacity();
         try out.header.ensureTotalCapacityPrecise(size);
         try writer.writeFooter(&out.header.writer, rows);
@@ -556,7 +550,7 @@ pub const BufferedWriterOptions = struct {
     writer: WriterOptions = .{},
 };
 
-pub const BufferedWriteError = WriteError || error{GroupTooLarge};
+pub const BufferedWriteError = WriteError;
 
 pub const RecordWriterOptions = struct {
     writer: WriterOptions = .{},
@@ -564,7 +558,7 @@ pub const RecordWriterOptions = struct {
     max_group_bytes: usize = 64 * 1024 * 1024,
 };
 
-pub const RecordWriteError = WriteError || arrow.Error || error{ GroupTooLarge, StreamFailed };
+pub const RecordWriteError = WriteError || arrow.Error || error{StreamFailed};
 
 const Groups = struct {
     writer: Writer,
@@ -606,7 +600,7 @@ const Groups = struct {
             const most = @min(step, rows - row, groups.max_rows - groups.rows);
             const block: [2]usize = if (most == 0) .{ 0, 0 } else try source.take(row, most);
             const taken, const cost = block;
-            if (taken > 0 and cost <= groups.max_bytes - groups.bytes) {
+            if (taken > 0 and (cost <= groups.max_bytes -| groups.bytes or (taken == 1 and groups.rows == 0))) {
                 for (groups.chunks, 0..) |*chunk, leaf| try source.give(chunk, &groups.writer.output, leaf, row, taken);
                 groups.rows += taken;
                 groups.bytes += cost;
@@ -615,7 +609,6 @@ const Groups = struct {
             }
             step = taken / 2;
             if (step > 0) continue;
-            if (groups.rows == 0) return error.GroupTooLarge;
             step = 2 * groups.rows;
             try groups.flush();
         }
@@ -656,13 +649,9 @@ pub const BufferedWriter = struct {
     pub fn init(allocator: std.mem.Allocator, sink: *std.Io.Writer, fields: []const Field, options: BufferedWriterOptions) BufferedWriteError!BufferedWriter {
         try Groups.check(options);
         var base: usize = 0;
-        var row: usize = 0;
-        for (fields) |field| {
-            const variable = field.physical_type == .byte_array;
-            if (variable) base +|= 4;
-            row +|= 1 + (field.physical_type.fixedWidth(field.type_length) orelse if (variable) @as(usize, 4) else 1);
-        }
-        if (row +| base > options.max_group_bytes) return error.InvalidOptions;
+        for (fields) |field| if (field.physical_type == .byte_array) {
+            base +|= 4;
+        };
         return .{ .groups = try .init(try .init(allocator, sink, fields, options.writer), options, base) };
     }
 
@@ -1035,7 +1024,6 @@ pub const FileOutput = struct {
     groups: std.ArrayList(Group) = .empty,
     chunks: std.ArrayList(Chunk) = .empty,
     pages: std.ArrayList(PageEntry) = .empty,
-    indexed_pages: usize = 0,
     bound_bytes: std.ArrayList(u8) = .empty,
     store: PageStore = .{},
     payload: std.Io.Writer.Allocating,
@@ -1095,9 +1083,7 @@ pub const FileOutput = struct {
     }
 
     pub fn reserveGroup(out: *FileOutput, leaves: usize) ChunkError!void {
-        const needed = out.chunks.items.len + leaves;
-        if (out.groups.items.len >= out.options.max_row_groups or needed *| @sizeOf(Chunk) > out.options.max_footer_bytes) return error.FooterTooLarge;
-        try out.chunks.ensureTotalCapacity(out.allocator, needed);
+        try out.chunks.ensureUnusedCapacity(out.allocator, leaves);
         try out.groups.ensureUnusedCapacity(out.allocator, 1);
     }
 
@@ -1371,7 +1357,7 @@ pub const ChunkWriter = struct {
                 try chunk.putRows(out, rows.part(chunk.leaf.width() orelse 0, at, fit.rows));
                 chunk.count(fit);
                 at += fit.rows;
-            } else if (chunk.page.entries == 0) return error.PageTooLarge;
+            }
             if (fit.last or chunk.passesBound(out)) try chunk.endPage(out);
         }
     }
@@ -1403,7 +1389,7 @@ pub const ChunkWriter = struct {
                 from.rows += fit.rows;
                 from.values += fit.values;
                 from.plain += fit.plain;
-            } else if (chunk.page.entries == 0) return error.PageTooLarge;
+            }
             if (fit.last or chunk.passesBound(out)) try chunk.endPage(out);
         }
     }
@@ -1441,6 +1427,7 @@ pub const ChunkWriter = struct {
         fit.last = fit.rows == free;
         if (fit.cost > room) {
             fit = chunk.halve(rows, from, fit.rows, .cost, room);
+            if (fit.rows == 0 and chunk.page.entries == 0) fit = chunk.costOf(rows, from, 1);
             fit.last = true;
         }
         return fit;
@@ -1558,6 +1545,7 @@ pub const ChunkWriter = struct {
         const room = out.options.max_page_bytes -| chunk.page.cost;
         var fit = chunk.reach(records, from, most);
         if (fit.cost > room) fit = chunk.reach(records, from, chunk.entriesWithin(records, from, most, room));
+        if (fit.entries == 0 and chunk.page.entries == 0) fit = chunk.reach(records, from, 1);
         if (fit.entries < rest and chunk.leaf.max_repetition_level > 0 and out.wholeRecords()) {
             const levels = records.repetition[from.entries..];
             if (fit.entries > 0 and levels[fit.entries] != 0) {
@@ -1566,7 +1554,6 @@ pub const ChunkWriter = struct {
                     fit = chunk.reach(records, from, start);
                 } else {
                     fit = chunk.reach(records, from, std.mem.indexOfScalarPos(u16, levels, fit.entries, 0) orelse levels.len);
-                    if (chunk.widestValue(records, from, fit) +| 6 > out.options.max_page_bytes -| chunk.page.cost) return error.PageTooLarge;
                 }
                 fit.last = true;
                 return fit;
@@ -1625,18 +1612,6 @@ pub const ChunkWriter = struct {
             if (cost > room) return i;
         }
         return most;
-    }
-
-    fn widestValue(chunk: *const ChunkWriter, records: NestedRows, from: Fit, fit: Fit) usize {
-        if (chunk.leaf.width()) |width| return @max(width, chunk.leastWidth());
-        var widest: usize = 0;
-        var at = from.plain;
-        for (0..fit.values) |_| {
-            const bytes = 4 + @as(usize, std.mem.readInt(u32, records.plain[at..][0..4], .little));
-            widest = @max(widest, bytes);
-            at += bytes;
-        }
-        return widest;
     }
 
     fn putRecords(chunk: *ChunkWriter, out: *FileOutput, records: NestedRows, from: Fit, fit: Fit) ChunkError!void {
@@ -2064,9 +2039,7 @@ pub const ChunkWriter = struct {
                 entry.lo = lo orelse .{};
                 entry.hi = hi orelse .{};
             }
-            if (out.indexed_pages * @sizeOf(PageEntry) + out.bound_bytes.items.len >= out.options.max_footer_bytes) return error.FooterTooLarge;
             try chunk.pages.append(out.allocator, entry);
-            out.indexed_pages += 1;
         }
         chunk.paged_rows += page.rows;
         try chunk.bounds.merge(out.allocator, leaf.order, &page.bounds);

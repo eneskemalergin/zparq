@@ -41,7 +41,6 @@ pub const metadata = struct {
     pub const ColumnIndex = metadata_mod.ColumnIndex;
     pub const parseOffsetIndex = metadata_mod.parseOffsetIndex;
     pub const parseColumnIndex = metadata_mod.parseColumnIndex;
-    pub const Limits = metadata_mod.Limits;
     pub const Error = metadata_mod.Error;
 };
 

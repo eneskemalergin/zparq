@@ -18,7 +18,6 @@ const bits = @import("bits.zig");
 const codec = @import("codec.zig");
 const compat = @import("compat.zig");
 const decode = @import("decode.zig");
-const memory = @import("memory.zig");
 const metadata = @import("metadata.zig");
 const reader_mod = @import("reader.zig");
 
@@ -44,27 +43,13 @@ pub const RecordBatchReaderOptions = struct {
     large_offsets: bool = false,
     max_rows: usize = 65_536,
     max_output_bytes: usize = 8 * 1024 * 1024,
-    max_stored_page_bytes: usize = 64 * 1024 * 1024,
-    max_header_bytes: usize = 16 * 1024 * 1024,
-    max_decode_bytes: ?usize = null,
 };
 
-const default_decode_base_bytes = 64 * 1024 * 1024;
-const default_decode_leaf_bytes = 4 * 1024 * 1024;
-
-pub const Error = decode.ReadError || AssembleError || metadata.Error || PredicateError || error{ InvalidOptions, OutputTooLarge, CursorFailed, IndexTooLarge, RowOutOfRange };
+pub const Error = decode.ReadError || AssembleError || metadata.Error || PredicateError || error{ InvalidOptions, CursorFailed, RowOutOfRange };
 
 pub const RecordBatch = struct {
     rows: usize = 0,
     columns: []const reader_mod.ColumnView = &.{},
-};
-
-const Limits = struct {
-    max_rows: usize,
-    max_output_bytes: usize,
-    max_stored_page_bytes: usize,
-    max_header_bytes: usize,
-    max_decode_bytes: usize,
 };
 
 const Place = struct {
@@ -112,10 +97,6 @@ const Leaf = struct {
         leaf.scanned = 0;
         leaf.starts = 0;
     }
-
-    fn heldBytes(leaf: *const Leaf) usize {
-        return leaf.pages.heldBytes() + decode.batchBytes(&leaf.out) + leaf.locations.len * @sizeOf(metadata.PageLocation);
-    }
 };
 
 const Capacity = struct {
@@ -144,7 +125,8 @@ pub const RecordBatchReader = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     reader: *const reader_mod.Reader,
-    limits: Limits,
+    max_rows: usize,
+    max_output_bytes: usize,
     leaves: []Leaf,
     views: []reader_mod.ColumnView,
     choice: Choice,
@@ -157,7 +139,6 @@ pub const RecordBatchReader = struct {
     index_bytes: std.ArrayList(u8) = .empty,
     offset_bytes: std.ArrayList(u8) = .empty,
     remap: std.ArrayList(u32) = .empty,
-    retained: usize = 0,
 
     selection: std.ArrayList(RowRange),
     group_pos: usize = 0,
@@ -187,7 +168,7 @@ pub const RecordBatchReader = struct {
     }
 
     fn prepare(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, options: RecordBatchReaderOptions) Error!RecordBatchReader {
-        if (options.max_rows == 0 or options.max_output_bytes == 0 or options.max_header_bytes == 0) return error.InvalidOptions;
+        if (options.max_rows == 0 or options.max_output_bytes == 0) return error.InvalidOptions;
         if (options.fields.len > 0 and options.columns.len > 0) return error.InvalidOptions;
         if (options.rows != null and options.row_groups != null) return error.InvalidOptions;
         if (options.dictionary_fields.len > 0 and options.max_rows > std.math.maxInt(i32)) return error.InvalidOptions;
@@ -229,13 +210,8 @@ pub const RecordBatchReader = struct {
         return .{
             .allocator = allocator,
             .reader = reader,
-            .limits = .{
-                .max_rows = options.max_rows,
-                .max_output_bytes = options.max_output_bytes,
-                .max_stored_page_bytes = options.max_stored_page_bytes,
-                .max_header_bytes = options.max_header_bytes,
-                .max_decode_bytes = options.max_decode_bytes orelse default_decode_base_bytes +| leaves.items.len *| default_decode_leaf_bytes,
-            },
+            .max_rows = options.max_rows,
+            .max_output_bytes = options.max_output_bytes,
             .leaves = leaves.items,
             .views = views,
             .choice = choice,
@@ -321,9 +297,8 @@ pub const RecordBatchReader = struct {
             if (!try stream_reader.startSegment()) return false;
         }
         try stream_reader.renewWindows();
-        stream_reader.countRetained();
 
-        const records = try stream_reader.fillWindows(@min(stream_reader.limits.max_rows, stream_reader.segment_left));
+        const records = try stream_reader.fillWindows(@min(stream_reader.max_rows, stream_reader.segment_left));
         for (stream_reader.leaves) |*leaf| {
             leaf.batch_at = leaf.at;
             leaf.startAt(leaf.at.after(leaf.fits));
@@ -352,7 +327,6 @@ pub const RecordBatchReader = struct {
             try stream_reader.takeRecords(index, rows, &taken[i]);
             plan.columns[index] = .{ .batch = &taken[i], .to = .endOf(&taken[i]) };
         }
-        stream_reader.countRetained();
         const array = try assemble(stream_reader.allocator, plan, rows, pool, taken);
         for (taken, plan.adopt_leaves) |*rest, index| {
             const window = &stream_reader.leaves[index].pages.batch;
@@ -469,13 +443,12 @@ pub const RecordBatchReader = struct {
             try leaf.pages.open(group, leaf.column);
             leaf.startAt(.{});
         }
-        stream_reader.countRetained();
         stream_reader.segment_whole = whole;
-        if (!whole) for (stream_reader.leaves, 0..) |*leaf, index| {
+        if (!whole) for (stream_reader.leaves) |*leaf| {
             if (reads_on) {
                 try sift(leaf, segment, leaf.at);
             } else if (try stream_reader.locationsOf(leaf, group)) |locations| {
-                leaf.row = first - try stream_reader.decodeLeaf(index, PageReader.seek, .{ locations, rows, first, end });
+                leaf.row = first - try leaf.pages.seek(&stream_reader.shared, locations, rows, first, end);
             }
         };
         var count: u64 = 0;
@@ -589,20 +562,19 @@ pub const RecordBatchReader = struct {
             try checkLocations(items, span.start, span.declared, try stream_reader.rowsOf(group));
             leaf.locations = items;
             leaf.locations_group = group;
-            stream_reader.countRetained();
         }
         return leaf.locations;
     }
 
     fn fillWindows(stream_reader: *RecordBatchReader, limit: usize) Error!usize {
-        const budget = stream_reader.limits.max_output_bytes;
+        const enough = stream_reader.max_output_bytes;
         var fit: Fit = .{ .records = 0, .cost = stream_reader.base_cost };
         while (true) {
             const complete = try completeAll(stream_reader.leaves, limit);
             try stream_reader.extendFit(&fit, complete);
-            if (fit.records < complete) return if (fit.records == 0) error.OutputTooLarge else fit.records;
-            if (complete == limit) return complete;
-            const room = if (complete == 0) 0 else (budget - fit.cost) / @max(1, fit.cost / complete);
+            if (fit.records < complete) return fit.records;
+            if (complete == limit or (complete > 0 and fit.cost >= enough)) return complete;
+            const room = if (complete == 0) 0 else (enough - fit.cost) / @max(1, fit.cost / complete);
             const step = if (complete == 0) first_step else @min(max_step, @max(1, room));
             var filled = false;
             for (stream_reader.leaves, 0..) |*leaf, index| {
@@ -623,7 +595,7 @@ pub const RecordBatchReader = struct {
                 leaf.tried = leaf.fits.after(try nextRecords(leaf, records - fit.records));
                 cost += try costOf(leaf, leaf.tried);
             }
-            if (cost > stream_reader.limits.max_output_bytes) {
+            if (cost > stream_reader.max_output_bytes and records > 1) {
                 most = records - 1;
                 continue;
             }
@@ -634,13 +606,9 @@ pub const RecordBatchReader = struct {
 
     fn fillLeaf(stream_reader: *RecordBatchReader, index: usize, want: usize) Error!void {
         const leaf = &stream_reader.leaves[index];
-        if (leaf.at.entry > 0) {
-            const held = leaf.heldBytes() + stream_reader.remapBytes();
-            try compact(stream_reader.allocator, leaf, &stream_reader.remap);
-            stream_reader.retained = stream_reader.retained - held + leaf.heldBytes() + stream_reader.remapBytes();
-        }
+        if (leaf.at.entry > 0) try compact(stream_reader.allocator, leaf, &stream_reader.remap);
         if (stream_reader.segment_whole) {
-            _ = try stream_reader.decodeLeaf(index, PageReader.fill, .{want});
+            _ = try leaf.pages.fill(&stream_reader.shared, want);
             return;
         }
         const window = &leaf.pages.batch;
@@ -648,54 +616,24 @@ pub const RecordBatchReader = struct {
         while (window.len < enough) {
             const from: Place = .endOf(window);
             const step = stepOver(leaf, stream_reader.segment, enough - window.len);
-            if (try stream_reader.decodeLeaf(index, PageReader.fill, .{step}) == 0) return;
+            if (try leaf.pages.fill(&stream_reader.shared, step) == 0) return;
             try sift(leaf, stream_reader.segment, from);
         }
-    }
-
-    fn decodeLeaf(stream_reader: *RecordBatchReader, index: usize, comptime call: anytype, args: anytype) Error!u64 {
-        const pages = &stream_reader.leaves[index].pages;
-        const limits = &stream_reader.limits;
-        const shared = &stream_reader.shared;
-        const held = pages.heldBytes() + shared.heldBytes();
-        if (stream_reader.pool) |pool| pool.trimTo(limits.max_decode_bytes -| (stream_reader.retained +| limits.max_output_bytes));
-        const others = stream_reader.retained - held + if (stream_reader.pool) |pool| pool.heldBytes() else 0;
-        if (others > limits.max_decode_bytes) return error.DecodeTooLarge;
-        defer stream_reader.retained = stream_reader.retained - held + pages.heldBytes() + shared.heldBytes();
-        return try @call(.auto, call, .{ pages, decode.Limits{
-            .max_stored_page_bytes = limits.max_stored_page_bytes,
-            .max_header_bytes = limits.max_header_bytes,
-            .max_decode_bytes = limits.max_decode_bytes - others,
-            .shared = shared,
-        } } ++ args);
-    }
-
-    fn remapBytes(stream_reader: *const RecordBatchReader) usize {
-        return stream_reader.remap.capacity * @sizeOf(u32);
-    }
-
-    fn countRetained(stream_reader: *RecordBatchReader) void {
-        var total = stream_reader.remapBytes() + stream_reader.shared.heldBytes() + stream_reader.index_bytes.capacity + stream_reader.offset_bytes.capacity + stream_reader.ranges.capacity * @sizeOf(Interval);
-        for (stream_reader.leaves) |*leaf| total += leaf.heldBytes();
-        stream_reader.retained = total;
-        if (stream_reader.pool) |pool| pool.byte_limit = stream_reader.limits.max_decode_bytes -| total;
     }
 };
 
 const Fit = struct { records: usize, cost: usize };
 
-const group_bytes = 1 << 30;
-
 pub fn readRowGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize) Error!arrow.Export {
-    return readGroup(allocator, reader, group, null, group_bytes);
+    return readGroup(allocator, reader, group, null);
 }
 
 pub fn readRowGroupFields(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: []const usize) Error!arrow.Export {
     for (fields, 0..) |field, i| if (contains(fields[0..i], field)) return error.InvalidOptions;
-    return readGroup(allocator, reader, group, fields, group_bytes);
+    return readGroup(allocator, reader, group, fields);
 }
 
-fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: ?[]const usize, budget: usize) Error!arrow.Export {
+fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: usize, fields: ?[]const usize) Error!arrow.Export {
     if (group >= reader.metadata.row_groups.len) return error.RowGroupOutOfRange;
     const rows = std.math.cast(usize, reader.metadata.row_groups[group].num_rows) orelse return error.OffsetOverflow;
     if (rows == 0 or (fields != null and fields.?.len == 0)) return readEmptyGroup(allocator, reader, group, fields);
@@ -703,14 +641,12 @@ fn readGroup(allocator: std.mem.Allocator, reader: *reader_mod.Reader, group: us
         .fields = fields orelse &.{},
         .row_groups = &.{group},
         .max_rows = rows,
-        .max_output_bytes = budget,
-        .max_stored_page_bytes = budget,
-        .max_decode_bytes = 2 * budget,
+        .max_output_bytes = std.math.maxInt(usize),
     });
     defer records.deinit();
     var result = (try records.nextArrow()) orelse return error.InvalidMetadata;
     errdefer result.deinit();
-    if (std.math.cast(usize, result.array.length) != rows) return error.OutputTooLarge;
+    if (std.math.cast(usize, result.array.length) != rows) return error.InvalidMetadata;
     if (try records.next()) |_| return error.InvalidMetadata;
     return result;
 }
@@ -843,10 +779,7 @@ fn checkFilter(allocator: std.mem.Allocator, reader: *const reader_mod.Reader, s
 }
 
 fn parseIndex(reader: *const reader_mod.Reader, allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), location: metadata.IndexLocation, comptime parse: anytype) Error!@typeInfo(@typeInfo(@TypeOf(parse)).@"fn".return_type.?).error_union.payload {
-    const bytes = try reader.indexBytes(buffer, location);
-    var budget: memory.Budget = .{ .used = 0, .limit = reader.options.max_index_bytes };
-    var charged: memory.BudgetAllocator = .{ .backing = allocator, .budget = &budget };
-    return parse(charged.allocator(), bytes) catch |err| if (err == error.OutOfMemory and budget.denied) error.IndexTooLarge else err;
+    return parse(allocator, try reader.indexBytes(buffer, location));
 }
 
 fn checkLocations(locations: []const metadata.PageLocation, start: u64, declared: u64, rows: u64) Error!void {
@@ -2018,9 +1951,7 @@ const Pool = struct {
     allocator: std.mem.Allocator,
     spare: ?[]align(64) u8 = null,
     batches: std.ArrayList(reader_mod.ColumnChunk) = .empty,
-    batch_bytes: usize = 0,
     batch_limit: usize,
-    byte_limit: usize = 0,
     open: bool = true,
     references: usize = 1,
 
@@ -2051,40 +1982,17 @@ const Pool = struct {
         for (pool.batches.items) |*batch| batch.deinit(pool.allocator);
         pool.batches.deinit(pool.allocator);
         pool.batches = .empty;
-        pool.batch_bytes = 0;
-    }
-
-    pub fn trimTo(pool: *Pool, limit: usize) void {
-        while (pool.heldBytes() > limit and pool.batches.items.len > 0) {
-            var batch = pool.takeBatch().?;
-            batch.deinit(pool.allocator);
-        }
-        if (pool.heldBytes() > limit) {
-            if (pool.spare) |spare| pool.allocator.free(spare);
-            pool.spare = null;
-        }
-    }
-
-    pub fn heldBytes(pool: *const Pool) usize {
-        return (if (pool.spare) |spare| spare.len else 0) + pool.batch_bytes;
     }
 
     pub fn takeBatch(pool: *Pool) ?reader_mod.ColumnChunk {
-        var batch = pool.batches.pop() orelse return null;
-        pool.batch_bytes -= decode.batchBytes(&batch);
-        return batch;
+        return pool.batches.pop();
     }
 
     pub fn giveBatch(pool: *Pool, batch: *reader_mod.ColumnChunk) void {
         defer batch.* = .{};
-        const bytes = decode.batchBytes(batch);
-        if (pool.open and pool.batches.items.len < pool.batch_limit and bytes > 0 and pool.heldBytes() + bytes <= pool.byte_limit) {
-            batch.clear();
-            pool.batches.appendAssumeCapacity(batch.*);
-            pool.batch_bytes += bytes;
-            return;
-        }
-        batch.deinit(pool.allocator);
+        if (!pool.open or pool.batches.items.len == pool.batch_limit) return batch.deinit(pool.allocator);
+        batch.clear();
+        pool.batches.appendAssumeCapacity(batch.*);
     }
 
     pub fn take(pool: *Pool, size: usize) error{OutOfMemory}![]align(64) u8 {
@@ -2100,7 +2008,7 @@ const Pool = struct {
     }
 
     pub fn give(pool: *Pool, block: []align(64) u8) void {
-        if (!pool.open or pool.batch_bytes + block.len > pool.byte_limit) return pool.allocator.free(block);
+        if (!pool.open) return pool.allocator.free(block);
         if (pool.spare) |spare| {
             if (spare.len >= block.len) return pool.allocator.free(block);
             pool.allocator.free(spare);
@@ -2571,42 +2479,15 @@ test "[unit] - [record batch]: a window moves into released storage with its ent
     try std.testing.expectEqual(kept, list.items.ptr);
 }
 
-test "[failure] - [record batch]: a row group over the group budget fails and returns no part of it" {
-    const writer = @import("writer.zig");
-    var values: [1000]i64 = undefined;
-    for (&values, 0..) |*value, i| value.* = @intCast(i);
-    var batch: ColumnChunk = .{ .physical_type = .int64, .len = values.len, .value_count = values.len, .row_count = values.len };
-    defer batch.deinit(gpa);
-    try batch.value_bytes.appendSlice(gpa, std.mem.sliceAsBytes(&values));
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
-    var file = try writer.Writer.init(gpa, &output.writer, &.{.{ .name = "x", .physical_type = .int64, .nullable = false }}, .{});
-    defer file.deinit();
-    try file.writeBatch(&.{.{ .batch = &batch, .offset = 0, .len = values.len }});
-    try file.finish();
-
-    var reader = try reader_mod.openBuffer(gpa, output.written(), .{});
-    defer reader.deinit();
-    const group_cost = 13 * values.len;
-    try std.testing.expectError(error.OutputTooLarge, readGroup(gpa, &reader, 0, null, group_cost - 1));
-    try std.testing.expectError(error.OutputTooLarge, readGroup(gpa, &reader, 0, null, 10_000));
-    var whole = try readGroup(gpa, &reader, 0, null, group_cost);
-    defer whole.deinit();
-    try std.testing.expectEqual(@as(i64, values.len), whole.array.length);
-}
-
-test "[edge] - [record pool]: a released block stays only while the pool is open and has room for it" {
+test "[unit] - [record pool]: an open pool keeps the larger of two blocks, and a closed one none" {
     const pool = try Pool.create(gpa, 1);
-    pool.byte_limit = 128;
     pool.give(try gpa.alignedAlloc(u8, .@"64", 192));
-    try std.testing.expectEqual(@as(usize, 0), pool.heldBytes());
     pool.give(try gpa.alignedAlloc(u8, .@"64", 128));
-    try std.testing.expectEqual(@as(usize, 128), pool.heldBytes());
     const block = try pool.take(100);
-    try std.testing.expectEqual(@as(usize, 128), block.len);
+    try std.testing.expectEqual(@as(usize, 192), block.len);
     pool.close();
     pool.give(block);
-    try std.testing.expectEqual(@as(usize, 0), pool.heldBytes());
+    try std.testing.expectEqual(null, pool.spare);
     pool.release();
 }
 

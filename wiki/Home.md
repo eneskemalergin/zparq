@@ -45,7 +45,7 @@ New here? [Install zparq](Installation), then follow [Getting started](Getting-S
 **Look things up**
 
 - [Inside a Parquet file](Inside-a-Parquet-File): the file's structure, before any call.
-- [Memory and limits](Memory-and-Limits): every buffer's limit, the error it returns, and what it leaves out.
+- [Memory and limits](Memory-and-Limits): what each part holds, how to cap it, and the few sizes that are refused.
 - [Errors](Errors): the named failures, and what each one leaves behind.
 - [Coverage](Coverage): what zparq reads and writes, and how that is checked.
 

@@ -30,7 +30,7 @@ sequenceDiagram
 
 `arrow.exportRecordStream(records)` wraps a `RecordBatchReader` as an Arrow C stream and takes ownership of it. Each `get_next` returns one owned struct array, and `get_schema` returns the struct schema. The end of the stream is an array whose `release` is null, which is distinct from an empty array. Calls on one stream must be serialized.
 
-`readRowGroup(allocator, &reader, group)` builds a whole row group as one struct array. `readRowGroupFields` builds only the top-level fields you list, in your order, and decodes only their leaves. Neither is incremental: the row group's leaves and the rebuilt arrays are in memory at once. A group larger than the fixed 1 GiB budget fails rather than returning part of it ([Memory and limits](Memory-and-Limits#whole-row-groups)). `readRowGroupFields` validates the schema annotations before it projects, including those of the fields it leaves out.
+`readRowGroup(allocator, &reader, group)` builds a whole row group as one struct array. `readRowGroupFields` builds only the top-level fields you list, in your order, and decodes only their leaves. Neither is incremental: the row group's leaves and the rebuilt arrays are in memory at once. A stream returns the same rows in batches ([Memory and limits](Memory-and-Limits#whole-columns-and-row-groups)). `readRowGroupFields` validates the schema annotations before it projects, including those of the fields it leaves out.
 
 `arrow.exportBatch(allocator, &batch, name)` hands one flat spaced `ColumnChunk` over as an array without copying its payload. On success the batch is left empty; on failure it is unchanged.
 
@@ -82,9 +82,9 @@ struct format=+s rows=4
 
 An exported array and its schema release independently, in either order. Both stay valid after the reader and the stream are destroyed. The allocator given to the reader or the stream must outlive every array and schema they produced.
 
-An array's descriptors and its copied buffers are one block. The windows it took over from the stream are separate, and the array owns them. When an array is released, its block and windows go back to the stream, which reuses them for the next batch when they are large enough. The stream keeps at most one block and one window per selected leaf, within the decode budget its own windows leave. Once the stream is destroyed, released storage is freed instead. A child moved out of an array stays alive when the parent's release callback is cleared at the move. A consumer that holds several arrays at once pays for each of them, outside the stream's limits.
+An array's descriptors and its copied buffers are one block. The windows it took over from the stream are separate, and the array owns them. When an array is released, its block and windows go back to the stream, which reuses them for the next batch when they are large enough. The stream keeps at most one block and one window per selected leaf. Once the stream is destroyed, released storage is freed instead. A child moved out of an array stays alive when the parent's release callback is cleared at the move. A consumer that holds several arrays at once pays for each of them.
 
 ## Where next
 
 - [Arrow IPC](Arrow-IPC): the same arrays written to and read from Arrow streams and files.
-- [Memory and limits](Memory-and-Limits): the budgets an exported batch counts against.
+- [Memory and limits](Memory-and-Limits): what an exported batch holds.

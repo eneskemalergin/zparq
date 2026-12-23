@@ -10,7 +10,7 @@ not see what a cache miss costs: bench/compare.py times two versions for that.
 
 A row fails when it takes over 2% more instructions than recorded, or over 5% and 1 MiB
 more memory. The peak of a read must also be under the bound that wiki/Memory-and-Limits.md
-gives for the file's layout and the default limits. --record writes the table anew, which a change that is meant to cost or save
+gives for the file's layout and the default options. --record writes the table anew, which a change that is meant to cost or save
 work does. The counts belong to one compiler and one processor, which the table names; on
 another, nothing is compared.
 
@@ -53,10 +53,10 @@ WRITER_OPTIONS = {"write": [], "write-encodings": ["--auto-encodings"], "write-u
 CASES = [("read", name) for name in READ] + [(mode, name) for mode in ("dictionary", "views") for name in STRINGS] + [("write", name) for name in WRITE] + [("write-encodings", name) for name in ENCODINGS] + [("write-uncompressed", name) for name in UNCOMPRESSED] + [("write-snappy", name) for name in SNAPPY] + [("structs", way) for way in ("rows", "columns")] + [("structs-read", name) for name in ROWS]
 MORE_WORK = 1.02
 MORE_MEMORY = 1.05
-# In bytes: the default limits on decoded pages and on the output of a batch, the longest page header
-# of these files, what a stream holds for each leaf, and the process with its libraries.
+# In bytes: the output of a batch by default, the longest page header of these files, what a stream
+# holds for each leaf, and the process with its libraries.
 MIB = 1 << 20
-DECODED, OUTPUT, HEADER, LEAF, PROCESS = 64 * MIB, 8 * MIB, 64 * 1024, 1744, 32 * MIB
+OUTPUT, HEADER, LEAF, PROCESS = 8 * MIB, 64 * 1024, 1744, 32 * MIB
 
 
 def command(args, mode, name):
@@ -74,15 +74,17 @@ def command(args, mode, name):
 
 
 def bound(args, name):
-    """The bound on the peak of a read, in MiB: the open footer, the largest stored page of each leaf, and the limits."""
+    """The bound on the peak of a read, in MiB: the open footer, the largest pages of each leaf, and three batches."""
     path = args.real / f"{name}.parquet"
-    largest = collections.Counter()
+    stored, decoded, dictionary = collections.Counter(), collections.Counter(), collections.Counter()
     with open(path, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
         for group in footer(data)[4]:
             for leaf, chunk in enumerate(group[1]):
-                largest[leaf] = max(largest[leaf], *(header[3] for _, _, header in pages(data, chunk[3])))
+                for _, _, header in pages(data, chunk[3]):
+                    kind = dictionary if header[1] == 2 else decoded
+                    kind[leaf], stored[leaf] = max(kind[leaf], header[2]), max(stored[leaf], header[3])
     said = subprocess.run([args.bin / "zparq-stream", "--footer", path], capture_output=True, text=True, check=True).stdout
-    return (int(said.split("held_bytes=")[1]) + largest.total() + len(largest) * (HEADER + LEAF) + DECODED + OUTPUT + PROCESS) / MIB
+    return (int(said.split("held_bytes=")[1]) + stored.total() + decoded.total() + 2 * dictionary.total() + len(stored) * (HEADER + LEAF) + 3 * OUTPUT + PROCESS) / MIB
 
 
 def measure(args, case):

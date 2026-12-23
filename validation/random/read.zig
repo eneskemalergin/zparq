@@ -203,7 +203,7 @@ pub fn compare(case: *Case, bytes: []const u8, written: []const u8, options: zpa
         var stream = try RecordBatchReader.init(case.gpa, &reader, reading.options);
         defer stream.deinit();
         if (case.oneIn(4)) {
-            for (0..random.uintLessThan(usize, 4)) |_| _ = stream.next() catch |err| if (err != error.OutputTooLarge) return err else break;
+            for (0..random.uintLessThan(usize, 4)) |_| _ = try stream.next();
             stream.rewind();
         }
         try compareArrays(case, &stream, reading);
@@ -247,10 +247,7 @@ pub fn compareArrays(case: *Case, stream: anytype, reading: Reading) !void {
     defer for (&held) |*slot| if (slot.*) |*one| one.array.release.?(&one.array);
     var first: usize = 0;
     while (true) {
-        var array = (stream.nextArray() catch |err| {
-            const one_record_may_be_larger = reading.options.max_output_bytes < ample_output_bytes;
-            return if (@as(anyerror, err) == error.OutputTooLarge and one_record_may_be_larger) {} else err;
-        }) orelse break;
+        var array = try stream.nextArray() orelse break;
         const slot = &held[random.uintLessThan(usize, held.len)];
         const keeps = case.oneIn(3);
         defer if (!keeps) array.release.?(&array);

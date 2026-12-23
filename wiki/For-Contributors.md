@@ -59,7 +59,7 @@ python3 bench/report.py                  # the tables of README.md, bench/, and 
 ## Rules that a change keeps
 
 - A file that zparq cannot read ends in a named error. It never gives values that the file does not hold.
-- Every buffer has a limit, and every limit a name.
+- No valid file, row, or value is refused for its size, and memory follows what the file holds.
 - zparq starts no threads and opens nothing on its own.
 - What zparq writes is standard Parquet, and at least two other readers get the same values from it.
 - A change of the API or of written files is in `CHANGELOG.md`.

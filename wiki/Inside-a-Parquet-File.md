@@ -20,7 +20,7 @@ A Parquet file stores a table one column at a time. Its rows are cut into row gr
 - A column chunk holds one leaf column of one row group. Here every row group has four chunks, one per leaf, in schema order.
 - The page index (a ColumnIndex and an OffsetIndex per chunk) sits between the last row group and the footer. It records each page's minimum, maximum, and null count, and where each page starts and which row it starts at.
 
-Opening reads the magic at both ends, the footer's length, and the footer. Nothing else is read until a column is asked for. The footer and its parsed form have their own limits, listed in [Memory and limits](Memory-and-Limits).
+Opening reads the magic at both ends, the footer's length, and the footer. Nothing else is read until a column is asked for.
 
 ## Pages
 

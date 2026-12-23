@@ -12,7 +12,6 @@
 const std = @import("std");
 
 const compat = @import("compat.zig");
-const memory = @import("memory.zig");
 const thrift = @import("thrift.zig");
 
 pub const PhysicalType = enum(i32) {
@@ -272,30 +271,17 @@ pub const FileMetaData = struct {
     encrypted: bool,
 };
 
-pub const Limits = struct {
-    max_schema_elements: u32 = 1_000_000,
-    max_nesting: u16 = 64,
-    max_metadata_bytes: usize = 256 * 1024 * 1024,
-};
+pub const max_nesting = 64;
 
 pub const Error = error{
     InvalidThrift,
     InvalidSchema,
     InvalidMetadata,
     SchemaTooDeep,
-    MetadataTooLarge,
     OutOfMemory,
 };
 
-pub fn parse(backing: std.mem.Allocator, footer: []const u8, limits: Limits) Error!FileMetaData {
-    var budget: memory.Budget = .{ .used = 0, .limit = limits.max_metadata_bytes };
-    var charged: memory.BudgetAllocator = .{ .backing = backing, .budget = &budget };
-    return parseCharged(charged.allocator(), footer, limits) catch |err| {
-        return if (err == error.OutOfMemory and budget.denied) error.MetadataTooLarge else err;
-    };
-}
-
-fn parseCharged(allocator: std.mem.Allocator, footer: []const u8, limits: Limits) Error!FileMetaData {
+pub fn parse(allocator: std.mem.Allocator, footer: []const u8, deepest: u16) Error!FileMetaData {
     var meta: FileMetaData = .{
         .version = 0,
         .num_rows = 0,
@@ -316,10 +302,9 @@ fn parseCharged(allocator: std.mem.Allocator, footer: []const u8, limits: Limits
             const list = try r.readList(field.type);
             if (list.elem != .@"struct") return error.InvalidThrift;
             if (list.len == 0) return error.InvalidSchema;
-            if (list.len > limits.max_schema_elements) return error.MetadataTooLarge;
-            meta.schema = try allocator.alloc(SchemaNode, list.len);
+            meta.schema = try roomFor(SchemaNode, 3, allocator, &r, list.len);
             for (meta.schema) |*node| node.* = try parseSchemaElement(&r, list.elem);
-            meta.columns = try buildColumns(allocator, meta.schema, limits);
+            meta.columns = try buildColumns(allocator, meta.schema, deepest);
         },
         3 => if (try r.value(i64, field) < 0) return error.InvalidMetadata,
         4 => if (meta.schema.len == 0) {
@@ -345,6 +330,11 @@ fn parseCharged(allocator: std.mem.Allocator, footer: []const u8, limits: Limits
         meta.num_rows = std.math.add(i64, meta.num_rows, group.num_rows) catch return error.InvalidMetadata;
     }
     return meta;
+}
+
+fn roomFor(comptime T: type, comptime least_bytes: usize, allocator: std.mem.Allocator, r: *const thrift.Reader, len: usize) Error![]T {
+    if (len > r.remaining() / least_bytes) return error.InvalidThrift;
+    return allocator.alloc(T, len);
 }
 
 pub fn findColumn(columns: []const Column, dotted_path: []const u8) ?usize {
@@ -498,13 +488,13 @@ fn parseGeography(r: *thrift.Reader, given: thrift.Type) Error!Geography {
     return geography;
 }
 
-pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, limits: Limits) Error![]Column {
+pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, deepest: u16) Error![]Column {
     const Group = struct { remaining: u32, def: u16, rep: u16 };
 
     var leaf_count: usize = 0;
     for (nodes[1..]) |node| leaf_count += @intFromBool(!node.isGroup());
     const columns = try allocator.alloc(Column, leaf_count);
-    const levels = @as(usize, limits.max_nesting) + 1;
+    const levels = @as(usize, deepest) + 1;
     const open = try allocator.alloc(Group, levels);
     const names = try allocator.alloc([]const u8, levels);
     const lists = try allocator.alloc(u16, levels);
@@ -515,7 +505,7 @@ pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, lim
     for (nodes[1..], 1..) |node, index| {
         while (open[depth].remaining == 0) : (depth -= 1) if (depth == 0) return error.InvalidSchema;
         open[depth].remaining -= 1;
-        if (depth == limits.max_nesting) return error.SchemaTooDeep;
+        if (depth == deepest) return error.SchemaTooDeep;
         names[depth] = node.name;
         var def = open[depth].def;
         var rep = open[depth].rep;
@@ -557,14 +547,14 @@ pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, lim
 
 fn parseRowGroups(allocator: std.mem.Allocator, r: *thrift.Reader, given: thrift.Type, columns: []const Column) Error![]RowGroup {
     const list = try r.readList(given);
-    const groups = try allocator.alloc(RowGroup, list.len);
+    const groups = try roomFor(RowGroup, 5, allocator, r, list.len);
     for (groups) |*group| group.* = try parseRowGroup(allocator, r, list.elem, columns);
     return groups;
 }
 
 fn parseSortingColumns(allocator: std.mem.Allocator, r: *thrift.Reader, given: thrift.Type, column_count: usize) Error![]SortingColumn {
     const list = try r.readList(given);
-    const sorting = try allocator.alloc(SortingColumn, list.len);
+    const sorting = try roomFor(SortingColumn, 5, allocator, r, list.len);
     for (sorting) |*entry| {
         var fields = try r.readStruct(list.elem);
         while (try fields.next()) |field| switch (field.id) {
@@ -693,7 +683,7 @@ fn parseStatistics(r: *thrift.Reader, given: thrift.Type) thrift.Error!Statistic
 
 fn parseKeyValues(allocator: std.mem.Allocator, r: *thrift.Reader, given: thrift.Type) Error![]KeyValue {
     const list = try r.readList(given);
-    const pairs = try allocator.alloc(KeyValue, list.len);
+    const pairs = try roomFor(KeyValue, 3, allocator, r, list.len);
     for (pairs) |*pair| {
         pair.value = null;
         var fields = try r.readStruct(list.elem);
@@ -709,7 +699,7 @@ fn parseKeyValues(allocator: std.mem.Allocator, r: *thrift.Reader, given: thrift
 
 fn parseColumnOrders(allocator: std.mem.Allocator, r: *thrift.Reader, given: thrift.Type) Error![]ColumnOrder {
     const list = try r.readList(given);
-    const orders = try allocator.alloc(ColumnOrder, list.len);
+    const orders = try roomFor(ColumnOrder, 3, allocator, r, list.len);
     errdefer allocator.free(orders);
     for (orders) |*order| {
         var members = try r.readStruct(list.elem);
@@ -781,6 +771,11 @@ const PageError = error{ InvalidThrift, CorruptPage, Truncated };
 
 pub fn parsePageHeader(bytes: []const u8) PageError!struct { header: PageHeader, len: usize } {
     var r: thrift.Reader = .{ .bytes = bytes };
+    const header = readPageHeader(&r) catch |err| return if (r.short) error.Truncated else err;
+    return .{ .header = header, .len = r.pos };
+}
+
+fn readPageHeader(r: *thrift.Reader) PageError!PageHeader {
     var header: PageHeader = .{ .page_type = .data_page, .uncompressed_size = 0, .compressed_size = 0 };
     var fields = try r.readStruct(.@"struct");
     while (try fields.next()) |field| switch (field.id) {
@@ -788,9 +783,9 @@ pub fn parsePageHeader(bytes: []const u8) PageError!struct { header: PageHeader,
         2 => header.uncompressed_size = try r.size(field),
         3 => header.compressed_size = try r.size(field),
         4 => header.crc = @bitCast(try r.value(i32, field)),
-        5 => header.data = try parseDataPage(&r, field.type),
-        7 => header.dictionary = try parseDictionaryPage(&r, field.type),
-        8 => header.data_v2 = try parseDataPageV2(&r, field.type),
+        5 => header.data = try parseDataPage(r, field.type),
+        7 => header.dictionary = try parseDictionaryPage(r, field.type),
+        8 => header.data_v2 = try parseDataPageV2(r, field.type),
         else => try r.skipField(field.type),
     };
     if (!fields.saw(&.{ 1, 2, 3 })) return error.InvalidThrift;
@@ -805,7 +800,7 @@ pub fn parsePageHeader(bytes: []const u8) PageError!struct { header: PageHeader,
         },
         else => {},
     }
-    return .{ .header = header, .len = r.pos };
+    return header;
 }
 
 fn parseDataPage(r: *thrift.Reader, given: thrift.Type) thrift.Error!DataPage {
@@ -873,7 +868,7 @@ pub fn parseOffsetIndex(allocator: std.mem.Allocator, bytes: []const u8) Error![
         1 => {
             if (locations != null) return error.InvalidThrift;
             const list = try r.readList(field.type);
-            locations = try allocator.alloc(PageLocation, list.len);
+            locations = try roomFor(PageLocation, 7, allocator, &r, list.len);
             for (locations.?) |*location| location.* = try parsePageLocation(&r, list.elem);
         },
         else => try r.skipField(field.type),
@@ -1086,7 +1081,7 @@ const footer_without_groups = .{ .{ 1, 1 }, .{ 2, listOf(.@"struct", .{ root_ele
 const footer_without_rows = footer_without_groups ++ .{.{ 4, listOf(.@"struct", .{}) }};
 
 fn parseFooter(arena: *std.heap.ArenaAllocator, comptime fields: anytype) Error!FileMetaData {
-    return parse(arena.allocator(), fieldsOf(fields).bytes, .{});
+    return parse(arena.allocator(), fieldsOf(fields).bytes, max_nesting);
 }
 
 test "[failure] - [file metadata]: rejects known fields of the wrong type" {
@@ -1184,9 +1179,9 @@ test "[failure] - [schema]: refuses a nesting depth past the limit" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var shallow = [_]SchemaNode{root} ++ @as([63]SchemaNode, @splat(group)) ++ [_]SchemaNode{leaf};
-    _ = try buildColumns(arena.allocator(), &shallow, .{});
+    _ = try buildColumns(arena.allocator(), &shallow, max_nesting);
     var deep = [_]SchemaNode{root} ++ @as([64]SchemaNode, @splat(group)) ++ [_]SchemaNode{leaf};
-    try std.testing.expectError(error.SchemaTooDeep, buildColumns(arena.allocator(), &deep, .{}));
+    try std.testing.expectError(error.SchemaTooDeep, buildColumns(arena.allocator(), &deep, max_nesting));
 }
 
 const data_page = fieldsOf(.{ .{ 1, 2 }, .{ 2, 0 }, .{ 3, 3 }, .{ 4, 3 } });

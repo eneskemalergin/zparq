@@ -1,6 +1,6 @@
 # zparq API reference
 
-The public surface of [`src/root.zig`](../src/root.zig): signatures, what each call borrows, owns, and frees, and the limits and errors it returns. Each section links to the wiki page that explains it. Names not listed here are not API.
+The public surface of [`src/root.zig`](../src/root.zig): signatures, what each call borrows, owns, and frees, and the errors it returns. Each section links to the wiki page that explains it. Names not listed here are not API.
 
 ## Opening
 
@@ -13,7 +13,7 @@ openFileRegion(gpa, io: std.Io, file: std.Io.File, offset: u64, size: u64, optio
 - **Borrows** `bytes`, or the open `file`, until `Reader.deinit`.
 - **Owns** the parsed footer, allocated from `gpa`, which must outlive the reader.
 - `openFileRegion` opens a Parquet file that lies in `file` from `offset` on, such as a member that a ZIP archive stores uncompressed.
-- **Fails with** `InvalidMagic`, `Truncated`, `Encrypted`, `FooterTooLarge`, and the metadata errors of [Errors](../wiki/Errors.md).
+- **Fails with** `InvalidMagic`, `Truncated`, `Encrypted`, and the metadata errors of [Errors](../wiki/Errors.md).
 
 See [Inside a Parquet file](../wiki/Inside-a-Parquet-File.md).
 
@@ -37,7 +37,7 @@ metadata.parseColumnIndex(allocator, bytes: []const u8) metadata.Error!ColumnInd
 - **Returns** `indexBytes` in `buffer`, which the next call reuses. A chunk's `offset_index` and `column_index` say where they lie, each an `IndexLocation` or null. `parseOffsetIndex` gives the place and the first row of each page, and `parseColumnIndex` their bounds, which borrow from the bytes. Give the second an arena.
 - `fieldIndex` finds a top-level field by its name, and `findColumn` a leaf by its path, such as `point.x`. Both give null for a name that the file does not have.
 - `Reader.metadata` is the parsed footer ([Metadata](#metadata)).
-- **Fails with** `RowGroupOutOfRange`, `ColumnOutOfRange`, `InvalidMetadata`, `ChunkTooLarge`, `IndexTooLarge`, and the page errors of [Errors](../wiki/Errors.md).
+- **Fails with** `RowGroupOutOfRange`, `ColumnOutOfRange`, `InvalidMetadata`, `ChunkTooLarge`, and the page errors of [Errors](../wiki/Errors.md).
 
 See [Reading columns](../wiki/Reading-Columns.md).
 
@@ -131,7 +131,7 @@ stream.deinit() void
 - **Copies** the option slices and the ranges. The byte literals of `filter` must outlive the stream.
 - **Borrows** the batch from `next` until the next call, `rewind`, or `deinit`.
 - **Owns** the arrays from `nextArray` and `nextArrow`, which outlive the stream.
-- **Fails with** `InvalidOptions` for a zero `max_rows`, `max_output_bytes`, or `max_header_bytes`, for `rows` together with `row_groups`, for `fields` together with `columns`, and at `init` with `ColumnOutOfRange`, `RowGroupOutOfRange`, `RowOutOfRange`, `InvalidPredicate`, `UnsupportedPredicate`, `DictionaryUnsupported`, or `ViewUnsupported`.
+- **Fails with** `InvalidOptions` for a zero `max_rows` or `max_output_bytes`, for `rows` together with `row_groups`, for `fields` together with `columns`, and at `init` with `ColumnOutOfRange`, `RowGroupOutOfRange`, `RowOutOfRange`, `InvalidPredicate`, `UnsupportedPredicate`, `DictionaryUnsupported`, or `ViewUnsupported`.
 
 Filter terms, passed in `RecordBatchReaderOptions.filter`:
 
@@ -156,7 +156,6 @@ readRowGroupFields(allocator, reader: *Reader, group: usize, fields: []const usi
 ```
 
 - **Owns** the export; `deinit()` frees it.
-- Reads under fixed budgets: 1 GiB for the output (`OutputTooLarge`) and for a stored page (`PageTooLarge`), and 2 GiB for the decode state (`DecodeTooLarge`). A larger group fails and returns no rows.
 - `readRowGroupFields` fails with `InvalidOptions` for a field index listed twice. An empty selection returns the row count with no fields.
 
 ## Writers
@@ -180,7 +179,7 @@ writer.deinit() void
 - `beginRowGroup` takes a positive row count. `endColumn` follows exactly that many rows, for each column in schema order.
 - `writeBatch` with no rows writes no row group.
 - `setKeyValue` **copies** a pair into the footer's key-value metadata, replacing the value of a key set before. It fails with `InvalidOptions` for text that is not UTF-8. `BufferedWriter`, `RecordWriter`, and `TableWriter` have it too.
-- `WriterOptions` sets the bytes of the file, beside its [limits](#limits):
+- `WriterOptions` sets the bytes of the file, beside its [sizes](#sizes):
   - `compression` is a `Codec`, default `.zstd`. `compression_level` is `?i32`: a Zstd level or a Brotli quality, or null for the codec's default, 3 and 4.
   - `page_version` is a `PageVersion`, `.v1` (default) or `.v2`.
   - `dictionary` is a `DictionaryPolicy`: `.auto` (default), `.all`, `.byte_arrays`, or `.off`. `.auto` covers the types of `.all`, and gives a column chunk a dictionary only as long as the chunk is smaller with it. `encodings` is an `Encodings`, with the encoding of the other pages for each kind of value: `integer` (`IntegerEncoding`), `byte_array` (`ByteArrayEncoding`), `float` (`FloatEncoding`), `fixed_len_byte_array` (`FixedLenEncoding`), and `boolean` (`BooleanEncoding`), each `.plain` by default.
@@ -252,7 +251,7 @@ table.rewind() / table.deinit()
 - A column fits a field of its own type, and a wider one: an integer with a larger range, or `f64` for `f32`. Dates and times fit the integers that they are stored as, in the unit of the file, which `metadata.SchemaNode.logical_type` names. BYTE_ARRAY columns fit `[]const u8`, `Binary`, and enums, with or without a text annotation. A map is a list of structs with the fields `key` and `value`. A column without a type, which holds nulls alone, fits every optional field.
 - A field with a default value may have no column, and then has that value in every row.
 - `next` gives up to 256 rows, and `nextColumns` the same rows as slices of their fields. **Borrows** what they return until the next call. `readAll` gives all rows that are left, and **copies** them with their texts and lists into the memory of `arena`.
-- `TableReaderOptions` are the options of `RecordBatchReaderOptions` that choose rows and set limits. If `misfit` is set, it points to the text that gets the name of the field that an error is about.
+- `TableReaderOptions` are the options of `RecordBatchReaderOptions` that choose rows and the size of a batch. If `misfit` is set, it points to the text that gets the name of the field that an error is about.
 - **Fails with** `NoSuchColumn` or `TypeMismatch` at `init`, and later with `UnexpectedNull` for a null in a field that is not optional, or `UnknownName` for a text that is no name of the enum.
 
 See [Record batches](../wiki/Record-Batches.md#rows-of-a-struct) and [Writing files](../wiki/Writing-Files.md#rows-of-a-struct-tablewriter).
@@ -281,8 +280,8 @@ ipc_writer.writeArray(array: *const arrow.Array) ipc.WriteError!void
 ipc_writer.writeStream(stream: *arrow.Stream) ipc.WriteError!void
 ipc_writer.finish() ipc.WriteError!void
 ipc_writer.deinit() void
-ipc.StreamReader.init(allocator, source: *std.Io.Reader, options: ipc.ReaderOptions) ipc.ReadError!StreamReader
-ipc.FileReader.openBuffer(gpa, bytes: []const u8, options: ipc.ReaderOptions) ipc.ReadError!FileReader
+ipc.StreamReader.init(allocator, source: *std.Io.Reader) ipc.ReadError!StreamReader
+ipc.FileReader.openBuffer(gpa, bytes: []const u8) ipc.ReadError!FileReader
 ipc_reader.arrowSchema() ipc.ReadError!arrow.Schema
 ipc_reader.nextArray() ipc.ReadError!?arrow.Array
 ipc.exportStream(reader: StreamReader) error{OutOfMemory}!arrow.Stream
@@ -298,84 +297,27 @@ ipc.exportFileStream(file: FileReader) error{OutOfMemory}!arrow.Stream
 
 See [Arrow IPC](../wiki/Arrow-IPC.md).
 
-## Limits
+## Sizes
 
-A limit with an error fails the call. A limit marked `none` ends its batch, view, page, or group early instead. No limit bounds the process: allocator overhead, the stack, codec state, and RSS are outside all of them.
+No valid file, row, or value is refused for its size. These options say where a batch, a view, a page, or a row group ends. What is larger alone gets one of its own.
 
-Reader (`ReaderOptions`), with `verify_checksums` (default `true`):
+| Option                      |   Default | Ends             |
+| --------------------------- | --------: | ---------------- |
+| `max_rows`                  |    65,536 | batch            |
+| `max_output_bytes`          |     8 MiB | batch            |
+| `max_page_rows`             |     8,192 | page             |
+| `max_page_bytes`            |     1 MiB | page             |
+| `max_dictionary_page_bytes` |     1 MiB | dictionary       |
+| `max_group_rows`            | 1,048,576 | row group        |
+| `max_group_bytes`           |    64 MiB | row group        |
 
-| Option                        | Default   | Error              |
-| ----------------------------- | --------- | ------------------ |
-| `max_footer_bytes`            | 64 MiB    | `FooterTooLarge`   |
-| `limits.max_metadata_bytes`   | 256 MiB   | `MetadataTooLarge` |
-| `limits.max_schema_elements`  | 1,000,000 | `MetadataTooLarge` |
-| `limits.max_nesting`          | 64        | `SchemaTooDeep`    |
-| `max_index_bytes`             | 64 MiB    | `IndexTooLarge`    |
-| `max_uncompressed_page_bytes` | 64 MiB    | `PageTooLarge`     |
-| `max_chunk_bytes`             | unlimited | `ChunkTooLarge`    |
-| `max_header_bytes`            | 16 MiB    | `HeaderTooLarge`   |
-| `max_decode_bytes`            | 1 GiB     | `DecodeTooLarge`   |
-
-Cursor (`ColumnCursorOptions`) and record batches (`RecordBatchReaderOptions`):
-
-| Option                  | Cursor | Batches   | Error            |
-| ----------------------- | ------ | --------- | ---------------- |
-| `max_rows`              | 65,536 | 65,536    | `none`           |
-| `max_output_bytes`      | 8 MiB  | 8 MiB     | `OutputTooLarge` |
-| `max_stored_page_bytes` | 64 MiB | 64 MiB    | `PageTooLarge`   |
-| `max_header_bytes`      | 16 MiB | 16 MiB    | `HeaderTooLarge` |
-| `max_decode_bytes`      | 64 MiB | see below | `DecodeTooLarge` |
-
-Writers (`WriterOptions`, `BufferedWriterOptions`, `RecordWriterOptions`):
-
-| Option                      | Default | Error            |
-| --------------------------- | ------- | ---------------- |
-| `max_page_rows`             | 8,192   | `none`           |
-| `max_page_bytes`            | 1 MiB   | `PageTooLarge`   |
-| `max_dictionary_page_bytes` | 1 MiB   | `none`           |
-| `max_bound_bytes`           | 4,096   | `none`           |
-| `max_row_groups`            | 65,536  | `FooterTooLarge` |
-| `max_footer_bytes`          | 64 MiB  | `FooterTooLarge` |
-
-- `BufferedWriterOptions`: `max_group_rows` 65,536, `max_group_bytes` 64 MiB.
-- `RecordWriterOptions`: `max_group_rows` 1,048,576, `max_group_bytes` 64 MiB.
-- A row or record that cannot fit `max_group_bytes` fails with `GroupTooLarge`.
-
-IPC (`ipc.ReaderOptions`): `max_message_metadata_bytes` is 64 MiB and fails with `MetadataTooLarge`. `max_message_body_bytes` is 256 MiB and fails with `BodyTooLarge`.
-
-- Record-batch limits apply to each selected leaf, and the default `max_decode_bytes` is 64 MiB plus 4 MiB per leaf.
+- The first two are options of cursors, whose views they end, of record batches, and of table readers, the next three of `WriterOptions`, and the last two of buffered, record, and table writers. `max_group_rows` of a `BufferedWriter` is 65,536 by default.
+- `WriterOptions.max_bound_bytes`, 4,096 by default, is the longest minimum or maximum that the statistics keep.
+- `ReaderOptions` has `verify_checksums` (default `true`) and `max_nesting` (default 64), the levels of a schema past which it fails with `SchemaTooDeep`.
+- The allocator is the ceiling on memory. A read past what it gives fails with `OutOfMemory`.
 - With `dictionary_fields` set, `max_rows` must be at most 2^31 - 1.
-- A record of a repeated column that alone exceeds the page limits gets a page of its own, unless `page_index` is off and the pages are version 1.
-- `max_page_rows` and `max_dictionary_page_bytes` must be between 1 and 2^31 - 1. `max_page_bytes` is at most 2^31 - 1, and at least 14 more than the size of a value of each column, or 18 for a byte array. `init` fails with `InvalidOptions` otherwise. A page ends at the uncompressed `max_page_bytes`, and a single value past it fails with `PageTooLarge`.
+- A record of a repeated column that alone exceeds the page sizes gets a page of its own, unless `page_index` is off and the pages are version 1.
+- `max_page_rows`, `max_page_bytes`, and `max_dictionary_page_bytes` must be between 1 and 2^31 - 1. `init` fails with `InvalidOptions` otherwise.
 - `BufferedWriterOptions` and `RecordWriterOptions` hold the writer options under `.writer`.
-- A whole-column read checks `max_decode_bytes` against the footer's count before it reads any page. From a file it also holds one stored page outside that budget, bounded by `max_uncompressed_page_bytes`.
 
 See [Memory and limits](../wiki/Memory-and-Limits.md).
-
-## Failures
-
-- A cursor or stream that fails returns `CursorFailed` from every state-changing call, `arrowSchema()` included, until it is rewound or destroyed. A cursor can still be reselected.
-- Rows returned before an error do not complete a column. A column is complete when `next()` returns `null`.
-- A `Writer` that fails before a column's bytes are emitted stays usable, except that `writeBatch` fails it on any error after its row group begins. After emission starts, every later call returns `InvalidState`, and the file has no footer. `RecordWriter` fails on any error. `BufferedWriter` keeps its buffered rows after a rejected shape, a null in a required column, or invalid UTF-8.
-- Arrays handed out before a failure stay valid. `OutOfMemory` and `std.Io` errors pass through unchanged.
-
-See [Errors](../wiki/Errors.md) and [Writing files](../wiki/Writing-Files.md#writer-states-and-failures).
-
-## Threads
-
-- zparq starts no threads and runs in the caller's thread.
-- Nothing is synchronized. Serialize calls on one reader, cursor, stream, or writer, and releases of arrays that share one stream's storage.
-
-## Stability
-
-Before 1.0, any release may change the API; [`CHANGELOG.md`](../CHANGELOG.md) lists each change. Within a release, the contracts above hold. A new version may change the bytes zparq writes, but never so that other readers stop reading the same values.
-
-## Not supported
-
-- Parquet modular encryption (`Encrypted`), external column chunks (`ExternalColumnChunk`), remote object stores, and query or compute features.
-- Bloom filters: ignored on read, not written.
-- Encodings and codecs outside [Coverage](../wiki/Coverage.md), such as dictionaries of BOOLEAN values (`UnsupportedEncoding`) and LZO (`UnsupportedCompression`). ALP is read and not written.
-- Zstd frames that need a dictionary (`UnsupportedCompression`), and dictionaries of numeric, decimal, or fixed-length values (`DictionaryUnsupported`).
-- Arrow types that fail with `UnsupportedType`: duration, interval, union, fixed-size list, run-end encoding, list view, and delta dictionaries. Null arrays fail with it in `RecordWriter` and in IPC.
-- Content changed at the same length after open is not detected.
-- Reading an IPC file from a path: `ipc.FileReader` reads one from memory.

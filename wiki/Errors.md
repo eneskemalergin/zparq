@@ -11,7 +11,7 @@ flowchart TD
     B -->|no| S["zparq does not support it<br/>Encrypted, UnsupportedEncoding, ..."]
     B -->|yes| C{"Are the options and<br/>inputs valid?"}
     C -->|no| W["The call is wrong<br/>InvalidOptions, TypeMismatch, ..."]
-    C -->|yes| L["A limit was reached<br/>PageTooLarge, DecodeTooLarge, ..."]
+    C -->|yes| L["No type can hold it<br/>PageTooLarge, OffsetOverflow, ..."]
 ```
 
 <p align="center"><sub><b>Figure 1.</b> The questions in order. The first no names the group.</sub></p>
@@ -25,7 +25,7 @@ The bytes break the Parquet or Arrow format, or contradict themselves.
 - `InvalidMetadata`, `InvalidThrift`, `InvalidSchema`: the footer or a page header does not parse, or describes a schema that cannot be. From a writer, `InvalidSchema` means the schema you gave.
 - `CorruptPage`: a page's contents disagree with its header or with the pages around it, such as a dictionary page after data pages.
 - `PageChecksumMismatch`: the page's CRC-32 does not match its stored bytes.
-- `CorruptCompressedData`, `DecompressedSizeMismatch`: a compressed page does not decompress, or decompresses to a size other than its header declares.
+- `CorruptCompressedData`, `DecompressedSizeMismatch`: a compressed page does not decompress, or decompresses to a size other than its header declares. A size that the codec cannot make of the stored bytes is refused before anything is set aside.
 - `TimestampOutOfRange`, `DecimalOutOfRange`: an INT96 timestamp does not fit nanoseconds in an `i64`, or a decimal does not fit Decimal128, when it is converted to Arrow.
 - In Arrow IPC: `InvalidStream`, `TruncatedStream`, `InvalidFlatbuffer`, and `InvalidBody`.
 
@@ -53,7 +53,7 @@ The arguments, the options, or the order of calls break the contract.
 - `InvalidState`, `RowCountMismatch`: writer calls out of order, a call after a failure, or a column that ended after the wrong number of rows.
 - `OffsetOverflow`: the byte arrays of an Arrow array, or the rows written at a time, take more bytes than their 32-bit offsets reach. `DictionaryTooLarge`: a batch of a field read as a dictionary has more values than 32-bit indices.
 - `CompressionFailed`: the codec's library refused to compress a page, as LZ4 does when it has almost 2 GiB.
-- The limit errors: `OutputTooLarge`, `DecodeTooLarge`, `PageTooLarge`, `ChunkTooLarge`, `HeaderTooLarge`, `IndexTooLarge`, `FooterTooLarge`, `MetadataTooLarge`, `BodyTooLarge`, `GroupTooLarge`, and `SchemaTooDeep` for `limits.max_nesting`. Each one names the limit that was reached. [Memory and limits](Memory-and-Limits) lists every limit with its error and its default.
+- `PageTooLarge`, `ChunkTooLarge`, `FooterTooLarge`, and `SchemaTooDeep`: a size that the format or its integers cannot hold, or a schema that nests deeper than `max_nesting`. [Memory and limits](Memory-and-Limits#what-is-refused-for-its-size) has each of them.
 
 ## What a failure leaves
 
@@ -64,4 +64,4 @@ The arguments, the options, or the order of calls break the contract.
 
 ## When several checks fail
 
-A call that fails several checks returns the first one it makes, in the order of the code. The name tells the failure; the order only breaks a tie. For `openBuffer` and `openFile`, `Encrypted` comes before `InvalidMagic`, and `FooterTooLarge` comes before the check that the footer fits the file. For `appendColumn`, the checks run in this order: nesting, layout, row count, nulls, and UTF-8.
+A call that fails several checks returns the first one it makes, in the order of the code. The name tells the failure; the order only breaks a tie. For `openBuffer` and `openFile`, `Encrypted` comes before `InvalidMagic`. For `appendColumn`, the checks run in this order: nesting, layout, row count, nulls, and UTF-8.

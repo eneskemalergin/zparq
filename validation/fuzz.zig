@@ -224,12 +224,12 @@ fn readParquet(allocator: Allocator, gpa: Allocator, bytes: []const u8, checksum
 
 fn readIpc(allocator: Allocator, gpa: Allocator, kind: Kind, bytes: []const u8, found: *Found) Allocator.Error!void {
     if (kind == .ipc_file) {
-        var reader = zparq.ipc.FileReader.openBuffer(allocator, bytes, .{}) catch |err| return found.columns.append(gpa, .failed(err));
+        var reader = zparq.ipc.FileReader.openBuffer(allocator, bytes) catch |err| return found.columns.append(gpa, .failed(err));
         defer reader.deinit();
         return copyIpc(allocator, gpa, &reader, found);
     }
     var source = Io.Reader.fixed(bytes);
-    var reader = zparq.ipc.StreamReader.init(allocator, &source, .{}) catch |err| return found.columns.append(gpa, .failed(err));
+    var reader = zparq.ipc.StreamReader.init(allocator, &source) catch |err| return found.columns.append(gpa, .failed(err));
     defer reader.deinit();
     return copyIpc(allocator, gpa, &reader, found);
 }

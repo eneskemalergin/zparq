@@ -3,8 +3,8 @@
 //!
 //! The reader borrows its input and never allocates. Every length and count is checked against the
 //! bytes that remain, so a caller may size an allocation by it, and malformed or truncated input
-//! fails with `InvalidThrift`. Nesting ends at `max_depth`, so skipping an unknown field cannot
-//! exhaust the stack.
+//! fails with `InvalidThrift`, where `short` tells that more bytes might have helped. Nesting ends
+//! at `max_depth`, so skipping an unknown field cannot exhaust the stack.
 //!
 //! `readStruct` gives the fields of a struct one by one, and `saw` tells which ids it had. Each
 //! field has to be read or skipped before the next one: `value` fails when it has another type than
@@ -88,9 +88,15 @@ pub const Reader = struct {
     bytes: []const u8,
     pos: usize = 0,
     depth: u8 = 0,
+    short: bool = false,
 
     pub fn remaining(r: *const Reader) usize {
         return r.bytes.len - r.pos;
+    }
+
+    fn needsMore(r: *Reader) Error {
+        r.short = true;
+        return error.InvalidThrift;
     }
 
     pub fn readStruct(r: *Reader, given: Type) Error!Fields {
@@ -103,7 +109,8 @@ pub const Reader = struct {
         if (given != .list) return error.InvalidThrift;
         const header = try r.readByte();
         const len: u64 = if (header >> 4 == 15) try r.readVarint() else header >> 4;
-        if (len > r.remaining() or len > std.math.maxInt(u32)) return error.InvalidThrift;
+        if (len > std.math.maxInt(u32)) return error.InvalidThrift;
+        if (len > r.remaining()) return r.needsMore();
         return .{ .elem = .of(header), .len = @intCast(len) };
     }
 
@@ -129,7 +136,7 @@ pub const Reader = struct {
     }
 
     pub fn readByte(r: *Reader) Error!u8 {
-        if (r.pos >= r.bytes.len) return error.InvalidThrift;
+        if (r.pos >= r.bytes.len) return r.needsMore();
         const byte = r.bytes[r.pos];
         r.pos += 1;
         return byte;
@@ -156,12 +163,12 @@ pub const Reader = struct {
 
     pub fn readBinary(r: *Reader) Error![]const u8 {
         const len = try r.readVarint();
-        if (len > r.remaining()) return error.InvalidThrift;
+        if (len > r.remaining()) return r.needsMore();
         return r.readFixed(@intCast(len));
     }
 
     fn readFixed(r: *Reader, len: usize) Error![]const u8 {
-        if (len > r.remaining()) return error.InvalidThrift;
+        if (len > r.remaining()) return r.needsMore();
         const out = r.bytes[r.pos..][0..len];
         r.pos += len;
         return out;
@@ -197,7 +204,7 @@ pub const Reader = struct {
             .map => {
                 const len = try r.readVarint();
                 if (len == 0) return;
-                if (len > r.remaining() / 2) return error.InvalidThrift;
+                if (len > r.remaining() / 2) return r.needsMore();
                 const kinds = try r.readByte();
                 try r.enter();
                 defer r.depth -= 1;

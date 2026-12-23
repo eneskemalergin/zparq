@@ -5,12 +5,14 @@
 //! The exit status is 0 when a command found nothing wrong, 1 when it did or could not go on, 2 for
 //! words that it does not know, and 3 when there was nothing to check.
 //!
-//! A safety build fills every new and every freed allocation. The `memset` that Zig 0.16 links for
-//! this stores one byte at a time, which would take most of a sweep, so such a build has its own.
+//! A safety build has a ceiling on its memory, so that a damaged file cannot take that of the
+//! checks beside it. It also fills every new and every freed allocation, and has its own `memset`
+//! for that, since the one that Zig 0.16 links stores one byte at a time.
 
 const builtin = @import("builtin");
 const std = @import("std");
 
+const Ceiling = @import("ledger.zig").Ceiling;
 const support = @import("support.zig");
 
 const commands = @import("adapters/dump.zig").commands ++ @import("adapters/records.zig").commands ++ @import("adapters/stream.zig").commands ++ @import("adapters/structs.zig").commands ++
@@ -30,7 +32,10 @@ fn fill(target: [*]u8, value: c_int, count: usize) callconv(.c) [*]u8 {
     return target;
 }
 
-pub fn main(init: std.process.Init) !u8 {
+pub fn main(given: std.process.Init) !u8 {
+    var init = given;
+    var ceiling: Ceiling = .{ .child = given.gpa };
+    if (std.debug.runtime_safety) init.gpa = ceiling.allocator();
     const arena = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(arena);
     var args: support.Arguments = try .init(arena, argv[1..]);

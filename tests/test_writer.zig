@@ -264,7 +264,6 @@ test "[failure] - [writer]: footer and flush failures prevent further writes" {
 }
 
 test "[failure] - [writer init]: rejects invalid schemas and options before writing the magic" {
-    const levels_of_a_value = 14;
     const Case = struct { fields: []const Field = &.{int32}, options: Options = .{}, expected: anyerror = error.InvalidOptions };
     for ([_]Case{
         .{ .fields = &.{}, .expected = error.InvalidSchema },
@@ -273,8 +272,8 @@ test "[failure] - [writer init]: rejects invalid schemas and options before writ
         .{ .fields = &.{.{ .name = "f", .physical_type = .fixed_len_byte_array }}, .expected = error.InvalidSchema },
         .{ .fields = &.{.{ .name = "x", .physical_type = .int32, .utf8 = true }}, .expected = error.InvalidSchema },
         .{ .options = .{ .max_page_rows = 0 } },
-        .{ .options = .{ .max_page_bytes = levels_of_a_value + @sizeOf(i32) - 1 } },
-        .{ .fields = &.{ int32, .{ .name = "f", .physical_type = .fixed_len_byte_array, .type_length = 40 } }, .options = .{ .max_page_bytes = 53 } },
+        .{ .options = .{ .max_page_bytes = 0 } },
+        .{ .options = .{ .max_page_bytes = 1 << 31 } },
         .{ .options = .{ .compression = .lzo }, .expected = error.UnsupportedCompression },
         .{ .options = .{ .compression = .lz4, .compression_level = 1 } },
         .{ .options = .{ .compression = .gzip, .compression_level = 1 } },
@@ -311,7 +310,7 @@ test "[integration] - [writer]: rejects nulls in required columns without emitti
     try file.expect(&.{without});
 }
 
-test "[failure] - [writer]: rejects invalid UTF-8 before emission and bounds metadata" {
+test "[failure] - [writer]: rejects invalid UTF-8 before emission, and goes on" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const invalid = try columnOf(arena.allocator(), ?[]const u8, &.{ "\xff", "b" });
@@ -320,7 +319,7 @@ test "[failure] - [writer]: rejects invalid UTF-8 before emission and bounds met
     const text: Field = .{ .name = "s", .physical_type = .byte_array, .utf8 = true };
     var output: Allocating = .init(gpa);
     defer output.deinit();
-    var writer = try Writer.init(gpa, &output.writer, &.{text}, .{ .max_row_groups = 1 });
+    var writer = try Writer.init(gpa, &output.writer, &.{text}, .{});
     defer writer.deinit();
     try writer.beginRowGroup(2);
     try std.testing.expectError(error.InvalidBatch, writer.appendLeaf(&without_levels));
@@ -328,14 +327,8 @@ test "[failure] - [writer]: rejects invalid UTF-8 before emission and bounds met
     try std.testing.expectEqual(@as(usize, 4), output.written().len);
     try writer.appendLeaf(&valid);
     try writer.endColumn();
-    try std.testing.expectError(error.FooterTooLarge, writer.beginRowGroup(1));
     try writer.finish();
-
-    var bounded = try Writer.init(gpa, &output.writer, &.{text}, .{ .max_footer_bytes = 1 });
-    defer bounded.deinit();
-    try std.testing.expectError(error.FooterTooLarge, bounded.beginRowGroup(1));
-    try std.testing.expectError(error.FooterTooLarge, bounded.finish());
-    try std.testing.expectError(error.InvalidState, bounded.finish());
+    try std.testing.expectError(error.InvalidState, writer.finish());
 }
 
 test "[edge] - [writer]: the smallest page limit takes a value of every type, with and without a dictionary" {
@@ -524,18 +517,21 @@ test "[integration] - [buffered writer]: byte limits split groups and sink failu
     try std.testing.expectError(error.InvalidState, failed.writeBatch(&.{whole(&table.columns[0])}));
 }
 
-test "[integration] - [buffered writer]: oversized rows fail and empty input finalizes" {
+test "[integration] - [buffered writer]: a row larger than the group limit has a group of its own, and empty input finalizes" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const table: Table = try .of(arena.allocator(), .{&[_]?[]const u8{ "a", "longer than the 32 bytes of a group" }});
+    const table: Table = try .of(arena.allocator(), .{&[_]?[]const u8{ "a", "longer than the 32 bytes of a group", "longer than the 32 bytes of a group too", "b", "c" }});
+    var file = try File.from(writeBuffered, .{ table, BufferedOptions{ .max_group_bytes = 32 }, @as([]const usize, &.{ 1, 4 }) });
+    defer file.deinit();
+    try file.expect(table.columns);
+    const rows = [_]i64{ 1, 1, 1, 2 };
+    try std.testing.expectEqual(rows.len, file.reader.metadata.row_groups.len);
+    for (rows, file.reader.metadata.row_groups) |expected, group| try std.testing.expectEqual(expected, group.num_rows);
+
     var sink: Discarding = .init(&.{});
-    var writer = try BufferedWriter.init(gpa, &sink.writer, table.fields, .{ .max_group_bytes = 32 });
+    var writer = try BufferedWriter.init(gpa, &sink.writer, table.fields, .{});
     defer writer.deinit();
     try std.testing.expectError(error.InvalidBatch, writer.writeBatch(&.{}));
-    try writer.writeBatch(&.{.{ .batch = &table.columns[0], .offset = 0, .len = 1 }});
-    try std.testing.expectEqual(@as(u64, 1), writer.groups.rows);
-    try std.testing.expectError(error.GroupTooLarge, writer.writeBatch(&.{.{ .batch = &table.columns[0], .offset = 1, .len = 1 }}));
-    try std.testing.expectError(error.InvalidState, writer.finish());
 
     var empty = try File.from(writeBuffered, .{ table, BufferedOptions{}, @as([]const usize, &.{}) });
     defer empty.deinit();
@@ -1072,16 +1068,14 @@ test "[unit] - [writer metadata]: a new value takes the place of the one before 
     try std.testing.expectEqual(held, counting.allocated_bytes - counting.freed_bytes);
 }
 
-test "[failure] - [writer metadata]: text that is not UTF-8 and text past the footer limit are refused" {
+test "[failure] - [writer metadata]: text that is not UTF-8 is refused" {
     var sink: Discarding = .init(&.{});
-    var writer = try Writer.init(gpa, &sink.writer, &.{int32}, .{ .max_footer_bytes = 2048 });
+    var writer = try Writer.init(gpa, &sink.writer, &.{int32}, .{});
     defer writer.deinit();
     try std.testing.expectError(error.InvalidOptions, writer.setKeyValue("k", "\xff"));
     try std.testing.expectError(error.InvalidOptions, writer.setKeyValue("\xc3", "v"));
-    try std.testing.expectError(error.FooterTooLarge, writer.setKeyValue("k", comptime support.repeat("v", 2048)));
-    try writer.setKeyValue("k", comptime support.repeat("v", 1200));
-    try writer.setKeyValue("l", comptime support.repeat("v", 1200));
-    try std.testing.expectError(error.FooterTooLarge, writer.finish());
+    try writer.setKeyValue("k", "v");
+    try writer.finish();
 }
 
 fn writePairs(allocator: std.mem.Allocator, sink: *std.Io.Writer) !void {
@@ -1325,7 +1319,7 @@ test "[unit] - [writer pages]: a version 2 page that its codec does not make sma
     };
 }
 
-test "[edge] - [writer pages]: a flat value may fill a page to its last byte and no further, open page or not" {
+test "[edge] - [writer pages]: a flat value may fill a page to its last byte, and a longer one has a page of its own" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const length = 4;
@@ -1338,18 +1332,13 @@ test "[edge] - [writer pages]: a flat value may fill a page to its last byte and
             &[_]?[]const u8{ "a", x[0..30], x[0..longest[0]], "b", null, "c", "d", x[0..longest[0]] },
             &[_][]const u8{ "a", x[0..30], x[0..longest[1]], "b", "", "c", "d", x[0..longest[1]] },
         });
-        const arguments = .{ table, Options{ .max_page_bytes = 64, .dictionary = .off, .coalesce_pages = coalesce } };
-        if (longest[0] > nullable or longest[1] > required) {
-            try std.testing.expectError(error.PageTooLarge, File.from(writeParts, arguments));
-            continue;
-        }
-        var file = try File.from(writeParts, arguments);
+        var file = try File.from(writeParts, .{ table, Options{ .max_page_bytes = 64, .dictionary = .off, .coalesce_pages = coalesce } });
         defer file.deinit();
         try file.expect(table.columns);
     };
 }
 
-test "[edge] - [writer pages]: a value of a list may fill a page to its last byte and no further, inside a long row too" {
+test "[edge] - [writer pages]: a value of a list may fill a page to its last byte, and a longer one too, inside a long row" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const level_sections = 8;
@@ -1366,12 +1355,7 @@ test "[edge] - [writer pages]: a value of a list may fill a page to its last byt
         try column.def_levels.appendNTimes(arena.allocator(), 3, lengths.len);
         try column.rep_levels.appendNTimes(arena.allocator(), 1, lengths.len);
         column.rep_levels.items[0] = 0;
-        const arguments = .{ @as([]const Node, &listSchema(.byte_array)), Options{ .max_page_bytes = 64, .dictionary = .off }, @as([]const ColumnChunk, &.{column}) };
-        if (lengths[lengths.len - 1] > fits) {
-            try std.testing.expectError(error.PageTooLarge, File.from(writeLeaves, arguments));
-            continue;
-        }
-        var file = try File.from(writeLeaves, arguments);
+        var file = try File.from(writeLeaves, .{ @as([]const Node, &listSchema(.byte_array)), Options{ .max_page_bytes = 64, .dictionary = .off }, @as([]const ColumnChunk, &.{column}) });
         defer file.deinit();
         try file.expect(&.{column});
     }

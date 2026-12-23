@@ -17,14 +17,9 @@ const arrow = @import("arrow.zig");
 const bits = @import("bits.zig");
 const codec_mod = @import("codec.zig");
 const compat = @import("compat.zig");
-const memory = @import("memory.zig");
+const PageCodec = @import("metadata.zig").Codec;
 
 // --- Reader ---
-
-pub const ReaderOptions = struct {
-    max_message_metadata_bytes: usize = 64 * 1024 * 1024,
-    max_message_body_bytes: usize = 256 * 1024 * 1024,
-};
 
 pub const ReadError = error{
     OutOfMemory,
@@ -36,8 +31,6 @@ pub const ReadError = error{
     InvalidArray,
     InvalidBody,
     UnsupportedType,
-    MetadataTooLarge,
-    BodyTooLarge,
     InvalidState,
     Overflow,
 };
@@ -49,28 +42,23 @@ const read_chunk = 1024 * 1024;
 pub const StreamReader = struct {
     allocator: std.mem.Allocator,
     source: *std.Io.Reader,
-    options: ReaderOptions,
     arena: std.heap.ArenaAllocator,
     fields: []const Field,
     dictionaries: std.ArrayList(LoadedDictionary) = .empty,
     messages_left: ?usize = null,
     state: enum { open, finished, failed } = .open,
 
-    pub fn init(allocator: std.mem.Allocator, source: *std.Io.Reader, options: ReaderOptions) ReadError!StreamReader {
-        return open(allocator, source, options, null);
+    pub fn init(allocator: std.mem.Allocator, source: *std.Io.Reader) ReadError!StreamReader {
+        return open(allocator, source, null);
     }
 
-    fn open(allocator: std.mem.Allocator, source: *std.Io.Reader, options: ReaderOptions, messages: ?usize) ReadError!StreamReader {
-        var self: StreamReader = .{ .allocator = allocator, .source = source, .options = options, .arena = .init(allocator), .fields = &.{}, .messages_left = messages };
+    fn open(allocator: std.mem.Allocator, source: *std.Io.Reader, messages: ?usize) ReadError!StreamReader {
+        var self: StreamReader = .{ .allocator = allocator, .source = source, .arena = .init(allocator), .fields = &.{}, .messages_left = messages };
         errdefer self.deinit();
         var frame = (try self.readFrame()) orelse return error.InvalidStream;
         defer frame.deinit();
         if (frame.message.kind != .schema) return error.InvalidStream;
-        var budget: memory.Budget = .{ .used = 0, .limit = options.max_message_metadata_bytes };
-        var charge: memory.BudgetAllocator = .{ .backing = self.arena.allocator(), .budget = &budget };
-        self.fields = readSchema(charge.allocator(), frame.message.header) catch |err| {
-            return if (err == error.OutOfMemory and budget.denied) error.MetadataTooLarge else err;
-        };
+        self.fields = try readSchema(self.arena.allocator(), frame.message.header);
         return self;
     }
 
@@ -116,15 +104,13 @@ pub const StreamReader = struct {
         if (try self.takeU32() != continuation) return error.InvalidStream;
         const length = try self.takeU32();
         if (length == 0) return null;
-        if (length > self.options.max_message_metadata_bytes) return error.MetadataTooLarge;
         if (length % 8 != 0) return error.InvalidStream;
-        const metadata = try self.readBytes(length);
-        errdefer self.allocator.free(metadata);
-        const message = try readMessage(metadata);
-        if (message.body_length > self.options.max_message_body_bytes) return error.BodyTooLarge;
+        const described = try self.readBytes(length);
+        errdefer self.allocator.free(described);
+        const message = try readMessage(described);
         if (@rem(message.body_length, 8) != 0) return error.InvalidStream;
         const body = try Body.wrap(self.allocator, try self.readBytes(@intCast(message.body_length)));
-        return .{ .allocator = self.allocator, .metadata = metadata, .message = message, .body = body };
+        return .{ .allocator = self.allocator, .metadata = described, .message = message, .body = body };
     }
 
     fn readBytes(self: *StreamReader, length: usize) ReadError![]align(8) u8 {
@@ -158,7 +144,7 @@ pub const StreamReader = struct {
         const table = frame.message.header;
         if ((try table.scalar(u8, 2, 0)) != 0) return error.UnsupportedType;
         const id = try table.scalar(i64, 0, 0);
-        var batch: LoadedBatch = try .load(self.allocator, (try table.table(1)) orelse return error.InvalidSchema, frame.body, self.options.max_message_body_bytes);
+        var batch: LoadedBatch = try .load(self.allocator, (try table.table(1)) orelse return error.InvalidSchema, frame.body);
         errdefer batch.deinit(self.allocator);
         const known = findDictionary(self.dictionaries.items, id) orelse return self.dictionaries.append(self.allocator, .{ .id = id, .batch = batch });
         known.batch.deinit(self.allocator);
@@ -166,7 +152,7 @@ pub const StreamReader = struct {
     }
 
     fn buildRecord(self: *StreamReader, frame: *Frame) ReadError!arrow.Array {
-        var batch: LoadedBatch = try .load(self.allocator, frame.message.header, frame.body, self.options.max_message_body_bytes);
+        var batch: LoadedBatch = try .load(self.allocator, frame.message.header, frame.body);
         defer batch.deinit(self.allocator);
         const owner = try ArrayOwner.create(self.allocator);
         errdefer owner.destroy();
@@ -222,7 +208,7 @@ const LoadedBatch = struct {
     variadic: []Count = &.{},
     body: *Body,
 
-    fn load(allocator: std.mem.Allocator, table: Table, body: *Body, most_bytes: usize) ReadError!LoadedBatch {
+    fn load(allocator: std.mem.Allocator, table: Table, body: *Body) ReadError!LoadedBatch {
         const length = try table.scalar(i64, 0, 0);
         if (length < 0) return error.InvalidSchema;
         var batch: LoadedBatch = .{ .length = std.math.cast(usize, length) orelse return error.Overflow, .body = body };
@@ -234,7 +220,7 @@ const LoadedBatch = struct {
         if (try table.table(3)) |compression| {
             if ((try compression.scalar(u8, 1, 0)) != 0) return error.UnsupportedType;
             const codec = std.enums.fromInt(BodyCodec, try compression.scalar(u8, 0, 0)) orelse return error.UnsupportedType;
-            const decoded = try Body.wrap(allocator, try decodeBody(allocator, codec, body.bytes, batch.buffers, most_bytes));
+            const decoded = try Body.wrap(allocator, try decodeBody(allocator, codec, body.bytes, batch.buffers));
             batch.body.release();
             batch.body = decoded;
         }
@@ -432,7 +418,7 @@ pub const FileReader = struct {
     source: *std.Io.Reader,
     stream: StreamReader,
 
-    pub fn openBuffer(allocator: std.mem.Allocator, bytes: []const u8, options: ReaderOptions) ReadError!FileReader {
+    pub fn openBuffer(allocator: std.mem.Allocator, bytes: []const u8) ReadError!FileReader {
         const trailer = 4 + file_magic.len;
         if (bytes.len < 8 + trailer) return error.InvalidStream;
         if (!std.mem.startsWith(u8, bytes, file_magic) or !std.mem.endsWith(u8, bytes, file_magic)) return error.InvalidStream;
@@ -449,7 +435,7 @@ pub const FileReader = struct {
         const source = try allocator.create(std.Io.Reader);
         errdefer allocator.destroy(source);
         source.* = .fixed(bytes[8..footer_start]);
-        return .{ .allocator = allocator, .source = source, .stream = try .open(allocator, source, options, messages) };
+        return .{ .allocator = allocator, .source = source, .stream = try .open(allocator, source, messages) };
     }
 
     pub fn deinit(self: *FileReader) void {
@@ -534,9 +520,9 @@ pub const StreamWriter = struct {
         var self: StreamWriter = .{ .allocator = allocator, .sink = sink, .arena = arena, .fields = fields, .compression = options.compression, .is_file = is_file };
         errdefer self.deinit();
         if (is_file) try self.write(&.{ file_magic, &.{ 0, 0 } });
-        const metadata = try messageOf(allocator, .schema, 0, writeSchema, .{fields});
-        defer allocator.free(metadata);
-        try self.emit(metadata, &.{});
+        const message = try messageOf(allocator, .schema, 0, writeSchema, .{fields});
+        defer allocator.free(message);
+        try self.emit(message, &.{});
         return self;
     }
 
@@ -1352,9 +1338,16 @@ fn sliceAt(bytes: []const u8, pos: usize, length: usize) ParseError![]const u8 {
 
 // --- Body compression ---
 
-pub const BodyCodec = enum(u8) { lz4_frame = 0, zstd = 1 };
+pub const BodyCodec = enum(u8) {
+    lz4_frame = 0,
+    zstd = 1,
 
-const BodyError = error{ OutOfMemory, InvalidBody, BodyTooLarge };
+    fn ofPages(codec: BodyCodec) PageCodec {
+        return if (codec == .zstd) .zstd else .lz4_raw;
+    }
+};
+
+const BodyError = error{ OutOfMemory, InvalidBody };
 
 const zstd_level = 1;
 
@@ -1400,12 +1393,12 @@ fn decompressInto(codec: BodyCodec, out: []u8, bytes: []const u8) BodyError!void
     if (written != out.len or consumed != bytes.len) return error.InvalidBody;
 }
 
-fn decodeBody(allocator: std.mem.Allocator, codec: BodyCodec, body: []const u8, spans: []Span, most_bytes: usize) BodyError![]align(8) u8 {
+fn decodeBody(allocator: std.mem.Allocator, codec: BodyCodec, body: []const u8, spans: []Span) BodyError![]align(8) u8 {
     var total: usize = 0;
     for (spans) |span| {
         const stored = try Stored.of(span, body);
-        if (stored.length > 0) total = std.mem.alignForward(usize, total, 8) +| stored.length;
-        if (total > most_bytes) return error.BodyTooLarge;
+        if (!stored.plain and stored.length > codec_mod.largestFrom(codec.ofPages(), stored.bytes.len)) return error.InvalidBody;
+        if (stored.length > 0) total = std.math.add(usize, std.mem.alignForward(usize, total, 8), stored.length) catch return error.InvalidBody;
     }
     const decoded = try allocator.alignedAlloc(u8, .@"8", total);
     errdefer allocator.free(decoded);
@@ -1462,7 +1455,7 @@ test "[failure] - [IPC reader]: a delta dictionary batch is refused by name" {
         try bytes.appendSlice(gpa, metadata);
     }
     var source: std.Io.Reader = .fixed(bytes.items);
-    var reader = try StreamReader.init(gpa, &source, .{});
+    var reader = try StreamReader.init(gpa, &source);
     defer reader.deinit();
     try std.testing.expectError(error.UnsupportedType, reader.nextArray());
 }

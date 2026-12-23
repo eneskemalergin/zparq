@@ -147,7 +147,7 @@ fn compareWithReads(allocator: std.mem.Allocator, bytes: []const u8, rows: usize
     var total: usize = 0;
     while (try stream.next()) |batch| {
         try std.testing.expect(batch.rows > 0 and batch.rows <= rows);
-        try std.testing.expect(batchCost(batch) <= budget);
+        try std.testing.expect(batch.rows == 1 or batchCost(batch) <= budget);
         try std.testing.expectEqual(leaves, batch.columns.len);
         total += batch.rows;
         for (batch.columns, 0..) |view, column| {
@@ -165,33 +165,7 @@ fn compareWithReads(allocator: std.mem.Allocator, bytes: []const u8, rows: usize
     for (expected, actual) |want, got| try std.testing.expectEqualSlices(u8, want.items, got.items);
 }
 
-const default_budget = 8 * 1024 * 1024;
-
-fn streamsWithin(allocator: std.mem.Allocator, bytes: []const u8, budget: usize) !bool {
-    var reader = try zparq.openBuffer(allocator, bytes, .{});
-    defer reader.deinit();
-    var stream = try zparq.RecordBatchReader.init(allocator, &reader, .{ .max_output_bytes = budget });
-    defer stream.deinit();
-    while (stream.next() catch |err| switch (err) {
-        error.OutputTooLarge => return false,
-        else => return err,
-    }) |_| {}
-    return true;
-}
-
-fn smallestBudget(allocator: std.mem.Allocator, bytes: []const u8) !usize {
-    var high: usize = 1;
-    while (!try streamsWithin(allocator, bytes, high)) {
-        high *= 2;
-        if (high > 1 << 20) return error.TestUnexpectedResult;
-    }
-    var low: usize = 1;
-    while (low < high) {
-        const middle = low + (high - low) / 2;
-        if (try streamsWithin(allocator, bytes, middle)) high = middle else low = middle + 1;
-    }
-    return low;
-}
+const default_bytes = 8 * 1024 * 1024;
 
 fn compareRewritten(allocator: std.mem.Allocator, source_bytes: []const u8, max_page_rows: usize, rows: usize, budget: usize) !void {
     var source = try zparq.openBuffer(allocator, source_bytes, .{});
@@ -207,25 +181,29 @@ fn compareRewritten(allocator: std.mem.Allocator, source_bytes: []const u8, max_
 
 test "[integration] - [record batch reader]: every fixture matches whole-column and row reads" {
     inline for (all_fixtures) |bytes| {
-        for ([_]usize{ 1, 2, 3, 5, 65_536 }) |rows| try compareWithReads(gpa, bytes, rows, default_budget);
+        for ([_]usize{ 1, 2, 3, 5, 65_536 }) |rows| try compareWithReads(gpa, bytes, rows, default_bytes);
     }
 }
 
 test "[integration] - [record batch reader]: nested records match row reads when pages split them" {
     inline for (.{ support.fixtures.nested, support.fixtures.nested_strings }) |bytes| {
         for ([_]usize{ 1, 2, 3 }) |max_page_rows| {
-            for ([_]usize{ 1, 2, 65_536 }) |rows| try compareRewritten(gpa, bytes, max_page_rows, rows, default_budget);
+            for ([_]usize{ 1, 2, 65_536 }) |rows| try compareRewritten(gpa, bytes, max_page_rows, rows, default_bytes);
         }
     }
 }
 
-test "[edge] - [record batch reader]: batches split by output budget carry records without loss" {
+test "[edge] - [record batch reader]: batches end at the output limit, and a record that is larger alone has one of its own" {
     inline for (.{ support.fixtures.nested, support.fixtures.nested_strings, support.fixtures.flat_plain }) |bytes| {
-        const smallest = try smallestBudget(gpa, bytes);
-        for ([_]usize{ smallest, 2 * smallest + 3 }) |budget| {
-            try compareWithReads(gpa, bytes, 65_536, budget);
-            for ([_]usize{ 1, 2 }) |max_page_rows| try compareRewritten(gpa, bytes, max_page_rows, 65_536, budget);
+        for ([_]usize{ 1, 100, 300 }) |most| {
+            try compareWithReads(gpa, bytes, 65_536, most);
+            for ([_]usize{ 1, 2 }) |max_page_rows| try compareRewritten(gpa, bytes, max_page_rows, 65_536, most);
         }
+        var reader = try zparq.openBuffer(gpa, bytes, .{});
+        defer reader.deinit();
+        var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_output_bytes = 1 });
+        defer stream.deinit();
+        while (try stream.next()) |batch| try std.testing.expectEqual(1, batch.rows);
     }
 }
 
@@ -300,41 +278,23 @@ test "[failure] - [record batch reader]: rejects bad options, fields, and row gr
     defer reader.deinit();
     try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .max_rows = 0 }));
     try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .max_output_bytes = 0 }));
-    try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .max_header_bytes = 0 }));
     try std.testing.expectError(error.InvalidOptions, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{ 0, 0 } }));
     try std.testing.expectError(error.ColumnOutOfRange, zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{9} }));
     try std.testing.expectError(error.RowGroupOutOfRange, zparq.RecordBatchReader.init(gpa, &reader, .{ .row_groups = &.{1} }));
 }
 
-test "[failure] - [record batch reader]: a record over the output limit fails and is never split" {
-    var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
-    defer reader.deinit();
-    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_output_bytes = 16 });
-    defer stream.deinit();
-    try std.testing.expectError(error.OutputTooLarge, stream.next());
-    try std.testing.expectError(error.CursorFailed, stream.next());
-    stream.rewind();
-    try std.testing.expectError(error.OutputTooLarge, stream.next());
-}
-
 test "[failure] - [record batch reader]: arrowSchema after an error returns CursorFailed" {
-    var reader = try zparq.openBuffer(gpa, support.fixtures.nested, .{});
+    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
-    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_output_bytes = 16 });
+    reader.metadata.row_groups[0].columns[0].total_compressed_size = 127;
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0} });
     defer stream.deinit();
-    try std.testing.expectError(error.OutputTooLarge, stream.next());
+    try std.testing.expectError(error.CorruptPage, stream.next());
+    try std.testing.expectError(error.CursorFailed, stream.next());
     try std.testing.expectError(error.CursorFailed, stream.arrowSchema());
     stream.rewind();
     var schema = try stream.arrowSchema();
     defer if (schema.release) |release| release(&schema);
-}
-
-test "[failure] - [record batch reader]: a page over the shared decode budget fails" {
-    var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
-    defer reader.deinit();
-    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_decode_bytes = 1 });
-    defer stream.deinit();
-    try std.testing.expectError(error.DecodeTooLarge, stream.next());
 }
 
 test "[edge] - [record batch reader]: batches stop at the row limit" {
@@ -481,13 +441,13 @@ fn wideFile(leaves: usize, codec: WideCodec) ![]u8 {
 test "[integration] - [record batch reader]: a wide zstd file whose frames declare windows reads under default limits" {
     const bytes = try wideFile(wide_leaves, .zstd);
     defer gpa.free(bytes);
-    try compareWithReads(gpa, bytes, 65_536, default_budget);
+    try compareWithReads(gpa, bytes, 65_536, default_bytes);
 }
 
 test "[integration] - [record batch reader]: a wide brotli file shares one codec state across its leaves" {
     const bytes = try wideFile(wide_leaves, .brotli);
     defer gpa.free(bytes);
-    try compareWithReads(gpa, bytes, 65_536, default_budget);
+    try compareWithReads(gpa, bytes, 65_536, default_bytes);
 }
 
 test "[failure] - [record batch reader]: leaves never alias each other's value buffers" {
@@ -579,7 +539,7 @@ test "[unit] - [record batch reader]: peak live bytes follow page sizes, not the
     try std.testing.expect(many_peak <= few_peak + (wide_leaves - 4) * each_leaf);
 }
 
-test "[integration] - [record batch reader]: a page of many values streams under a budget of one batch" {
+test "[integration] - [record batch reader]: a page of many values streams in the memory of a batch" {
     const rows: usize = 1 << 20;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -598,7 +558,7 @@ test "[integration] - [record batch reader]: a page of many values streams under
 
     var reader = try zparq.openBuffer(gpa, bytes, .{});
     defer reader.deinit();
-    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_rows = 4096, .max_decode_bytes = 2 * 1024 * 1024 });
+    var stream = try zparq.RecordBatchReader.init(gpa, &reader, .{ .max_rows = 4096 });
     defer stream.deinit();
     var seen: usize = 0;
     while (try stream.next()) |batch| {
@@ -714,13 +674,9 @@ fn readRecordsWithin(allocator: std.mem.Allocator) !void {
     {
         var stream = try zparq.RecordBatchReader.init(allocator, &reader, .{ .fields = &.{0}, .max_rows = 1, .max_output_bytes = 16 });
         defer stream.deinit();
-        if (stream.next()) |_| return error.TestUnexpectedResult else |err| {
-            if (err == error.OutOfMemory) return err;
-            try std.testing.expectEqual(error.OutputTooLarge, err);
-        }
-        try std.testing.expectError(error.CursorFailed, stream.next());
+        while (try stream.next()) |batch| try std.testing.expectEqual(1, batch.rows);
         stream.rewind();
-        try std.testing.expectError(error.OutputTooLarge, stream.next());
+        try std.testing.expectEqual(1, (try stream.next()).?.rows);
     }
     var stream = try zparq.RecordBatchReader.init(allocator, &reader, .{ .fields = &.{0}, .max_rows = 1, .max_output_bytes = 1024 });
     defer stream.deinit();

@@ -160,11 +160,11 @@ test "[unit] - [record writer]: the byte limit cuts groups between records" {
     try expectRoundTrip(flat, .{ .max_group_rows = 2 }, &.{ 2, 1 });
 }
 
-test "[failure] - [record writer]: a record larger than the group limit fails the writer" {
+test "[edge] - [record writer]: a record larger than the group limit has a group of its own" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    try expectRefused(error.GroupTooLarge, try nestedTable(arena.allocator()), .{ .max_group_bytes = 8 });
-    try expectRefused(error.GroupTooLarge, try flatTable(arena.allocator()), .{ .max_group_bytes = 16 });
+    try expectRoundTrip(try nestedTable(arena.allocator()), .{ .max_group_bytes = 8 }, &.{ 1, 1, 1, 1 });
+    try expectRoundTrip(try flatTable(arena.allocator()), .{ .max_group_bytes = 16 }, &.{ 1, 1, 1 });
 }
 
 test "[failure] - [record writer]: a group limit of zero is refused before the magic is written" {
@@ -488,12 +488,12 @@ test "[failure] - [record writer]: a stream that reports an allocation failure i
 
 // --- Blocks and pages ---
 
-test "[property] - [record blocks]: blocks of rows write the file that single rows write, or both fail" {
+test "[property] - [record blocks]: blocks of rows write the file that single rows write, and broken arrays fail in both" {
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     errdefer std.debug.print("random_seed {d}\n", .{std.testing.random_seed});
     const random = prng.random();
     var refused: usize = 0;
-    for (0..24) |round| {
+    for (0..16) |round| {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const maker: Maker = .{ .arena = arena.allocator(), .random = random, .longest_list = if (round % 8 == 0) 40 else 3, .breaks = round % 4 == 3 };
@@ -512,7 +512,7 @@ test "[property] - [record blocks]: blocks of rows write the file that single ro
         defer actual.deinit();
         try std.testing.expectEqualSlices(u8, expected.written(), actual.written());
     }
-    try std.testing.expect(refused < 24);
+    try std.testing.expect(refused <= 4);
 }
 
 fn randomOptions(random: std.Random) Options {

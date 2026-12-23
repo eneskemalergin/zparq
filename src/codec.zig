@@ -40,6 +40,17 @@ pub fn isSupported(codec: metadata.Codec) bool {
     };
 }
 
+pub fn largestFrom(codec: metadata.Codec, stored: usize) usize {
+    return stored *| @as(usize, switch (codec) {
+        .snappy => 22,
+        .lz4, .lz4_raw => 255,
+        .gzip => 1032,
+        .zstd => 32 * 1024,
+        .brotli => 8 * 1024 * 1024,
+        else => std.math.maxInt(usize),
+    });
+}
+
 pub fn decompress(scratch: *Scratch, codec: metadata.Codec, src: []const u8, dst: []u8) Error!void {
     switch (codec) {
         .uncompressed => {

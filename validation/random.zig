@@ -95,7 +95,7 @@ fn check(case: *Case, keep: ?[]const u8, number: u64) !void {
     try case.at("RecordWriter ({s}, group {d} rows, {d} bytes)", .{ try write.describe(case, options.writer), options.max_group_rows, options.max_group_bytes });
     const written = case.step;
     write.source(case, &first.writer, options, ends_group) catch |err| {
-        if (sound and (err != error.GroupTooLarge or options.max_group_bytes == ample_group_bytes)) return err;
+        if (sound) return err;
         case.totals.refused += 1;
         return;
     };

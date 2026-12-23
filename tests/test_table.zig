@@ -267,16 +267,15 @@ test "[edge] - [table writer]: a slice of long texts is written in blocks of few
     try expectTable(Row, &rows, .{ .max_group_rows = 150 });
 }
 
-test "[edge] - [table writer]: a row that is larger than the buffer goes by it, in its order" {
+test "[edge] - [table writer]: a row that is larger than the buffer goes by it, in its order, on a page of its own" {
     const Row = struct { text: []const u8, n: u8 };
     const wide = try gpa.alloc(u8, 1536 * 1024);
     defer gpa.free(wide);
     @memset(wide, 'y');
-    const options: Options = .{ .writer = .{ .max_page_bytes = wide.len + 64 } };
     const rows = [_]Row{ .{ .text = "a", .n = 1 }, .{ .text = wide, .n = 2 }, .{ .text = "", .n = 3 }, .{ .text = wide[0 .. 100 * 1024], .n = 4 }, .{ .text = wide[0 .. 100 * 1024], .n = 5 } };
-    try expectTable(Row, &rows, options);
+    try expectTable(Row, &rows, .{});
     var sink: std.Io.Writer.Discarding = .init(&.{});
-    var table: TableWriter(Row) = try .init(gpa, &sink.writer, options);
+    var table: TableWriter(Row) = try .init(gpa, &sink.writer, .{});
     defer table.deinit();
     for ([_]usize{ 1, 0, 1, 2, 1 }, rows) |held, row| {
         try table.append(row);

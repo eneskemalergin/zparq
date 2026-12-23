@@ -12,6 +12,7 @@ const zparq = @import("zparq");
 const support = @import("support.zig");
 const Ledger = @import("ledger.zig").Ledger;
 const Places = @import("ledger.zig").Places;
+const most_bytes = @import("ledger.zig").most_bytes;
 
 const Allocator = std.mem.Allocator;
 const FailingAllocator = std.testing.FailingAllocator;
@@ -136,10 +137,8 @@ fn readEverything(gpa: Allocator, file: File, source: Source, options: zparq.Rea
     }
     if (groups > 0) for (0..columns) |column| try tolerate(exportAndImport(gpa, &reader, column));
 
-    const defaults: RecordOptions = .{};
-    const stored = @min(defaults.max_stored_page_bytes, options.max_uncompressed_page_bytes);
-    try tolerate(readRecords(gpa, &reader, .{ .max_stored_page_bytes = stored }, no_limit));
-    try tolerate(readRecords(gpa, &reader, .{ .max_stored_page_bytes = stored, .max_rows = 1 }, single_rows));
+    try tolerate(readRecords(gpa, &reader, .{}, no_limit));
+    try tolerate(readRecords(gpa, &reader, .{ .max_rows = 1 }, single_rows));
     try tolerate(readStream(RecordBatchReader.init(gpa, &reader, .{ .max_rows = 1 }), single_rows));
     for (0..fields) |field| {
         try tolerate(readStream(RecordBatchReader.init(gpa, &reader, .{ .dictionary_fields = &.{field} }), no_limit));
@@ -222,8 +221,8 @@ fn writeAndRead(gpa: Allocator, reader: *const zparq.Reader, comptime Writer: ty
 
     var input: Io.Reader = .fixed(output.written());
     switch (Writer) {
-        ipc.StreamWriter => try readStream(ipc.StreamReader.init(gpa, &input, .{}), no_limit),
-        ipc.FileWriter => try readStream(ipc.FileReader.openBuffer(gpa, output.written(), .{}), no_limit),
+        ipc.StreamWriter => try readStream(ipc.StreamReader.init(gpa, &input), no_limit),
+        ipc.FileWriter => try readStream(ipc.FileReader.openBuffer(gpa, output.written()), no_limit),
         else => {
             var written = try zparq.openBuffer(gpa, output.written(), .{});
             defer written.deinit();
@@ -239,18 +238,17 @@ const both = [_]Source{ .buffer, .file };
 fn leaks(file: File) !Outcome {
     var ledger: Ledger = .{};
     defer ledger.deinit();
-    const small_decode_bytes = 1024;
-    if (file.options.part.index == 0) for (both) |source| for ([_]zparq.ReaderOptions{ .{}, .{ .max_decode_bytes = small_decode_bytes } }) |options| {
-        var unmapping: std.heap.DebugAllocator(.{}) = .init;
-        _ = try readEverything(unmapping.allocator(), file, source, options);
-        if (unmapping.deinit() == .leak) return file.say(.FAIL, "leak reading from the {t} with a decode limit of {?d}", .{ source, options.max_decode_bytes });
+    if (file.options.part.index == 0) for (both) |source| {
+        var unmapping: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = most_bytes };
+        _ = readEverything(unmapping.allocator(), file, source, .{}) catch {};
+        if (unmapping.deinit() == .leak) return file.say(.FAIL, "leak reading from the {t}", .{source});
     };
     var allocations: usize = 0;
     var failures: usize = 0;
     for (both) |source| {
         var places: Places = .{ .child = ledger.allocator(), .known = file.places };
         defer places.deinit();
-        _ = try readEverything(places.allocator(), file, source, .{});
+        _ = readEverything(places.allocator(), file, source, .{}) catch {};
         if (!ledger.settle()) return file.say(.FAIL, "leak or wrong free reading from the {t}", .{source});
         allocations += places.count;
         for (0..places.found.count()) |number| {
@@ -294,8 +292,8 @@ fn corrupt(file: File) !Outcome {
         const offset = spread(i, offsets, size, file.options.seed);
         damaged[offset] ^= 0xff;
         defer damaged[offset] ^= 0xff;
-        for ([_]zparq.ReaderOptions{ .{}, .{ .verify_checksums = false, .max_decode_bytes = 1 << 20, .max_uncompressed_page_bytes = 1 << 20 } }) |options| {
-            read += try readEverything(ledger.allocator(), copy, .buffer, options);
+        for ([_]zparq.ReaderOptions{ .{}, .{ .verify_checksums = false } }) |options| {
+            read += readEverything(ledger.allocator(), copy, .buffer, options) catch 0;
             if (!ledger.settle()) return file.say(.FAIL, "leak or wrong free after flipping byte {d}", .{offset});
         }
     }
@@ -437,8 +435,7 @@ fn paths(file: File) !Outcome {
                 var all = options;
                 all.row_groups = &.{group};
                 const found = compareRecords(file.gpa, reader, all, wholes);
-                const one_record_is_larger = options.max_output_bytes == 3000 and failsWith(found, error.OutputTooLarge);
-                if (!expectsAll(wholes, found) and !one_record_is_larger) return file.say(.FAIL, "every field of group {d} as records of up to {d} bytes from the {t}: {?t}", .{ group, all.max_output_bytes, source, errorOf(found) });
+                if (!expectsAll(wholes, found)) return file.say(.FAIL, "every field of group {d} as records of up to {d} bytes from the {t}: {?t}", .{ group, all.max_output_bytes, source, errorOf(found) });
             }
         }
     }

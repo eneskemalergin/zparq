@@ -47,7 +47,7 @@ fn compareRows(reader: *zparq.Reader, expected: *const zparq.ColumnChunk, group:
 }
 
 fn readStreaming(allocator: std.mem.Allocator, bytes: []const u8) !void {
-    var reader = try zparq.openBuffer(allocator, bytes, .{ .max_decode_bytes = 512 * 1024 });
+    var reader = try zparq.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
     for (0..reader.metadata.columns.len) |column| {
         var cursor = try zparq.ColumnCursor.init(&reader, 0, column, .{ .max_rows = 3 });
@@ -79,31 +79,23 @@ test "[failure] - [column cursor]: releases partial state on allocation failures
     inline for (swept) |bytes| try std.testing.checkAllAllocationFailures(gpa, readStreaming, .{@as([]const u8, bytes)});
 }
 
-test "[failure] - [column cursor]: limits output, stored pages, and decode allocations" {
+test "[edge] - [column cursor]: a view ends at its limits, and a value that is larger alone has one of its own" {
     var reader = try zparq.openBuffer(gpa, fixtures[0], .{});
     defer reader.deinit();
     try std.testing.expectError(error.InvalidOptions, zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 0 }));
-    var cursor = try zparq.ColumnCursor.init(&reader, 0, 1, .{ .max_output_bytes = 9 });
-    defer cursor.deinit();
-    var rows: usize = 0;
-    while (try cursor.next()) |view| {
-        try std.testing.expect(view.len <= 2);
-        rows += view.len;
+    try std.testing.expectError(error.InvalidOptions, zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_output_bytes = 0 }));
+    for ([_]usize{ 1, 5 }, [_]usize{ 9, 16 }, [_]usize{ 2, 2 }) |column, bytes, most| {
+        var whole = try reader.readColumn(gpa, 0, column, .{});
+        defer whole.deinit(gpa);
+        var cursor = try zparq.ColumnCursor.init(&reader, 0, column, .{ .max_output_bytes = bytes });
+        defer cursor.deinit();
+        var rows: usize = 0;
+        while (try cursor.next()) |view| : (rows += view.len) {
+            try std.testing.expect(view.len > 0 and view.len <= most);
+            try support.expectSameSlots(.{ .batch = &whole, .offset = rows, .len = view.len }, view);
+        }
+        try std.testing.expectEqual(whole.rowCount(), rows);
     }
-    try std.testing.expectEqual(@as(usize, 8), rows);
-    var large_value = try zparq.ColumnCursor.init(&reader, 0, 5, .{ .max_output_bytes = 16 });
-    defer large_value.deinit();
-    while (large_value.next()) |view| {
-        if (view == null) return error.TestUnexpectedResult;
-    } else |err| try std.testing.expectEqual(error.OutputTooLarge, err);
-    try std.testing.expectError(error.CursorFailed, large_value.next());
-    var page_limit = try zparq.ColumnCursor.init(&reader, 0, 1, .{ .max_stored_page_bytes = 0 });
-    defer page_limit.deinit();
-    try std.testing.expectError(error.PageTooLarge, page_limit.next());
-    reader.options.max_decode_bytes = 0;
-    var decode_limit = try zparq.ColumnCursor.init(&reader, 0, 1, .{});
-    defer decode_limit.deinit();
-    try std.testing.expectError(error.DecodeTooLarge, decode_limit.next());
 }
 
 test "[integration] - [column cursor]: reuses page storage across selections and rewind" {
@@ -138,38 +130,25 @@ test "[failure] - [column cursor]: failed selection preserves views and rewind c
     try std.testing.expectError(error.ColumnOutOfRange, cursor.select(0, 99));
     try support.expectValues(i64, &.{ 1, 0 }, try first.values(i64));
     try support.expectValues(i64, &.{ 2, 1 }, try (try cursor.next()).?.values(i64));
-    cursor.options.max_output_bytes = 1;
-    cursor.rewind();
-    try std.testing.expectError(error.OutputTooLarge, cursor.next());
-    try std.testing.expectError(error.CursorFailed, cursor.next());
-    cursor.options.max_output_bytes = 4096;
-    cursor.rewind();
-    try support.expectValues(i64, &.{ 1, 0 }, try (try cursor.next()).?.values(i64));
-    cursor.options.max_header_bytes = 1;
-    cursor.rewind();
-    try std.testing.expectError(error.HeaderTooLarge, cursor.next());
-    cursor.options.max_header_bytes = 64 * 1024;
-    try cursor.select(1, 1);
-    _ = try cursor.next();
-    cursor.options.max_decode_bytes = 1;
+    const chunk = &reader.metadata.row_groups[0].columns[0];
+    const size = chunk.total_compressed_size;
+    chunk.total_compressed_size = 1;
     try cursor.select(0, 0);
-    try std.testing.expectError(error.DecodeTooLarge, cursor.next());
+    try std.testing.expectError(error.InvalidThrift, cursor.next());
+    try std.testing.expectError(error.CursorFailed, cursor.next());
+    cursor.rewind();
+    try std.testing.expectError(error.InvalidThrift, cursor.next());
+    chunk.total_compressed_size = size;
+    try cursor.select(0, 0);
+    try support.expectValues(i64, &.{ 1, 0 }, try (try cursor.next()).?.values(i64));
 }
 
-test "[edge] - [column cursor]: exact string output budget and declared-size truncation" {
+test "[failure] - [column cursor]: a chunk that ends inside its first page header is refused" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();
-    var cursor = try zparq.ColumnCursor.init(&reader, 0, 5, .{ .max_rows = 1, .max_output_bytes = 10 });
-    defer cursor.deinit();
-    const view = (try cursor.next()).?;
-    try std.testing.expectEqualStrings("a", view.byteArray(0));
-    cursor.options.max_output_bytes = 9;
-    cursor.rewind();
-    try std.testing.expectError(error.OutputTooLarge, cursor.next());
-    cursor.options.max_output_bytes = 1024;
-    cursor.rewind();
     reader.metadata.row_groups[0].columns[5].total_compressed_size = 1;
-    try cursor.select(0, 5);
+    var cursor = try zparq.ColumnCursor.init(&reader, 0, 5, .{});
+    defer cursor.deinit();
     try std.testing.expectError(error.InvalidThrift, cursor.next());
 }
 

@@ -55,7 +55,7 @@ fn compareAs(case: *Case, comptime form: enum { file, stream }, parquet: *const 
         };
     }
     var input: std.Io.Reader = .fixed(bytes.written());
-    var reader = try if (form == .file) ipc.FileReader.openBuffer(case.gpa, bytes.written(), .{}) else ipc.StreamReader.init(case.gpa, &input, .{});
+    var reader = try if (form == .file) ipc.FileReader.openBuffer(case.gpa, bytes.written()) else ipc.StreamReader.init(case.gpa, &input);
     defer reader.deinit();
     return read.compareArrays(case, &reader, reading);
 }

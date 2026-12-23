@@ -41,7 +41,7 @@ Each row group ends in a batch of 200, because a batch never spans two row group
 
 The rules:
 
-- A batch never splits a root record. A record of a repeated field that alone exceeds `max_output_bytes` fails with `error.OutputTooLarge`, and no fragment of it is returned.
+- A batch never splits a root record. A record that alone exceeds `max_output_bytes` comes in a batch of its own.
 - A batch never spans two row groups. It never spans two row ranges of one row group that a [filter](Filters-and-Pruning) or `rows` selects either, unless [`gather`](Rows-by-Range#many-short-ranges) is set.
 - A batch is shorter than `max_rows` only when the output limit, the end of a row group, or the end of a row range ends it. Page boundaries never end a batch: the stream decodes across them as the batch needs.
 - Every selected field returns the same rows, so `batch.columns` stay aligned.
@@ -107,10 +107,10 @@ while (try table.next()) |rows| for (rows) |row| {
 - **The rows are valid until the next call,** with their texts and lists. `readAll(arena)` copies all rows of a small table into memory that you keep.
 - **`nextColumns()`** gives the same rows as one slice for each field: `columns.time` is a `[]const i64`. Numbers without nulls that the file has in the same type are not even copied.
 - **Which field does not fit?** Set the option `misfit` to the address of a `[]const u8`, and it gets the name of the field when `init` or `next` fails.
-- `rows`, `row_groups`, `filter`, and the limits work as for a `RecordBatchReader`. `docs/api.md` lists the types.
+- `rows`, `row_groups`, `filter`, and the sizes of a batch work as for a `RecordBatchReader`. `docs/api.md` lists the types.
 
 [Writing files](Writing-Files#rows-of-a-struct-tablewriter) has the other direction, with the same struct.
 
 ## Memory
 
-A batch decodes only the values it takes, so a leaf's decoded window is about one batch wide, whatever the size of the page. A page's decompressed body and its dictionary stay in memory until the page or chunk is finished; of a large Snappy page only a part does. `max_decode_bytes` is one budget for all the selected leaves together. [Memory and limits](Memory-and-Limits#cursors-and-record-streams) gives its default and the bound on the stream's peak.
+A batch decodes only the values it takes, so a leaf's decoded window is about one batch wide, whatever the size of the page. A page's decompressed body and its dictionary stay in memory until the page or chunk is finished; of a large Snappy page only a part does. [Memory and limits](Memory-and-Limits#cursors-and-record-streams) has the bound on the stream's peak.

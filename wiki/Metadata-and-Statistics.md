@@ -7,7 +7,7 @@ A Parquet file says more about itself than its schema: pairs of text that a prog
 `setKeyValue(key, value)` stores a pair of strings in the footer, on every writer. Formats built on Parquet keep their own facts there, and `reader.metadata.key_value_metadata` gives them back.
 
 - Call it any time before `finish`, so a value can be one that only the written rows give, such as a count. A second value for a key replaces the first, and a null value stores the key alone.
-- Both strings are copied. They must be UTF-8, or the call fails with `error.InvalidOptions`, and they count toward `max_footer_bytes`.
+- Both strings are copied. They must be UTF-8, or the call fails with `error.InvalidOptions`.
 - zparq writes no pair of its own. PyArrow stores an Arrow schema under `ARROW:schema`, and gives the columns that it names the types that it says. Do not copy that pair to a file whose columns have other types: a column of plain numbers would come back as whatever the old file had under that name.
 
 ## The order of the rows

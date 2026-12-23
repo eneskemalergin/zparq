@@ -125,8 +125,7 @@ test "[failure] - [footer]: rejects missing or wrong magic and impossible footer
     std.mem.writeInt(u32, copy[copy.len - 8 ..][0..4], @intCast(longest), .little);
     try std.testing.expectError(error.InvalidThrift, zparq.openBuffer(gpa, &copy, .{}));
     std.mem.writeInt(u32, copy[copy.len - 8 ..][0..4], footer_len, .little);
-    try std.testing.expectError(error.FooterTooLarge, zparq.openBuffer(gpa, &copy, .{ .max_footer_bytes = footer_len - 1 }));
-    var reader = try zparq.openBuffer(gpa, &copy, .{ .max_footer_bytes = footer_len });
+    var reader = try zparq.openBuffer(gpa, &copy, .{});
     reader.deinit();
 }
 
@@ -222,15 +221,22 @@ test "[failure] - [footer]: frees partial state on every allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, openAndClose, .{@as([]const u8, nested)});
 }
 
-test "[failure] - [footer]: refuses parsed metadata past its limits" {
-    const less_than_its_tables = 64;
-    var options: zparq.ReaderOptions = .{ .limits = .{ .max_metadata_bytes = less_than_its_tables } };
-    try std.testing.expectError(error.MetadataTooLarge, zparq.openBuffer(std.testing.allocator, nested, options));
-    options.limits = .{ .max_schema_elements = 2 };
-    try std.testing.expectError(error.MetadataTooLarge, zparq.openBuffer(std.testing.allocator, nested, options));
-    options.limits = .{};
-    var reader = try zparq.openBuffer(std.testing.allocator, nested, options);
+test "[failure] - [footer]: a schema deeper than the given nesting is refused" {
+    const depth_of_its_list = 3;
+    try std.testing.expectError(error.SchemaTooDeep, zparq.openBuffer(std.testing.allocator, nested, .{ .max_nesting = depth_of_its_list - 1 }));
+    var reader = try zparq.openBuffer(std.testing.allocator, nested, .{ .max_nesting = depth_of_its_list });
     reader.deinit();
+}
+
+test "[failure] - [footer]: a list that states more entries than its bytes can hold is refused before it is set aside" {
+    const least_schema_element = [_]u8{ 0x48, 0x00, 0x00 };
+    const elements = 40;
+    const states_one_more = [_]u8{ 0x29, 0xfc, elements + 1 };
+    const footer = states_one_more ++ comptime support.repeat(&least_schema_element, elements);
+    const file = "PAR1" ++ footer ++ std.mem.toBytes(std.mem.nativeToLittle(u32, footer.len)) ++ "PAR1";
+    var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    try std.testing.expectError(error.InvalidThrift, zparq.openBuffer(counting.allocator(), file, .{}));
+    try std.testing.expectEqual(0, counting.allocated_bytes);
 }
 
 fn expectErrorMembers(comptime Set: type, names: []const []const u8) !void {
@@ -246,14 +252,14 @@ fn expectErrorMembers(comptime Set: type, names: []const []const u8) !void {
 }
 
 test "[unit] - [public API]: each error set names the errors the API reference lists" {
-    try expectErrorMembers(zparq.OpenError, &.{ "InvalidMagic", "Truncated", "Encrypted", "FooterTooLarge" });
-    try expectErrorMembers(zparq.ReadError, &.{ "RowGroupOutOfRange", "ColumnOutOfRange", "InvalidMetadata", "ChunkTooLarge", "IndexTooLarge" });
-    try expectErrorMembers(zparq.CursorError, &.{ "InvalidOptions", "OutputTooLarge", "CursorFailed" });
+    try expectErrorMembers(zparq.OpenError, &.{ "InvalidMagic", "Truncated", "Encrypted", "SchemaTooDeep" });
+    try expectErrorMembers(zparq.ReadError, &.{ "RowGroupOutOfRange", "ColumnOutOfRange", "InvalidMetadata", "ChunkTooLarge", "DecompressedSizeMismatch" });
+    try expectErrorMembers(zparq.CursorError, &.{ "InvalidOptions", "UnsupportedNesting", "CursorFailed" });
     try expectErrorMembers(zparq.RecordBatchError, &.{ "InvalidOptions", "RowOutOfRange", "InvalidPredicate", "DictionaryUnsupported", "ViewUnsupported" });
     try expectErrorMembers(zparq.arrow.Error, &.{ "DenseLayout", "UnsupportedNesting", "UnsupportedType" });
     try expectErrorMembers(zparq.writer.WriteError, &.{ "InvalidSchema", "InvalidOptions", "InvalidState", "PageTooLarge", "FooterTooLarge" });
-    try expectErrorMembers(zparq.writer.BufferedWriteError, &.{ "InvalidOptions", "GroupTooLarge" });
-    try expectErrorMembers(zparq.writer.RecordWriteError, &.{ "InvalidArray", "UnsupportedType", "GroupTooLarge", "StreamFailed" });
+    try expectErrorMembers(zparq.writer.BufferedWriteError, &.{ "InvalidOptions", "InvalidBatch" });
+    try expectErrorMembers(zparq.writer.RecordWriteError, &.{ "InvalidArray", "UnsupportedType", "StreamFailed" });
 }
 
 fn damageFooter(_: void, smith: *std.testing.Smith) anyerror!void {

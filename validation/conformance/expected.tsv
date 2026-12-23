@@ -82,7 +82,7 @@ data/int64_decimal.parquet	pass
 data/int96_from_spark.parquet	pass	
 data/int96_timestamp_order.parquet	pass	
 data/json.parquet	pass	
-data/large_string_map.brotli.parquet	peer-crash,unsupported:PageTooLarge	one 2 GiB Brotli page (2147483749 bytes declared, 3346 compressed); zparq refuses it with PageTooLarge (64 MiB page limit) before decoding, parquet-rs aborts allocating 2 GiB
+data/large_string_map.brotli.parquet	peer-crash,unsupported:OutOfMemory	one 2 GiB Brotli page (2147483749 bytes declared, 3346 compressed); zparq reads it with 5 GiB of memory, and the check gives it 1 GiB, while parquet-rs aborts allocating 1 GiB
 data/list_columns.parquet	pass	
 data/lz4_raw_compressed.parquet	pass	
 data/lz4_raw_compressed_larger.parquet	pass	

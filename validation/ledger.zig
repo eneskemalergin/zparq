@@ -1,18 +1,62 @@
-//! Two allocators for sweeps that run the same reads thousands of times.
+//! Allocators for the checks. The library has no limit of its own, so `Ceiling` keeps a file that
+//! states 2 GiB from taking the memory of the other checks.
 //!
 //! `Places` notes where in the code a run allocates, so that a sweep can fail each such place once
 //! and not thousands of allocations. A place is a call stack, and a second one when it allocates
 //! more than once, as a list does that grows.
 //!
 //! `Ledger` records every live allocation, so it finds each leak, and each free or resize of memory
-//! that is not live or has another size. A debug allocator would map and unmap every large block of
-//! every case. `settle` ends a case, says whether it was clean, and takes back what it left. Freed
-//! blocks serve the next cases. A block has a power of two as its size, and lies at a multiple of
-//! it or of a page. `peak` is the most bytes live at once since the caller cleared it.
+//! that is not live or has another size. `settle` ends a case, says whether it was clean, and takes
+//! back what it left, which serves the next cases. A block has a power of two as its size, and lies
+//! at a multiple of it or of a page. `peak` is the most bytes live since the caller cleared it.
 
 const std = @import("std");
 
 const Alignment = std.mem.Alignment;
+
+pub const most_bytes = 1 << 30;
+
+pub const Ceiling = struct {
+    child: std.mem.Allocator,
+    bytes: usize = 0,
+
+    pub fn allocator(ceiling: *Ceiling) std.mem.Allocator {
+        return .{ .ptr = ceiling, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = release } };
+    }
+
+    fn fits(ceiling: *const Ceiling, len: usize, old: usize) bool {
+        return len <= most_bytes - @min(most_bytes, ceiling.bytes - old);
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: Alignment, address: usize) ?[*]u8 {
+        const ceiling: *Ceiling = @ptrCast(@alignCast(context));
+        if (!ceiling.fits(len, 0)) return null;
+        const memory = ceiling.child.rawAlloc(len, alignment, address) orelse return null;
+        ceiling.bytes += len;
+        return memory;
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: Alignment, len: usize, address: usize) bool {
+        const ceiling: *Ceiling = @ptrCast(@alignCast(context));
+        if (!ceiling.fits(len, memory.len) or !ceiling.child.rawResize(memory, alignment, len, address)) return false;
+        ceiling.bytes = ceiling.bytes - memory.len + len;
+        return true;
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: Alignment, len: usize, address: usize) ?[*]u8 {
+        const ceiling: *Ceiling = @ptrCast(@alignCast(context));
+        if (!ceiling.fits(len, memory.len)) return null;
+        const moved = ceiling.child.rawRemap(memory, alignment, len, address) orelse return null;
+        ceiling.bytes = ceiling.bytes - memory.len + len;
+        return moved;
+    }
+
+    fn release(context: *anyopaque, memory: []u8, alignment: Alignment, address: usize) void {
+        const ceiling: *Ceiling = @ptrCast(@alignCast(context));
+        ceiling.child.rawFree(memory, alignment, address);
+        ceiling.bytes -= memory.len;
+    }
+};
 
 pub const Places = struct {
     child: std.mem.Allocator,
@@ -125,6 +169,7 @@ pub const Ledger = struct {
     fn alloc(context: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
         const ledger: *Ledger = @ptrCast(@alignCast(context));
         std.debug.assert(alignment.toByteUnits() <= std.heap.page_size_min);
+        if (len > most_bytes - ledger.bytes) return null;
         const entry: Entry = .{ .len = len, .alignment = alignment };
         const size = class(entry);
         ledger.live.ensureUnusedCapacity(pages, 1) catch return null;

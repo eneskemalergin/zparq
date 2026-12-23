@@ -19,23 +19,14 @@ const metadata = @import("metadata.zig");
 const file_magic = "PAR1";
 const encrypted_magic = "PARE";
 
-pub const default_column_decode_bytes: usize = 1024 * 1024 * 1024;
-
 pub const ReaderOptions = struct {
-    max_footer_bytes: u32 = 64 * 1024 * 1024,
-    max_index_bytes: usize = 64 * 1024 * 1024,
-    max_uncompressed_page_bytes: u32 = 64 * 1024 * 1024,
-    max_header_bytes: usize = 16 * 1024 * 1024,
-    max_chunk_bytes: usize = std.math.maxInt(usize),
-    max_decode_bytes: ?usize = null,
     verify_checksums: bool = true,
-    limits: metadata.Limits = .{},
+    max_nesting: u16 = metadata.max_nesting,
 };
 
 pub const OpenError = error{
     InvalidMagic,
     Truncated,
-    FooterTooLarge,
     Encrypted,
 } || metadata.Error;
 
@@ -51,8 +42,6 @@ pub const ReadError = decode.Error || std.Io.File.ReadPositionalError || error{
     InvalidMetadata,
     Encrypted,
     ExternalColumnChunk,
-    IndexTooLarge,
-    HeaderTooLarge,
 };
 
 const legacy_chunk_padding = 100;
@@ -145,7 +134,6 @@ pub const Reader = struct {
         if (rows < 0 or (leaf.max_repetition_level == 0 and chunk.num_values != rows)) {
             return error.InvalidMetadata;
         }
-        if (chunk.total_compressed_size > reader.options.max_chunk_bytes) return error.ChunkTooLarge;
 
         var start: u64 = @intCast(chunk.data_page_offset);
         if (chunk.dictionary_page_offset) |offset| {
@@ -157,7 +145,7 @@ pub const Reader = struct {
         const declared = std.math.add(u64, start, @intCast(chunk.total_compressed_size)) catch return error.InvalidMetadata;
         if (declared > data_end) return error.InvalidMetadata;
         const padding: u64 = if (needsLegacyPadding(meta.created_by)) legacy_chunk_padding else 0;
-        const end = @min(data_end, declared +| padding, start +| reader.options.max_chunk_bytes);
+        const end = @min(data_end, declared +| padding);
         return .{ .chunk = chunk, .start = start, .declared = declared, .end = end };
     }
 
@@ -173,7 +161,6 @@ pub const Reader = struct {
         const start: u64 = @intCast(location.offset);
         const end = std.math.add(u64, start, @intCast(location.length)) catch return error.InvalidMetadata;
         if (end > reader.dataEnd()) return error.InvalidMetadata;
-        if (end - start > reader.options.max_index_bytes) return error.IndexTooLarge;
         switch (reader.source) {
             .buffer => |bytes| return bytes[@intCast(start)..@intCast(end)],
             .file => |file| {
@@ -223,13 +210,13 @@ const FileSource = struct {
 };
 
 pub fn openBuffer(gpa: std.mem.Allocator, bytes: []const u8, options: ReaderOptions) OpenError!Reader {
-    const footer_len = try checkTail(bytes.len, bytes[bytes.len -| 8..], options);
+    const footer_len = try checkTail(bytes.len, bytes[bytes.len -| 8..]);
     if (!std.mem.eql(u8, bytes[0..4], file_magic)) return error.InvalidMagic;
     const footer = bytes[bytes.len - 8 - footer_len ..][0..footer_len];
 
     var reader: Reader = .{ .gpa = gpa, .arena = .init(gpa), .source = .{ .buffer = bytes }, .footer_len = footer_len, .metadata = undefined, .options = options };
     errdefer reader.arena.deinit();
-    reader.metadata = try metadata.parse(reader.arena.allocator(), footer, options.limits);
+    reader.metadata = try metadata.parse(reader.arena.allocator(), footer, options.max_nesting);
     return reader;
 }
 
@@ -243,7 +230,7 @@ pub fn openFileRegion(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off
     var tail: [8]u8 = undefined;
     if (size < tail.len) return error.Truncated;
     try source.read(&tail, size - tail.len);
-    const footer_len = try checkTail(size, &tail, options);
+    const footer_len = try checkTail(size, &tail);
     var head: [4]u8 = undefined;
     try source.read(&head, 0);
     if (!std.mem.eql(u8, &head, file_magic)) return error.InvalidMagic;
@@ -252,11 +239,11 @@ pub fn openFileRegion(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off
     errdefer reader.arena.deinit();
     const footer = try reader.arena.allocator().alloc(u8, footer_len);
     try source.read(footer, size - 8 - footer_len);
-    reader.metadata = try metadata.parse(reader.arena.allocator(), footer, options.limits);
+    reader.metadata = try metadata.parse(reader.arena.allocator(), footer, options.max_nesting);
     return reader;
 }
 
-fn checkTail(size: u64, tail: []const u8, options: ReaderOptions) OpenError!u32 {
+fn checkTail(size: u64, tail: []const u8) OpenError!u32 {
     if (size < 12 or tail.len < 8) {
         if (tail.len >= 4 and std.mem.eql(u8, tail[tail.len - 4 ..], encrypted_magic)) return error.Encrypted;
         return error.Truncated;
@@ -265,7 +252,6 @@ fn checkTail(size: u64, tail: []const u8, options: ReaderOptions) OpenError!u32 
     if (std.mem.eql(u8, magic, encrypted_magic)) return error.Encrypted;
     if (!std.mem.eql(u8, magic, file_magic)) return error.InvalidMagic;
     const footer_len = std.mem.readInt(u32, tail[tail.len - 8 ..][0..4], .little);
-    if (footer_len > options.max_footer_bytes) return error.FooterTooLarge;
     if (footer_len > size - 12) return error.Truncated;
     return footer_len;
 }
@@ -678,17 +664,12 @@ const ListView = struct {
 
 const PageReader = decode.PageReader;
 
-const default_cursor_decode_bytes: usize = 64 * 1024 * 1024;
-
 pub const ColumnCursorOptions = struct {
     max_rows: usize = 65_536,
     max_output_bytes: usize = 8 * 1024 * 1024,
-    max_stored_page_bytes: usize = 64 * 1024 * 1024,
-    max_decode_bytes: ?usize = null,
-    max_header_bytes: usize = 16 * 1024 * 1024,
 };
 
-pub const CursorError = ReadError || error{ InvalidOptions, UnsupportedNesting, OutputTooLarge, HeaderTooLarge, CursorFailed };
+pub const CursorError = ReadError || error{ InvalidOptions, UnsupportedNesting, CursorFailed };
 
 pub const ColumnDictionary = struct {
     offsets: []const u32,
@@ -786,7 +767,7 @@ pub const ColumnCursor = struct {
     failed: bool = false,
 
     pub fn init(reader: *const Reader, row_group: usize, column_index: usize, options: ColumnCursorOptions) CursorError!ColumnCursor {
-        if (options.max_rows == 0 or options.max_output_bytes == 0 or options.max_header_bytes == 0) return error.InvalidOptions;
+        if (options.max_rows == 0 or options.max_output_bytes == 0) return error.InvalidOptions;
         var cursor: ColumnCursor = .{ .pages = .{ .reader = reader, .allocator = reader.gpa, .borrow_values = true }, .options = options };
         errdefer cursor.deinit();
         try cursor.select(row_group, column_index);
@@ -827,18 +808,13 @@ pub const ColumnCursor = struct {
             const len = most - (most - view.len) / 2;
             if (try view.outputBytes(len) <= cursor.options.max_output_bytes) view.len = len else most = len - 1;
         }
-        if (view.len == 0) return error.OutputTooLarge;
+        view.len = @max(view.len, 1);
         cursor.offset += view.len;
         return view;
     }
 
     fn readPage(cursor: *ColumnCursor) CursorError!void {
-        try cursor.pages.readWindow(.{
-            .max_stored_page_bytes = cursor.options.max_stored_page_bytes,
-            .max_header_bytes = cursor.options.max_header_bytes,
-            .max_decode_bytes = cursor.options.max_decode_bytes orelse default_cursor_decode_bytes,
-            .shared = &cursor.shared,
-        }, cursor.options.max_rows);
+        try cursor.pages.readWindow(&cursor.shared, cursor.options.max_rows);
         cursor.offset = 0;
     }
 };

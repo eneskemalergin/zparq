@@ -307,7 +307,7 @@ pub const Records = struct {
         const root = try gpa.create(Node);
         root.* = .{ .kind = .structure };
         try builder.children(root, schema, 0, 0);
-        const columns = metadata.buildColumns(gpa, builder.schema.items, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSchema;
+        const columns = metadata.buildColumns(gpa, builder.schema.items, metadata.max_nesting) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSchema;
         if (columns.len != builder.leaves.items.len) return error.InvalidSchema;
         var records: Records = .{ .arena = arena, .root = root, .schema = builder.schema.items, .columns = columns, .leaves = builder.leaves.items };
         for (records.leaves) |leaf| if (!leaf.nested) {

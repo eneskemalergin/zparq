@@ -99,7 +99,7 @@ try table.finish();
 
 ## Small batches: BufferedWriter
 
-`BufferedWriter` adds small aligned batches to the open row group and encodes them during the call, so the caller can reuse its input at once. It ends a group when the group reaches its row or byte limit ([Memory and limits](Memory-and-Limits#writers)), or when `flush()` is called. A single row over the byte limit fails with `error.GroupTooLarge`.
+`BufferedWriter` adds small aligned batches to the open row group and encodes them during the call, so the caller can reuse its input at once. It ends a group when the group reaches its row or byte limit ([Memory and limits](Memory-and-Limits#writers)), or when `flush()` is called. A single row over the byte limit gets a group of its own.
 
 Nested batches and those in dense layout, which leaves the nulls out, are refused, and the views must have equal lengths. `flush()` emits a partial group without finalizing the file. The wrapper owns its inner writer, so call its methods, not the inner writer's.
 

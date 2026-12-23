@@ -44,7 +44,7 @@ A reader that streams holds a window of rows and one page of each column, whatev
 
 <!-- bench end -->
 
-[Memory and limits](Memory-and-Limits#cursors-and-record-streams) has the formula behind zparq's column, and the option that lowers it further.
+[Memory and limits](Memory-and-Limits#cursors-and-record-streams) has the formula behind zparq's column.
 
 ## Read less
 

@@ -96,7 +96,7 @@ fn inspect(out: Out, reader: *const zparq.Reader) !void {
 fn inspectInput(init: std.process.Init, out: Out) !void {
     var buffer: [64 * 1024]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(init.io, &buffer);
-    const bytes = try input.interface.allocRemaining(init.gpa, .limited(1 << 30));
+    const bytes = try input.interface.allocRemaining(init.gpa, .unlimited);
     defer init.gpa.free(bytes);
     var reader = try zparq.openBuffer(init.gpa, bytes, .{});
     defer reader.deinit();

@@ -72,7 +72,7 @@ fn fixtureFile(allocator: std.mem.Allocator, bytes: []const u8, options: Options
 }
 
 fn rewriteFile(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
-    var reader = try zparq.ipc.FileReader.openBuffer(allocator, bytes, .{});
+    var reader = try zparq.ipc.FileReader.openBuffer(allocator, bytes);
     var stream = zparq.ipc.exportFileStream(reader) catch |err| {
         reader.deinit();
         return err;
@@ -82,7 +82,7 @@ fn rewriteFile(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
 }
 
 fn readFileRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
-    var reader = try zparq.ipc.FileReader.openBuffer(allocator, bytes, .{});
+    var reader = try zparq.ipc.FileReader.openBuffer(allocator, bytes);
     defer reader.deinit();
     var rows: usize = 0;
     while (try reader.nextArray()) |next| {
@@ -95,7 +95,7 @@ fn readFileRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
 
 fn readRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try StreamReader.init(allocator, &source, .{});
+    var reader = try StreamReader.init(allocator, &source);
     var stream = zparq.ipc.exportStream(reader) catch |err| {
         reader.deinit();
         return err;
@@ -114,7 +114,7 @@ fn readRows(allocator: std.mem.Allocator, bytes: []const u8) !usize {
 
 fn readArrays(allocator: std.mem.Allocator, bytes: []const u8) !void {
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try StreamReader.init(allocator, &source, .{});
+    var reader = try StreamReader.init(allocator, &source);
     defer reader.deinit();
     while (try reader.nextArray()) |array| {
         var owned = array;
@@ -124,7 +124,7 @@ fn readArrays(allocator: std.mem.Allocator, bytes: []const u8) !void {
 
 fn rewriteIpc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     var source = std.Io.Reader.fixed(bytes);
-    var reader = try StreamReader.init(allocator, &source, .{});
+    var reader = try StreamReader.init(allocator, &source);
     var stream = zparq.ipc.exportStream(reader) catch |err| {
         reader.deinit();
         return err;
@@ -240,15 +240,6 @@ test "[failure] - [Arrow IPC file]: a file whose footer counts a batch its bytes
     try std.testing.expectError(error.TruncatedStream, readFileRows(gpa, damaged));
 }
 
-test "[failure] - [Arrow IPC]: a compressed body whose decoded size passes the limit is refused" {
-    const bytes = try fixtureIpcWith(gpa, support.fixtures.nested, .{}, .{ .compression = .zstd });
-    defer gpa.free(bytes);
-    var source = std.Io.Reader.fixed(bytes);
-    var reader = try StreamReader.init(gpa, &source, .{ .max_message_body_bytes = 64 });
-    defer reader.deinit();
-    try std.testing.expectError(error.BodyTooLarge, reader.nextArray());
-}
-
 fn tableIpc(arena: std.mem.Allocator, table: *const Typed) ![]const u8 {
     var output: std.Io.Writer.Allocating = .init(arena);
     var writer: StreamWriter = try .init(gpa, &output.writer, &table.schema, .{});
@@ -282,7 +273,7 @@ test "[property] - [Arrow IPC]: sliced and unaligned inputs write the bytes of t
 
 fn expectReadBack(arena: std.mem.Allocator, table: *const Typed) !void {
     var source: std.Io.Reader = .fixed(try tableIpc(arena, table));
-    var reader: StreamReader = try .init(gpa, &source, .{});
+    var reader: StreamReader = try .init(gpa, &source);
     defer reader.deinit();
     var schema = try reader.arrowSchema();
     defer schema.release.?(&schema);
@@ -408,7 +399,7 @@ test "[failure] - [Arrow IPC]: a read that fails inside a message is reported as
     defer gpa.free(bytes);
     var buffer: [64]u8 = undefined;
     var source = FailingReader.init(bytes, firstBatchBody(bytes, 0) + 1, &buffer);
-    var reader = try StreamReader.init(gpa, &source.interface, .{});
+    var reader = try StreamReader.init(gpa, &source.interface);
     defer reader.deinit();
     try std.testing.expectError(error.ReadFailed, reader.nextArray());
 }
@@ -417,7 +408,7 @@ test "[failure] - [Arrow IPC]: a stream that ends inside a message is refused as
     const bytes = try fixtureIpc(gpa, support.fixtures.nested, .{});
     defer gpa.free(bytes);
     var source = std.Io.Reader.fixed(bytes[0 .. firstBatchBody(bytes, 0) + 1]);
-    var reader = try StreamReader.init(gpa, &source, .{});
+    var reader = try StreamReader.init(gpa, &source);
     defer reader.deinit();
     try std.testing.expectError(error.TruncatedStream, reader.nextArray());
 }
@@ -431,20 +422,13 @@ test "[failure] - [Arrow IPC]: a compressed buffer whose declared length is wron
     const damaged = try gpa.dupe(u8, bytes);
     defer gpa.free(damaged);
     const declared = std.mem.readInt(i64, bytes[frame - 8 ..][0..8], .little);
-    std.mem.writeInt(i64, damaged[frame - 8 ..][0..8], declared + 1, .little);
-    var source = std.Io.Reader.fixed(damaged);
-    var reader = try StreamReader.init(gpa, &source, .{});
-    defer reader.deinit();
-    try std.testing.expectError(error.InvalidBody, reader.nextArray());
-}
-
-test "[failure] - [Arrow IPC]: a body over the reader's limit is refused before it is read" {
-    const bytes = try fixtureIpc(gpa, support.fixtures.flat_plain, .{});
-    defer gpa.free(bytes);
-    var source = std.Io.Reader.fixed(bytes);
-    var reader = try StreamReader.init(gpa, &source, .{ .max_message_body_bytes = 1 });
-    defer reader.deinit();
-    try std.testing.expectError(error.BodyTooLarge, reader.nextArray());
+    for ([_]i64{ declared + 1, 1 << 40, std.math.maxInt(i64) }) |wrong| {
+        std.mem.writeInt(i64, damaged[frame - 8 ..][0..8], wrong, .little);
+        var source = std.Io.Reader.fixed(damaged);
+        var reader = try StreamReader.init(gpa, &source);
+        defer reader.deinit();
+        try std.testing.expectError(error.InvalidBody, reader.nextArray());
+    }
 }
 
 test "[failure] - [Arrow IPC]: a stream without the continuation marker is refused" {
@@ -452,7 +436,7 @@ test "[failure] - [Arrow IPC]: a stream without the continuation marker is refus
     defer gpa.free(bytes);
     const legacy = bytes[4..];
     var source = std.Io.Reader.fixed(legacy);
-    try std.testing.expectError(error.InvalidStream, StreamReader.init(gpa, &source, .{}));
+    try std.testing.expectError(error.InvalidStream, StreamReader.init(gpa, &source));
 }
 
 test "[failure] - [Arrow IPC]: an allocation failure at any point leaks nothing" {
@@ -533,20 +517,6 @@ test "[failure] - [Arrow IPC file]: a batch whose dictionary differs from an ear
     const stream = try fixtureIpc(gpa, support.fixtures.dictionary_fallback, options);
     defer gpa.free(stream);
     try std.testing.expectEqual(@as(usize, 3000), try readRows(gpa, stream));
-}
-
-test "[failure] - [Arrow IPC]: a schema whose parsed fields pass the metadata limit is refused" {
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var columns: [2000]*Typed = undefined;
-    for (&columns, 0..) |*column, i| column.* = try .make(a, "i", (try std.fmt.allocPrintSentinel(a, "f{d}", .{i}, 0)).ptr, 0, &.{}, .{});
-    const bytes = try tableIpc(a, try .table(a, 0, &columns));
-    var source: std.Io.Reader = .fixed(bytes);
-    var reader: StreamReader = try .init(gpa, &source, .{});
-    reader.deinit();
-    var refused: std.Io.Reader = .fixed(bytes);
-    try std.testing.expectError(error.MetadataTooLarge, StreamReader.init(gpa, &refused, .{ .max_message_metadata_bytes = bytes.len }));
 }
 
 fn expectRefused(table: *const Typed) !void {

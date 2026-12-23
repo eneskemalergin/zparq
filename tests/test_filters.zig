@@ -437,13 +437,6 @@ test "[failure] - [record batch]: a filtered range refuses a repeated page whose
     try std.testing.expectEqual(error.CorruptPage, result);
 }
 
-test "[failure] - [record batch]: a filter refuses an index larger than its byte limit" {
-    var reader = try zparq.openBuffer(gpa, support.fixtures.pruning, .{ .max_index_bytes = 1 });
-    defer reader.deinit();
-    const filter = [_]predicate.Term{.{ .field = 0, .op = .{ .ge = .{ .signed = 1500 } } }};
-    try std.testing.expectError(error.IndexTooLarge, RecordBatchReader.init(gpa, &reader, .{ .fields = &.{0}, .filter = &filter, .max_rows = 500 }));
-}
-
 test "[failure] - [record batch]: le and gt terms refuse NaN and literals of the wrong kind" {
     var reader = try zparq.openBuffer(gpa, support.fixtures.flat_plain, .{});
     defer reader.deinit();

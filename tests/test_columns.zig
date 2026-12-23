@@ -202,27 +202,20 @@ test "[failure] - [columns]: rejects inconsistent row counts before reserving fl
     try std.testing.expectEqual(@as(usize, 4), batch.rowCount());
 }
 
-test "[failure] - [columns]: enforces byte budgets and permits reuse after failure" {
-    var reader = try zparq.openBuffer(gpa, flat_plain, .{ .max_chunk_bytes = 84 });
+test "[failure] - [columns]: a count that the pages do not hold sets little aside, and the batch stays usable" {
+    var reader = try zparq.openBuffer(gpa, flat_plain, .{});
     defer reader.deinit();
-    try std.testing.expectError(error.ChunkTooLarge, reader.readColumn(std.testing.failing_allocator, 0, 1, .{}));
-    reader.options.max_chunk_bytes = 85;
     var batch = try reader.readColumn(gpa, 0, 1, .{});
     defer batch.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 8), batch.rowCount());
-
-    reader.options.max_chunk_bytes = std.math.maxInt(usize);
-    reader.options.max_decode_bytes = 0;
-    try std.testing.expectError(error.DecodeTooLarge, reader.readColumn(std.testing.failing_allocator, 0, 1, .{}));
-    try std.testing.expectError(error.DecodeTooLarge, reader.readColumnInto(gpa, 0, 1, .{}, &batch));
-    reader.options.max_decode_bytes = 256;
-    try std.testing.expectError(error.DecodeTooLarge, reader.readColumn(gpa, 0, 5, .{}));
-    reader.options.max_decode_bytes = 4096;
-    reader.metadata.row_groups[0].num_rows = 1_000_000_000;
-    reader.metadata.row_groups[0].columns[2].num_values = 1_000_000_000;
-    try std.testing.expectError(error.DecodeTooLarge, reader.readColumn(std.testing.failing_allocator, 0, 2, .{ .layout = .dense }));
-    reader.metadata.row_groups[0].num_rows = 8;
-    reader.metadata.row_groups[0].columns[2].num_values = 8;
+    const group = &reader.metadata.row_groups[0];
+    group.num_rows = 1 << 31;
+    group.columns[5].num_values = 1 << 31;
+    var counting: std.testing.FailingAllocator = .init(gpa, .{});
+    try std.testing.expectError(error.Truncated, reader.readColumn(counting.allocator(), 0, 5, .{ .layout = .dense }));
+    try std.testing.expect(counting.allocated_bytes < 16 * 1024 * 1024);
+    try std.testing.expectError(error.Truncated, reader.readColumnInto(gpa, 0, 5, .{}, &batch));
+    group.num_rows = 8;
+    group.columns[5].num_values = 8;
     try reader.readColumnInto(gpa, 0, 5, .{}, &batch);
     try std.testing.expectEqualStrings("hello", batch.byteArray(3));
     try std.testing.expectError(error.OutOfMemory, reader.readColumn(std.testing.failing_allocator, 0, 1, .{}));
@@ -343,22 +336,6 @@ test "[property] - [columns]: a Snappy page too large to hold whole gives its va
     }
 }
 
-test "[integration] - [columns]: file reads obey chunk limits without padding allocations" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = std.testing.io;
-    try tmp.dir.writeFile(io, .{ .sub_path = "flat.parquet", .data = flat_plain });
-    const file = try tmp.dir.openFile(io, "flat.parquet", .{});
-    defer file.close(io);
-    var reader = try zparq.openFile(gpa, io, file, .{ .max_chunk_bytes = 85, .max_decode_bytes = 4096 });
-    defer reader.deinit();
-    var batch = try reader.readColumn(gpa, 0, 1, .{});
-    defer batch.deinit(gpa);
-    try support.expectValues(i32, &.{ 1, -2, 3, -4, 5, -6, 7, -8 }, try batch.values(i32));
-    reader.options.max_chunk_bytes = 84;
-    try std.testing.expectError(error.ChunkTooLarge, reader.readColumnInto(gpa, 0, 1, .{}, &batch));
-}
-
 test "[failure] - [columns]: a file shortened after open fails reads past its new end" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -437,8 +414,8 @@ test "[integration] - [columns]: a parquet-mr 1.2.8 file may end a page in its p
     try std.testing.expectEqual(@as(usize, 2), batch.nullCount());
 }
 
-fn readEveryColumn(allocator: std.mem.Allocator, bytes: []const u8, options: zparq.ReaderOptions) !void {
-    var reader = try zparq.openBuffer(allocator, bytes, options);
+fn readEveryColumn(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var reader = try zparq.openBuffer(allocator, bytes, .{});
     defer reader.deinit();
     var batch: zparq.ColumnChunk = .{};
     defer batch.deinit(allocator);
@@ -449,30 +426,16 @@ fn readEveryColumn(allocator: std.mem.Allocator, bytes: []const u8, options: zpa
     }
 }
 
-test "[failure] - [columns]: budgeted decoding preserves allocation errors and cleanup" {
-    const budget: zparq.ReaderOptions = .{ .max_decode_bytes = 16 * 1024 };
-    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, flat_plain), budget });
-    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, dictionary_v2), budget });
-    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, snappy_v1), budget });
-    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, snappy_v2), budget });
-}
-
-test "[failure] - [Snappy columns]: honors page and decode limits" {
-    const page_bytes = 6 * @sizeOf(i64) + 6;
-    var reader = try zparq.openBuffer(gpa, snappy_v1, .{ .max_uncompressed_page_bytes = page_bytes - 1 });
+test "[unit] - [Snappy columns]: pages of a nullable column have their values and nulls" {
+    var reader = try zparq.openBuffer(gpa, snappy_v1, .{});
     defer reader.deinit();
-    try std.testing.expectError(error.PageTooLarge, reader.readColumn(gpa, 0, 2, .{}));
-    reader.options.max_uncompressed_page_bytes = page_bytes;
-    reader.options.max_decode_bytes = 256;
-    try std.testing.expectError(error.DecodeTooLarge, reader.readColumn(gpa, 0, 2, .{}));
-    reader.options.max_decode_bytes = 4096;
     var batch = try reader.readColumn(gpa, 0, 2, .{});
     defer batch.deinit(gpa);
     try support.expectValues(i64, &.{ 10, 0, -30, 40, 0, 1 << 62, std.math.minInt(i64), 0 }, try batch.values(i64));
 }
 
 test "[integration] - [columns]: dictionary v2 pages preserve nulls across row groups" {
-    var reader = try zparq.openBuffer(gpa, dictionary_v2, .{ .max_decode_bytes = 16 * 1024 });
+    var reader = try zparq.openBuffer(gpa, dictionary_v2, .{});
     defer reader.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -522,8 +485,9 @@ test "[integration] - [columns]: preserves PLAIN bits and verifies page checksum
 }
 
 test "[failure] - [columns]: frees partial state on every allocation failure" {
-    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, flat_plain), zparq.ReaderOptions{} });
-    try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{ @as([]const u8, nested), zparq.ReaderOptions{} });
+    for ([_][]const u8{ flat_plain, nested, dictionary_v2, snappy_v1, snappy_v2 }) |bytes| {
+        try std.testing.checkAllAllocationFailures(gpa, readEveryColumn, .{bytes});
+    }
 }
 
 test "[failure] - [columns]: refuses encrypted, external, unsupported, and mismatched chunks" {
@@ -594,14 +558,6 @@ test "[failure] - [columns]: refuses unknown page types, encodings, and physical
     try std.testing.expectError(error.UnsupportedPhysicalType, physical.readColumn(gpa, 0, 0, .{}));
 }
 
-test "[failure] - [columns]: refuses a footer count past the default decode budget" {
-    var reader = try zparq.openBuffer(gpa, flat_plain, .{});
-    defer reader.deinit();
-    reader.metadata.row_groups[0].num_rows = 1 << 31;
-    reader.metadata.row_groups[0].columns[5].num_values = 1 << 31;
-    try std.testing.expectError(error.DecodeTooLarge, reader.readColumn(std.testing.failing_allocator, 0, 5, .{ .layout = .dense }));
-}
-
 const int32_column: zparq.metadata.Column = .{
     .node = 0,
     .path = &.{"x"},
@@ -664,14 +620,27 @@ fn pageHeader(uncompressed: u8, stored: u8, values: u8, encoding: zparq.Encoding
 
 const one_and_two = [_]u8{ 1, 0, 0, 0, 2, 0, 0, 0 };
 
-test "[unit] - [compression]: decodes a Brotli page under a decode budget that has no room for the codec's own tables" {
+test "[unit] - [compression]: decodes a Brotli page" {
     const stream = [_]u8{ 0x62, 0x00, 0x00, 0x00, 0x54, 0x98, 0x58, 0x01, 0x02, 0x49, 0x01, 0x50, 0x07 };
     const bytes = pageHeader("abab".len, stream.len, 1, .plain) ++ stream;
-    var reader = try openChunk(gpa, &bytes, int32_column, 1, .brotli, .{ .max_decode_bytes = 2048 });
+    var reader = try openChunk(gpa, &bytes, int32_column, 1, .brotli, .{});
     defer reader.deinit();
     var batch = try reader.readColumn(gpa, 0, 0, .{ .layout = .dense });
     defer batch.deinit(gpa);
     try std.testing.expectEqualSlices(u8, "abab", batch.value_bytes.items);
+}
+
+test "[failure] - [compression]: a page that states more bytes than its codec makes of the stored ones is refused before they are set aside" {
+    const two_gib_less_one = [_]u8{ 0xfe, 0xff, 0xff, 0xff, 0x0f };
+    const stored = [_]u8{ 1, 2, 3, 4, 5, 6 };
+    const given = pageHeader(0, stored.len, 1, .plain);
+    const bytes = given[0..3] ++ two_gib_less_one ++ given[4..] ++ stored;
+    for ([_]zparq.Codec{ .snappy, .lz4_raw, .gzip, .zstd, .brotli }) |codec| {
+        var reader = try openChunk(gpa, bytes, int32_column, 1, codec, .{});
+        defer reader.deinit();
+        try std.testing.expectError(error.DecompressedSizeMismatch, reader.readColumn(gpa, 0, 0, .{}));
+        try std.testing.expectEqual(0, reader.scratch.decompressed.capacity);
+    }
 }
 
 test "[unit] - [compression]: a Snappy page body keeps capacity for the page alone" {
@@ -831,7 +800,7 @@ test "[failure] - [data page]: a BYTE_STREAM_SPLIT section of another length tha
     }
 }
 
-test "[unit] - [columns]: a page header with a long bound is read, and refused past the header limit" {
+test "[unit] - [columns]: a page header with a long bound is read" {
     var chunk: std.ArrayList(u8) = .empty;
     defer chunk.deinit(gpa);
     const header = pageHeader(@sizeOf(i32), @sizeOf(i32), 1, .plain);
@@ -851,11 +820,6 @@ test "[unit] - [columns]: a page header with a long bound is read, and refused p
     var cursor = try zparq.ColumnCursor.init(&reader, 0, 0, .{ .max_rows = 4096, .max_output_bytes = 1024 * 1024 });
     defer cursor.deinit();
     try support.expectValues(i32, &.{1}, try (try cursor.next()).?.values(i32));
-    reader.options.max_header_bytes = 64 * 1024;
-    try std.testing.expectError(error.HeaderTooLarge, reader.readColumn(gpa, 0, 0, .{}));
-    cursor.options.max_header_bytes = 64 * 1024;
-    cursor.rewind();
-    try std.testing.expectError(error.HeaderTooLarge, cursor.next());
 }
 
 test "[failure] - [columns]: a page that starts at its chunk's declared end is not read" {

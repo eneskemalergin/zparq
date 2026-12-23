@@ -6,8 +6,13 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-Two changes need action:
+Three changes need action:
 
+- **Remove the options for limits from your code.** zparq refuses no valid file, row, or value for its size, so these options are gone. A program that needs a ceiling on memory passes an allocator that has one, and gets `OutOfMemory`.
+  - `ReaderOptions` loses `max_footer_bytes`, `max_index_bytes`, `max_uncompressed_page_bytes`, `max_header_bytes`, `max_chunk_bytes`, `max_decode_bytes`, and `limits`, whose `max_nesting` is an option of its own.
+  - Cursors and record batches lose `max_stored_page_bytes`, `max_header_bytes`, and `max_decode_bytes`.
+  - `WriterOptions` loses `max_row_groups` and `max_footer_bytes`.
+  - `ipc.StreamReader.init` and `ipc.FileReader.openBuffer` take no options.
 - **Read again the FIXED_LEN_BYTE_ARRAY columns that arrow-rs wrote from Arrow dictionaries.** arrow-rs up to 60.0.0 stored a length before each of their values, and versions 0.1.0 to 0.3.0 of zparq could take those lengths for values, without an error.
 - **Read again, as Arrow data, the files whose lists have no LIST annotation.** The Protocol Buffers writer of parquet-java stores repeated fields so by default. Versions 0.1.0 to 0.3.0 gave the elements in place of the lists where every row had exactly one, and failed with `InvalidMetadata` otherwise.
 
@@ -24,6 +29,9 @@ Two changes need action:
 
 ### Changed
 
+- **Large files and values**: nothing valid is refused for its size any more. Before, the default limits refused the spectral libraries that DIA-NN 2 saves, which have one page for each column.
+  - A record larger than `max_output_bytes` comes in a batch of its own, a value larger than `max_page_bytes` is written on a page of its own, and a row larger than `max_group_bytes` in a row group of its own.
+  - A damaged page that states more bytes than its codec can make of the stored ones fails with `DecompressedSizeMismatch`, before any memory is set aside.
 - **Version 2 pages** (`page_version`): a page that the codec does not make smaller is stored without it, so files of version 2 pages can be a little smaller. DuckDB 2.0.1 fails on empty pages that are compressed with the old LZ4 codec, and reads these.
 
 ### Fixed

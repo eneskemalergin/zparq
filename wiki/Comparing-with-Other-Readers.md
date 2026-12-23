@@ -25,7 +25,7 @@ flowchart TD
 - **Other platforms.** zparq is tested on Linux alone, on x86-64 and under an emulator on ARM64, and the others on many.
 - **An API that does not move.** Before 1.0, any release of zparq may change its API.
 
-What zparq has for it: [memory](Memory-and-Limits) that stays small and has a limit with a name for every part, no thread that you did not start, and values that are [compared with those of other readers](Coverage#how-it-is-checked) on every kind of file it claims to read.
+What zparq has for it: [memory](Memory-and-Limits) that stays small, with a [formula](Memory-and-Limits#cursors-and-record-streams) for every part of it, no thread that you did not start, and values that are [compared with those of other readers](Coverage#how-it-is-checked) on every kind of file it claims to read.
 
 ## Where the values differ
 
@@ -37,7 +37,7 @@ On the 29 flat files of zparq's validation corpus, all seven readers give the va
 - **Milliseconds.** DuckDB returns timestamps that are stored in milliseconds as microseconds: the same times, in another type.
 - **Integers of 8 and 16 bits.** zig-parquet hands them out as Arrow arrays of those types and fills the arrays with 32-bit values, so a program that trusts the type reads wrong numbers.
 - **A FLOAT column against a decimal literal.** The FLOAT nearest to 0.1 is a little larger than the DOUBLE 0.1. PyArrow compares in DOUBLE, so a filter `x > 0.1` returns that row, and zparq does not skip a page that holds it. DuckDB rounds the literal to FLOAT, and leaves the row out.
-- **Pages of 2 GiB.** zparq refuses a page over [its limit](Memory-and-Limits#reading), 64 MiB by default, before it allocates anything. parquet-rs tries to allocate what the page header asks for.
+- **Pages that claim too much.** zparq refuses a page whose header states more bytes than its codec can make of the stored ones, before it allocates anything. parquet-rs tries to allocate what the header asks for.
 
 ## How they are compared
 

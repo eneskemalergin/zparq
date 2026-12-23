@@ -36,7 +36,7 @@
   </picture>
 </p>
 
-zparq is a Zig library that reads and writes Apache Parquet and exchanges Arrow data. You give it the allocator, the file or buffer, and the sink; it opens nothing on its own, starts no threads, and gives every buffer it keeps its own limit. A file it cannot read correctly gets a named error, never plausible values.
+zparq is a Zig library that reads and writes Apache Parquet and exchanges Arrow data. You give it the allocator, the file or buffer, and the sink; it opens nothing on its own, starts no threads, and takes its memory from that allocator. A file it cannot read correctly gets a named error, never plausible values.
 
 Its reads are checked value by value against PyArrow and parquet-rs, two readers that share no decoder, on its test files and on real-world files from several writers. Every file of the Apache parquet-testing corpus keeps the outcome recorded for it against parquet-rs.
 
@@ -45,7 +45,7 @@ Its reads are checked value by value against PyArrow and parquet-rs, two readers
 - **Reads Parquet** from a buffer or an open file: whole column chunks, page-by-page column cursors, or batches of whole records over the fields or single columns you select, nested ones included. An open stream moves to any range of rows, and a Parquet file can lie inside another file, such as a ZIP archive. Statistics and page indexes skip the row groups and pages a filter excludes.
 - **Writes Parquet** from column views, nested Parquet schemas, or Arrow struct arrays: dictionary, delta, and BYTE_STREAM_SPLIT encodings, data pages v1 and v2, Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), and Brotli pages, page checksums, statistics, page indexes, and key-value metadata, with an encoding and a codec of its own for any column.
 - **Exchanges Arrow:** record batches leave as Arrow C Data arrays or an Arrow C stream, struct arrays come in to the record writer, and Arrow IPC streams and files are read and written.
-- **Keeps memory to its limits:** stored pages, headers, decoding, returned output, footer metadata, and buffered row groups each have their own limit, and a record that does not fit fails whole rather than in fragments.
+- **Keeps memory small and refuses no size:** a stream holds the current page of each column and one batch, of a size that you choose. A record, a value, or a row that is larger alone gets a batch, a page, or a row group of its own.
 
 ## Quick start
 

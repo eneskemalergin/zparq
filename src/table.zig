@@ -994,9 +994,6 @@ pub const TableReaderOptions = struct {
     filter: []const records.Term = &.{},
     max_rows: usize = 65_536,
     max_output_bytes: usize = 8 * 1024 * 1024,
-    max_stored_page_bytes: usize = 64 * 1024 * 1024,
-    max_header_bytes: usize = 16 * 1024 * 1024,
-    max_decode_bytes: ?usize = null,
     misfit: ?*[]const u8 = null,
 };
 

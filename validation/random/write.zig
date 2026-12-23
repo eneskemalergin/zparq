@@ -187,7 +187,7 @@ pub fn ipcStream(case: *Case, sink: *Sink, options: writers.WriterOptions) !void
     defer bytes.deinit();
     try ipc.writeSource(case, zparq.ipc.StreamWriter, &bytes.writer);
     var input: std.Io.Reader = .fixed(bytes.written());
-    var stream = try support.streamOf(try zparq.ipc.StreamReader.init(case.gpa, &input, .{}));
+    var stream = try support.streamOf(try zparq.ipc.StreamReader.init(case.gpa, &input));
     defer stream.release.?(&stream);
     try arrays(case, &stream, sink, options);
 }

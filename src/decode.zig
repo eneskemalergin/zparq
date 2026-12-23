@@ -7,8 +7,8 @@
 //! held whole: it is read through a window. The dictionary stays in `Scratch` for the chunk.
 //!
 //! A `PageReader` borrows its reader and keeps the buffers of its chunk from page to page. What one
-//! call alone needs is in `Shared`, which comes with the limits of each call, so that the leaves of
-//! a stream use one set of buffers and one budget.
+//! call alone needs is in `Shared`, which the caller hands over, so that the leaves of a stream use
+//! one set of buffers.
 
 const std = @import("std");
 
@@ -28,10 +28,8 @@ pub const Error = error{
     CorruptPage,
     Truncated,
     InvalidThrift,
-    PageTooLarge,
     PageChecksumMismatch,
     ChunkTooLarge,
-    DecodeTooLarge,
     DictionaryTooLarge,
     UnsupportedEncoding,
     UnsupportedCompression,
@@ -61,10 +59,6 @@ pub const Shared = struct {
         shared.codec.deinit();
         inline for (.{ &shared.header, &shared.stored, &shared.ahead.bytes, &shared.indices, &shared.levels, &shared.bitmap, &shared.temp_bytes, &shared.temp_ends }) |list| list.deinit(allocator);
         shared.* = undefined;
-    }
-
-    pub fn heldBytes(shared: *const Shared) usize {
-        return capacityOf(.{ shared.indices, shared.levels, shared.bitmap, shared.temp_bytes, shared.temp_ends });
     }
 };
 
@@ -105,16 +99,6 @@ pub const Scratch = struct {
         }
     }
 };
-
-fn capacityOf(lists: anytype) usize {
-    var total: usize = 0;
-    inline for (lists) |list| total += list.capacity * @sizeOf(std.meta.Elem(@TypeOf(list.items)));
-    return total;
-}
-
-pub fn batchBytes(batch: *const ColumnChunk) usize {
-    return capacityOf(.{ batch.validity_bits, batch.value_bytes, batch.offsets, batch.bytes, batch.dict_offsets, batch.def_levels, batch.rep_levels });
-}
 
 const Reading = enum { held, streamed, windowed };
 
@@ -1296,13 +1280,6 @@ fn expandBits(values_bits: []u8, base: usize, slots: usize, present: usize, vali
 
 // --- Pages of a chunk ---
 
-pub const Limits = struct {
-    max_stored_page_bytes: usize,
-    max_header_bytes: usize,
-    max_decode_bytes: usize,
-    shared: *Shared,
-};
-
 pub const ReadError = reader_mod.ReadError;
 
 const Chunk = struct {
@@ -1372,12 +1349,8 @@ pub const PageReader = struct {
         if (pages.chunk.total != 0) return error.InvalidMetadata;
         var shared: Shared = .{};
         defer shared.deinit(pages.reader.gpa);
-        const limits: Limits = .{ .max_stored_page_bytes = 0, .max_header_bytes = pages.reader.options.max_header_bytes, .max_decode_bytes = 0, .shared = &shared };
         while (pages.pos < pages.chunk.declared) {
-            const header = pages.readHeader(limits) catch |err| return switch (err) {
-                error.HeaderTooLarge => error.CorruptPage,
-                else => |other| other,
-            };
+            const header = try pages.readHeader(&shared);
             if (header.compressed_size > pages.chunk.end - pages.pos) return error.Truncated;
             if (header.valueCount() != 0) return error.InvalidMetadata;
             pages.pos += header.compressed_size;
@@ -1390,11 +1363,6 @@ pub const PageReader = struct {
         pages.batch.deinit(pages.allocator);
         pages.stored.deinit(allocator);
         pages.* = undefined;
-    }
-
-    pub fn heldBytes(pages: *const PageReader) usize {
-        const scratch = &pages.scratch;
-        return batchBytes(&pages.batch) + capacityOf(.{ scratch.decompressed, scratch.level_bytes, scratch.dict_values, scratch.dict_ends, scratch.dict_map, scratch.previous });
     }
 
     pub fn rewind(pages: *PageReader) void {
@@ -1413,7 +1381,7 @@ pub const PageReader = struct {
         pages.stop_page = 0;
     }
 
-    pub fn seek(pages: *PageReader, limits: Limits, locations: []const metadata.PageLocation, rows: u64, row: u64, end: u64) ReadError!u64 {
+    pub fn seek(pages: *PageReader, shared: *Shared, locations: []const metadata.PageLocation, rows: u64, row: u64, end: u64) ReadError!u64 {
         if (locations.len == 0 or row >= end or end > rows) return error.InvalidMetadata;
         pages.rewind();
         const first_offset: u64 = @intCast(locations[0].offset);
@@ -1427,7 +1395,7 @@ pub const PageReader = struct {
             pages.pos = pages.chunk.start;
             pages.ahead_end = @min(pages.chunk.end, first_offset);
             while (pages.pos < first_offset) {
-                try pages.readPage(limits);
+                try pages.readPage(shared);
                 if (pages.seen_data) return error.CorruptPage;
             }
             if (pages.pos != first_offset) return error.CorruptPage;
@@ -1481,12 +1449,12 @@ pub const PageReader = struct {
         return pages.cursor.left + if (pages.pagesLeft()) @max(pages.remaining, 1) else 0;
     }
 
-    pub fn readWindow(pages: *PageReader, limits: Limits, max_entries: usize) ReadError!void {
+    pub fn readWindow(pages: *PageReader, shared: *Shared, max_entries: usize) ReadError!void {
         pages.batch.clear();
-        _ = try pages.fill(limits, max_entries);
+        _ = try pages.fill(shared, max_entries);
     }
 
-    pub fn fill(pages: *PageReader, limits: Limits, max_entries: usize) ReadError!usize {
+    pub fn fill(pages: *PageReader, shared: *Shared, max_entries: usize) ReadError!usize {
         setColumn(&pages.batch, pages.chunk.column, pages.layout);
         pages.batch.dictionary = pages.dictionary;
         while (pages.cursor.left == 0) {
@@ -1497,10 +1465,10 @@ pub const PageReader = struct {
                 pages.ahead_end = @min(pages.chunk.end, pages.pos +| (std.math.cast(u64, location.compressed_size) orelse 0));
                 pages.next_page += 1;
             }
-            try pages.readPage(limits);
+            try pages.readPage(shared);
         }
         var call: Call = undefined;
-        try call.begin(pages, limits);
+        call.begin(pages, shared);
         return pages.decodeNext(call.ctx, max_entries) catch |err| return call.explain(err);
     }
 
@@ -1514,41 +1482,40 @@ pub const PageReader = struct {
         return n;
     }
 
-    fn readHeader(pages: *PageReader, limits: Limits) ReadError!metadata.PageHeader {
-        const bytes = &limits.shared.header;
-        const limit: usize = @intCast(@min(pages.chunk.end - pages.pos, limits.max_header_bytes));
-        var size: usize = @min(limit, 128);
-        const parsed = while (true) {
+    fn readHeader(pages: *PageReader, shared: *Shared) ReadError!metadata.PageHeader {
+        const bytes = &shared.header;
+        const most: usize = @intCast(pages.chunk.end - pages.pos);
+        var size: usize = @min(most, 128);
+        const parsed = while (true) : (size = @min(most, size *| 2)) {
             try bytes.ensureTotalCapacityPrecise(pages.reader.gpa, size);
             bytes.items.len = size;
-            try pages.readAhead(limits, bytes.items, pages.pos);
-            const result = metadata.parsePageHeader(bytes.items) catch |err| {
-                if (err != error.InvalidThrift or size == limit) return if (size == limits.max_header_bytes) error.HeaderTooLarge else err;
-                size = @min(limit, size *| 2);
+            try pages.readAhead(shared, bytes.items, pages.pos);
+            break metadata.parsePageHeader(bytes.items) catch |err| {
+                if (err != error.Truncated) return err;
+                if (size == most) return error.InvalidThrift;
                 continue;
             };
-            break result;
         };
         pages.pos += parsed.len;
         return parsed.header;
     }
 
-    fn checkTail(pages: *PageReader, limits: Limits) ReadError!void {
+    fn checkTail(pages: *PageReader, shared: *Shared) ReadError!void {
         if (pages.tail_checked or pages.locations.len > 0) return;
         pages.tail_checked = true;
         while (pages.pos < pages.chunk.declared) {
-            const header = try pages.readHeader(limits);
+            const header = try pages.readHeader(shared);
             if (header.compressed_size > pages.chunk.end - pages.pos) return error.Truncated;
             try checkTrailingPage(header);
             pages.pos += header.compressed_size;
         }
     }
 
-    fn readPage(pages: *PageReader, limits: Limits) ReadError!void {
+    fn readPage(pages: *PageReader, shared: *Shared) ReadError!void {
         if (pages.pos == pages.chunk.end or pages.pos >= pages.chunk.declared) return error.Truncated;
-        const header = try pages.readHeader(limits);
-        if (header.compressed_size > limits.max_stored_page_bytes or header.uncompressed_size > pages.reader.options.max_uncompressed_page_bytes) return error.PageTooLarge;
+        const header = try pages.readHeader(shared);
         if (header.compressed_size > pages.chunk.end - pages.pos) return error.Truncated;
+        if (header.uncompressed_size > codec.largestFrom(pages.chunk.compression, header.compressed_size)) return error.DecompressedSizeMismatch;
         const count = header.valueCount();
         if (count > pages.remaining) return error.CorruptPage;
         pages.stored_at = pages.pos;
@@ -1565,13 +1532,13 @@ pub const PageReader = struct {
             _ => return error.UnsupportedPage,
         }
         const reading = pages.readingOf(header);
-        const payload: ?[]const u8 = if (reading == .held) try pages.readPayload(limits, header) else null;
+        const payload: ?[]const u8 = if (reading == .held) try pages.readPayload(shared, header) else null;
         var call: Call = undefined;
-        try call.begin(pages, limits);
+        call.begin(pages, shared);
         call.ctx.reading = reading;
         try call.stored.checkSum(header, payload);
         pages.startPage(call.ctx, header, payload orelse &.{}) catch |err| return call.explain(err);
-        if (count > 0 and pages.remaining == 0) try pages.checkTail(limits);
+        if (count > 0 and pages.remaining == 0) try pages.checkTail(shared);
     }
 
     fn readingOf(pages: *const PageReader, header: metadata.PageHeader) Reading {
@@ -1581,14 +1548,14 @@ pub const PageReader = struct {
         return if (pages.reader.source == .file and header.compressed_size > piece_bytes and !levels_lie_apart) .streamed else .held;
     }
 
-    fn readPayload(pages: *PageReader, limits: Limits, header: metadata.PageHeader) ReadError![]const u8 {
+    fn readPayload(pages: *PageReader, shared: *Shared, header: metadata.PageHeader) ReadError![]const u8 {
         switch (pages.reader.source) {
             .buffer => |bytes| return bytes[@intCast(pages.stored_at)..][0..pages.stored_size],
             .file => {
-                const buffer = pages.payloadBuffer(header, limits);
+                const buffer = pages.payloadBuffer(header, shared);
                 try buffer.ensureTotalCapacityPrecise(pages.reader.gpa, pages.stored_size);
                 buffer.items.len = pages.stored_size;
-                try pages.readAhead(limits, buffer.items, pages.stored_at);
+                try pages.readAhead(shared, buffer.items, pages.stored_at);
                 return buffer.items;
             },
         }
@@ -1614,14 +1581,14 @@ pub const PageReader = struct {
         return std.math.sub(u64, next_row, first_row) catch error.CorruptPage;
     }
 
-    fn payloadBuffer(pages: *PageReader, header: metadata.PageHeader, limits: Limits) *std.ArrayList(u8) {
+    fn payloadBuffer(pages: *PageReader, header: metadata.PageHeader, shared: *Shared) *std.ArrayList(u8) {
         const transient = header.page_type == .dictionary_page or (header.page_type == .data_page and pages.chunk.compression != .uncompressed);
-        return if (transient) &limits.shared.stored else &pages.stored;
+        return if (transient) &shared.stored else &pages.stored;
     }
 
-    fn readAhead(pages: *PageReader, limits: Limits, destination: []u8, offset: u64) reader_mod.ReadError!void {
+    fn readAhead(pages: *PageReader, shared: *Shared, destination: []u8, offset: u64) reader_mod.ReadError!void {
         if (pages.reader.source != .file) return pages.readAt(destination, offset);
-        const ahead = &limits.shared.ahead;
+        const ahead = &shared.ahead;
         const held = ahead.at(offset);
         const taken = @min(held.len, destination.len);
         @memcpy(destination[0..taken], held[0..taken]);
@@ -1692,25 +1659,16 @@ const StoredPage = struct {
 };
 
 const Call = struct {
-    budget: memory.Budget,
-    output: memory.BudgetAllocator,
-    work: memory.BudgetAllocator,
     stored: StoredPage,
     ctx: Context,
 
-    fn begin(call: *Call, pages: *PageReader, limits: Limits) error{DecodeTooLarge}!void {
-        const used = pages.heldBytes() + limits.shared.heldBytes();
-        const limit = @min(pages.reader.options.max_decode_bytes orelse reader_mod.default_column_decode_bytes, limits.max_decode_bytes);
-        if (used > limit) return error.DecodeTooLarge;
-        call.budget = .{ .used = used, .limit = limit };
-        call.output = .{ .backing = pages.allocator, .budget = &call.budget };
-        call.work = .{ .backing = pages.reader.gpa, .budget = &call.budget };
-        call.stored = .{ .pages = pages, .buffer = &limits.shared.stored };
+    fn begin(call: *Call, pages: *PageReader, shared: *Shared) void {
+        call.stored = .{ .pages = pages, .buffer = &shared.stored };
         call.ctx = .{
-            .allocator = call.output.allocator(),
-            .scratch_allocator = call.work.allocator(),
+            .allocator = pages.allocator,
+            .scratch_allocator = pages.reader.gpa,
             .scratch = &pages.scratch,
-            .shared = limits.shared,
+            .shared = shared,
             .column = pages.chunk.column,
             .compression = pages.chunk.compression,
             .borrow_values = pages.borrow_values,
@@ -1719,10 +1677,11 @@ const Call = struct {
     }
 
     fn explain(call: *const Call, err: Error) ReadError {
-        if (call.stored.failure) |failure| return failure;
-        return if (err == error.OutOfMemory and call.budget.denied) error.DecodeTooLarge else err;
+        return call.stored.failure orelse err;
     }
 };
+
+const whole_step = 1024 * 1024;
 
 pub fn readWhole(
     reader: *reader_mod.Reader,
@@ -1745,17 +1704,12 @@ pub fn readWhole(
         .boolean, .int32, .int64, .int96, .float, .double, .byte_array, .fixed_len_byte_array => {},
         _ => return error.UnsupportedPhysicalType,
     }
-    const limits: Limits = .{
-        .max_stored_page_bytes = reader.options.max_uncompressed_page_bytes,
-        .max_header_bytes = reader.options.max_header_bytes,
-        .max_decode_bytes = std.math.maxInt(usize),
-        .shared = &reader.shared,
-    };
     setColumn(&pages.batch, pages.chunk.column, layout);
     var call: Call = undefined;
-    try call.begin(&pages, limits);
-    reserveChunk(call.ctx, &pages.batch, @intCast(pages.chunk.total)) catch |err| return call.explain(err);
-    while (try pages.fill(limits, std.math.maxInt(usize)) != 0) {}
+    call.begin(&pages, &reader.shared);
+    const likely = whole_step +| (pages.chunk.end - pages.chunk.start) *| 4096;
+    reserveChunk(call.ctx, &pages.batch, @intCast(@min(pages.chunk.total, likely))) catch |err| return call.explain(err);
+    while (try pages.fill(&reader.shared, whole_step) != 0) {}
 }
 
 // --- Tests ---
@@ -2281,10 +2235,6 @@ test "[unit] - [dictionary page]: a dictionary stays in one buffer, stored or co
     }
 }
 
-fn testLimits(shared: *Shared) Limits {
-    return .{ .max_stored_page_bytes = 1 << 20, .max_header_bytes = 1 << 10, .max_decode_bytes = 1 << 20, .shared = shared };
-}
-
 test "[unit] - [page reader]: a seek reads the index and dictionary pages before the first location" {
     const writer_mod = @import("writer.zig");
     const index_page_header = [_]u8{ 0x15, 0x02, 0x15, 0x08, 0x15, 0x08, 0x3c, 0x00, 0x00 };
@@ -2315,15 +2265,15 @@ test "[unit] - [page reader]: a seek reads the index and dictionary pages before
 
         var pages = try PageReader.init(&reader, 0, 0);
         defer pages.deinit();
-        const limits = testLimits(&reader.shared);
+        const shared = &reader.shared;
         const locations = [_]metadata.PageLocation{.{ .offset = chunk.data_page_offset + index_page.len, .compressed_size = 0, .first_row = 0 }};
-        try std.testing.expectEqual(@as(u64, 3), try pages.seek(limits, &locations, 8, 3, 8));
-        try pages.readWindow(limits, 8);
+        try std.testing.expectEqual(@as(u64, 3), try pages.seek(shared, &locations, 8, 3, 8));
+        try pages.readWindow(shared, 8);
         try std.testing.expectEqualSlices(u8, values.valueBytes(), pages.batch.valueBytes());
 
         pages.rewind();
         const after_the_data_page = [_]metadata.PageLocation{.{ .offset = @intCast(with_index_page.len), .compressed_size = 0, .first_row = 0 }};
-        try std.testing.expectError(error.CorruptPage, pages.seek(limits, &after_the_data_page, 8, 3, 8));
+        try std.testing.expectError(error.CorruptPage, pages.seek(shared, &after_the_data_page, 8, 3, 8));
     }
 }
 
@@ -2357,7 +2307,7 @@ test "[unit] - [page reader]: a large Snappy page is never held whole, stored or
     defer pages.deinit();
     var read: usize = 0;
     while (pages.pending() > 0) {
-        try pages.readWindow(testLimits(&reader.shared), rows);
+        try pages.readWindow(&reader.shared, rows);
         read += pages.batch.len;
         try std.testing.expect(pages.scratch.decompressed.capacity <= snappy.window_capacity and reader.shared.stored.capacity <= piece_bytes);
     }
@@ -2384,7 +2334,7 @@ test "[unit] - [page reader]: a large Snappy page leaves out the lengths before 
     pages.chunk.column.type_length = 8;
     var read: u64 = 0;
     while (pages.pending() > 0) {
-        try pages.readWindow(testLimits(&reader.shared), 1000);
+        try pages.readWindow(&reader.shared, 1000);
         const values = pages.batch.valueBytes();
         for (0..pages.batch.len) |i| try std.testing.expectEqual(read + i, std.mem.readInt(u64, values[8 * i ..][0..8], .little));
         read += pages.batch.len;

@@ -8,6 +8,7 @@
 const std = @import("std");
 const zparq = @import("zparq");
 
+const Ceiling = @import("ledger.zig").Ceiling;
 const support = @import("support.zig");
 
 const Array = zparq.arrow.Array;
@@ -16,7 +17,8 @@ const Schema = zparq.arrow.Schema;
 const Stream = zparq.arrow.Stream;
 const ipc = zparq.ipc;
 
-const gpa = std.heap.page_allocator;
+var ceiling: Ceiling = .{ .child = std.heap.page_allocator };
+const gpa = ceiling.allocator();
 
 var single_threaded: Io.Threaded = .init_single_threaded;
 var open_files: std.AutoHashMapUnmanaged(*anyopaque, *OpenFile) = .empty;
@@ -52,9 +54,9 @@ const OpenFile = struct {
             return support.streamOf(try zparq.RecordBatchReader.init(gpa, reader, options));
         }
         open.bytes = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
-        if (std.mem.eql(u8, &magic, "ARROW1")) return support.streamOf(try ipc.FileReader.openBuffer(gpa, open.bytes, .{}));
+        if (std.mem.eql(u8, &magic, "ARROW1")) return support.streamOf(try ipc.FileReader.openBuffer(gpa, open.bytes));
         open.input = .fixed(open.bytes);
-        return support.streamOf(try ipc.StreamReader.init(gpa, &open.input, .{}));
+        return support.streamOf(try ipc.StreamReader.init(gpa, &open.input));
     }
 };
 

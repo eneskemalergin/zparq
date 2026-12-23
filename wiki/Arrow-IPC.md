@@ -70,7 +70,7 @@ same as the Parquet file: True
 
 Every message is checked before its arrays are returned: flatbuffer offsets and tables against the metadata, buffer extents against the body, offsets for order and for their end against the data they index, null counts against the validity bitmap, view references against their data buffers, and dictionary indices against the dictionary. A violation is a named error, and no part of the batch is returned. Values are passed on as they are stored: text is not checked for UTF-8, nor a decimal against its precision or a time against the length of a day.
 
-Each message body is one allocation. The arrays of a batch point into it, and it is freed when the last of them is released. The limits on a message's metadata and body are in [Memory and limits](Memory-and-Limits#arrow-ipc).
+Each message body is one allocation. The arrays of a batch point into it, and it is freed when the last of them is released. Memory grows with the bytes that arrive ([Memory and limits](Memory-and-Limits#arrow-ipc)).
 
 ## Dictionaries
 
