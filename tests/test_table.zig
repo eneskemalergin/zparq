@@ -204,8 +204,12 @@ test "[property] - [table writer]: rows of flat columns give their cells, and th
     try expectTables(&.{ Numbers, Texts, Optionals, struct { only: Only } });
 }
 
-test "[property] - [table writer]: rows with lists and structs give their cells, and the file of a RecordWriter" {
-    try expectTables(&.{ Lists, Structs, Deep });
+test "[property] - [table writer]: rows with lists give their cells, and the file of a RecordWriter" {
+    try expectTables(&.{Lists});
+}
+
+test "[property] - [table writer]: rows with structs, and lists of them, give their cells, and the file of a RecordWriter" {
+    try expectTables(&.{ Structs, Deep });
 }
 
 test "[unit] - [table writer]: the schema has the names, the types, and the nulls of the struct" {

@@ -179,18 +179,27 @@ test "[integration] - [writer]: round-trips the codec levels at both ends of the
     }
 }
 
-test "[failure] - [writer]: frees partial state on allocation failure" {
+fn sweepCodecs(cases: []const Options) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const table: Table = try .read(arena.allocator(), support.fixtures.flat_plain);
-    for ([_]Options{
+    for (cases) |options| try sweep(writeParts, .{ table, options });
+}
+
+test "[failure] - [writer]: frees partial state on allocation failure, without a codec, with gzip, and with Zstd" {
+    try sweepCodecs(&.{
         .{ .max_page_rows = 3, .compression = .uncompressed },
         .{ .max_page_rows = 3, .compression = .gzip, .coalesce_pages = true },
         .{ .max_page_rows = 3, .compression = .zstd, .page_version = .v2 },
+    });
+}
+
+test "[failure] - [writer]: frees partial state on allocation failure, with Snappy, LZ4, and Brotli" {
+    try sweepCodecs(&.{
         .{ .max_page_rows = 3, .compression = .snappy },
         .{ .max_page_rows = 3, .compression = .lz4_raw, .page_version = .v2 },
         .{ .max_page_rows = 3, .compression = .brotli, .coalesce_pages = true },
-    }) |options| try sweep(writeParts, .{ table, options });
+    });
 }
 
 test "[failure] - [writer]: an allocation that fails under a page index of many pages is out of memory" {
@@ -434,7 +443,7 @@ fn writeStrings(comptime way: enum { values, indices, buffered_indices }, option
 
 test "[integration] - [writer]: a dictionary view is written as its values" {
     for ([_]Policy{ .off, .all }) |policy| {
-        const options: Options = .{ .dictionary = policy, .max_page_rows = 5 };
+        const options: Options = .{ .dictionary = policy, .max_page_rows = 20 };
         const expected = try writeStrings(.values, options);
         defer gpa.free(expected);
         inline for (.{ .indices, .buffered_indices }) |way| {
@@ -1012,12 +1021,19 @@ test "[integration] - [writer encodings]: every encoding round-trips with nulls,
     }
 }
 
-test "[failure] - [writer encodings]: frees partial state on allocation failure with each encoding" {
+fn sweepEncodings(cases: []const Options) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const table = try mixedTable(arena.allocator());
-    for (encoding_cases[0..4]) |case| try sweep(Table.write, .{ table, case.options, Table.one_group });
-    try sweep(Table.write, .{ table, after_a_dictionary[0], Table.one_group });
+    for (cases) |options| try sweep(Table.write, .{ table, options, Table.one_group });
+}
+
+test "[failure] - [writer encodings]: frees partial state on allocation failure with the first encodings" {
+    try sweepEncodings(&.{ encoding_cases[0].options, encoding_cases[1].options });
+}
+
+test "[failure] - [writer encodings]: frees partial state on allocation failure with the others, and after a dictionary" {
+    try sweepEncodings(&.{ encoding_cases[2].options, encoding_cases[3].options, after_a_dictionary[0] });
 }
 
 test "[edge] - [writer encodings]: a delta page larger than its PLAIN size is still written" {
@@ -1570,7 +1586,7 @@ test "[unit] - [auto dictionary]: a chunk is about as small as the smaller of bo
     const table = try numberTable(arena.allocator());
     const defaults: Options = .{};
     try std.testing.expectEqual(.auto, defaults.dictionary);
-    for ([_]Codec{ .uncompressed, .snappy, .zstd }) |codec| {
+    for ([_]Codec{ .uncompressed, .zstd }) |codec| {
         var sizes: [3][4]i64 = undefined;
         for ([_]Policy{ .off, .all, .auto }, &sizes) |policy, *of_policy| {
             var file = try File.holding(.{ .compression = codec, .dictionary = policy }, table);

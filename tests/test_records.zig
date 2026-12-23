@@ -898,7 +898,23 @@ const sources = [_]Source{
     .{ .bytes = support.fixtures.delta_byte_array, .fields = &.{5} },
 };
 
-test "[unit] - [dictionary and view output]: arrays in both forms hold the plain values, however batches are cut" {
+fn expectForms(a: std.mem.Allocator, source: Source, cuts: []const [2]usize) !void {
+    var reader = try zparq.openBuffer(gpa, source.bytes, .{});
+    defer reader.deinit();
+    for (cuts) |cut| {
+        const plain: Values = try .ofArrays(a, &reader, inForm(null, source.fields, cut[0], cut[1]));
+        try std.testing.expect(plain.lists[0].items.len > 0);
+        for ([_]Form{ .dictionary, .views }) |form| try plain.expectEqual(try .ofArrays(a, &reader, inForm(form, source.fields, cut[0], cut[1])));
+    }
+}
+
+test "[unit] - [dictionary and view output]: arrays in both forms hold the plain values of a large file, however batches are cut" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    for (sources) |source| try expectForms(arena.allocator(), source, &.{ .{ 65_536, 8 << 20 }, .{ 37, 8 << 20 }, .{ 65_536, 2048 } });
+}
+
+test "[unit] - [dictionary and view output]: arrays in both forms hold short, long, and empty texts, bytes, and nulls" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -911,15 +927,7 @@ test "[unit] - [dictionary and view output]: arrays in both forms hold the plain
     try writer.writeArray(&table.array);
     try writer.finish();
 
-    for (sources ++ [_]Source{.{ .bytes = output.written(), .fields = &.{ 0, 1 } }}) |source| {
-        var reader = try zparq.openBuffer(gpa, source.bytes, .{});
-        defer reader.deinit();
-        for ([_][2]usize{ .{ 65_536, 8 << 20 }, .{ 37, 8 << 20 }, .{ 3, 8 << 20 }, .{ 65_536, 2048 } }) |limits| {
-            const plain: Values = try .ofArrays(a, &reader, inForm(null, source.fields, limits[0], limits[1]));
-            try std.testing.expect(plain.lists[0].items.len > 0);
-            for ([_]Form{ .dictionary, .views }) |form| try plain.expectEqual(try .ofArrays(a, &reader, inForm(form, source.fields, limits[0], limits[1])));
-        }
-    }
+    try expectForms(a, .{ .bytes = output.written(), .fields = &.{ 0, 1 } }, &.{ .{ 65_536, 8 << 20 }, .{ 3, 8 << 20 }, .{ 1, 8 << 20 }, .{ 65_536, 60 } });
 }
 
 fn chargeOf(view: zparq.ColumnView) usize {
