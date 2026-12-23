@@ -235,8 +235,8 @@ table.rewind() / table.deinit()
 - `Row` is a struct with a field for each column, which has the field's name. A field may be:
   - an integer of 8, 16, 32, or 64 bits, `f32`, `f64`, or `bool`;
   - `[]const u8`, which is text, or an `enum`, which is stored as the text of its name;
-  - `Binary`, whose `.bytes` are not text, or `[N]u8`, which is a FIXED_LEN_BYTE_ARRAY of `N` bytes, such as a UUID or a hash;
-  - a struct with fields, which is a group of columns, or a slice `[]const T`, which is a list. Both may hold any of these types, to any depth. `ByteList` is the list of `u8`, since `[]const u8` is text;
+  - `types.Binary`, whose `.bytes` are not text, or `[N]u8`, which is a FIXED_LEN_BYTE_ARRAY of `N` bytes, such as a UUID or a hash;
+  - a struct with fields, which is a group of columns, or a slice `[]const T`, which is a list. Both may hold any of these types, to any depth. `types.ByteList` is the list of `u8`, since `[]const u8` is text;
   - `?T` of any of these, which may be null. Any other column is declared as one without nulls.
 - Any other type fails to compile, with a message that names it. So does a packed struct, whose fields share bytes, and a struct that holds itself.
 - `Columns(Row)` is a struct with a slice for each field of `Row`, such as the items of a `std.MultiArrayList`.
@@ -248,7 +248,7 @@ table.rewind() / table.deinit()
 
 `TableReader` reads the columns that `Row` names, in any order, and no others.
 
-- A column fits a field of its own type, and a wider one: an integer with a larger range, or `f64` for `f32`. Dates and times fit the integers that they are stored as, in the unit of the file, which `metadata.SchemaNode.logical_type` names. BYTE_ARRAY columns fit `[]const u8`, `Binary`, and enums, with or without a text annotation. A map is a list of structs with the fields `key` and `value`. A column without a type, which holds nulls alone, fits every optional field.
+- A column fits a field of its own type, and a wider one: an integer with a larger range, or `f64` for `f32`. Dates and times fit the integers that they are stored as, in the unit of the file, which `metadata.SchemaNode.logical_type` names. BYTE_ARRAY columns fit `[]const u8`, `types.Binary`, and enums, with or without a text annotation. A map is a list of structs with the fields `key` and `value`. A column without a type, which holds nulls alone, fits every optional field.
 - A field with a default value may have no column, and then has that value in every row.
 - `next` gives up to 256 rows, and `nextColumns` the same rows as slices of their fields. **Borrows** what they return until the next call. `readAll` gives all rows that are left, and **copies** them with their texts and lists into the memory of `arena`.
 - `TableReaderOptions` are the options of `RecordBatchReaderOptions` that choose rows and the size of a batch. If `misfit` is set, it points to the text that gets the name of the field that an error is about.

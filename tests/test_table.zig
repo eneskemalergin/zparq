@@ -24,9 +24,9 @@ const Point = struct { x: f64, y: ?f32 };
 const Only = enum { one };
 
 const Numbers = struct { a: i8, b: u8, c: i16, d: u16, e: i32, f: u32, g: i64, h: u64, i: f32, j: f64, k: bool, hash: [16]u8 };
-const Texts = struct { @"protein group": []const u8, binary: zparq.Binary, colour: Colour, level: Sparse, only: Only, id: u32 };
-const Optionals = struct { a: ?i8, b: ?u64, c: ?f32, d: ?bool, e: ?[]const u8, f: ?zparq.Binary, g: ?Colour, h: ?[3]u8 };
-const Lists = struct { ids: []const i64, scores: ?[]const ?f32, names: []const []const u8, flags: []const bool, bytes: zparq.ByteList, colours: ?[]const ?Colour, keys: []const [5]u8 };
+const Texts = struct { @"protein group": []const u8, binary: zparq.types.Binary, colour: Colour, level: Sparse, only: Only, id: u32 };
+const Optionals = struct { a: ?i8, b: ?u64, c: ?f32, d: ?bool, e: ?[]const u8, f: ?zparq.types.Binary, g: ?Colour, h: ?[3]u8 };
+const Lists = struct { ids: []const i64, scores: ?[]const ?f32, names: []const []const u8, flags: []const bool, bytes: zparq.types.ByteList, colours: ?[]const ?Colour, keys: []const [5]u8 };
 const Structs = struct { point: Point, maybe: ?Point, points: []const Point, spots: []const ?Point };
 const Deep = struct { id: u32, groups: ?[]const struct { name: ?[]const u8, items: []const struct { tags: ?[]const Colour, at: ?Point, runs: []const []const u16 } } };
 
@@ -38,8 +38,8 @@ fn random(arena: std.mem.Allocator, comptime T: type, prng: std.Random) error{Ou
         1 => try arena.dupe(u8, texts[prng.uintLessThan(usize, texts.len)]),
         else => texts[prng.uintLessThan(usize, texts.len)],
     };
-    if (T == zparq.Binary) return .{ .bytes = "\xff\x00\xc3 bytes that are no text"[0..prng.uintAtMost(usize, 26)] };
-    if (T == zparq.ByteList) return .{ .items = try random(arena, []const u8, prng) };
+    if (T == zparq.types.Binary) return .{ .bytes = "\xff\x00\xc3 bytes that are no text"[0..prng.uintAtMost(usize, 26)] };
+    if (T == zparq.types.ByteList) return .{ .items = try random(arena, []const u8, prng) };
     switch (@typeInfo(T)) {
         .optional => |optional| return if (prng.uintLessThan(u8, 4) == 0) null else try random(arena, optional.child, prng),
         .bool => return prng.boolean(),
@@ -70,11 +70,11 @@ fn expectCell(comptime T: type, value: T, cell: Cell) !void {
         return if (value) |present| expectCell(@TypeOf(present), present, cell);
     }
     try std.testing.expect(!cell.isNull());
-    if (T == zparq.Binary) {
+    if (T == zparq.types.Binary) {
         try std.testing.expectEqualStrings("z", cell.format());
         return std.testing.expectEqualSlices(u8, value.bytes, cell.bytes());
     }
-    if (T == zparq.ByteList) return expectCell([]const i8, @ptrCast(value.items), cell);
+    if (T == zparq.types.ByteList) return expectCell([]const i8, @ptrCast(value.items), cell);
     switch (@typeInfo(T)) {
         .bool => try std.testing.expectEqual(value, cell.boolean()),
         .int, .float, .array => try std.testing.expectEqualSlices(u8, std.mem.asBytes(&value), cell.fixed()),
@@ -305,7 +305,7 @@ test "[failure] - [table writer]: a text that is not UTF-8 is refused, wherever 
     for (options) |each| {
         try std.testing.expectError(error.InvalidBatch, fileOf(Name, &.{ .{ .name = "café" }, .{ .name = wrong } }, each));
         try std.testing.expectError(error.InvalidBatch, fileOf(struct { names: []const []const u8 }, &.{.{ .names = &.{ "a", wrong } }}, each));
-        const file = try fileOf(struct { name: zparq.Binary }, &.{.{ .name = .{ .bytes = wrong } }}, each);
+        const file = try fileOf(struct { name: zparq.types.Binary }, &.{.{ .name = .{ .bytes = wrong } }}, each);
         gpa.free(file);
     }
 }
@@ -385,7 +385,7 @@ test "[unit] - [table reader]: a struct names some columns, in any order, in wid
         maybe: ?i64,
         point: ?struct { y: ?f64, z: f32 = 9, x: f64 },
         list: []const ?i32,
-        names: ?[]const zparq.Binary,
+        names: ?[]const zparq.types.Binary,
         missing: ?[]const u8 = null,
         count: u16 = 12,
         empty: struct { p: bool = true, q: ?f32 = null } = .{},

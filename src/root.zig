@@ -87,6 +87,11 @@ pub const writer = struct {
     pub const TableWriter = table.TableWriter;
 };
 
+pub const types = struct {
+    pub const Binary = table.Binary;
+    pub const ByteList = table.ByteList;
+};
+
 pub const Reader = reader.Reader;
 pub const ReaderOptions = reader.ReaderOptions;
 pub const OpenError = reader.OpenError;
@@ -114,8 +119,6 @@ pub const readRowGroupFields = records.readRowGroupFields;
 pub const TableReader = table.TableReader;
 pub const TableReaderOptions = table.TableReaderOptions;
 pub const TableReadError = table.TableReadError;
-pub const Binary = table.Binary;
-pub const ByteList = table.ByteList;
 pub const Columns = table.Columns;
 
 pub const PhysicalType = metadata_mod.PhysicalType;
