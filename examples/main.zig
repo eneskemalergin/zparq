@@ -167,7 +167,7 @@ fn lookup(gpa: std.mem.Allocator, out: Out, reader: *const zparq.Reader, wanted:
     try out.print("rows={d} ranges={d}\n", .{ count, found.items.len });
 }
 
-fn openMember(init: std.process.Init, archive: std.Io.File, name: []const u8) !zparq.Reader {
+pub fn openMember(init: std.process.Init, archive: std.Io.File, name: []const u8) !zparq.Reader {
     var buffer: [4096]u8 = undefined;
     var input = archive.reader(init.io, &buffer);
     var members = try std.zip.Iterator.init(&input);

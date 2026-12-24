@@ -39,6 +39,7 @@ pub fn build(b: *std.Build) void {
     const examples = b.step("examples", "Build the example programs of the wiki pages against this module");
     for ([_]struct { name: []const u8, root: []const u8 }{
         .{ .name = "examples", .root = "examples/main.zig" },
+        .{ .name = "tables", .root = "examples/tables.zig" },
         .{ .name = "consumer", .root = "validation/consumer/main.zig" },
     }) |program| {
         const exe = b.addExecutable(.{
