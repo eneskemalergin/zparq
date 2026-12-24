@@ -64,30 +64,7 @@ same as the source columns: True
 
 ## Rows of a struct: TableWriter
 
-The shortest way to a file is a struct with a field for each column. This writes two rows with four columns, one of them a list:
-
-```zig
-const Reading = struct {
-    time: i64,
-    sensor: []const u8,
-    temperature: ?f64,
-    peaks: []const f32,
-};
-
-var table: zparq.writer.TableWriter(Reading) = try .init(gpa, &sink.interface, .{});
-defer table.deinit();
-try table.append(.{ .time = 1, .sensor = "north", .temperature = 20.5, .peaks = &.{ 1.5, 2.5 } });
-try table.append(.{ .time = 2, .sensor = "south", .temperature = null, .peaks = &.{} });
-try table.finish();
-```
-
-- An optional field may be null, `[]const u8` is text, an enum is stored as its name, and structs and slices nest to any depth. `docs/api.md` lists the types.
-- A field gives its column its name. A name that Zig would not accept goes in `@"..."`, such as `@"protein group": []const u8`.
-- A program can reuse the memory of a row as soon as the call returns.
-- Rows that are in memory already are written faster as a slice, with `appendSlice(rows)`: it reads them where they lie, without a copy.
-- A program that has its columns already hands them over with `appendColumns`, one slice for each field: `try table.appendColumns(.{ .time = times, .sensor = sensors, .temperature = temperatures, .peaks = peaks })`. This is the fastest way.
-- The options are those of `RecordWriter`, and so is the file.
-- Dates, timestamps, and decimals have no Zig type of their own here. A column that has to say what it means takes a `RecordWriter`.
+The shortest way to a file is a struct with a field for each column. `writer.TableWriter(Row)` takes its rows one by one, as slices, or as slices of their fields, and derives the schema from the struct. The options are those of `RecordWriter`, and so is the file. [Tables of structs](Tables-of-Structs) shows it at work.
 
 ## Column views: Writer
 

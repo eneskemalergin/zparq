@@ -24,6 +24,10 @@ flowchart TB
 
 New here? [Install zparq](Installation), then follow [Getting started](Getting-Started), which reads a file and writes one. If you came with a job, [Recipes](Recipes) probably has the program for it.
 
+**Both ways**
+
+- [Tables of structs](Tables-of-Structs): a struct for the rows, and nothing else to describe. The shortest way to read and to write.
+
 **Read**
 
 - [Reading columns](Reading-Columns): one column, whole or page by page.

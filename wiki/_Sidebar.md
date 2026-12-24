@@ -4,6 +4,7 @@
 
 - [Installation](Installation)
 - [Getting started](Getting-Started)
+- [Tables of structs](Tables-of-Structs)
 - [Recipes](Recipes)
 
 **The file**

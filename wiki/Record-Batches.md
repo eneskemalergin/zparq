@@ -84,32 +84,7 @@ A field that is nested, repeated, or not a byte array fails at `init` with `erro
 
 ## Rows of a struct
 
-A `TableReader` turns the batches into rows of a Zig struct. It finds the columns by the names of the fields, and reads no others:
-
-```zig
-const Reading = struct {
-    sensor: []const u8,
-    time: i64,
-    temperature: ?f64,
-    peaks: []const f32,
-    unit: enum { celsius, kelvin } = .celsius,
-};
-
-var table: zparq.TableReader(Reading) = try .init(gpa, &reader, .{});
-defer table.deinit();
-while (try table.next()) |rows| for (rows) |row| {
-    if (row.temperature) |degrees| try out.print("{s} {d} {d}\n", .{ row.sensor, row.time, degrees });
-};
-```
-
-- **The struct may differ from the file.** Its fields can have another order, and wider types: an `i64` takes a column of `i32`, and an `f64` one of `f32`. A field with a default value, such as `unit`, may be missing in the file.
-- **Nulls** need an optional field. Most writers declare every column nullable, so a plain field such as `time: i64` is accepted, and `next` fails with `error.UnexpectedNull` if a null does come.
-- **The rows are valid until the next call,** with their texts and lists. `readAll(arena)` copies all rows of a small table into memory that you keep.
-- **`nextColumns()`** gives the same rows as one slice for each field: `columns.time` is a `[]const i64`. Numbers without nulls that the file has in the same type are not even copied.
-- **Which field does not fit?** Set the option `misfit` to the address of a `[]const u8`, and it gets the name of the field when `init` or `next` fails.
-- `rows`, `row_groups`, `filter`, and the sizes of a batch work as for a `RecordBatchReader`. `docs/api.md` lists the types.
-
-[Writing files](Writing-Files#rows-of-a-struct-tablewriter) has the other direction, with the same struct.
+A program that knows its columns can have them as rows of a Zig struct, with a `TableReader` in place of the stream. [Tables of structs](Tables-of-Structs) has the whole of it.
 
 ## Memory
 

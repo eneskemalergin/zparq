@@ -1,10 +1,69 @@
 # Getting started
 
-In this walk-through you build a program that opens a Parquet file and prints each column's path, row count, and null count, and then one that writes a file. It takes a project that depends on zparq ([Installation](Installation)). All runs here are made in a copy of the zparq repository, where `zig build examples` builds the programs into `zig-out/bin`.
+In this walk-through you write a table and read it back, both with a struct for its rows, and then open a file whose columns you do not know. It takes a project that depends on zparq ([Installation](Installation)). All runs here are made in a copy of the zparq repository, where `zig build examples` builds the programs into `zig-out/bin`.
+
+## Write a table
+
+A struct says what a row is. Each field becomes a column with its name, and an optional field may be null:
+
+```zig
+const Precursor = struct {
+    Run: []const u8,
+    @"Protein.Group": []const u8,
+    @"Q.Value": f32,
+    @"Precursor.Normalised": f32,
+};
+```
+
+A `TableWriter` takes such rows and a sink to write to, and `finish()` ends the file:
+
+```zig
+const file = try std.Io.Dir.cwd().createFile(init.io, path, .{});
+defer file.close(init.io);
+var buffer: [64 * 1024]u8 = undefined;
+var sink = file.writerStreaming(init.io, &buffer);
+var table: zparq.writer.TableWriter(Precursor) = try .init(init.gpa, &sink.interface, .{});
+defer table.deinit();
+try table.append(.{ .Run = "plasma_01", .@"Protein.Group" = "P02768", .@"Q.Value" = 0.0004, .@"Precursor.Normalised" = 1100 });
+try table.finish();
+```
+
+One of the example programs writes 42 rows in this way, a small report in the form of the search engine DIA-NN:
+
+```console
+$ ./zig-out/bin/tables report zig-out/report.parquet
+$ ./zig-out/bin/examples inspect zig-out/report.parquet
+42 rows in 1 row groups, by zparq version 0.3.0
+Run byte_array zstd bytes=113 nulls=0 dictionary
+Protein.Group byte_array zstd bytes=88 nulls=0
+Q.Value float zstd bytes=92 nulls=0 dictionary
+Precursor.Normalised float zstd bytes=170 nulls=0
+```
+
+The file is a standard one: PyArrow, DuckDB, Polars, and parquet-rs read it to the same values. It is compressed with Zstd unless you ask for something else.
+
+## Read it back
+
+A `TableReader` finds the columns by the names of the fields, in any order, and reads no others. A real report has some 70 to 130 columns, and this reads four of them:
+
+```zig
+var reader = try zparq.openFile(init.gpa, init.io, file, .{});
+defer reader.deinit();
+var precursors: zparq.TableReader(Precursor) = try .init(init.gpa, &reader, .{});
+defer precursors.deinit();
+while (try precursors.next()) |rows| for (rows) |row| {
+    if (row.@"Q.Value" > 0.01) continue;
+    // ...
+};
+```
+
+`next` gives a block of rows, which is valid until the next call. [Tables of structs](Tables-of-Structs) has the program that turns such a report into a table of proteins, and a command that prints the struct for any file you have.
 
 ## Read every column
 
-`main.zig` opens the file named on the command line, reads each leaf column of the first row group into one reusable [`ColumnChunk`](Reading-Columns#the-columnchunk), and prints what it holds:
+Without a struct, the file itself tells what it holds.
+
+This program opens the file named on the command line, reads each leaf column of the first row group into one reusable [`ColumnChunk`](Reading-Columns#the-columnchunk), and prints what it holds:
 
 ```zig
 const std = @import("std");
@@ -56,31 +115,10 @@ items.list.element rows=4 nulls=4
 
 The path names the leaf, the strings inside the list, not the list itself. Its null count is 4 although only two strings are null: the null list, the empty list, and the two null strings are each an entry without a value. [Inside a Parquet file](Inside-a-Parquet-File#levels) shows the six entries those four rows become.
 
-## Write a file
-
-A writer takes the rows, a sink to write to, and `finish()` at the end. This one gets a table of 10,000 rows that the program holds in slices, described as Arrow arrays ([the whole program](Recipes#write-a-table-that-your-program-holds)):
-
-```zig
-var writer = try zparq.writer.RecordWriter.init(init.gpa, &sink.interface, &schema, .{});
-defer writer.deinit();
-try writer.writeArray(&table);
-try writer.setKeyValue("station", "roof");
-try writer.finish();
-```
-
-```console
-$ ./zig-out/bin/examples write zig-out/readings.parquet
-$ ./zig-out/bin/consumer zig-out/readings.parquet
-time rows=10000 nulls=0
-sensor rows=10000 nulls=0
-temperature rows=10000 nulls=200
-```
-
-The file is a standard one: PyArrow, DuckDB, Polars, and parquet-rs read it to the same values.
-
 ## Where next
 
+- [Tables of structs](Tables-of-Structs): what a field can be, and what happens when struct and file differ.
 - [Recipes](Recipes): a program for each common job, such as rows by position, a file inside a ZIP archive, or the rows in Python.
-- [Record batches](Record-Batches): several columns read together as rows, which most programs want.
+- [Record batches](Record-Batches): several columns read together, when the program does not know them beforehand.
 - [Filters and pruning](Filters-and-Pruning): skipping row groups and pages that a filter rules out.
 - [Writing files](Writing-Files): the four writers, and which one takes what you have.

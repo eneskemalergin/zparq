@@ -43,6 +43,7 @@ Its reads are checked value by value against PyArrow and parquet-rs, two readers
 ## What it does
 
 - **Reads Parquet** from a buffer or an open file: whole column chunks, page-by-page column cursors, or batches of whole records over the fields or single columns you select, nested ones included. An open stream moves to any range of rows, and a Parquet file can lie inside another file, such as a ZIP archive. Statistics and page indexes skip the row groups and pages a filter excludes.
+- **Reads and writes rows of a Zig struct,** with the lists and structs inside them, so that a program describes its table once.
 - **Writes Parquet** from column views, nested Parquet schemas, or Arrow struct arrays: dictionary, delta, and BYTE_STREAM_SPLIT encodings, data pages v1 and v2, Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), and Brotli pages, page checksums, statistics, page indexes, and key-value metadata, with an encoding and a codec of its own for any column.
 - **Exchanges Arrow:** record batches leave as Arrow C Data arrays or an Arrow C stream, struct arrays come in to the record writer, and Arrow IPC streams and files are read and written.
 - **Keeps memory small and refuses no size:** a stream holds the current page of each column and one batch, of a size that you choose. A record, a value, or a row that is larger alone gets a batch, a page, or a row group of its own.
@@ -80,7 +81,27 @@ exe.root_module.addImport("zparq", zparq.module("zparq"));
 
 ## Example
 
-Print the path, row count, and null count of each leaf column in the first row group:
+A struct says what a row is, and zparq derives the columns from it. This writes a table and reads it back:
+
+```zig
+const Reading = struct { time: i64, sensor: []const u8, temperature: ?f64 };
+
+var writer: zparq.writer.TableWriter(Reading) = try .init(gpa, &sink.interface, .{});
+defer writer.deinit();
+try writer.append(.{ .time = 1, .sensor = "north", .temperature = 20.5 });
+try writer.append(.{ .time = 2, .sensor = "south", .temperature = null });
+try writer.finish();
+
+var reader = try zparq.openFile(gpa, io, file, .{});
+defer reader.deinit();
+var table: zparq.TableReader(Reading) = try .init(gpa, &reader, .{});
+defer table.deinit();
+while (try table.next()) |rows| for (rows) |row| {
+    std.debug.print("{s} {?d}\n", .{ row.sensor, row.temperature });
+};
+```
+
+[Tables of structs](wiki/Tables-of-Structs.md) has complete programs, one of which prints the struct for any Parquet file. Without a struct, a file tells what it holds. This prints the path, row count, and null count of each leaf column in the first row group:
 
 ```zig
 const std = @import("std");
@@ -112,7 +133,7 @@ This is `validation/consumer/main.zig`, which the validation suite builds agains
 
 The [wiki](wiki/Home.md) has a program for each common job, and follows a file from its bytes to Arrow arrays and back. Every program and every output in it was run on the repository's test files:
 
-- **Start:** [Installation](wiki/Installation.md), [Getting started](wiki/Getting-Started.md), [Recipes](wiki/Recipes.md), [Inside a Parquet file](wiki/Inside-a-Parquet-File.md)
+- **Start:** [Installation](wiki/Installation.md), [Getting started](wiki/Getting-Started.md), [Tables of structs](wiki/Tables-of-Structs.md), [Recipes](wiki/Recipes.md), [Inside a Parquet file](wiki/Inside-a-Parquet-File.md)
 - **Read:** [Reading columns](wiki/Reading-Columns.md), [Record batches](wiki/Record-Batches.md), [Rows by range](wiki/Rows-by-Range.md), [Filters and pruning](wiki/Filters-and-Pruning.md)
 - **Write:** [Writing files](wiki/Writing-Files.md), [Codecs and encodings](wiki/Codecs-and-Encodings.md), [Metadata and statistics](wiki/Metadata-and-Statistics.md)
 - **Exchange:** [Arrow exchange](wiki/Arrow-Exchange.md), [Arrow IPC](wiki/Arrow-IPC.md)

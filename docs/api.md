@@ -254,7 +254,7 @@ table.rewind() / table.deinit()
 - `TableReaderOptions` are the options of `RecordBatchReaderOptions` that choose rows and the size of a batch. If `misfit` is set, it points to the text that gets the name of the field that an error is about.
 - **Fails with** `NoSuchColumn` or `TypeMismatch` at `init`, and later with `UnexpectedNull` for a null in a field that is not optional, or `UnknownName` for a text that is no name of the enum.
 
-See [Record batches](../wiki/Record-Batches.md#rows-of-a-struct) and [Writing files](../wiki/Writing-Files.md#rows-of-a-struct-tablewriter).
+See [Tables of structs](../wiki/Tables-of-Structs.md).
 
 ## Arrow
 
