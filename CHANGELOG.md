@@ -38,6 +38,7 @@ Three changes need action:
 
 - **Lists without an annotation** (`readRowGroup`, `RecordBatchReader`): a repeated field outside a LIST or a MAP is a list, and so is a column that has the older annotation LIST beside one that zparq does not know, such as FINITE_VECTOR.
 - **Fixed-width bytes stored with lengths**: a FIXED_LEN_BYTE_ARRAY column whose pages hold a length before each value gives the values without the lengths, whatever the encoding of the page.
+- **Empty arrays in Arrow IPC** (`ipc.StreamReader`, `ipc.FileReader`): a text or list array without entries may come without its offsets, as some writers send it. Before, reading it failed with `InvalidArray`.
 - **Damaged dictionary pages**: a dictionary page of fixed-width values that holds more than its entries fails with `CorruptPage`. Before, zparq ignored the rest. Eight zero bytes stay allowed, since fastparquet 0.0.6 to 0.6.3 wrote them after every dictionary.
 
 ## [0.3.0] - 2026-12-17

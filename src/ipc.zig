@@ -287,7 +287,7 @@ const ArrayOwner = struct {
     }
 };
 
-const no_views: [arrow.view_bytes]u8 align(8) = @splat(0);
+const no_slots: [arrow.view_bytes]u8 align(8) = @splat(0);
 
 const BatchCursor = struct {
     owner: *ArrayOwner,
@@ -343,7 +343,7 @@ const BatchCursor = struct {
                 cursor.variadic += 1;
                 if (count > cursor.batch.buffers.len - cursor.buffer) return error.InvalidStream;
                 const sizes = try arena.alloc(i64, count);
-                try buffers.append(arena, if (length == 0) &no_views else views.ptr);
+                try buffers.append(arena, if (length == 0) &no_slots else views.ptr);
                 for (sizes) |*size| {
                     const data = try cursor.takeBuffer();
                     size.* = @intCast(data.len);
@@ -407,7 +407,11 @@ const BatchCursor = struct {
     }
 
     fn takeOffsets(cursor: *BatchCursor, length: usize, wide: bool) ReadError!struct { *const anyopaque, usize } {
-        const bytes = try cursor.takeSlots(length + 1, if (wide) 8 else 4);
+        const width: usize = if (wide) 8 else 4;
+        const given = try cursor.takeBuffer();
+        if (length == 0 and given.len == 0) return .{ &no_slots, 0 };
+        if (given.len / width <= length) return error.InvalidArray;
+        const bytes = given[0 .. (length + 1) * width];
         const span = if (wide) arrow.spanOf(u64, std.mem.bytesAsSlice(u64, bytes)) else arrow.spanOf(u32, std.mem.bytesAsSlice(u32, bytes));
         return .{ bytes.ptr, (span orelse return error.InvalidArray)[1] };
     }

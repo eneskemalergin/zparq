@@ -333,6 +333,26 @@ test "[edge] - [Arrow IPC]: a stream with no batches reads as an empty stream" {
     try std.testing.expectEqual(@as(usize, 0), try readRows(gpa, output.written()));
 }
 
+test "[edge] - [Arrow IPC]: empty arrays whose writer left out their offsets are read" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const element: *Typed = try .make(a, "i", "element", 0, &.{}, .{});
+    for ([_][*:0]const u8{ "u", "U", "+l", "+L" }, [_]i64{ 4, 8, 4, 8 }) |format, width| {
+        const children: []const *Typed = if (format[0] == '+') &.{element} else &.{};
+        const table: *Typed = try .table(a, 0, &.{try .make(a, format, "field", 0, &.{}, .{ .children = children })});
+        var output: std.Io.Writer.Allocating = .init(a);
+        var writer: StreamWriter = try .init(gpa, &output.writer, &table.schema, .{});
+        defer writer.deinit();
+        try writer.writeArray(&table.array);
+        try writer.finish();
+        const bare = try a.dupe(u8, output.written());
+        const no_validity_then_offsets = std.mem.asBytes(&[_]i64{ 0, 0, 0, width });
+        @memset(bare[std.mem.indexOf(u8, bare, no_validity_then_offsets).?..][0..no_validity_then_offsets.len], 0);
+        try std.testing.expectEqualSlices(u8, output.written(), try rewriteIpc(a, bare));
+    }
+}
+
 fn damageStream(stream: []const u8, start: usize, end: usize) !void {
     const damaged = try gpa.dupe(u8, stream);
     defer gpa.free(damaged);
