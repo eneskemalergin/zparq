@@ -19,8 +19,3 @@ perf.data.old
 *.swp
 .vscode/
 .idea/
-
-# Local-only paths
-/.claude/
-/plan/
-/AGENTS.md

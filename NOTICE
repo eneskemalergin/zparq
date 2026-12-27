@@ -16,6 +16,12 @@ are licensed under CC BY-SA 4.0 as well, not under the Apache License; they are 
 the library, and the assets/ directory is not part of the Zig package. The material is provided as
 is, without warranties, as the license states.
 
+== JetBrains Mono (SIL Open Font License 1.1), assets/fonts/ ==
+
+The font files are by the JetBrains Mono Project Authors, https://github.com/JetBrains/JetBrainsMono.
+The license is in assets/fonts/OFL.txt. The scripts that draw the figures use them. They are not
+part of the Zig package.
+
 == snappy (BSD 3-clause), src/snappy.zig ==
 
 The Snappy encoder makes the choices of snappy 1.2.2, https://github.com/google/snappy, and the

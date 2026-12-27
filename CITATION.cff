@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use zparq in your work, please cite it."
+title: "zparq: Apache Parquet and Arrow in Zig"
+type: software
+abstract: "zparq is a Zig library that reads and writes Apache Parquet files and exchanges data through the Arrow C Data interface and Arrow IPC. It works with rows of Zig structs, with single columns, and with batches of rows, on one thread and in memory that does not grow with the length of a file."
+version: 0.4.0
+date-released: 2026-12-26
+authors:
+  - family-names: "Ergin"
+    given-names: "Enes K."
+    orcid: "https://orcid.org/0000-0001-9810-7399"
+license: "Apache-2.0"
+repository-code: "https://github.com/eneskemalergin/zparq"
+keywords:
+  - parquet
+  - arrow
+  - arrow-ipc
+  - columnar-format
+  - zig
