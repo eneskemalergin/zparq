@@ -34,12 +34,13 @@ runs:
         name="zig-${target}-${VERSION}"
         tarball="${RUNNER_TEMP}/${name}.tar.xz"
         # Community mirrors first, in random order, as ziglang.org asks of CI; ziglang.org itself is
-        # the last resort. The pinned checksum decides, so any source is safe.
+        # the last resort. The pinned checksum decides, so any source is safe. One that does not answer
+        # within 5 seconds, or sends less than 1 MB/s for 10, is left for the next.
         mirrors="$(curl -fsS --max-time 10 https://ziglang.org/download/community-mirrors.txt || true)"
         sources="$(printf '%s\n' "${mirrors}" | awk 'NF' | shuf)"
         while read -r base; do
           [ -n "${base}" ] || continue
-          if curl -fsSL --max-time 120 -o "${tarball}" "${base}/${name}.tar.xz?source=zparq-ci" &&
+          if curl -fsSL --connect-timeout 5 --speed-limit 1000000 --speed-time 10 --max-time 120 -o "${tarball}" "${base}/${name}.tar.xz?source=zparq-ci" &&
             echo "${sha}  ${tarball}" | sha256sum --check --status; then
             echo "Zig ${VERSION} from ${base}"
             break
