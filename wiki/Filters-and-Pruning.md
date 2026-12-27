@@ -1,6 +1,6 @@
 # Filters and pruning
 
-A filter decides what a `RecordBatchReader` reads, not which rows it returns. zparq skips the row groups whose statistics rule the filter out, and the pages whose page index does, then returns every row of what is left. Dropping the rows that do not match is the caller's job.
+A filter tells a `RecordBatchReader` what it can skip. zparq skips row groups and pages whose statistics show that no row can match, and returns all rows of the others. The result therefore still has rows that do not match, and your program has to check each one.
 
 ```zig
 const terms = [_]zparq.predicate.Term{.{ .field = 0, .op = .{ .between = .{ .lo = .{ .signed = lo }, .hi = .{ .signed = hi } } } }};
@@ -10,7 +10,7 @@ defer stream.deinit();
 
 ## What a filter skips
 
-For each row group, zparq asks the statistics first, then the page index:
+zparq checks the statistics of each row group first, then the page index:
 
 ```mermaid
 flowchart TD
@@ -21,9 +21,9 @@ flowchart TD
     D -->|"no, or no index"| F["read the page"]
 ```
 
-<p align="center"><sub><b>Figure 1.</b> The order of the checks. A row group the statistics exclude is never opened, and a page the index excludes is never read in any selected leaf.</sub></p>
+<p align="center"><sub><b>Figure 1.</b> A row group that is excluded is not read at all. An excluded page is skipped in every selected column, not only in the filtered one.</sub></p>
 
-`pruning.parquet` holds the ids 0 to 2999 in order, in three row groups whose `id` pages hold 256 rows each, and 232 for the last page of a group ([Inside a Parquet file](Inside-a-Parquet-File#the-layout) draws them). The example program prints each batch the filtered stream returns, then how many rows came back and how many of those are in the range:
+`pruning.parquet` holds the ids 0 to 2999 in order, in three row groups whose `id` pages hold 256 rows each, and 232 for the last page of a group ([Inside a Parquet file](Inside-a-Parquet-File#the-layout) draws them). This run asks for ids from 2500 to 2600, and prints each batch, the number of rows returned, and how many of them match:
 
 ```console
 $ ./zig-out/bin/examples filter tests/data/pruning.parquet 2500 2600
@@ -40,7 +40,7 @@ returned=512 matching=101
 </p>
 <p align="center"><sub><b>Figure 2.</b> Row groups 0 and 1 end below 2500, so their statistics exclude the range. In row group 2 only the two amber pages can hold an id from 2500 to 2600, so the stream returns their 512 rows.</sub></p>
 
-The same filter on the range 250 to 349 reads row group 0 only, and in it the two pages that cover the range:
+Ids from 250 to 349 are in two pages of row group 0:
 
 ```console
 $ ./zig-out/bin/examples filter tests/data/pruning.parquet 250 349
@@ -48,11 +48,11 @@ rows=512 ids 0 to 511
 returned=512 matching=100
 ```
 
-Within a row group, a page that the page index excludes is skipped in every selected leaf, not only in the filtered one. Each leaf starts its ranges at their first row, so a filtered field need not be selected.
+The column that you filter on does not have to be one of the columns that you read.
 
 ## Terms
 
-A filter is a list of terms, all of which must hold. Each term names one column that has a single value per row:
+A filter is a list of terms, and a row matches when all of them are true. Each term names a column with a single value per row:
 
 - `.field` takes the index of a flat top-level field (`reader.fieldIndex`).
 - `.column` takes the index of a leaf column (`reader.findColumn`), which may lie inside structs. `.{ .column = reader.findColumn("point.x").?, .op = .is_not_null }` tests `point.x`.
@@ -62,7 +62,11 @@ A term with both or neither fails with `error.InvalidPredicate`, and a column in
 - `eq`, `lt`, `le`, `gt`, and `ge` compare with one value. `between` takes an inclusive `lo` and `hi`.
 - `is_null` and `is_not_null` take no value and work on a column of any type. A column inside a null struct is null.
 
-Values are physical. An integer compares exactly with an integer leaf: a non-negative `.signed` literal on an unsigned leaf, and an in-range `.unsigned` literal on a signed leaf, compare by value. A literal outside the leaf's range fails with `InvalidPredicate`. A float compares with a FLOAT or DOUBLE leaf. On a FLOAT leaf the filter keeps the rows that match the literal in double precision, and those that match it rounded to single precision, because query engines differ in which of the two they test. Bytes compare in unsigned byte order with a `BYTE_ARRAY` leaf, and their slice must outlive the stream.
+Literals are compared with the physical values:
+
+- **Integers:** `.signed` and `.unsigned` both work on any integer column, as long as the number fits its range. Otherwise `init` fails with `InvalidPredicate`.
+- **Floats:** `.float` works on FLOAT and DOUBLE. On a FLOAT column, zparq keeps rows that match either the literal itself or the literal rounded to single precision, because query engines disagree on which one to test.
+- **Bytes:** `.bytes` works on BYTE_ARRAY and compares unsigned bytes. The slice must outlive the stream.
 
 `init` refuses a term it cannot use:
 
@@ -70,18 +74,16 @@ Values are physical. An integer compares exactly with an integer leaf: a non-neg
 - `UnsupportedPredicate`: a comparison on a BOOLEAN, INT96, or FIXED_LEN_BYTE_ARRAY leaf, on a DECIMAL byte array, or with a NaN literal, and any term on a column inside a list or map, or whose `.field` is a group.
 - `ColumnOutOfRange`: a field index out of range.
 
-The ColumnIndex of each filtered field is read first, and each selected leaf's OffsetIndex when its row group is first reached. A location must start inside its chunk, and its rows must lie inside the row group, or the call fails with `InvalidMetadata`.
-
 ## When nothing is skipped
 
-Pruning only leaves out data that cannot match. Where the file says too little, zparq reads:
+zparq skips only what the file proves to be irrelevant. In these cases it reads more:
 
-- A minimum and maximum decide only when the footer gives the column's order as TYPE_DEFINED, or as IEEE 754 total order on a FLOAT or DOUBLE column. Null counts decide `is_null`, `is_not_null`, and a span that holds only nulls, whatever the order.
-- Each missing piece only stops its own kind of pruning. Without statistics, a row group is read. Without a ColumnIndex or an OffsetIndex for the filtered field, every page of the remaining row groups is read. A file with neither is read in full.
-- Minimum and maximum act as bounds, so a truncated bound stays valid. A NaN bound prunes nothing on its side, except under IEEE 754 total order, where a NaN minimum and maximum mean every non-null value is NaN, so no comparison matches the span.
-- A selected field without an OffsetIndex, beside a filtered field that has one, reads its chunk from the start and drops the rows before each range. It reads more, and returns the same rows as the other fields.
+- **No column order.** Bounds count only if the footer states how the column was compared: in the order that the format defines for the type (`TYPE_ORDER`), or in IEEE 754 total order for FLOAT and DOUBLE. Old files lack this. Null counts are used in any case.
+- **No statistics or no index.** Without statistics, no row group is skipped. Without a page index for the filtered column, no page is.
+- **NaN as a bound.** Such a bound is ignored. The exception is IEEE 754 total order, where NaN as both bounds means that every value is NaN, so no comparison matches.
+- **A selected column without an OffsetIndex.** zparq reads it from the start of the column chunk and drops the rows that the filter excludes.
 
 ## Where next
 
-- [Record batches](Record-Batches): the batch rules a filtered stream keeps, such as never spanning two row ranges unless `gather` is set.
-- [Metadata and statistics](Metadata-and-Statistics#the-page-index): the statistics and page index zparq writes, which make its own files prunable.
+- [Rows by range](Rows-by-Range#finding-the-rows-first): use a filter to find rows, then read the other columns only there.
+- [Metadata and statistics](Metadata-and-Statistics#the-page-index): the statistics and page index that zparq writes.

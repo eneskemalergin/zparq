@@ -1,8 +1,8 @@
 # Rows by range
 
-A program often knows which rows it wants before it opens the file: the 20 readings around an event, the rows that an index names, one spectrum of thousands. `RecordBatchReader` reads such rows by their numbers, and with a page index it reads only the pages that hold them.
+Sometimes you know which rows you want: the 20 readings around an event, one spectrum of thousands, or rows that an index points to. `RecordBatchReader` reads rows by their position. If the file has a page index, it reads only the pages with those rows.
 
-A `RowRange` is the rows of one row group from `start` up to `end`, which is not included. The option `rows` opens a stream over ranges, and `selectRows` moves an open stream to others, so a program that looks up many places of a file opens one stream. Here `places` is a list of row groups and first rows:
+A `RowRange` names the rows of one row group from `start` up to, but not including, `end`. Pass ranges to the option `rows`, or call `selectRows` to move an open stream to other ranges. For many lookups in one file, open one stream and move it, because it keeps its buffers. Here `places` is a list of row groups and first rows:
 
 ```zig
 var stream = try zparq.RecordBatchReader.init(gpa, reader, .{ .rows = &.{} });
@@ -16,7 +16,7 @@ for (places) |place| {
 }
 ```
 
-Rows are counted in their row group. The recipe [Read rows by their position](Recipes#read-rows-by-their-position) turns a position in the whole file into ranges:
+Positions count from the start of the row group. The recipe [Read rows by their position](Recipes#read-rows-by-their-position) converts positions in the whole file:
 
 ```console
 $ ./zig-out/bin/examples rows tests/data/pruning.parquet 997 1003
@@ -41,20 +41,20 @@ $ ./zig-out/bin/examples rows tests/data/pruning.parquet 997 1003
 
 The run above selects `id` and `name`. Besides the footer and the offset indexes of the two columns, it reads their four pages, 7,660 of the file's 76,862 bytes.
 
-- **With an OffsetIndex,** a range starts at the page that holds its first row, and ends at the page that holds its last. zparq writes that index by default ([Metadata and statistics](Metadata-and-Statistics#the-page-index)).
-- **Without one,** the column chunk is read from its start to the range, and the rows before the range are decoded and dropped.
-- **Ranges in rising order** unpack each page once: a range that starts later in the page that is open reads on in it. A chunk's dictionary is kept while the ranges stay in the chunk.
+- **With an OffsetIndex,** zparq reads from the page with the first row to the page with the last. It writes this index by default ([Metadata and statistics](Metadata-and-Statistics#the-page-index)).
+- **Without one,** it reads the column chunk from its start, and decodes and drops the rows before the range.
+- **Sorted ranges are cheaper.** Two ranges in the same page decompress it only once if they come in order. The dictionary of a column chunk is kept while the ranges stay within the chunk.
 
 ## The rules
 
-- The ranges are read in the order given, and a batch never spans two of them, unless [`gather`](#many-short-ranges) is set. They may overlap, go back, or be empty.
-- The fields and the filter stay as they were given to `init`. A filter narrows the ranges.
+- Ranges are read in the order given, and each one starts a new batch, unless [`gather`](#many-short-ranges) is set. They can overlap, go backwards, or be empty.
+- `selectRows` keeps the columns and the filter given to `init`. A filter narrows the ranges further.
 - A range outside its row group fails with `error.RowOutOfRange` and leaves the stream as it was. After any other error, `selectRows` makes the stream usable again, as `rewind` does.
-- `rows` and `row_groups` exclude each other: setting both fails with `error.InvalidOptions`.
+- Setting both `rows` and `row_groups` fails with `error.InvalidOptions`.
 
 ## Finding the rows first
 
-When the numbers of the rows are not known, but a value in one column names them, read that column alone, note the ranges that match, and read the other columns only there. `batchRange()` gives the rows that the last batch from `next`, `nextArray`, or `nextArrow` holds. A filter skips pages, so counting the rows of the batches would not tell:
+If you know a value but not the rows, read that one column first, note where it matches, and then read the other columns only there. `batchRange()` tells you which rows the last batch has. You cannot count them yourself, because a filter skips pages:
 
 ```zig
 var keys = try zparq.RecordBatchReader.init(gpa, reader, .{ .fields = &.{key}, .filter = &equal });
@@ -73,18 +73,17 @@ while (try keys.next()) |batch| {
 }
 ```
 
-Matches that follow each other become one range here, so a run of a thousand equal keys is one range and not a thousand. The recipe [Find the rows with a key](Recipes#find-the-rows-with-a-key) has the whole function.
+The code merges neighboring matches into one range. The recipe [Find the rows with a key](Recipes#find-the-rows-with-a-key) has the whole function.
 
 ## Many short ranges
 
-Each range has batches of its own, so ten thousand single rows are ten thousand batches. With `gather` a batch is filled from as many ranges as fit:
+Every range starts a new batch, so ten thousand single rows make ten thousand batches. With `gather`, zparq fills each batch from as many ranges as fit:
 
 ```zig
 var stream = try zparq.RecordBatchReader.init(gpa, reader, .{ .fields = &fields, .rows = found.items, .gather = true });
 defer stream.deinit();
 ```
 
-- A batch holds the rows of ranges that follow each other in one row group, in order. A range that goes back, or one of another row group, starts a new batch.
-- With a filter, the ranges are those that the filter leaves.
-- `batchRange()` then gives the first and the last row of the batch, and other rows may lie between them.
-- Each column drops the unwanted rows as it decodes a page, and skips the pages without wanted rows when it has an OffsetIndex.
+- A range that goes backwards, or lies in another row group, still starts a new batch.
+- `gather` also joins the ranges that a filter leaves.
+- `batchRange()` then spans the whole batch, which can have gaps between its rows.

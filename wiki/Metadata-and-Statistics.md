@@ -1,22 +1,22 @@
 # Metadata and statistics
 
-A Parquet file says more about itself than its schema: pairs of text that a program stores with it, the order of its rows, and for each part of each column the smallest and largest value. Readers trust the last two to save a sort or to skip what they do not need, so what stands there has to be right.
+Besides the schema, a Parquet file can store key-value pairs, the sort order of its rows, and the smallest and largest value of each part of a column. Readers rely on the last two to avoid sorting and to skip data, so wrong entries lead to wrong results.
 
 ## Key-value metadata
 
-`setKeyValue(key, value)` stores a pair of strings in the footer, on every writer. Formats built on Parquet keep their own facts there, and `reader.metadata.key_value_metadata` gives them back.
+Every writer has `setKeyValue(key, value)`, which stores a pair of strings in the footer. Formats built on Parquet use such pairs for their own metadata. Read them from `reader.metadata.key_value_metadata`.
 
-- Call it any time before `finish`, so a value can be one that only the written rows give, such as a count. A second value for a key replaces the first, and a null value stores the key alone.
-- Both strings are copied. They must be UTF-8, or the call fails with `error.InvalidOptions`.
-- zparq writes no pair of its own. PyArrow stores an Arrow schema under `ARROW:schema`, and gives the columns that it names the types that it says. Do not copy that pair to a file whose columns have other types: a column of plain numbers would come back as whatever the old file had under that name.
+- You can call it at any time before `finish`, for example with a count that you know only at the end. A second value for a key replaces the first.
+- Both strings are copied, and must be valid UTF-8.
+- When you copy a file, leave out the key `ARROW:schema`. PyArrow stores its own schema there and trusts it over the types of the columns, so an outdated one changes how your columns are read.
 
 ## The order of the rows
 
-`sorting_columns` declares in each row group the columns that your rows are sorted by, each by its leaf index, with `descending` and `nulls_first`. The writer does not check it, and readers may rely on it. `reader.metadata.row_groups[g].sorting_columns` has what a file declares.
+If your rows are sorted, name the columns in the option `sorting_columns`, each by its leaf index, with `descending` and `nulls_first`. zparq does not check the order. For an existing file, look at `reader.metadata.row_groups[g].sorting_columns`.
 
 ## Statistics
 
-With the defaults (`statistics`), every column chunk carries its null count, for floats its NaN count, and, when the column has an order, its minimum and its maximum, each if it fits `max_bound_bytes`. PyArrow sees them like this in a file that zparq wrote:
+By default, zparq stores the number of nulls and the smallest and largest value of every column chunk, and for floats the number of NaNs. PyArrow shows them for a small file:
 
 ```console
 $ ./zig-out/bin/examples copy tests/data/flat_plain.parquet zig-out/copy.parquet
@@ -27,27 +27,24 @@ i64 ZSTD PLAIN/RLE min -9223372036854775808 max 4611686018427387904 nulls 2
 s ZSTD PLAIN/RLE min  max été nulls 2
 ```
 
-The largest string is `été`, not the longest one of `x`: bytes compare as unsigned numbers, and `é` starts with the byte `0xC3`, above `x` (`0x78`). Each type has its own order:
+The largest string is `été`, although the column also has `zz` and a long run of `x`. Strings are compared byte by byte, and `é` starts with the byte `0xC3`, which is larger than any ASCII letter. The other types:
 
 - Integers compare as signed or unsigned, by their logical type, and decimals as signed numbers.
 - FLOAT, DOUBLE, and FLOAT16 columns use the IEEE 754 total order, so -0.0 sorts below +0.0. Their bounds leave NaN out, and only when every value is NaN are they the smallest and largest NaN.
-- Text and other bytes compare byte by byte, unsigned.
-- INT96 columns have no order. They carry null counts only.
+- INT96 columns have no defined order, so they get null counts only.
 
 ## The page index
 
-Each column chunk of an ordered type also gets a ColumnIndex, with the bounds of each page, and an OffsetIndex, with the place of each page and the row it starts with (`page_index`). They stand after the last row group, so a reader can load them without the pages. zparq's own [filters](Filters-and-Pruning) and [ranges](Rows-by-Range) use both.
+The page index lets a reader skip single pages. It has two parts for each column chunk: a ColumnIndex with the bounds of each page, and an OffsetIndex with the position and the first row of each page. zparq writes both by default (`page_index`), and its [filters](Filters-and-Pruning) and [row ranges](Rows-by-Range) use them. INT96 columns get neither.
 
-An OffsetIndex names the row that each page starts with, so a page of a repeated leaf holds whole records: it ends at the last record that fits its limits, and a record that alone exceeds them gets a page of its own. Data page v2 requires the same. Only with `page_index` off and v1 pages do the limits split a long record.
-
-INT96 chunks get neither index.
+Because an index entry names a row, every page has to start with a new row. A row of a list column that is larger than a page therefore gets a page of its own.
 
 ## Long bounds
 
-A column of long texts has long bounds, twice for every page. `truncate_bounds` cuts BYTE_ARRAY bounds longer than that many bytes. The minimum keeps a prefix, and the maximum keeps a prefix with its last byte raised, so every value still lies between them. A bound that was cut is marked inexact.
+In a column of long texts, two full values per page make the index large. The option `truncate_bounds` sets a maximum length in bytes for BYTE_ARRAY bounds. A minimum is cut to a prefix. A maximum is cut and its last byte increased, so that all values still lie within the bounds. Both are marked as inexact.
 
-- Bounds of a STRING, ENUM, or JSON column are cut between two characters, and the maximum's last character is raised to the next one, so they are text as well.
-- A bound that has no shorter one is kept whole and exact, such as a maximum whose prefix is all `0xff` bytes, or a text whose first character is longer than the limit.
-- Decimals and values of a fixed size are never cut.
+- Strings are cut between two characters, so the bounds are still valid UTF-8.
+- A bound that cannot be shortened, such as a maximum of only `0xff` bytes, is kept whole.
+- Decimals and fixed-length values are never cut.
 
-A bound still longer than `max_bound_bytes` is left out. Its chunk then has no ColumnIndex but keeps its OffsetIndex.
+A bound that is still longer than `max_bound_bytes` (4,096 by default) is left out, and the column chunk then has no ColumnIndex.

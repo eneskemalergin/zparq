@@ -1,6 +1,6 @@
 # Writing files
 
-Pick the writer by the shape of the data you hold. Each one writes standard Parquet, which PyArrow, DuckDB, and parquet-rs read back to the same values; zparq's validation suite checks that.
+zparq has four writers, one for each form that your data may have. They write the same kind of file:
 
 | Writer           | Takes               | Row group ends |
 | ---------------- | ------------------- | -------------- |
@@ -9,7 +9,7 @@ Pick the writer by the shape of the data you hold. Each one writes standard Parq
 | `RecordWriter`   | Arrow struct arrays | at a row limit |
 | `TableWriter`    | rows of a struct    | at a row limit |
 
-All but `Writer` also end a group at a byte limit and on `flush()`. All four write to a `*std.Io.Writer` that they borrow until `deinit`, and each ends with a `finish()` that writes the footer.
+Every writer but `Writer` also ends a row group at a byte limit and on `flush()`. All of them write to a `*std.Io.Writer` that must stay valid until `deinit`. Call `finish()` at the end, which writes the footer. Without it, the file is not valid.
 
 ```mermaid
 flowchart LR
@@ -22,11 +22,11 @@ flowchart LR
     R --> F
 ```
 
-<p align="center"><sub><b>Figure 1.</b> The writers and what each takes. Each writes its row groups to the same file layout.</sub></p>
+<p align="center"><sub><b>Figure 1.</b> A <code>TableWriter</code> is a <code>RecordWriter</code> that derives its schema from a struct.</sub></p>
 
 ## A first file
 
-The example program reads three columns of `flat_plain.parquet` and writes them to a file with Zstd pages in data page v2 format:
+This example copies three columns of `flat_plain.parquet` with the lowest-level writer. It describes the columns first:
 
 ```zig
 const fields = [_]zparq.writer.Field{
@@ -36,7 +36,7 @@ const fields = [_]zparq.writer.Field{
 };
 ```
 
-Each column was read whole, with `readColumnInto`, and has a `ColumnView` over its batch. The writer takes the views of one row group at once:
+The program has read each column with `readColumnInto`. It passes a `ColumnView` of each one to the writer, which writes them as one row group:
 
 ```zig
 var writer = try zparq.writer.Writer.init(gpa, &sink.interface, &fields, .{ .compression = .zstd, .page_version = .v2 });
@@ -45,7 +45,7 @@ try writer.writeBatch(&views);
 try writer.finish();
 ```
 
-PyArrow 25.0.1 reads the file back. `examples/read_copy.py` prints the footer's `created_by`, each column's codec, encodings, and statistics, and whether the values equal the source's:
+PyArrow reads the result. `examples/read_copy.py` prints what the footer says about each column, and compares the values with the source:
 
 ```console
 $ ./zig-out/bin/examples copy tests/data/flat_plain.parquet zig-out/copy.parquet
@@ -58,33 +58,33 @@ s ZSTD PLAIN/RLE min  max été nulls 2
 same as the source columns: True
 ```
 
-- `created_by` names the release that wrote the file. Apart from that standard field, the file holds no zparq-specific metadata.
-- Every column is PLAIN, because no value in this small file repeats enough for a dictionary to pay ([Options](#options)). A column with one would name `RLE_DICTIONARY` as well. `RLE` is the encoding of the levels.
-- The string column's minimum is the empty string and its maximum is `été`, not the run of `x`. Byte arrays compare as unsigned bytes, and `é` starts with the byte `0xC3`, above `x` (`0x78`).
+- `created_by` is the only trace of zparq in the file.
+- All columns are PLAIN, because a dictionary would not make this small file smaller. `RLE` is the encoding of the nulls.
+- [Metadata and statistics](Metadata-and-Statistics#statistics) explains the bounds, such as why `été` is the largest string.
 
 ## Rows of a struct: TableWriter
 
-The shortest way to a file is a struct with a field for each column. `writer.TableWriter(Row)` takes its rows one by one, as slices, or as slices of their fields, and derives the schema from the struct. The options are those of `RecordWriter`, and so is the file. [Tables of structs](Tables-of-Structs) shows it at work.
+If your rows are Zig structs, use `writer.TableWriter(Row)`. It takes them one by one, as slices, or as one slice per field, and derives the schema from the struct. [Tables of structs](Tables-of-Structs) shows how.
 
 ## Column views: Writer
 
-`Writer.init(allocator, sink, fields, options)` borrows the field list until `deinit`. Each `Field` has a name and a physical type. It can also set a `type_length` for FIXED_LEN_BYTE_ARRAY, a `nullable` flag (default `true`), and `utf8`, which requires valid UTF-8 bytes in a BYTE_ARRAY. `init` writes the leading `PAR1` at once.
+`Writer.init(allocator, sink, fields, options)` takes a list of fields, which must stay valid until `deinit`. A `Field` has a `name` and a `physical_type`. Set `type_length` for FIXED_LEN_BYTE_ARRAY, `nullable` to `false` for a required column, and `utf8` for strings, which are then checked.
 
-- `writeBatch(views)` writes one row group from aligned views. An empty batch adds no group, and an empty file is still valid.
-- For more control, call `beginRowGroup(rows)`, then `appendColumn(view)` for each column, then `endColumn()` after exactly `rows` rows. Appends borrow their input only during the call, and pages are written as they fill. A dictionary-encoded chunk holds its pages until its dictionary is final ([Options](#options)).
-- Nested schemas and logical annotations use `initSchema` with a flattened Parquet schema, and `appendLeaf(&batch)` once per leaf. Batches hold complete root records, the rows of the table with everything nested in them, in [spaced layout](Reading-Columns#the-columnchunk): one value slot for each row or list element, null or not. `max_page_rows` bounds the level entries of a page, which [ends at a record](Metadata-and-Statistics#the-page-index). This path does not coalesce appends.
+- `writeBatch(views)` writes one row group from views of equal length. A batch without rows writes nothing, and a file without rows is valid.
+- To write a row group in pieces, call `beginRowGroup(rows)`. Then, for each column, call `appendColumn(view)` one or more times, and `endColumn()` once all of its rows are in. You can reuse the input after each call.
+- For nested columns or logical types, open the writer with `initSchema` and a Parquet schema, and pass each leaf column with `appendLeaf(&batch)`. The batch must have complete records in the [spaced layout](Reading-Columns#the-columnchunk). `docs/api.md` lists the fields to fill in.
 
 ## Small batches: BufferedWriter
 
-`BufferedWriter` adds small aligned batches to the open row group and encodes them during the call, so the caller can reuse its input at once. It ends a group when the group reaches its row or byte limit ([Memory and limits](Memory-and-Limits#writers)), or when `flush()` is called. A single row over the byte limit gets a group of its own.
+`BufferedWriter` collects small batches into row groups of a useful size. It encodes each batch during the call, so you can reuse the input right away. A row group ends when it reaches the row or byte limit ([Memory and limits](Memory-and-Limits#writers)), or when you call `flush()`.
 
-Nested batches and those in dense layout, which leaves the nulls out, are refused, and the views must have equal lengths. `flush()` emits a partial group without finalizing the file. The wrapper owns its inner writer, so call its methods, not the inner writer's.
+The views of a batch must have equal lengths. Nested columns and the dense layout are not supported.
 
 ## From Arrow: RecordWriter
 
-`writer.RecordWriter.init(allocator, sink, schema, options)` derives the Parquet schema from an Arrow struct schema, nesting included, and copies it, so the schema can be released after the call. `writeArray(array)` adds the root records of a struct array to the open row group and encodes them during the call. `writeStream(stream)` consumes an Arrow C stream of the same shape, such as `arrow.exportRecordStream` of a `RecordBatchReader`.
+`writer.RecordWriter.init(allocator, sink, schema, options)` takes an Arrow struct schema, which can be nested. `writeArray(array)` writes the rows of a struct array with that schema, and `writeStream(stream)` all arrays of an Arrow C stream. You can release the schema after `init`, and an array after the call.
 
-The arrays can lie over memory that your program already has. `examples/main.zig` describes three rows of an id and a list of numbers this way, a schema and then the values:
+An Arrow array is only a description of memory, so you can point one at data that your program already has. This example describes three rows with an id and a list of numbers, first the schema and then the values:
 
 ```zig
 var id: arrow.Schema = .{ .name = "id", .format = "l" };
@@ -105,7 +105,7 @@ var columns = [_]*arrow.Array{ &id_array, &list_array };
 const rows: arrow.Array = .{ .length = 3, .n_buffers = 1, .buffers = &.{null}, .n_children = 2, .children = &columns };
 ```
 
-Row `i` of the list has the values from `offsets[i]` to `offsets[i + 1]`, so the second row has none. The first buffer of an array says which rows are null, and null in its place means that none is. `rows` is a struct array with one child for each column, and a `RecordWriter` takes it as it is:
+Row `i` of the list has the values from `offsets[i]` up to `offsets[i + 1]`, so the second row is empty. The first buffer of an array marks the rows that are null. A null pointer there means that no row is. `rows` is a struct array with one child per column, which is what `RecordWriter` takes:
 
 ```zig
 var writer = try zparq.writer.RecordWriter.init(init.gpa, &sink.interface, &schema, .{ .writer = .{ .compression = .snappy } });
@@ -122,9 +122,9 @@ $ python3 -c "import pyarrow.parquet as pq; print(*pq.read_table('zig-out/lists.
 {'id': 3, 'numbers': [3.5, 4.5, 5.5]}
 ```
 
-`writeArray` returns when the rows are in the row group, so the same arrays can carry the next rows. A field of the schema may hold nulls when its `flags` are 2.
+To allow nulls in a field, set its `flags` to 2.
 
-A row group ends at its root-record or byte limit, whichever comes first, and a record never spans two groups. `flush()` ends the current group early. The file does not depend on how the records are spread over the arrays. Peak memory grows with the compressed size of a group ([Memory and limits](Memory-and-Limits#writers)).
+A row group ends at a number of rows or bytes ([Memory and limits](Memory-and-Limits#writers)), or when you call `flush()`. How you split the rows into arrays does not affect the file.
 
 | Arrow      | Physical             | Annotation       |
 | ---------- | -------------------- | ---------------- |
@@ -154,20 +154,20 @@ A row group ends at its root-record or byte limit, whichever comes first, and a 
 | `vu`       | BYTE_ARRAY           | STRING           |
 | `vz`       | BYTE_ARRAY           | none             |
 | `w:N`      | FIXED_LEN_BYTE_ARRAY | none             |
-| `d:P,S`    | FIXED_LEN_BYTE_ARRAY | DECIMAL(P S)     |
+| `d:P,S`    | FIXED_LEN_BYTE_ARRAY | DECIMAL     |
 | `+s`       | group                | none             |
 | `+l`       | group                | LIST             |
 | `+L`       | group                | LIST             |
 | `+m`       | group                | MAP              |
 
-- `d:P,S`, with a precision P from 1 to 38, becomes DECIMAL with precision P and scale S, in the narrowest fixed-length array that holds P digits. `+l` and `+L` become the standard three-level LIST, and `+m` a MAP whose key is not null.
-- A child with Arrow's nullable flag becomes OPTIONAL. A null in a required child fails with `error.InvalidArray`.
-- A timestamp with any zone is written as UTC-adjusted, and its zone name is not stored. Times are written as UTC-adjusted.
+- `d:P,S` is a decimal with a precision P from 1 to 38 and a scale S. It is stored in the smallest number of bytes that fits P digits.
+- A field with Arrow's nullable flag becomes OPTIONAL. A null in any other field fails with `error.InvalidArray`.
+- Parquet cannot store the name of a time zone. A timestamp with a zone is marked as adjusted to UTC, and so are times of day.
 - Dictionary arrays, null arrays, and every other format fail at `init` with `error.UnsupportedType`.
 
 ## Options
 
-The defaults suit most files. What can be set, and where it is explained:
+The defaults suit most files. The other pages explain what you can change:
 
 - [Codecs and encodings](Codecs-and-Encodings): the codec, the dictionaries, the encodings, and settings of one column.
 - [Metadata and statistics](Metadata-and-Statistics): key-value pairs, the order of the rows, statistics, and the page index.
@@ -187,10 +187,9 @@ stateDiagram-v2
 
 <p align="center"><sub><b>Figure 2.</b> The states of a <code>Writer</code>. A <code>RecordWriter</code> moves to Failed on any error.</sub></p>
 
-- `finish()` writes the footer and flushes the sink. It cannot be repeated. It is not an fsync: durability, and removing a half-written file, are the caller's job.
+- `finish()` writes the footer and flushes the sink. It does not call `fsync`. If writing fails, removing the unfinished file is up to you.
 - `deinit()` frees memory and never writes.
-- `Writer`: an error that `appendColumn` finds before a column's bytes are emitted, such as invalid UTF-8, leaves the writer usable. An error once encoding or emission has started leaves it failed: every later call fails, and the file has no footer. `writeBatch` fails the writer on any error after its row group begins.
-- `BufferedWriter`: a rejected shape, a null in a required column, or invalid UTF-8 keeps the rows already buffered. An allocation failure, a row too large for its group, or an emission error leaves it failed.
-- `RecordWriter`: any error leaves it failed, and the file has no footer.
+- `Writer` and `BufferedWriter` check the input of a call before they use it. If it is invalid, such as a string that is not UTF-8, the call fails and the writer stays usable. Any later error ends the writer: all further calls fail, and the file gets no footer. In `Writer.writeBatch`, invalid input in one column also ends the writer, because the row group has already begun.
+- `RecordWriter` is unusable after any error.
 
-Before 1.0, a minor version may change the bytes zparq writes, its encodings or defaults, but never so that other readers stop reading back the same values.
+Until 1.0, a new version of zparq can choose other encodings or defaults, so the same rows can give a different file. The values stay the same.

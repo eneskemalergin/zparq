@@ -1,32 +1,34 @@
 # Recipes
 
-A program for each common job, to copy into your own. Each is a function of `examples/main.zig`, which `zig build examples` compiles, run here on a file of `tests/data` or on one that an earlier recipe wrote.
+Short programs for common jobs, to copy into your own. They are functions in `examples/main.zig`, which `zig build examples` compiles. The runs use files from `tests/data`, or files that an earlier recipe has written.
 
 [What is in a file](#what-is-in-a-file) | [Write your own table](#write-a-table-that-your-program-holds) | [Add up a column](#add-up-a-column) | [Rows by position](#read-rows-by-their-position) | [Rows by a key](#find-the-rows-with-a-key) | [In a ZIP archive](#open-a-file-inside-a-zip-archive) | [From a pipe](#read-a-file-from-a-pipe) | [Merge or rewrite](#merge-files-or-make-one-smaller) | [From Python](#hand-the-rows-to-python)
 
-Where they appear, `Out` stands for `*std.Io.Writer`, the place that the results are printed to, and `init` for the `std.process.Init` that `main` receives.
+In the code, `Out` is `*std.Io.Writer`, and `init` is the `std.process.Init` that `main` receives.
 
 ## What is in a file
 
-The footer of a Parquet file names its columns, and says for each how it is stored. Opening a file reads the footer alone, and no row:
+The footer of a file lists its columns and how each one is stored. Opening a file reads only the footer:
 
 ```zig
 fn inspect(out: Out, reader: *const zparq.Reader) !void {
     const file = reader.metadata;
-    try out.print("{d} rows in {d} row groups, by {s}\n", .{ file.num_rows, file.row_groups.len, file.created_by orelse "an unnamed writer" });
+    try out.print("{d} rows in {d} row group{s}, by {s}\n", .{ file.num_rows, file.row_groups.len, if (file.row_groups.len == 1) "" else "s", file.created_by orelse "an unnamed writer" });
     for (file.key_value_metadata) |pair| try out.print("{s}: {d} bytes\n", .{ pair.key, if (pair.value) |value| value.len else 0 });
     for (file.columns, 0..) |column, index| {
         var bytes: i64 = 0;
         var nulls: i64 = 0;
         var dictionary = false;
+        var codec: zparq.Codec = .uncompressed;
         for (file.row_groups) |group| {
             const chunk = group.columns[index];
+            codec = chunk.codec;
             bytes += chunk.total_compressed_size;
             dictionary = dictionary or chunk.encodings.has(.rle_dictionary);
             if (chunk.statistics) |statistics| nulls += statistics.null_count orelse 0;
         }
         for (column.path, 0..) |part, i| try out.print("{s}{s}", .{ if (i == 0) "" else ".", part });
-        try out.print(" {t} {t} bytes={d} nulls={d}{s}\n", .{ column.physical_type, file.row_groups[0].columns[index].codec, bytes, nulls, if (dictionary) " dictionary" else "" });
+        try out.print(" {t} {t} bytes={d} nulls={d}{s}\n", .{ column.physical_type, codec, bytes, nulls, if (dictionary) " dictionary" else "" });
     }
 }
 ```
@@ -40,11 +42,11 @@ name byte_array uncompressed bytes=26214 nulls=0
 tags.list.element int32 uncompressed bytes=12690 nulls=923
 ```
 
-The bytes are those in the file, after compression. A writer may leave the statistics out, and then no nulls are counted here.
+`bytes` is the size in the file, after compression. The null counts come from the statistics, so they are 0 if the writer stored none.
 
 ## Write a table that your program holds
 
-`RecordWriter` takes Arrow arrays, and an Arrow array is a few pointers into memory that you already have. This program holds 10,000 readings of four sensors in slices. A timestamp is an `i64`, a string is a range of one long run of bytes, and a bitmap says which temperatures are missing:
+If your data is already in slices, one per column, describe them as Arrow arrays and pass them to a `RecordWriter`. This also gives you types that a Zig struct does not have yet, such as timestamps. The program has 10,000 readings of four sensors. The strings are stored back to back with their offsets, and a bitmap marks the missing temperatures:
 
 ```zig
 var time_field: arrow.Schema = .{ .name = "time", .format = "tsu:UTC" };
@@ -59,7 +61,7 @@ var columns = [_]*arrow.Array{ &time_array, &sensor_array, &temperature_array };
 const table: arrow.Array = .{ .length = count, .n_buffers = 1, .buffers = &.{null}, .n_children = columns.len, .children = &columns };
 ```
 
-Nothing is copied until `writeArray`, which encodes the rows before it returns, so the same slices can hold the next ones:
+`writeArray` encodes the rows before it returns, so you can fill the same slices with new rows and call it again:
 
 ```zig
 var writer = try zparq.writer.RecordWriter.init(init.gpa, &sink.interface, &schema, .{});
@@ -72,18 +74,18 @@ try writer.finish();
 ```console
 $ ./zig-out/bin/examples write zig-out/readings.parquet
 $ ./zig-out/bin/examples inspect zig-out/readings.parquet
-10000 rows in 1 row groups, by zparq version 0.4.0
+10000 rows in 1 row group, by zparq version 0.4.0
 station: 4 bytes
 time int64 zstd bytes=33997 nulls=0
 sensor byte_array zstd bytes=180 nulls=0 dictionary
 temperature double zstd bytes=1543 nulls=200 dictionary
 ```
 
-`time.ptr`, `name_ends.ptr`, and the others stay yours. The format strings are Arrow's: `tsu:UTC` is a timestamp in microseconds, `u` is text, and `g` a double ([Writing files](Writing-Files#from-arrow-recordwriter) lists them). A column of plain numbers without Arrow around it goes through [`Writer`](Writing-Files#column-views-writer).
+The format strings are defined by Arrow: `tsu:UTC` is a timestamp in microseconds, `u` a string, and `g` a double. [Writing files](Writing-Files#from-arrow-recordwriter) lists them all.
 
 ## Add up a column
 
-A cursor decodes one column a page at a time, and its memory does not grow with the file. The slot of a null row holds zero, so the sum needs no test:
+A cursor reads one column page by page, so the size of the file does not matter. Null rows have the value 0, which does not change the sum:
 
 ```zig
 fn sum(out: Out, reader: *const zparq.Reader, name: []const u8) !void {
@@ -110,11 +112,11 @@ $ ./zig-out/bin/examples sum tests/data/pruning.parquet key
 rows=3000 nulls=423 sum=37771
 ```
 
-`values` gives the numbers of a page as one slice. Those of a column without nulls in the PLAIN encoding are read where they lie in the page, without a copy ([Reading columns](Reading-Columns#page-by-page)).
+[Reading columns](Reading-Columns#page-by-page) has more on cursors.
 
 ## Read rows by their position
 
-zparq numbers rows within their row group. This function turns positions in the whole file into ranges of its row groups, and reads two columns there:
+zparq counts rows from the start of each row group. This function converts positions in the whole file, and reads two columns there:
 
 ```zig
 fn printRows(gpa: std.mem.Allocator, out: Out, reader: *const zparq.Reader, first: u64, end: u64) !void {
@@ -135,7 +137,7 @@ fn printRows(gpa: std.mem.Allocator, out: Out, reader: *const zparq.Reader, firs
 }
 ```
 
-Rows 997 to 1002 lie in two row groups:
+Rows 997 to 1002 are in two row groups:
 
 ```console
 $ ./zig-out/bin/examples rows tests/data/pruning.parquet 997 1003
@@ -147,11 +149,11 @@ $ ./zig-out/bin/examples rows tests/data/pruning.parquet 997 1003
 1002 n1002
 ```
 
-With a page index, only the pages that hold these rows are read ([Rows by range](Rows-by-Range)).
+If the file has a page index, zparq reads only the pages with these rows ([Rows by range](Rows-by-Range)).
 
 ## Find the rows with a key
 
-A filter skips the row groups and pages that cannot hold the key, by their smallest and largest values. What is left still holds other rows, so the program looks at each key itself. It does so in that column alone, and reads the other columns only where a row was found:
+This takes two passes. The first reads only the key column, with a filter that skips pages without the key, and notes the matching rows. The second reads the other columns, and only those rows:
 
 ```zig
 fn lookup(gpa: std.mem.Allocator, out: Out, reader: *const zparq.Reader, wanted: i32) !void {
@@ -177,7 +179,8 @@ fn lookup(gpa: std.mem.Allocator, out: Out, reader: *const zparq.Reader, wanted:
     var count: usize = 0;
     while (try stream.next()) |batch| {
         const ids = try batch.columns[0].values(i64);
-        for ([_]usize{ 0, batch.rows - 1 }) |i| try out.print("{d} {s}\n", .{ ids[i], batch.columns[1].byteArray(i) });
+        const last = batch.rows - 1;
+        try out.print("{d} {s} to {d} {s}\n", .{ ids[0], batch.columns[1].byteArray(0), ids[last], batch.columns[1].byteArray(last) });
         count += batch.rows;
     }
     try out.print("rows={d} ranges={d}\n", .{ count, found.items.len });
@@ -186,16 +189,15 @@ fn lookup(gpa: std.mem.Allocator, out: Out, reader: *const zparq.Reader, wanted:
 
 ```console
 $ ./zig-out/bin/examples lookup tests/data/pruning.parquet 12
-1200 n1200
-1299 n1299
+1200 n1200 to 1299 n1299
 rows=89 ranges=12
 ```
 
-Eleven rows between the first and the last have a null key, so the 89 rows lie in 12 ranges. `gather` puts them into one batch, and without it each range would come as a batch of its own.
+Rows with a null key split the matches into 12 ranges. With `gather`, all 89 rows come in one batch.
 
 ## Open a file inside a ZIP archive
 
-Some formats keep their Parquet files in a ZIP archive, stored without compression, so that a program can read them in place. The archive says where a member starts: a header of a fixed size, the name, some extra bytes, and then the content. `openFileRegion` takes it from there:
+Some formats are a ZIP archive with uncompressed Parquet files inside, such as [mzPeak](https://github.com/HUPO-PSI/mzPeak). You can read those without extracting them. Find where the content of the file starts in the archive, and pass the position to `openFileRegion`:
 
 ```zig
 fn openMember(init: std.process.Init, archive: std.Io.File, name: []const u8) !zparq.Reader {
@@ -217,18 +219,18 @@ fn openMember(init: std.process.Init, archive: std.Io.File, name: []const u8) !z
 ```console
 $ zip -q -0 -j zig-out/archive.zip zig-out/readings.parquet
 $ ./zig-out/bin/examples member zig-out/archive.zip readings.parquet
-10000 rows in 1 row groups, by zparq version 0.4.0
+10000 rows in 1 row group, by zparq version 0.4.0
 station: 4 bytes
 time int64 zstd bytes=33997 nulls=0
 sensor byte_array zstd bytes=180 nulls=0 dictionary
 temperature double zstd bytes=1543 nulls=200 dictionary
 ```
 
-The `Reader` reads the archive's file at an offset. It works like any other reader, with cursors, filters, and ranges.
+The result is an ordinary `Reader`.
 
 ## Read a file from a pipe
 
-The footer that says where everything is stands at the end of a Parquet file, so a reader needs the end before it can decode the first column. What comes from a pipe or from the network therefore goes into memory first, and `openBuffer` opens it there:
+The footer is at the end of a Parquet file, so nothing can be decoded before all of it has arrived. Read the input into memory and open it with `openBuffer`:
 
 ```zig
 fn inspectInput(init: std.process.Init, out: Out) !void {
@@ -244,14 +246,14 @@ fn inspectInput(init: std.process.Init, out: Out) !void {
 
 ```console
 $ cat zig-out/readings.parquet | ./zig-out/bin/examples inspect - | head -1
-10000 rows in 1 row groups, by zparq version 0.4.0
+10000 rows in 1 row group, by zparq version 0.4.0
 ```
 
-The reader borrows the bytes, so they are freed after it.
+Keep the bytes until after `reader.deinit()`. If you do not trust the source, replace `.unlimited` with a limit.
 
 ## Merge files, or make one smaller
 
-One function does both: it reads each file as an Arrow stream, and writes the streams one after the other into a new file. `encodings = .auto` tries what each column gains from another encoding:
+This function reads each input as an Arrow stream and writes them all into one new file. With `.encodings = .auto`, zparq picks the smallest encoding for each column:
 
 ```zig
 fn convert(init: std.process.Init, out: Out, path: []const u8, inputs: []const [:0]const u8) !void {
@@ -296,13 +298,13 @@ zig-out/readings.parquet: 10000 rows, 36453 bytes
 zig-out/both.parquet: 2568 bytes
 ```
 
-Twice the rows take 2.5 KB here, against 36 KB. The time grows by the same step from row to row, and `delta_binary_packed` stores the steps in next to nothing. Real files gain less, and some readers do not know these encodings ([Codecs and encodings](Codecs-and-Encodings#encodings)).
+The new file has twice the rows in 2.5 KB instead of 36 KB, because the timestamps are evenly spaced and `delta_binary_packed` stores only the differences. Real files shrink less, and some readers do not support these encodings ([Codecs and encodings](Codecs-and-Encodings#encodings)).
 
-The stream does not carry the key-value metadata of a file, so `convert` copies it. It leaves `ARROW:schema` out, in which PyArrow keeps the schema of the file that it wrote.
+An Arrow stream does not include the key-value metadata, so `convert` copies it, except for PyArrow's own `ARROW:schema`.
 
 ## Hand the rows to Python
 
-A shared library of 37 lines, `examples/library.zig`, opens a file and exports its rows as an Arrow C stream:
+`examples/library.zig` is a small shared library that opens a file and exports its rows as an Arrow C stream:
 
 ```zig
 fn open(path: []const u8, stream: *zparq.arrow.Stream) !*Source {
@@ -320,7 +322,7 @@ fn open(path: []const u8, stream: *zparq.arrow.Stream) !*Source {
 }
 ```
 
-On the other side, a Python object with the method `__arrow_c_stream__` is all that PyArrow, DuckDB, and Polars ask for. This is the heart of `examples/read_library.py`:
+In Python, PyArrow, DuckDB, and Polars accept any object with the method `__arrow_c_stream__`. From `examples/read_library.py`:
 
 ```python
 class File:
@@ -341,4 +343,4 @@ temperature: double
 2025-12-13 00:08:10+00:00 south None
 ```
 
-`pa.table(file)`, `polars.DataFrame(file)`, and `duckdb.sql("from file")` read the same object. zparq hands over its own buffers, and Python reads them where they are ([Arrow exchange](Arrow-Exchange)). The file stays open until `close`, so call it once the last batch has arrived.
+`pa.table(file)`, `polars.DataFrame(file)`, and `duckdb.sql("from file")` all work with this object, and the data is not copied on the way ([Arrow exchange](Arrow-Exchange)). Close the file only after the last batch has been read.

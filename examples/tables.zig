@@ -1,9 +1,7 @@
-//! The example programs for tables of Zig structs. Each command is one function, and the wiki page
-//! on them shows it.
+//! The example programs for tables of Zig structs, with one function for each command.
 //!
-//! `proteins` and `peaks` read files of other tools, a report of DIA-NN and an mzPeak archive.
-//! `report` and `spectra` write small ones of the same form, with made-up numbers, so that the wiki
-//! has something to read.
+//! `proteins` reads a report of the search engine DIA-NN, and `peaks` an mzPeak archive with mass
+//! spectra. `report` and `spectra` write small sample files for them, with made-up values.
 
 const std = @import("std");
 const zparq = @import("zparq");

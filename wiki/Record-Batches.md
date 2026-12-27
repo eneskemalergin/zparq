@@ -1,6 +1,6 @@
 # Record batches
 
-Most programs that read Parquet want rows: several columns of the same records, a few thousand at a time, without holding a whole row group. `RecordBatchReader` streams exactly that. It reads the fields you select across pages and row groups, flat and repeated alike, and hands out batches of whole root records: a root record is one row of the table, with every list and struct in it.
+`RecordBatchReader` reads several columns together, a batch of rows at a time, without loading a whole row group. You choose the columns, which can be nested. A batch always contains whole records. A record is one row of the table, with all the lists and structs in it. If you know the columns in advance, a `TableReader` is simpler: it returns the rows as Zig structs ([Tables of structs](Tables-of-Structs)).
 
 ```zig
 var stream = try zparq.RecordBatchReader.init(gpa, reader, .{ .fields = &.{0}, .max_rows = max_rows });
@@ -13,7 +13,7 @@ while (try stream.next()) |batch| {
 
 ## Where a batch ends
 
-`pruning.parquet` has three row groups of 1000 rows. Reading its `id` field with `max_rows = 400`, and printing each batch's size and first and last id:
+`pruning.parquet` has three row groups of 1000 rows. This run reads its `id` column with `max_rows = 400` and prints the size and the first and last id of each batch:
 
 ```console
 $ ./zig-out/bin/examples batches tests/data/pruning.parquet 400
@@ -28,7 +28,7 @@ rows=400 ids 2400 to 2799
 rows=200 ids 2800 to 2999
 ```
 
-Each row group ends in a batch of 200, because a batch never spans two row groups. The page boundaries inside each row group play no part, and none of them falls where a batch ends:
+The last batch of each row group has 200 rows, because a batch never spans two row groups. Page boundaries do not matter:
 
 <p align="center">
   <picture>
@@ -41,38 +41,38 @@ Each row group ends in a batch of 200, because a batch never spans two row group
 
 The rules:
 
-- A batch never splits a root record. A record that alone exceeds `max_output_bytes` comes in a batch of its own.
-- A batch never spans two row groups. It never spans two row ranges of one row group that a [filter](Filters-and-Pruning) or `rows` selects either, unless [`gather`](Rows-by-Range#many-short-ranges) is set.
-- A batch is shorter than `max_rows` only when the output limit, the end of a row group, or the end of a row range ends it. Page boundaries never end a batch: the stream decodes across them as the batch needs.
-- Every selected field returns the same rows, so `batch.columns` stay aligned.
+- A batch never splits a record. A single record larger than `max_output_bytes` gets its own batch.
+- A batch never spans two row groups. If a [filter](Filters-and-Pruning) or the option `rows` selects several ranges of rows, each range starts a new batch, unless [`gather`](Rows-by-Range#many-short-ranges) is set.
+- Otherwise, a batch has `max_rows` rows, or as many as fit into `max_output_bytes`.
+- All columns of a batch have the same rows.
 
 ## Choosing fields and row groups
 
 - `fields` lists top-level field indices, in the order the batch returns them. An empty list selects every field. A field with several leaves, such as a struct, contributes all of them, in schema order.
-- `columns` lists leaf columns in place of fields, by the index that `reader.findColumn("point.x")` gives. The batch has the top-level fields they lie in, in the order they are first listed, and a struct or a list holds only the listed columns. The others are not read. Setting both `fields` and `columns` fails with `error.InvalidOptions`.
-- Arrow has no map without its keys or its values, so with only one of them listed `nextArray` and `arrowSchema` fail with `error.UnsupportedNesting`. `next` returns the column.
+- `columns` lists leaf columns in place of fields, by the index that `reader.findColumn("point.x")` gives. The batch has the top-level fields that contain them, and structs and lists have only the listed members. The others are not read. Setting both `fields` and `columns` fails with `error.InvalidOptions`.
+- List both the keys and the values of a map if you want Arrow arrays. With only one of them, `nextArray` and `arrowSchema` fail with `error.UnsupportedNesting`, and only `next` works.
 - `row_groups` selects and orders row groups. `null` reads all of them.
 - `rows` selects ranges of rows instead ([Rows by range](Rows-by-Range)). Setting both fails with `error.InvalidOptions`.
 - `reader.fieldIndex(name)` returns the index of the top-level field with exactly that name, or null. A nested name such as `point.x` is not a top-level field.
 
-`init` checks the options, the selection, and the first row group's chunks at once. A bad option or index fails there, with `InvalidOptions`, `ColumnOutOfRange`, `RowGroupOutOfRange`, or `RowOutOfRange`.
+`init` checks the options and the selection. A bad option or index fails there, with `InvalidOptions`, `ColumnOutOfRange`, `RowGroupOutOfRange`, or `RowOutOfRange`.
 
 ## What a batch holds
 
-`next()` returns a `RecordBatch` with `rows` root records and one view per selected leaf, in output order, each with `len == rows`.
+`next()` returns a `RecordBatch` with the number of `rows` and a view for each selected leaf column.
 
-- A flat leaf's view is a row range of `view.batch`, starting at `view.offset`.
-- A repeated leaf's view holds copied levels and values for its rows. Read it through `view.batch` with `definitionLevels`, `repetitionLevels`, and `listView`, as on [Reading columns](Reading-Columns#lists-and-nesting). Its `offset` is 0.
-- The batch and its views are valid until the next `next()`, `rewind()`, or `deinit()`, as for any [cursor view](Reading-Columns#page-by-page). Copy what must outlive the call.
+- Read a flat column through the methods of the view, such as `view.values(T)` and `view.isNull(i)`.
+- Read a list column through `view.batch`, with `definitionLevels`, `repetitionLevels`, and `listView`, as in [Reading columns](Reading-Columns#lists-and-nesting).
+- The batch and its views are valid until the next `next()`, `rewind()`, or `deinit()`. Copy what you need for longer.
 
-The allocator given to `init` owns the stream's batches and the windows that exported arrays adopt. The reader's `gpa` owns page bytes, decode scratch, and codec state, and the reader must outlive the stream. `rewind()` starts again at the first selected row group and keeps the page buffers. After an error, the stream returns `CursorFailed` until it is rewound or destroyed ([Errors](Errors#what-a-failure-leaves)).
+The reader must outlive the stream. `rewind()` starts again at the first selected row group and keeps the buffers. After an error, the stream returns `CursorFailed` until you rewind it ([Errors](Errors#what-a-failure-leaves)).
 
 ## Byte arrays as dictionaries or views
 
-Two options change how flat `BYTE_ARRAY` fields leave as Arrow arrays. Each lists top-level field indices, and each of those fields must also be selected.
+Two options change the Arrow type of flat `BYTE_ARRAY` fields. Each lists top-level field indices, and the fields must also be selected.
 
-- `dictionary_fields` exports a field as `dictionary<int32, utf8>` when it is annotated UTF-8, and as `dictionary<int32, binary>` otherwise. Each batch's dictionary holds only the entries its rows use, in first-use order, so it follows the batch and not the chunk. Entries that the file stores in PLAIN or delta pages are not deduplicated, so a dictionary can hold equal entries. A null row has index 0. `next()` gives a dictionary field's view `indices()` and `dictionary()`, and `byteArray(i)` is empty for a null row. A batch whose rows are all null has one empty entry.
-- `view_fields` exports a field as `utf8_view` or `binary_view`, 16 bytes per row. Values of up to 12 bytes are stored inline. Longer values point into the batch's data buffer, which the array takes over. The array holds a validity bitmap, the views buffer, the data buffer, and the variadic sizes buffer, in that order. A null row has a zero-length view. `next()` still returns plain byte-array values.
+- `dictionary_fields` exports a field as `dictionary<int32, utf8>` when it is annotated UTF-8, and as `dictionary<int32, binary>` otherwise. The dictionary of a batch has only the entries that its rows use. Values that the file stores without a dictionary are not deduplicated, so a dictionary can contain equal entries. A null row has index 0. With `next()`, the view has `indices()` and `dictionary()`.
+- `view_fields` exports a field as `utf8_view` or `binary_view`, 16 bytes per row. Values of up to 12 bytes are stored in the view itself, and longer ones in a data buffer. `next()` still returns plain values.
 
 A field that is nested, repeated, or not a byte array fails at `init` with `error.DictionaryUnsupported` or `error.ViewUnsupported`. A field listed in both options fails with `error.InvalidOptions`.
 
@@ -80,12 +80,8 @@ A field that is nested, repeated, or not a byte array fails at `init` with `erro
 
 `nextArray()` returns the next batch as an owned Arrow struct array, with one child per selected field. `nextArrow()` returns its schema with it. `arrow.exportRecordStream` wraps the whole stream as an Arrow C stream. Both are on [Arrow exchange](Arrow-Exchange).
 
-`large_offsets` (default `false`) exports every UTF-8 and binary field, and every list, with 64-bit offsets: `large_utf8` (`U`), `large_binary` (`Z`), and `large_list` (`+L`). Dictionary and view arrays keep their layouts, and maps keep 32-bit offsets, as Arrow's map type does. The arrays take 4 more bytes per offset than `max_output_bytes` charges ([Memory and limits](Memory-and-Limits#cursors-and-record-streams)).
-
-## Rows of a struct
-
-A program that knows its columns can have them as rows of a Zig struct, with a `TableReader` in place of the stream. [Tables of structs](Tables-of-Structs) has the whole of it.
+With the option `large_offsets`, strings, binary values, and lists get 64-bit offsets: `large_utf8` (`U`), `large_binary` (`Z`), and `large_list` (`+L`). Dictionaries, views, and maps stay as they are.
 
 ## Memory
 
-A batch decodes only the values it takes, so a leaf's decoded window is about one batch wide, whatever the size of the page. A page's decompressed body and its dictionary stay in memory until the page or chunk is finished; of a large Snappy page only a part does. [Memory and limits](Memory-and-Limits#cursors-and-record-streams) has the bound on the stream's peak.
+A stream keeps about one batch of decoded values and one decompressed page for each column, however long the file is. [Memory and limits](Memory-and-Limits#cursors-and-record-streams) has the details.

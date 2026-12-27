@@ -1,8 +1,8 @@
 //! A shared library that hands the rows of a Parquet file to another language as an Arrow C stream.
 //! `read_library.py` reads it with PyArrow, and DuckDB, Polars, and R take the same stream.
 //!
-//! `parquet_open` fills the stream and gives what the stream reads from, or null when that fails.
-//! It is for `parquet_close`, once the stream is released.
+//! `parquet_open` fills the stream and returns a handle, or null when the file cannot be opened.
+//! Pass the handle to `parquet_close` after the stream has been released.
 
 const std = @import("std");
 const zparq = @import("zparq");

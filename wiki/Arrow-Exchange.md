@@ -1,10 +1,10 @@
 # Arrow exchange
 
-zparq hands its columns to Arrow code without copying them where the layout allows. The Arrow C Data interface is two C structs: an `ArrowArray` that points at buffers, and an `ArrowSchema` that says what they hold. The consumer calls a release callback when it is done. Any Arrow implementation can import them; zparq's validation suite has PyArrow and DuckDB read the arrays it exports. The `arrow` module defines `arrow.Array`, `arrow.Schema`, and `arrow.Stream`.
+The Arrow C Data interface lets libraries share columns in memory without copying them. It consists of two C structs: an `ArrowArray` points to the buffers, and an `ArrowSchema` describes their types. The receiver calls a release callback when it is done. zparq defines them as `arrow.Array` and `arrow.Schema`, with `arrow.Stream` for a sequence of arrays, and can exchange them with any Arrow implementation.
 
 ## Out of a Parquet file
 
-Three calls produce Arrow arrays from a reader. They differ in how much they hold at once.
+There are three ways to get Arrow arrays from a reader:
 
 | Call                       | Gives            | Each call returns |
 | -------------------------- | ---------------- | ----------------- |
@@ -12,31 +12,33 @@ Three calls produce Arrow arrays from a reader. They differ in how much they hol
 | `arrow.exportRecordStream` | Arrow C stream   | one batch         |
 | `readRowGroup`             | one struct array | a whole row group |
 
-`nextArray()` and `nextArrow()` return the next batch of a [`RecordBatchReader`](Record-Batches) as an owned struct array, with one child per selected field. `nextArrow()` returns the schema with it, and `arrowSchema()` returns the schema alone. A leaf whose values Arrow stores as Parquet does (booleans, byte arrays, and fixed-width values that need no conversion) is not copied, whether it is flat or inside a list: the array takes over the leaf's decoded window, and the next batch decodes into released storage, or into a new window when none was released. Values that need a conversion are written into the array.
+`nextArray()` returns the next batch of a [`RecordBatchReader`](Record-Batches) as a struct array with one child per selected field. `nextArrow()` returns the schema with it, and `arrowSchema()` only the schema. Most columns are not copied: the array takes over the buffers that zparq decoded them into. Only values that Arrow stores in another form, such as decimals, are converted into new buffers.
+
+Release each array before you ask for the next one, if you can. The stream then reuses its memory:
 
 ```mermaid
 sequenceDiagram
     participant C as Consumer
     participant S as RecordBatchReader
     C->>S: nextArray()
-    S-->>C: array A, owning its block and windows
+    S-->>C: array A, which owns its buffers
     C->>S: release(A)
-    S->>S: keep the block and windows
+    S->>S: keep the buffers
     C->>S: nextArray()
-    S-->>C: array B, reusing storage that fits
+    S-->>C: array B, in the same buffers
 ```
 
-<p align="center"><sub><b>Figure 1.</b> Releasing an array returns its storage to the stream. The stream reuses it for the next batch while it is large enough.</sub></p>
+<p align="center"><sub><b>Figure 1.</b> A released array gives its memory back to the stream, which decodes the next batch into it.</sub></p>
 
-`arrow.exportRecordStream(records)` wraps a `RecordBatchReader` as an Arrow C stream and takes ownership of it. Each `get_next` returns one owned struct array, and `get_schema` returns the struct schema. The end of the stream is an array whose `release` is null, which is distinct from an empty array. Calls on one stream must be serialized.
+`arrow.exportRecordStream(records)` wraps a `RecordBatchReader` as an Arrow C stream and takes ownership of it. As the interface defines, `get_next` marks the end with an array whose `release` is null. Do not call one stream from several threads at the same time.
 
-`readRowGroup(allocator, &reader, group)` builds a whole row group as one struct array. `readRowGroupFields` builds only the top-level fields you list, in your order, and decodes only their leaves. Neither is incremental: the row group's leaves and the rebuilt arrays are in memory at once. A stream returns the same rows in batches ([Memory and limits](Memory-and-Limits#whole-columns-and-row-groups)). `readRowGroupFields` validates the schema annotations before it projects, including those of the fields it leaves out.
+`readRowGroup(allocator, &reader, group)` returns a whole row group as one struct array, and `readRowGroupFields` only the top-level fields that you list. Both need memory for the whole row group, so prefer a stream for large files.
 
-`arrow.exportBatch(allocator, &batch, name)` hands one flat spaced `ColumnChunk` over as an array without copying its payload. On success the batch is left empty; on failure it is unchanged.
+`arrow.exportBatch(allocator, &batch, name)` turns a single flat `ColumnChunk` into an array without copying it. The chunk is empty afterwards, or unchanged if the call fails.
 
 ## A whole row group
 
-`readRowGroup` rebuilds standard structs, three-level lists, and maps, including null parents, empty containers, and nullable elements, and maps the logical types to Arrow layouts. `logical_types.parquet` holds one column of each, written by PyArrow. The example program prints the Arrow name and format string of each field:
+Each Parquet type becomes the matching Arrow type. `logical_types.parquet` has one column of each kind, and this example prints the Arrow format string that it gets:
 
 ```zig
 var exported = try zparq.readRowGroup(gpa, reader, 0);
@@ -67,22 +69,23 @@ struct format=+s rows=4
   half       e
 ```
 
-- Integers keep their width and sign. A Parquet INT32 annotated as an unsigned 8-bit integer leaves as `C`, not as a 32-bit value.
-- A timestamp adjusted to UTC leaves with the zone `UTC` (`tsu:UTC`). One that is not adjusted has no zone (`tsn:`). A file's own zone name is not restored, and neither is arbitrary Arrow schema metadata.
-- Decimals leave as Decimal128 and must fit its precision. FLOAT16 leaves as `e`. INT96 timestamps leave as nanoseconds and must fit an `i64`.
-- A LIST or a MAP without a repeated field fails with `UnsupportedNesting`, and an annotation with no Arrow conversion fails with `UnsupportedLogicalType`. Neither returns raw values as if they were something else. [Coverage](Coverage#logical-types) lists which annotations convert; the ones it marks as physical are read as their physical type.
+- Integers keep their width and sign. An INT32 column annotated as an unsigned 8-bit integer becomes `C`.
+- A timestamp that is adjusted to UTC gets the zone `UTC` (`tsu:UTC`), and any other has no zone (`tsn:`). Parquet does not store the original zone name.
+- Decimals become Decimal128. INT96 timestamps become nanoseconds. A value that does not fit fails with an error.
+- An annotation that has no Arrow type fails with `UnsupportedLogicalType`. [Coverage](Coverage#logical-types) lists them all.
 
 ## Into zparq
 
-`arrow.importArray(allocator, &array, &schema)` copies a primitive array into a `ColumnChunk`. It accepts booleans (`b`), 32- and 64-bit integers, signed or unsigned (`i`, `I`, `l`, `L`), floats (`f`, `g`), binary and UTF-8, and their large forms (`z`, `u`, `Z`, `U`), binary and UTF-8 views (`vz`, `vu`), and fixed-size binary (`w:N`). Sliced and unaligned input is accepted. Integers keep their bits, so an unsigned array comes back as the same bits in a signed type. A null slot is empty.
+To write Arrow data to a Parquet file, pass struct arrays to a [`RecordWriter`](Writing-Files#from-arrow-recordwriter).
 
-`importArray` does not take the producer's release responsibility. It borrows the buffers for the call, and the caller guarantees the pointers are readable. Metadata validation cannot prove that they are. Struct arrays go into a Parquet file through `RecordWriter`, as [Writing files](Writing-Files#from-arrow-recordwriter) describes.
+`arrow.importArray(allocator, &array, &schema)` copies a single array without children into a `ColumnChunk`. It accepts booleans (`b`), 32- and 64-bit integers (`i`, `I`, `l`, `L`), floats (`f`, `g`), strings and binary (`u`, `z`), their large (`U`, `Z`) and view forms (`vu`, `vz`), and fixed-size binary (`w:N`). You still have to release the array yourself. zparq checks lengths and offsets, but it cannot check that the pointers of an array are valid.
 
 ## Who frees what
 
-An exported array and its schema release independently, in either order. Both stay valid after the reader and the stream are destroyed. The allocator given to the reader or the stream must outlive every array and schema they produced.
-
-An array's descriptors and its copied buffers are one block. The windows it took over from the stream are separate, and the array owns them. When an array is released, its block and windows go back to the stream, which reuses them for the next batch when they are large enough. The stream keeps at most one block and one window per selected leaf. Once the stream is destroyed, released storage is freed instead. A child moved out of an array stays alive when the parent's release callback is cleared at the move. A consumer that holds several arrays at once pays for each of them.
+- The receiver releases each array and each schema, in any order.
+- Arrays stay valid after the reader and the stream are gone, but not after the allocator is.
+- Each array that you keep has its own memory. When you release one, its memory goes back to the stream, or is freed if the stream no longer exists.
+- As the interface allows, a child can be moved out of an array and released separately.
 
 ## Where next
 

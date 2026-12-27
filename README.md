@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Apache Parquet and Arrow in native Zig, checked value by value against independent readers.
+  Read and write Apache Parquet and Arrow in Zig.
 </p>
 
 <p align="center">
@@ -21,9 +21,9 @@
 
 <p align="center">
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-CHANGELOG-E05D44?style=flat-square" alt="Changelog"></a>
-  <a href="wiki/Home.md"><img src="https://img.shields.io/badge/documentation-wiki-4B9D6E?style=flat-square" alt="Documentation"></a>
+  <a href="https://github.com/eneskemalergin/zparq/wiki"><img src="https://img.shields.io/badge/documentation-wiki-4B9D6E?style=flat-square" alt="Documentation"></a>
   <a href="docs/api.md"><img src="https://img.shields.io/badge/API-reference-0066CC?style=flat-square" alt="API reference"></a>
-  <a href="#benchmarks"><img src="https://img.shields.io/badge/benchmarks-9%20readers-0066CC?style=flat-square" alt="Benchmarks"></a>
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/benchmarks-8%20other%20readers-0066CC?style=flat-square" alt="Benchmarks"></a>
 </p>
 
 <!-- markdownlint-enable MD041 -->
@@ -36,43 +36,41 @@
   </picture>
 </p>
 
-zparq is a Zig library that reads and writes Apache Parquet and exchanges Arrow data. You give it the allocator, the file or buffer, and the sink; it opens nothing on its own, starts no threads, and takes its memory from that allocator. A file it cannot read correctly gets a named error, never plausible values.
+zparq is a Zig library for [Apache Parquet](https://parquet.apache.org) files and [Apache Arrow](https://arrow.apache.org) data. Describe a table as a Zig struct and read or write its rows, or work with columns and Arrow arrays directly.
 
-Its reads are checked value by value against PyArrow and parquet-rs, two readers that share no decoder, on its test files and on real-world files from several writers. Every file of the Apache parquet-testing corpus keeps the outcome recorded for it against parquet-rs.
+- **Fast, in little memory.** On one core, zparq reads every file of its benchmark faster than eight other readers, among them parquet-rs, DuckDB, and Polars ([benchmarks](#benchmarks)).
+- **Checked against other readers.** What it reads is compared value by value with PyArrow and parquet-rs. What it writes is read back by PyArrow, DuckDB, and parquet-rs ([how](https://github.com/eneskemalergin/zparq/wiki/Coverage#how-it-is-checked)).
+- **Clear about failure.** A damaged file, or one that uses an unsupported feature, returns a named error instead of wrong values.
+- **Under your control.** You pass in the allocator, the file, and the output. zparq opens nothing on its own and starts no threads.
 
-## What it does
+## Features
 
-- **Reads Parquet** from a buffer or an open file: whole column chunks, page-by-page column cursors, or batches of whole records over the fields or single columns you select, nested ones included. An open stream moves to any range of rows, and a Parquet file can lie inside another file, such as a ZIP archive. Statistics and page indexes skip the row groups and pages a filter excludes.
-- **Reads and writes rows of a Zig struct,** with the lists and structs inside them, so that a program describes its table once.
-- **Writes Parquet** from column views, nested Parquet schemas, or Arrow struct arrays: dictionary, delta, and BYTE_STREAM_SPLIT encodings, data pages v1 and v2, Snappy, Gzip, Zstd, LZ4_RAW, LZ4 (Hadoop framing), and Brotli pages, page checksums, statistics, page indexes, and key-value metadata, with an encoding and a codec of its own for any column.
-- **Exchanges Arrow:** record batches leave as Arrow C Data arrays or an Arrow C stream, struct arrays come in to the record writer, and Arrow IPC streams and files are read and written.
-- **Keeps memory small and refuses no size:** a stream holds the current page of each column and one batch, of a size that you choose. A record, a value, or a row that is larger alone gets a batch, a page, or a row group of its own.
+- Rows as Zig structs, with nested structs and lists.
+- Whole columns, one page of a column at a time, or batches of rows over the columns you choose.
+- Row ranges and filters that skip row groups and pages, using statistics and page indexes.
+- Snappy, Gzip, Zstd, LZ4, and Brotli compression; dictionary, delta, and BYTE_STREAM_SPLIT encodings; settings per column.
+- Page checksums, statistics, page indexes, sorting columns, and key-value metadata.
+- Arrow C Data arrays, C streams, and IPC streams and files.
+- Parquet files stored inside another file, such as an uncompressed ZIP archive.
 
-## Quick start
+[Coverage](https://github.com/eneskemalergin/zparq/wiki/Coverage) lists every type, encoding, and codec.
 
-zparq needs Zig 0.16.0 or 0.17.1 and these system libraries (Fedora package names):
+## Install
 
-- `libzstd-devel`: Zstd pages, and Zstd buffers in Arrow IPC.
-- `brotli-devel`: Brotli pages.
-- `lz4-devel`: LZ4 and LZ4_RAW pages, and LZ4 frames in Arrow IPC.
-- `libdeflate-devel`: Gzip pages.
-
-Snappy pages need no library. From a checkout:
+zparq needs Zig 0.16.0 or 0.17.1, Linux, and the development packages of four compression libraries:
 
 ```sh
-zig build test --summary all
-zig build examples                                   # the wiki's example programs, in zig-out/bin
+sudo apt install libzstd-dev libbrotli-dev liblz4-dev libdeflate-dev       # Debian, Ubuntu
+sudo dnf install libzstd-devel brotli-devel lz4-devel libdeflate-devel     # Fedora
 ```
 
-To use zparq from another Zig project, add the checkout to its `build.zig.zon` by path:
+Add zparq to your project:
 
-```zig
-.dependencies = .{
-    .zparq = .{ .path = "../zparq" },
-},
+```sh
+zig fetch --save git+https://github.com/eneskemalergin/zparq#v0.4.0
 ```
 
-Then import its module in `build.zig`:
+Then import it in `build.zig`:
 
 ```zig
 const zparq = b.dependency("zparq", .{ .target = target, .optimize = optimize });
@@ -81,7 +79,7 @@ exe.root_module.addImport("zparq", zparq.module("zparq"));
 
 ## Example
 
-A struct says what a row is, and zparq derives the columns from it. This writes a table and reads it back:
+Write a table and read it back:
 
 ```zig
 const Reading = struct { time: i64, sensor: []const u8, temperature: ?f64 };
@@ -101,46 +99,16 @@ while (try table.next()) |rows| for (rows) |row| {
 };
 ```
 
-[Tables of structs](wiki/Tables-of-Structs.md) has complete programs, one of which prints the struct for any Parquet file. Without a struct, a file tells what it holds. This prints the path, row count, and null count of each leaf column in the first row group:
-
-```zig
-const std = @import("std");
-const zparq = @import("zparq");
-
-pub fn main(init: std.process.Init) !void {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 2) return error.InvalidArgument;
-    const file = try std.Io.Dir.cwd().openFile(init.io, args[1], .{});
-    defer file.close(init.io);
-    var reader = try zparq.openFile(init.gpa, init.io, file, .{});
-    defer reader.deinit();
-    var batch: zparq.ColumnChunk = .{};
-    defer batch.deinit(init.gpa);
-    var buffer: [1024]u8 = undefined;
-    var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-    for (reader.metadata.columns, 0..) |column, index| {
-        try reader.readColumnInto(init.gpa, 0, index, .{}, &batch);
-        for (column.path, 0..) |part, i| try out.interface.print("{s}{s}", .{ if (i == 0) "" else ".", part });
-        try out.interface.print(" rows={d} nulls={d}\n", .{ batch.rowCount(), batch.nullCount() });
-    }
-    try out.interface.flush();
-}
-```
-
-This is `validation/consumer/main.zig`, which the validation suite builds against the packaged library and runs. `zig build examples` builds it as `zig-out/bin/consumer`, which takes the path of a Parquet file.
+[Getting started](https://github.com/eneskemalergin/zparq/wiki/Getting-Started) has the same as a complete program. It also shows how to read a file whose columns you do not know.
 
 ## Documentation
 
-The [wiki](wiki/Home.md) has a program for each common job, and follows a file from its bytes to Arrow arrays and back. Every program and every output in it was run on the repository's test files:
+- [Getting started](https://github.com/eneskemalergin/zparq/wiki/Getting-Started) and [Tables of structs](https://github.com/eneskemalergin/zparq/wiki/Tables-of-Structs) cover the common case.
+- [Recipes](https://github.com/eneskemalergin/zparq/wiki/Recipes) has a short program for each common job.
+- [Performance](https://github.com/eneskemalergin/zparq/wiki/Performance) and [Memory and limits](https://github.com/eneskemalergin/zparq/wiki/Memory-and-Limits) say what to expect.
+- [`docs/api.md`](docs/api.md) lists every public function, with what it borrows, owns, and returns.
 
-- **Start:** [Installation](wiki/Installation.md), [Getting started](wiki/Getting-Started.md), [Tables of structs](wiki/Tables-of-Structs.md), [Recipes](wiki/Recipes.md), [Inside a Parquet file](wiki/Inside-a-Parquet-File.md)
-- **Read:** [Reading columns](wiki/Reading-Columns.md), [Record batches](wiki/Record-Batches.md), [Rows by range](wiki/Rows-by-Range.md), [Filters and pruning](wiki/Filters-and-Pruning.md)
-- **Write:** [Writing files](wiki/Writing-Files.md), [Codecs and encodings](wiki/Codecs-and-Encodings.md), [Metadata and statistics](wiki/Metadata-and-Statistics.md)
-- **Exchange:** [Arrow exchange](wiki/Arrow-Exchange.md), [Arrow IPC](wiki/Arrow-IPC.md)
-- **Look things up:** [Memory and limits](wiki/Memory-and-Limits.md), [Errors](wiki/Errors.md), [Coverage](wiki/Coverage.md)
-- **Compare and develop:** [Performance](wiki/Performance.md), [Comparing with other readers](wiki/Comparing-with-Other-Readers.md), [References](wiki/References.md), [For contributors](wiki/For-Contributors.md)
-
-The API reference, with every lifetime, limit, and error, is [`docs/api.md`](docs/api.md).
+The [wiki](https://github.com/eneskemalergin/zparq/wiki) has the rest.
 
 ## Benchmarks
 
@@ -153,56 +121,35 @@ The API reference, with every lifetime, limit, and error, is [`docs/api.md`](doc
     </picture>
   </a>
 </p>
-<p align="center"><sub>Four jobs on one core of a Linux x86-64 machine (AMD Ryzen 9 3950X). Right of 1x, zparq is ahead: the other tool takes more time or more memory. A tool is timed only when its values equal zparq's. The <a href="bench/README.md">benchmarks</a> have every number.</sub></p>
+<p align="center"><sub>Time and memory of other tools, relative to zparq. Right of the dashed line, the other tool is slower or needs more memory. A dot is the mean over the inputs of a job, and the bar their range.</sub></p>
 
-For whole files, zparq takes this share of the time and the peak memory of the fastest other reader. Under 1 favors zparq:
+<!-- bench: headline --> zparq reads each of the 8 files in 15 to 38 MiB of memory. The fastest other reader takes 1.3 to 1.5 times as long, and parquet-rs, which needs the least memory of the others, 1.4 to 6.0 times as much. <!-- bench end -->
 
-<!-- bench: fastest -->
+- The files are New York taxi trips, web clicks from ClickHouse, and TPC-H order lines.
+- Every tool runs on one core of an AMD Ryzen 9 3950X with its default settings otherwise, and is timed only if its values equal zparq's.
+- zparq is compiled for that processor, as Zig does by default, and the other tools are generic builds. A generic build of zparq takes 4 to 10% longer.
 
-| File           | Fastest other reader | Time | Peak |
-| -------------- | -------------------- | ---: | ---: |
-| taxi           | DataFusion           | 0.70 | 0.10 |
-| taxi-2023      | DataFusion           | 0.71 | 0.11 |
-| clicks-1       | DataFusion           | 0.73 | 0.07 |
-| clicks-2       | DataFusion           | 0.72 | 0.06 |
-| clicks-3       | DataFusion           | 0.75 | 0.08 |
-| clicks-6m      | ClickHouse           | 0.78 | 0.02 |
-| orders-duckdb  | DataFusion           | 0.70 | 0.04 |
-| orders-pyarrow | ClickHouse           | 0.66 | 0.03 |
-
-<!-- bench end -->
-
-- The files are taxi rides of New York, web clicks from ClickHouse, and order lines of TPC-H. The other readers are parquet-rs, Arrow C++, PyArrow, DuckDB, Polars, DataFusion, ClickHouse, and, but for the clicks, zig-parquet.
-- <!-- bench: leanest --> parquet-rs, the leanest of the others, needs 1.4 to 6.0 times as much memory. <!-- bench end -->
-- Every tool is held to one thread, and has its own default settings otherwise. zparq is built for the processor of the machine, which is Zig's default, and the others to run on many. Built for any x86-64 processor, zparq takes 4 to 10% longer and is still the fastest reader of every file.
-- A time is the processor time of the process, without that of its start. From run to run, the shares move by up to a tenth.
-- [Performance](wiki/Performance.md) has the other jobs, and how memory follows the size of a file. [`bench/`](bench/README.md) has every number, and the commands to run it yourself.
+[`bench/`](bench/README.md) has every number, the method, and the commands to repeat it.
 
 ## Status and limits
 
-zparq is in early development: version 0.4.0, single-threaded, and checked on Linux, on x86-64 and, under an emulator, on ARM64. Before 1.0, any release may change the API, and [`CHANGELOG.md`](CHANGELOG.md) lists what each version changes; within a release, the contracts in [`docs/api.md`](docs/api.md) hold. Files it writes are standard Parquet with no zparq-specific metadata; their `created_by` names the release as `zparq version X.Y.Z`. A new version may change the bytes zparq writes, but never so that other readers stop reading back the same values.
+zparq is in early development. This is version 0.4.0, and until 1.0 any release may change the API; the [changelog](CHANGELOG.md) says what changed.
 
-Not supported:
-
-- Parquet modular encryption, refused with a named error.
-- Bloom filters, ignored when reading and not written.
-- INTERVAL columns, and decimal256 arrays outside Arrow IPC.
-- Remote object stores, and query or compute features.
-- Systems other than Linux, and processors other than x86-64 and ARM64.
-
-[Coverage](wiki/Coverage.md) lists every physical type, annotation, encoding, codec, and Arrow type zparq reads and writes, and what it refuses.
+- It runs on one thread. Several threads can read one file, each with its own `Reader`.
+- It is tested on Linux: on x86-64, and on ARM64 under an emulator.
+- It does not support encrypted files, bloom filters, INTERVAL columns, or remote storage.
 
 ## Development
 
-- `zig build test --summary all`: the unit tests in Debug; `-Doptimize=ReleaseFast` on Zig 0.16 or `-Doptimize=fast` on Zig 0.17 runs them in a release build.
-- `zig build examples`: the wiki's example programs.
-- `bash validation/run.sh`: whole files against other readers and writers, damaged files, failed allocations, and real files ([validation/README.md](validation/README.md)).
-- `python3 bench/bench.py run`: the benchmarks ([bench/README.md](bench/README.md)).
-- `tools/install.sh`: installs the comparison readers and the real-world corpus ([tools/README.md](tools/README.md)).
+`zig build test --summary all` runs the unit tests, which need nothing else. [CONTRIBUTING.md](CONTRIBUTING.md) has the rest. To report a security problem, see [SECURITY.md](SECURITY.md).
+
+## Citation
+
+If you use zparq in your work, please cite it. GitHub's "Cite this repository" button gives the reference in [CITATION.cff](CITATION.cff) as APA or BibTeX.
 
 ## License
 
-zparq is licensed under the [Apache License, Version 2.0](LICENSE). Its Snappy encoder and decoder follow snappy 1.2.2, licensed BSD 3-clause. The logo and section strips in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0. [`NOTICE`](NOTICE) has the details of both.
+[Apache License 2.0](LICENSE). The Snappy encoder and decoder follow Google's snappy (BSD 3-clause), and the images in `assets/` adapt the Zig logo (CC BY-SA 4.0). [NOTICE](NOTICE) has the details.
 
 <p align="center">
   <picture>

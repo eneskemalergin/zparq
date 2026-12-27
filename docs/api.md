@@ -1,6 +1,10 @@
 # zparq API reference
 
-The public surface of [`src/root.zig`](../src/root.zig): signatures, what each call borrows, owns, and frees, and the errors it returns. Each section links to the wiki page that explains it. Names not listed here are not API.
+Every public name of zparq, with what each call borrows, owns, and returns. Names that are not listed here are internal, even if they are `pub`. Each section links to the page of the [wiki](https://github.com/eneskemalergin/zparq/wiki) that explains it with examples.
+
+- **Borrows** means that the argument must stay valid for as long as stated.
+- **Owns** means that you have to free or release the result.
+- **Threads:** no object may be used from two threads at the same time. Separate `Reader`s on the same file are independent, as long as their allocator is thread-safe.
 
 ## Opening
 
@@ -12,14 +16,12 @@ openFileRegion(gpa, io: std.Io, file: std.Io.File, offset: u64, size: u64, optio
 
 - **Borrows** `bytes`, or the open `file`, until `Reader.deinit`.
 - **Owns** the parsed footer, allocated from `gpa`, which must outlive the reader.
-- `openFileRegion` opens a Parquet file that lies in `file` from `offset` on, such as a member that a ZIP archive stores uncompressed.
-- **Fails with** `InvalidMagic`, `Truncated`, `Encrypted`, and the metadata errors of [Errors](../wiki/Errors.md).
+- `openFileRegion` opens a Parquet file that is part of another file, such as an uncompressed member of a ZIP archive.
+- **Fails with** `InvalidMagic`, `Truncated`, `Encrypted`, and the metadata errors of [Errors](https://github.com/eneskemalergin/zparq/wiki/Errors).
 
-See [Inside a Parquet file](../wiki/Inside-a-Parquet-File.md).
+See [Inside a Parquet file](https://github.com/eneskemalergin/zparq/wiki/Inside-a-Parquet-File).
 
 ## Reader
-
-Return types that `root.zig` does not export, such as `ChunkSpan` and `ListView`, can be used through the calls that return them, but not named.
 
 ```zig
 Reader.readColumn(reader: *Reader, allocator, row_group: usize, column: usize, options: ReadColumnOptions) ReadError!ColumnChunk
@@ -33,25 +35,25 @@ metadata.parseColumnIndex(allocator, bytes: []const u8) metadata.Error!ColumnInd
 ```
 
 - **Owns** the `ColumnChunk` from `readColumn`; free it with `deinit(allocator)`.
-- **Reuses** the batch given to `readColumnInto`. `allocator` must own it. After a failure the batch may hold partial data.
-- **Returns** `indexBytes` in `buffer`, which the next call reuses. A chunk's `offset_index` and `column_index` say where they lie, each an `IndexLocation` or null. `parseOffsetIndex` gives the place and the first row of each page, and `parseColumnIndex` their bounds, which borrow from the bytes. Give the second an arena.
-- `fieldIndex` finds a top-level field by its name, and `findColumn` a leaf by its path, such as `point.x`. Both give null for a name that the file does not have.
+- `readColumnInto` reuses the memory of `batch`, which must come from `allocator`. After an error, the batch can contain partial data.
+- `fieldIndex` finds a top-level field by name, and `findColumn` a leaf by path, such as `point.x`. Both return null if the file has no such column.
+- To read a page index yourself, pass the `offset_index` or `column_index` of a chunk to `indexBytes`, and the bytes to the matching parse function. The bounds of a `ColumnIndex` point into those bytes. Use an arena for `parseColumnIndex`.
 - `Reader.metadata` is the parsed footer ([Metadata](#metadata)).
-- **Fails with** `RowGroupOutOfRange`, `ColumnOutOfRange`, `InvalidMetadata`, `ChunkTooLarge`, and the page errors of [Errors](../wiki/Errors.md).
+- **Fails with** `RowGroupOutOfRange`, `ColumnOutOfRange`, `InvalidMetadata`, `ChunkTooLarge`, and the page errors of [Errors](https://github.com/eneskemalergin/zparq/wiki/Errors).
 
-See [Reading columns](../wiki/Reading-Columns.md).
+See [Reading columns](https://github.com/eneskemalergin/zparq/wiki/Reading-Columns).
 
 ## Metadata
 
-`Reader.metadata` is a `metadata.FileMetaData`. The types it is made of are in `metadata` too, except `PhysicalType`, `LogicalType`, `ConvertedType`, `Repetition`, `Encoding`, and `Codec`, which are at the top of the module. All text and bytes in it are valid until `Reader.deinit`.
+`Reader.metadata` is a `metadata.FileMetaData`. Its types are in the namespace `metadata`, except `PhysicalType`, `LogicalType`, `ConvertedType`, `Repetition`, `Encoding`, and `Codec`, which are in `zparq` itself. All strings in it are valid until `Reader.deinit`.
 
-- `num_rows` sums the rows of the row groups. The footer's own count is not used.
-- `schema` lists the `SchemaNode`s depth first, from the root group on: a node, and then its `num_children` children, each with what is below it. One without a `physical_type` is a group (`isGroup()`).
-- `columns` has a `Column` for each leaf. `node` is its place in `schema`, and `path` the names from below the root. `list_definition_levels` has the definition level of each repeated node on the path, outermost first. The last of them, or 0, is `element_definition_level`: an entry of at least this level has a value slot.
-- `row_groups` has a `RowGroup` for each group, and its `columns` a `ColumnMetaData` for each leaf. Offsets count from the start of the file. `encodings.has(encoding)` tells whether the chunk names an encoding.
-- A chunk that cannot be read fails when it is read, not at the open: one in another file (`file_path`), an `encrypted` one, one that the footer says nothing about (`has_metadata` is false), and one that names another leaf (`path_mismatch`).
-- `Statistics` has null for what the file does not state. Old writers compared the bytes of `min_deprecated` and `max_deprecated` as signed numbers.
-- A `LogicalType` is made of `Decimal`, `Time` with its `TimeUnit`, `Integer`, and `Geography`. `.unknown` is the format's type for a column of nulls only, and `.unrecognized` has the id of an annotation that this version does not know.
+- `num_rows` is the sum over the row groups.
+- `schema` lists all `SchemaNode`s depth first, starting with the root. A node without a `physical_type` is a group (`isGroup()`) with `num_children` children.
+- `columns` has a `Column` for each leaf: its index in `schema` (`node`), its `path`, and its maximum levels. `list_definition_levels` has the definition level of each list around it, outermost first. An entry with at least `element_definition_level` has a value slot.
+- `row_groups` has a `RowGroup` for each row group, with a `ColumnMetaData` for each leaf in `columns`. Offsets are relative to the start of the file. `encodings.has(encoding)` tells you if a column chunk uses an encoding.
+- Opening a file does not fail because of a single column chunk that cannot be read. Reading that chunk does. The fields `file_path`, `encrypted`, `has_metadata`, and `path_mismatch` tell you in advance.
+- `Statistics` has null for everything that the file does not state. Do not rely on `min_deprecated` and `max_deprecated` for strings and unsigned numbers, because old writers compared them as signed bytes.
+- `LogicalType` is a union, with the payload types `Decimal`, `Time`, `Integer`, and `Geography`. `.unknown` marks a column with only nulls. `.unrecognized` has the id of an annotation that zparq does not know.
 - A `PageLocation` has the `offset` of a page's header, the `compressed_size` of header and page together, and the `first_row` in its row group. The lists of a `ColumnIndex` have an entry for each page.
 
 ## Column chunks
@@ -77,20 +79,20 @@ batch.deinit(allocator) void
 ```
 
 - **Owns** its buffers. `deinit(allocator)` frees them.
-- `len` is the number of level entries, `layout` a `Layout`, `.spaced` or `.dense`, and `physical_type`, `type_length`, and the two `max_..._level` fields describe the column. `nullCount` counts the entries without a value, as the format does. The fields after `len` are how the batch stores its values. A caller sets them to fill a batch for a writer, and otherwise leaves them alone.
-- `validity` and `booleanBitmap` have slot 0 in the lowest bit of the first byte. `validity` is null when no slot is null.
-- `definitionLevels` is null for a leaf at the top that is not repeated, where `isNull` says the same, and `repetitionLevels` for every leaf that is not repeated.
-- **Borrows** returned slices until the batch changes or is freed.
-- A column cursor's batch may hold its fixed-width values in the page it read instead of its own buffer (`borrowed_values`). `values`, `byteArray`, and `valueBytes`, the slot bytes back to back, read either storage, and the writers and `copy` read through them.
-- `listView` allocates a `ListView`, freed with `deinit(allocator)`. It has `len()` rows, `isNull(row)`, and `slots(row)`, the value slots of a row from `start` to `end`.
+- `len` is the number of level entries, and `layout` is `.spaced` or `.dense`. `physical_type`, `type_length`, and the two `max_..._level` fields describe the column. Read the values through the methods. The other fields matter only if you fill a chunk for a writer.
+- `nullCount` counts all entries without a value, including empty and null lists.
+- In `validity` and `booleanBitmap`, slot 0 is the lowest bit of the first byte. `validity` is null if there are no nulls.
+- `definitionLevels` is null for a flat top-level column, and `repetitionLevels` for every column outside of lists.
+- Returned slices are valid until the batch changes or is freed.
+- `listView` allocates a `ListView`, which you free with `deinit(allocator)`. It has `len()` rows, `isNull(row)`, and `slots(row)`, the range of value slots of a row.
 
-A chunk that you fill for a writer is `.spaced`. For a flat column of `n` rows:
+To fill a chunk for a writer, use the layout `.spaced`. For a flat column of `n` rows:
 
-- `len`, `value_count`, and `row_count` are `n`, and `physical_type` and `type_length` are those of the field.
-- `value_bytes` holds the values back to back, with a slot for a null too, and a bit for each row of a BOOLEAN. A BYTE_ARRAY has `n + 1` ascending `offsets` into `bytes` instead.
-- `null_slots` and `null_entries` count the null rows. If there are any, bit `i` of `validity_bits` is set when row `i` holds a value.
-- A leaf for `appendLeaf` also has the three `..._level` fields of its `metadata.Column`. If it is nested, `def_levels` and `rep_levels` hold the levels of its `len` entries, `value_count` counts the slots, and `row_count` the root records.
-- A chunk that does not hold what it counts fails with `InvalidBatch`.
+- Set `len`, `value_count`, and `row_count` to `n`, and `physical_type` and `type_length` to those of the field.
+- Put the values into `value_bytes`, one after the other, with any value in the place of a null. A BOOLEAN takes one bit per row. For a BYTE_ARRAY, put the data into `bytes` and `n + 1` offsets into `offsets`.
+- If there are nulls, count them in `null_slots` and `null_entries`, and set bit `i` of `validity_bits` for every row `i` that has a value.
+
+For `appendLeaf`, also copy the three `..._level` fields from the `metadata.Column`. A nested column needs `def_levels` and `rep_levels` for its `len` entries. `value_count` is then the number of slots, and `row_count` the number of rows. A chunk whose counts do not match its buffers fails with `InvalidBatch`.
 
 ## Cursors and views
 
@@ -103,13 +105,12 @@ cursor.deinit() void
 ColumnView.copy(view, allocator) error{OutOfMemory, UnsupportedPhysicalType}!ColumnChunk
 ```
 
-- **Borrows** the reader, which must not move while the cursor lives, and each `ColumnView` until the next call.
-- A window of a PLAIN fixed-width page whose rows all hold a value reads them in place from the page, without a copy: from the source buffer when the page is stored uncompressed, otherwise from the cursor's own page buffer. They are valid for as long as the view.
-- A view is `len` rows of a batch, with the methods `isNull`, `values`, `boolean`, `byteArray`, `nullCount`, and `countTrue`. In dictionary form it also has `indices()`, one for each row, and `dictionary()`, a `ColumnDictionary` of the entries that they name.
-- **Owns** the chunk from `copy`, independent of the cursor.
+- **Borrows** the reader, which must not move in memory while the cursor exists. A `ColumnView` is valid until the next call.
+- A view has `len` rows and the methods `isNull`, `values`, `boolean`, `byteArray`, `nullCount`, and `countTrue`. Row indices must be below `len`, which is checked only in Debug and ReleaseSafe builds. For a field read as a dictionary, it also has `indices()` and `dictionary()`.
+- **Owns** the chunk from `copy`, which does not depend on the cursor.
 - **Fails with** `CursorFailed` after an error, until `rewind`, `select`, or `deinit`.
 
-See [Reading columns](../wiki/Reading-Columns.md).
+See [Reading columns](https://github.com/eneskemalergin/zparq/wiki/Reading-Columns).
 
 ## Record batches
 
@@ -125,12 +126,21 @@ stream.rewind() void
 stream.deinit() void
 ```
 
-- `RowRange` is `{ group, start, end }`: the rows of one row group from `start` up to `end`, which is not included. `RecordBatchReaderOptions.rows` opens a stream over ranges, and `selectRows` moves it to others. It keeps the buffers, and it makes a failed stream usable again. `batchRange` gives the rows that the last batch holds. With `gather` set, a batch is filled from ranges that follow each other in a row group, and `batchRange` spans them.
-- `RecordBatchReaderOptions.columns` lists leaf columns (`Reader.findColumn`) in place of `fields`. A struct or a list in the batch holds only the listed ones.
-- `RecordBatchReaderOptions.dictionary_fields` and `.view_fields` list flat byte-array fields that come as Arrow dictionary or view arrays. `.large_offsets` gives the other byte arrays, and lists, 64-bit offsets.
-- **Copies** the option slices and the ranges. The byte literals of `filter` must outlive the stream.
-- **Borrows** the batch from `next` until the next call, `rewind`, or `deinit`.
-- **Owns** the arrays from `nextArray` and `nextArrow`, which outlive the stream.
+Options (`RecordBatchReaderOptions`):
+
+- `fields` selects top-level fields by index, and `columns` leaf columns instead. An empty list selects everything.
+- `row_groups` selects row groups, and `rows` ranges of rows instead. A `RowRange` is `{ group, start, end }`, without the row `end`.
+- `gather` fills a batch from several ranges.
+- `filter` is a list of terms, explained below.
+- `dictionary_fields` and `view_fields` list flat byte-array fields to return as Arrow dictionaries or views. `large_offsets` uses 64-bit offsets for all other strings and lists.
+- `max_rows` and `max_output_bytes` limit the size of a batch.
+
+Behavior:
+
+- `selectRows` moves the stream to other ranges and keeps its buffers. It also makes a stream usable again after an error. `batchRange` returns the rows of the last batch.
+- **Copies** the options. Only the byte literals of `filter` must outlive the stream.
+- The batch from `next` is valid until the next call, `rewind`, or `deinit`.
+- **Owns** the arrays from `nextArray` and `nextArrow`, which stay valid after the stream is gone.
 - **Fails with** `InvalidOptions` for a zero `max_rows` or `max_output_bytes`, for `rows` together with `row_groups`, for `fields` together with `columns`, and at `init` with `ColumnOutOfRange`, `RowGroupOutOfRange`, `RowOutOfRange`, `InvalidPredicate`, `UnsupportedPredicate`, `DictionaryUnsupported`, or `ViewUnsupported`.
 
 Filter terms, passed in `RecordBatchReaderOptions.filter`:
@@ -141,12 +151,11 @@ predicate.Term{ .field = top_level_index, .op = .{ .between = .{ .lo = lo, .hi =
 predicate.Term{ .column = leaf_index, .op = .is_null }
 ```
 
-- `.field` is a flat top-level field (`Reader.fieldIndex`), and `.column` a leaf that may lie inside structs (`Reader.findColumn`). A term sets one of the two.
-
+- Set exactly one of `.field`, a flat top-level field (`Reader.fieldIndex`), and `.column`, a leaf that can be inside structs (`Reader.findColumn`).
 - `Op` also has `lt`, `le`, `gt`, and `ge`, each with a `Literal`. `between` takes a `Range` of two. A `Literal` is `signed` (`i64`), `unsigned` (`u64`), `float` (`f64`), or `bytes` (`[]const u8`).
 - A term's errors are `predicate.Error`: `InvalidPredicate` and `UnsupportedPredicate`.
 
-See [Record batches](../wiki/Record-Batches.md), [Rows by range](../wiki/Rows-by-Range.md), and [Filters and pruning](../wiki/Filters-and-Pruning.md).
+See [Record batches](https://github.com/eneskemalergin/zparq/wiki/Record-Batches), [Rows by range](https://github.com/eneskemalergin/zparq/wiki/Rows-by-Range), and [Filters and pruning](https://github.com/eneskemalergin/zparq/wiki/Filters-and-Pruning).
 
 ## Whole row groups
 
@@ -156,11 +165,11 @@ readRowGroupFields(allocator, reader: *Reader, group: usize, fields: []const usi
 ```
 
 - **Owns** the export; `deinit()` frees it.
-- `readRowGroupFields` fails with `InvalidOptions` for a field index listed twice. An empty selection returns the row count with no fields.
+- An empty list of `fields` returns a struct array with the right length and no children.
 
 ## Writers
 
-The writer types are declared in the `writer` module of `root.zig`. Each writer keeps its allocator, which must outlive it.
+The writers are in the namespace `writer`. The allocator must outlive the writer.
 
 ```zig
 writer.Writer.init(allocator, sink: *std.Io.Writer, fields: []const Field, options: WriterOptions) WriteError!Writer
@@ -176,21 +185,22 @@ writer.deinit() void
 ```
 
 - **Borrows** the sink, the field list, and `sorting_columns` until `deinit`. An append borrows its input only during the call.
-- `beginRowGroup` takes a positive row count. `endColumn` follows exactly that many rows, for each column in schema order.
+- A `Field` has a `name`, a `physical_type`, a `type_length` for FIXED_LEN_BYTE_ARRAY, `nullable` (default `true`), and `utf8` (default `false`), which marks and checks strings.
+- After `beginRowGroup(rows)`, append exactly that many rows to each column, in the order of the schema, and call `endColumn` after each.
 - `writeBatch` with no rows writes no row group.
-- `setKeyValue` **copies** a pair into the footer's key-value metadata, replacing the value of a key set before. It fails with `InvalidOptions` for text that is not UTF-8. `BufferedWriter`, `RecordWriter`, and `TableWriter` have it too.
-- `WriterOptions` sets the bytes of the file, beside its [sizes](#sizes):
+- `setKeyValue` **copies** a pair into the footer and replaces an earlier value of the same key. Both strings must be UTF-8. `BufferedWriter`, `RecordWriter`, and `TableWriter` have it too.
+- `WriterOptions`, apart from the [sizes](#sizes):
   - `compression` is a `Codec`, default `.zstd`. `compression_level` is `?i32`: a Zstd level or a Brotli quality, or null for the codec's default, 3 and 4.
   - `page_version` is a `PageVersion`, `.v1` (default) or `.v2`.
-  - `dictionary` is a `DictionaryPolicy`: `.auto` (default), `.all`, `.byte_arrays`, or `.off`. `.auto` covers the types of `.all`, and gives a column chunk a dictionary only as long as the chunk is smaller with it. `encodings` is an `Encodings`, with the encoding of the other pages for each kind of value: `integer` (`IntegerEncoding`), `byte_array` (`ByteArrayEncoding`), `float` (`FloatEncoding`), `fixed_len_byte_array` (`FixedLenEncoding`), and `boolean` (`BooleanEncoding`), each `.plain` by default.
+  - `dictionary` is a `DictionaryPolicy`: `.auto` (default), `.all`, `.byte_arrays`, or `.off`. `.auto` uses a dictionary only where it makes the column chunk smaller. `encodings` is an `Encodings`, with the encoding of the other pages for each kind of value: `integer` (`IntegerEncoding`), `byte_array` (`ByteArrayEncoding`), `float` (`FloatEncoding`), `fixed_len_byte_array` (`FixedLenEncoding`), and `boolean` (`BooleanEncoding`), each `.plain` by default.
   - `.auto` for a kind gives each column chunk the encoding that makes it smallest, and `.encodings = .auto` does so for every kind.
   - `checksums`, `statistics`, and `page_index` are on, and `coalesce_pages`, which lets small appends share pages, is off.
   - `truncate_bounds` is `?usize`, default null: the length that `BYTE_ARRAY` bounds are cut to, in a text between two characters.
-- `WriterOptions.columns` lists `ColumnOptions`, `{ path, encoding, dictionary, compression, compression_level }`, for leaves that are encoded or compressed in another way than the file's. A level that is null is the default of the codec named beside it, or the file's level if none is.
+- `WriterOptions.columns` lists `ColumnOptions`, `{ path, encoding, dictionary, compression, compression_level }`, which replace the settings of the file for one leaf column.
 - `init` fails with `InvalidSchema` for fields or a schema that cannot be written, and with `InvalidOptions` for an option out of its range, a path that names no leaf, and an encoding or a level that its leaf's type or its codec does not have. A codec that is not written fails with `UnsupportedCompression`.
-- `WriterOptions.sorting_columns` lists `metadata.SortingColumn`, `{ column, descending, nulls_first }`: the order the caller's rows have. It is written and not checked, and `metadata.RowGroup.sorting_columns` gives it back.
-- `appendColumn` and `appendLeaf` check shape, nulls, row counts, and UTF-8 before writing, so a failed check leaves the writer usable.
-- `finish` rejects an incomplete group and cannot be repeated. `deinit` never fails. Flushing is not an fsync.
+- `WriterOptions.sorting_columns` lists `metadata.SortingColumn`, `{ column, descending, nulls_first }`. It declares the order of your rows. The writer does not check it.
+- `appendColumn` and `appendLeaf` check their input first, so the writer stays usable if it is invalid.
+- `finish` fails if a row group is incomplete. It flushes the sink, but does not call `fsync`.
 
 ```zig
 writer.BufferedWriter.init(allocator, sink: *std.Io.Writer, fields: []const Field, options: BufferedWriterOptions) BufferedWriteError!BufferedWriter
@@ -200,7 +210,7 @@ buffered.finish() BufferedWriteError!void
 buffered.deinit() void
 ```
 
-- **Borrows** its input only during the call, which encodes the rows into the open row group. Views must have equal lengths; nested and dense views are refused.
+- **Borrows** its input only during the call. The views must have equal lengths, and must be flat and `.spaced`.
 - **Borrows** the sink and the fields until `deinit`.
 
 ```zig
@@ -210,10 +220,10 @@ rw.writeStream(stream: *arrow.Stream) RecordWriteError!void
 rw.flush() / rw.finish() / rw.deinit()
 ```
 
-- **Copies** the schema, so the caller may release it after `init`. An array is borrowed only during `writeArray`, which encodes its rows into the open row group. `writeStream` leaves the stream to the caller.
+- **Copies** the schema, so you can release it after `init`. **Borrows** an array only during `writeArray`. You also have to release the stream that you pass to `writeStream`.
 - **Fails with** `UnsupportedType` at `init` for an Arrow type it does not write, and `InvalidArray` for a null in a required child.
 
-See [Writing files](../wiki/Writing-Files.md), [Codecs and encodings](../wiki/Codecs-and-Encodings.md), and [Metadata and statistics](../wiki/Metadata-and-Statistics.md).
+See [Writing files](https://github.com/eneskemalergin/zparq/wiki/Writing-Files), [Codecs and encodings](https://github.com/eneskemalergin/zparq/wiki/Codecs-and-Encodings), and [Metadata and statistics](https://github.com/eneskemalergin/zparq/wiki/Metadata-and-Statistics).
 
 ## Tables of structs
 
@@ -238,23 +248,23 @@ table.rewind() / table.deinit()
   - `types.Binary`, whose `.bytes` are not text, or `[N]u8`, which is a FIXED_LEN_BYTE_ARRAY of `N` bytes, such as a UUID or a hash;
   - a struct with fields, which is a group of columns, or a slice `[]const T`, which is a list. Both may hold any of these types, to any depth. `types.ByteList` is the list of `u8`, since `[]const u8` is text;
   - `?T` of any of these, which may be null. Any other column is declared as one without nulls.
-- Any other type fails to compile, with a message that names it. So does a packed struct, whose fields share bytes, and a struct that holds itself.
+- Any other type is a compile error that names it. So are packed structs and structs that contain themselves.
 - `Columns(Row)` is a struct with a slice for each field of `Row`, such as the items of a `std.MultiArrayList`.
 
-`TableWriter` makes the file that a `RecordWriter` makes of the same rows, whichever way they come.
+`TableWriter` writes the same file as a `RecordWriter` with the same rows.
 
-- **Borrows** what it is given during the call only, texts and lists included. `appendSlice` and `appendColumns` encode rows from the caller's memory. `append` copies its row into a buffer, which is encoded when it is full: 1,024 rows, or 256 KiB of them if that is less, and 128 KiB of texts and lists. `appendSlice` does the same with a few rows.
-- **Fails with** `RowCountMismatch` for slices of different lengths, and then writes nothing, and with `InvalidBatch` for a text that is not UTF-8. After any error but the first the table takes no more rows.
+- **Borrows** its input only during the call, including strings and lists. `append` copies the row into a small buffer. `appendSlice` and `appendColumns` read your memory directly, but `appendSlice` also copies if it gets only a few rows.
+- **Fails with** `RowCountMismatch` if the slices of `appendColumns` have different lengths, which leaves the writer usable, and with `InvalidBatch` for a string that is not UTF-8. The writer is unusable after any other error.
 
 `TableReader` reads the columns that `Row` names, in any order, and no others.
 
 - A column fits a field of its own type, and a wider one: an integer with a larger range, or `f64` for `f32`. Dates and times fit the integers that they are stored as, in the unit of the file, which `metadata.SchemaNode.logical_type` names. BYTE_ARRAY columns fit `[]const u8`, `types.Binary`, and enums, with or without a text annotation. A map is a list of structs with the fields `key` and `value`. A column without a type, which holds nulls alone, fits every optional field.
 - A field with a default value may have no column, and then has that value in every row.
-- `next` gives up to 256 rows, and `nextColumns` the same rows as slices of their fields. **Borrows** what they return until the next call. `readAll` gives all rows that are left, and **copies** them with their texts and lists into the memory of `arena`.
-- `TableReaderOptions` are the options of `RecordBatchReaderOptions` that choose rows and the size of a batch. If `misfit` is set, it points to the text that gets the name of the field that an error is about.
-- **Fails with** `NoSuchColumn` or `TypeMismatch` at `init`, and later with `UnexpectedNull` for a null in a field that is not optional, or `UnknownName` for a text that is no name of the enum.
+- `next` returns up to 256 rows, and `nextColumns` the same rows as one slice per field. Both are valid until the next call. `readAll` **copies** all remaining rows, with their strings and lists, into `arena`.
+- `TableReaderOptions` has the options `rows`, `row_groups`, `filter`, `max_rows`, and `max_output_bytes` of `RecordBatchReaderOptions`. If you set `misfit`, it receives the name of the field that caused an error.
+- **Fails with** `NoSuchColumn` or `TypeMismatch` at `init`. Later calls fail with `UnexpectedNull` for a null in a field that is not optional, and with `UnknownName` for a string that is not a name of the enum.
 
-See [Tables of structs](../wiki/Tables-of-Structs.md).
+See [Tables of structs](https://github.com/eneskemalergin/zparq/wiki/Tables-of-Structs).
 
 ## Arrow
 
@@ -264,12 +274,12 @@ arrow.importArray(allocator, array: *const arrow.Array, schema: *const arrow.Sch
 arrow.exportRecordStream(records: RecordBatchReader) error{OutOfMemory}!arrow.Stream
 ```
 
-- `exportBatch` **takes** the batch's buffers and leaves the batch empty on success. A dense batch fails with `DenseLayout`. On failure the batch is unchanged.
-- `importArray` **copies** a primitive array, borrowing the producer's buffers for the call without taking their release. Nested and dictionary arrays fail with `UnsupportedNesting`.
-- `exportRecordStream` **takes** the `RecordBatchReader`. On error the caller keeps it and deinitializes it. Calls on one stream are serialized. The end of the stream is an array with a null `release`.
+- `exportBatch` takes over the buffers of the batch, which is empty afterwards. If the call fails, the batch is unchanged. A dense batch fails with `DenseLayout`.
+- `importArray` **copies** an array without children. You still have to release the array. Nested and dictionary arrays fail with `UnsupportedNesting`.
+- `exportRecordStream` takes over the `RecordBatchReader`. If the call fails, you still have to `deinit` it.
 - Exported arrays and schemas release independently, in any order.
 
-See [Arrow exchange](../wiki/Arrow-Exchange.md).
+See [Arrow exchange](https://github.com/eneskemalergin/zparq/wiki/Arrow-Exchange).
 
 ## Arrow IPC
 
@@ -290,18 +300,18 @@ ipc.exportFileStream(file: FileReader) error{OutOfMemory}!arrow.Stream
 
 `ipc_writer` is an `ipc.StreamWriter` or an `ipc.FileWriter`; `ipc_reader` is an `ipc.StreamReader` or an `ipc.FileReader`.
 
-- Writers **borrow** the sink until `deinit`, and write the schema at `init`. `writeArray` borrows its array. A root struct with nulls fails with `InvalidArray`.
-- `finish` writes the end marker (a file also its footer) and flushes. `deinit` only frees. A `FileWriter` fails with `DictionaryReplacement` for a second, different dictionary of one field.
+- Writers **borrow** the sink until `deinit`, and an array only during `writeArray`. A struct array with nulls of its own fails with `InvalidArray`.
+- `finish` writes the end of the stream or file and flushes. A `FileWriter` fails with `DictionaryReplacement` if a field gets a second, different dictionary.
 - `ipc.WriterOptions.compression` is `?BodyCodec`, default `null`: `.zstd` compresses each buffer at level 1, `.lz4_frame` as one LZ4 frame.
-- Readers **borrow** their source. Each message is checked before its arrays are returned. A failed reader or writer returns `InvalidState` from every later call.
+- Readers **borrow** their source until `deinit`. After an error, every later call of a reader or writer fails with `InvalidState`.
 
-See [Arrow IPC](../wiki/Arrow-IPC.md).
+See [Arrow IPC](https://github.com/eneskemalergin/zparq/wiki/Arrow-IPC).
 
 ## Sizes
 
-No valid file, row, or value is refused for its size. These options say where a batch, a view, a page, or a row group ends. What is larger alone gets one of its own.
+These options set the size of batches, pages, and row groups. They never reject data: a single row or value that is larger gets its own.
 
-| Option                      |   Default | Ends             |
+| Option                      |   Default | Limits           |
 | --------------------------- | --------: | ---------------- |
 | `max_rows`                  |    65,536 | batch            |
 | `max_output_bytes`          |     8 MiB | batch            |
@@ -311,13 +321,12 @@ No valid file, row, or value is refused for its size. These options say where a 
 | `max_group_rows`            | 1,048,576 | row group        |
 | `max_group_bytes`           |    64 MiB | row group        |
 
-- The first two are options of cursors, whose views they end, of record batches, and of table readers, the next three of `WriterOptions`, and the last two of buffered, record, and table writers. `max_group_rows` of a `BufferedWriter` is 65,536 by default.
+- The first two are options of cursors, record batches, and table readers, the next three of `WriterOptions`, and the last two of all writers but `Writer`. The default `max_group_rows` of a `BufferedWriter` is 65,536.
 - `WriterOptions.max_bound_bytes`, 4,096 by default, is the longest minimum or maximum that the statistics keep.
-- `ReaderOptions` has `verify_checksums` (default `true`) and `max_nesting` (default 64), the levels of a schema past which it fails with `SchemaTooDeep`.
-- The allocator is the ceiling on memory. A read past what it gives fails with `OutOfMemory`.
-- With `dictionary_fields` set, `max_rows` must be at most 2^31 - 1.
-- A record of a repeated column that alone exceeds the page sizes gets a page of its own, unless `page_index` is off and the pages are version 1.
+- `ReaderOptions` has `verify_checksums` (default `true`) and `max_nesting` (default 64), the number of nested levels above which a schema fails with `SchemaTooDeep`.
+- To limit memory, pass an allocator with a limit.
+- With `dictionary_fields`, `max_rows` can be at most 2^31 - 1, because the indices have 32 bits.
 - `max_page_rows`, `max_page_bytes`, and `max_dictionary_page_bytes` must be between 1 and 2^31 - 1. `init` fails with `InvalidOptions` otherwise.
-- `BufferedWriterOptions` and `RecordWriterOptions` hold the writer options under `.writer`.
+- `BufferedWriterOptions` and `RecordWriterOptions` have the `WriterOptions` in the field `writer`.
 
-See [Memory and limits](../wiki/Memory-and-Limits.md).
+See [Memory and limits](https://github.com/eneskemalergin/zparq/wiki/Memory-and-Limits).

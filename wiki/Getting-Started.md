@@ -1,10 +1,10 @@
 # Getting started
 
-In this walk-through you write a table and read it back, both with a struct for its rows, and then open a file whose columns you do not know. It takes a project that depends on zparq ([Installation](Installation)). All runs here are made in a copy of the zparq repository, where `zig build examples` builds the programs into `zig-out/bin`.
+The shortest way in is a Zig struct: write a table of its rows, read them back, and then open a file whose columns you do not know. You need a project with zparq in it ([Installation](Installation)). To repeat the commands below, run `zig build examples` in a copy of the repository, which puts the programs into `zig-out/bin`.
 
 ## Write a table
 
-A struct says what a row is. Each field becomes a column with its name, and an optional field may be null:
+Describe a row as a struct. Each field becomes a column with the same name, and an optional field, such as `?f32`, can be null:
 
 ```zig
 const Precursor = struct {
@@ -15,7 +15,7 @@ const Precursor = struct {
 };
 ```
 
-A `TableWriter` takes such rows and a sink to write to, and `finish()` ends the file:
+Create a `TableWriter`, append rows, and call `finish()`, which writes the end of the file:
 
 ```zig
 const file = try std.Io.Dir.cwd().createFile(init.io, path, .{});
@@ -28,23 +28,23 @@ try table.append(.{ .Run = "plasma_01", .@"Protein.Group" = "P02768", .@"Q.Value
 try table.finish();
 ```
 
-One of the example programs writes 42 rows in this way, a small report in the form of the search engine DIA-NN:
+The example program `tables` writes 42 such rows. The columns are four of those in a report of [DIA-NN](https://github.com/vdemichev/DiaNN), a search engine for proteomics, with made-up values:
 
 ```console
 $ ./zig-out/bin/tables report zig-out/report.parquet
 $ ./zig-out/bin/examples inspect zig-out/report.parquet
-42 rows in 1 row groups, by zparq version 0.4.0
+42 rows in 1 row group, by zparq version 0.4.0
 Run byte_array zstd bytes=113 nulls=0 dictionary
 Protein.Group byte_array zstd bytes=88 nulls=0
 Q.Value float zstd bytes=92 nulls=0 dictionary
 Precursor.Normalised float zstd bytes=170 nulls=0
 ```
 
-The file is a standard one: PyArrow, DuckDB, Polars, and parquet-rs read it to the same values. It is compressed with Zstd unless you ask for something else.
+This is ordinary Parquet, which any other reader can open. zparq compresses it with Zstd unless you choose another codec.
 
 ## Read it back
 
-A `TableReader` finds the columns by the names of the fields, in any order, and reads no others. A real report has some 70 to 130 columns, and this reads four of them:
+A `TableReader` finds columns by the names of the fields and reads only those. A real DIA-NN report has about 70 to 130 columns, and this code reads four of them:
 
 ```zig
 var reader = try zparq.openFile(init.gpa, init.io, file, .{});
@@ -57,13 +57,11 @@ while (try precursors.next()) |rows| for (rows) |row| {
 };
 ```
 
-`next` gives a block of rows, which is valid until the next call. [Tables of structs](Tables-of-Structs) has the program that turns such a report into a table of proteins, and a command that prints the struct for any file you have.
+`next` returns a block of rows that stays valid until the next call. [Tables of structs](Tables-of-Structs) turns such a report into a table of proteins, and has a command that prints the struct for any file.
 
 ## Read every column
 
-Without a struct, the file itself tells what it holds.
-
-This program opens the file named on the command line, reads each leaf column of the first row group into one reusable [`ColumnChunk`](Reading-Columns#the-columnchunk), and prints what it holds:
+If you do not know the columns, the file lists them. This program reads each column of the first row group into a reusable [`ColumnChunk`](Reading-Columns#the-columnchunk) and prints its path, row count, and null count:
 
 ```zig
 const std = @import("std");
@@ -89,9 +87,9 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-`openFile` reads the footer, and the file stays open and borrowed until `reader.deinit()` ([Inside a Parquet file](Inside-a-Parquet-File) explains what the footer holds). Each `readColumnInto` decodes one column chunk into `batch` and keeps the batch's buffers for the next column, so the batch grows only when a column needs more than any before it.
+`openFile` reads the footer, which describes the file ([Inside a Parquet file](Inside-a-Parquet-File)). Keep the file open until `reader.deinit()`. Each `readColumnInto` decodes one column into `batch` and reuses the memory of the column before it.
 
-`flat_plain.parquet` holds eight rows of seven flat columns, written by PyArrow:
+`flat_plain.parquet` has eight rows of seven columns, written by PyArrow:
 
 ```console
 $ ./zig-out/bin/consumer tests/data/flat_plain.parquet
@@ -104,21 +102,20 @@ s rows=8 nulls=2
 flba rows=8 nulls=2
 ```
 
-Each column has one value slot per row, and the null count is the number of rows without a value. The `f64` column holds a NaN and the `f32` column an infinity and a negative zero. Those are values, not nulls, and zparq returns their bits as the file stores them ([Coverage](Coverage#physical-types)).
+NaN is a value, not a null: the `f64` column has one, and it is not counted here.
 
-`nested_strings.parquet` holds one column of four lists of strings: `null`, `[]`, `[null]`, and `["a", null, "bb"]`.
+Nested columns are listed by their leaves. `nested_strings.parquet` has one column with four lists of strings: `null`, `[]`, `[null]`, and `["a", null, "bb"]`:
 
 ```console
 $ ./zig-out/bin/consumer tests/data/nested_strings.parquet
 items.list.element rows=4 nulls=4
 ```
 
-The path names the leaf, the strings inside the list, not the list itself. Its null count is 4 although only two strings are null: the null list, the empty list, and the two null strings are each an entry without a value. [Inside a Parquet file](Inside-a-Parquet-File#levels) shows the six entries those four rows become.
+The path `items.list.element` names the strings inside the lists. The null count is 4, because Parquet also counts the null list and the empty list as entries without a value. [Inside a Parquet file](Inside-a-Parquet-File#levels) explains how lists are stored.
 
 ## Where next
 
-- [Tables of structs](Tables-of-Structs): what a field can be, and what happens when struct and file differ.
-- [Recipes](Recipes): a program for each common job, such as rows by position, a file inside a ZIP archive, or the rows in Python.
-- [Record batches](Record-Batches): several columns read together, when the program does not know them beforehand.
-- [Filters and pruning](Filters-and-Pruning): skipping row groups and pages that a filter rules out.
-- [Writing files](Writing-Files): the four writers, and which one takes what you have.
+- [Tables of structs](Tables-of-Structs): the types a field can have, and what happens when the struct and the file differ.
+- [Recipes](Recipes): short programs for common jobs, such as reading from a ZIP archive or passing rows to Python.
+- [Record batches](Record-Batches): read several columns together without a struct.
+- [Writing files](Writing-Files): the other ways to write.

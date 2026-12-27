@@ -1,6 +1,6 @@
 # Comparing with other readers
 
-zparq reads and writes Parquet inside a Zig program, on one thread, in memory that you can bound beforehand. For many jobs another reader is the better choice, and two readers can give different values for one file. This page has both: when to take another one, and every difference that zparq's checks and benchmarks have found.
+zparq is for Zig programs that read and write Parquet themselves. For many other jobs, another tool is the better choice. And sometimes two readers return different values for the same file. Both are listed here.
 
 ```mermaid
 flowchart TD
@@ -13,37 +13,28 @@ flowchart TD
     Z -. "Arrow stream" .-> A
 ```
 
-<p align="center"><sub><b>Figure 1.</b> Which reader suits which job. The dotted lines are the ways that lead on from Zig: the batches go to these tools as an <a href="Arrow-Exchange">Arrow stream</a> or an <a href="Arrow-IPC">IPC file</a>.</sub></p>
+<p align="center"><sub><b>Figure 1.</b> Which reader for which job. The dotted lines show how to pass data from zparq to the others, as an <a href="Arrow-Exchange">Arrow stream</a> or an <a href="Arrow-IPC">IPC file</a>.</sub></p>
 
 ## When another reader suits better
 
-- **Queries.** zparq returns columns and rows, and computes nothing with them. DuckDB, ClickHouse, Polars, and DataFusion answer a query in one line.
-- **One large file on many cores.** zparq starts no threads. The engines above, and Arrow C++, decode a file on all cores. With zparq, a program can give each of its own threads a `Reader` and some row groups.
-- **Files that are not on this machine.** zparq reads a file or a buffer. PyArrow, DuckDB, and parquet-rs also read from object stores.
-- **Encrypted files.** zparq refuses them by name. Arrow C++ and parquet-rs decrypt them, given the keys.
-- **Zig without C libraries.** zig-parquet, the other Parquet library in Zig, has all its codecs in Zig, and C ones as an option. It also builds for WebAssembly, reads and writes one record at a time, and can decode on several threads.
-- **Other platforms.** zparq is tested on Linux alone, on x86-64 and under an emulator on ARM64, and the others on many.
-- **An API that does not move.** Before 1.0, any release of zparq may change its API.
-
-What zparq has for it: [memory](Memory-and-Limits) that stays small, with a [formula](Memory-and-Limits#cursors-and-record-streams) for every part of it, no thread that you did not start, and values that are [compared with those of other readers](Coverage#how-it-is-checked) on every kind of file it claims to read.
+- **Queries.** zparq has no joins, aggregates, or SQL. Use DuckDB, ClickHouse, Polars, or DataFusion.
+- **One large file on many cores.** The query engines and Arrow C++ decode a file in parallel. With zparq, you have to split the row groups over your own threads.
+- **Files in object storage.** PyArrow, DuckDB, and parquet-rs read from S3 and similar services. zparq needs a local file or a buffer.
+- **Encrypted files.** Arrow C++ and parquet-rs can decrypt them.
+- **Zig without C libraries.** [zig-parquet](https://github.com/akeating/zig-parquet) has all codecs in Zig. It also builds for WebAssembly.
+- **Other platforms.** zparq is tested only on Linux.
+- **A stable API.** Until 1.0, any release of zparq can change its API.
 
 ## Where the values differ
 
-On the 29 flat files of zparq's validation corpus, all seven readers give the values that zparq gives, but for DuckDB's milliseconds, below. The other differences come from files made to be difficult. They were seen with PyArrow 25.0.1, DuckDB 1.5.5, parquet-rs 57.3.1, and zig-parquet 0.3.0.
+On ordinary files, the readers agree. These differences came up in tests with unusual ones, with PyArrow 25.0.1, DuckDB 1.5.5, parquet-rs 57.3.1, and zig-parquet 0.3.0:
 
-- **Pages without values.** Two files of Apache's test corpus have data pages with zero values between pages with some, and hold three rows. zparq and DuckDB read the three. PyArrow and parquet-rs read none.
-- **A damaged page.** zparq checks a page's checksum when the file has one, and fails with `PageChecksumMismatch`. PyArrow and parquet-rs leave it unchecked unless told otherwise, and return what the damaged page decodes to. PyArrow's option is `page_checksum_verification`.
-- **DuckDB's version 2 files.** DuckDB stores differences of 32-bit numbers with 33 bits when neighbors are far apart. zparq and DuckDB read them. PyArrow and parquet-rs refuse the column.
-- **Milliseconds.** DuckDB returns timestamps that are stored in milliseconds as microseconds: the same times, in another type.
-- **Integers of 8 and 16 bits.** zig-parquet hands them out as Arrow arrays of those types and fills the arrays with 32-bit values, so a program that trusts the type reads wrong numbers.
-- **A FLOAT column against a decimal literal.** The FLOAT nearest to 0.1 is a little larger than the DOUBLE 0.1. PyArrow compares in DOUBLE, so a filter `x > 0.1` returns that row, and zparq does not skip a page that holds it. DuckDB rounds the literal to FLOAT, and leaves the row out.
-- **Pages that claim too much.** zparq refuses a page whose header states more bytes than its codec can make of the stored ones, before it allocates anything. parquet-rs tries to allocate what the header asks for.
+- **Empty pages.** Two of Apache's test files have empty data pages between others, and three rows in total. zparq and DuckDB return the three rows. PyArrow and parquet-rs return none.
+- **Damaged pages.** zparq verifies page checksums by default. PyArrow and parquet-rs do so only if you ask, and otherwise return whatever the damaged page decodes to. In PyArrow, set `page_checksum_verification`.
+- **Delta encoding by DuckDB.** In version 2 files, DuckDB can store the difference of two 32-bit numbers in 33 bits. zparq and DuckDB read such columns. PyArrow and parquet-rs fail.
+- **Milliseconds.** DuckDB returns millisecond timestamps as microseconds. The times are the same, but the type is not.
+- **Integers of 8 and 16 bits.** zig-parquet returns Arrow arrays of these types with 32-bit values in the buffers, so a program that trusts the type reads wrong numbers.
+- **Filters on FLOAT columns.** The FLOAT closest to 0.1 is slightly larger than the DOUBLE 0.1. With the filter `x > 0.1`, PyArrow returns a row with that value, and DuckDB does not, because it rounds the literal to FLOAT first. zparq keeps such rows, so your program can decide.
+- **Wrong sizes in page headers.** If a header states more bytes than the compressed data can produce, zparq fails before it allocates memory. parquet-rs tries to allocate the stated size.
 
-## How they are compared
-
-- **The Apache test corpus**, 243 cases read by zparq and parquet-rs. 225 give the same values, and each of the others has its reason in `validation/conformance/expected.tsv`.
-- **Files of four writers**: 132 small files by PyArrow, DuckDB, Polars, and ClickHouse, with every codec and version that each of them writes. `validation/shapes/expected.tsv` has the three on which readers differ, the DuckDB files from above.
-- **Real files**: 29 flat ones of up to 100 million rows, each read by all seven readers and compared by a digest of every column, and two nested ones, compared with PyArrow.
-- **Random tables**: thousands in each run of the checks, written by zparq and by PyArrow, DuckDB, and Polars, and read back.
-
-How fast each of them is, and how much memory it takes, is on [Performance](Performance).
+[Coverage](Coverage#how-it-is-checked) describes how zparq is compared with the others, and [Performance](Performance) has their times and memory.

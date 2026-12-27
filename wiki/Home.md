@@ -1,6 +1,6 @@
 # zparq
 
-zparq is a Zig library for Apache Parquet and Arrow. It reads a Parquet file into the columns or rows you ask for, hands them to Arrow code, and writes Parquet back. It opens nothing on its own and starts no threads: you give it the bytes or the file, the allocator, and the sink.
+zparq is a Zig library for Apache Parquet files and Arrow data. It reads a file into the columns or rows you ask for, passes them to Arrow code, and writes Parquet.
 
 ```mermaid
 flowchart TB
@@ -18,44 +18,51 @@ flowchart TB
     linkStyle default stroke:#8b949e
 ```
 
-<p align="center"><sub><b>Figure 1.</b> The thick lines are the usual path: a file opened by a <code>Reader</code>, streamed as batches of whole records, handed out as Arrow arrays, and written back as Parquet.</sub></p>
+<p align="center"><sub><b>Figure 1.</b> The thick lines show the usual path: open a file with a <code>Reader</code>, stream it as batches of rows, hand them out as Arrow arrays, and write them back as Parquet.</sub></p>
 
-## Where to start
+New here? [Install zparq](Installation) and follow [Getting started](Getting-Started). If you have a specific job in mind, look in [Recipes](Recipes) first.
 
-New here? [Install zparq](Installation), then follow [Getting started](Getting-Started), which reads a file and writes one. If you came with a job, [Recipes](Recipes) probably has the program for it.
+**Start**
 
-**Both ways**
+- [Installation](Installation): add zparq to a project, and choose a build mode.
+- [Getting started](Getting-Started): write a table, read it back, and inspect a file you do not know.
+- [Tables of structs](Tables-of-Structs): read and write rows as Zig structs.
+- [Recipes](Recipes): a short program for each common job.
 
-- [Tables of structs](Tables-of-Structs): a struct for the rows, and nothing else to describe. The shortest way to read and to write.
+**The file**
+
+- [Inside a Parquet file](Inside-a-Parquet-File): row groups, pages, levels, and statistics.
 
 **Read**
 
 - [Reading columns](Reading-Columns): one column, whole or page by page.
-- [Record batches](Record-Batches): several columns as rows, in batches of whole records.
-- [Rows by range](Rows-by-Range): any rows of a file, few or many, by their numbers.
-- [Filters and pruning](Filters-and-Pruning): skip the row groups and pages a filter rules out.
+- [Record batches](Record-Batches): rows over several columns, in batches.
+- [Rows by range](Rows-by-Range): rows by their position in the file.
+- [Filters and pruning](Filters-and-Pruning): skip row groups and pages that cannot match.
 
 **Write**
 
-- [Writing files](Writing-Files): the four writers, and which one takes what you have.
-- [Codecs and encodings](Codecs-and-Encodings): make files smaller, or faster to read.
-- [Metadata and statistics](Metadata-and-Statistics): what a file says about itself, and how readers use it.
+- [Writing files](Writing-Files): the four writers, and when to use which.
+- [Codecs and encodings](Codecs-and-Encodings): trade file size against speed.
+- [Metadata and statistics](Metadata-and-Statistics): key-value pairs, sort order, bounds, and the page index.
 
-**Exchange**
+**Arrow**
 
 - [Arrow exchange](Arrow-Exchange): export arrays and streams to Arrow code, or import them.
 - [Arrow IPC](Arrow-IPC): write and read Arrow streams and files.
 
 **Look things up**
 
-- [Inside a Parquet file](Inside-a-Parquet-File): the file's structure, before any call.
-- [Memory and limits](Memory-and-Limits): what each part holds, how to cap it, and the few sizes that are refused.
-- [Errors](Errors): the named failures, and what each one leaves behind.
-- [Coverage](Coverage): what zparq reads and writes, and how that is checked.
+- [Memory and limits](Memory-and-Limits): what zparq keeps in memory, and how to cap it.
+- [Errors](Errors): what each error means, and what you can still do after it.
+- [Coverage](Coverage): every type, encoding, and codec, and how they are checked.
 
-**Compare and develop**
+**Compare**
 
-- [Performance](Performance): the time and memory of common jobs, beside other readers and writers.
-- [Comparing with other readers](Comparing-with-Other-Readers): when to take another one, and where values differ.
-- [References](References): the specifications behind it all.
+- [Performance](Performance): time and memory next to other readers and writers.
+- [Comparing with other readers](Comparing-with-Other-Readers): when another reader fits better, and where values differ.
+- [References](References): the specifications.
+
+**Develop**
+
 - [For contributors](For-Contributors): build, test, and measure a change.

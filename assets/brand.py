@@ -220,7 +220,7 @@ STRIP_DESC = ("Columns of page cells either side of the Z of the Zig logo, scatt
 
 CARD_W, CARD_H, CARD_M = 1280, 640, 64
 CARD_LABEL = "ZIG LIBRARY FOR COLUMNAR DATA"
-CARD_SENTENCE = "Native Zig reader and writer for Apache Parquet, with Arrow C Data and IPC."
+CARD_SENTENCE = "Reads and writes Apache Parquet in Zig, with Arrow C Data and IPC."
 CARD_FACTS = ["Parquet I/O", "Arrow C Data", "Arrow IPC"]
 
 

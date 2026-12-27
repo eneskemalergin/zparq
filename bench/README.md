@@ -1,6 +1,6 @@
 # Benchmarks
 
-How long a job takes with zparq, in how much memory, and with the other readers and writers of Parquet. There is one suite for each job, every tool runs on one core, and a tool is timed only when it gives the same values as zparq.
+Time and memory of zparq and eight other Parquet readers, four of which also write. Every tool runs on one core, and is timed only if it returns the same values as zparq.
 
 <p align="center">
   <picture>
@@ -9,9 +9,9 @@ How long a job takes with zparq, in how much memory, and with the other readers 
     <img src="../wiki/assets/bench-jobs-light.png" alt="Four jobs, reading a whole file, three columns, and some rows, and writing a table: a row for every other tool, with its time and its memory as multiples of zparq's" width="100%">
   </picture>
 </p>
-<p align="center"><sub>Right of 1x, zparq is ahead: the other tool takes more time or more memory. A dot is the mean over the inputs of a job, and the bar behind it their range.</sub></p>
+<p align="center"><sub>Time and memory of other tools, relative to zparq. Right of the dashed line, the other tool is slower or needs more memory. A dot is the mean over the inputs of a job, and the bar their range.</sub></p>
 
-`figures.py` draws the figure and `report.py` writes the tables below, from the results in `results/`. Read the ratios: absolute times move with the machine.
+Look at the ratios more than at the times, which depend on the machine. The tables are generated from the files in `results/`.
 
 <!-- bench: machine -->
 
@@ -56,7 +56,7 @@ The peak memory of each process, in MiB:
 
 <!-- bench end -->
 
-The files. zig-parquet is not timed on the clicks: it fills arrays of 8- and 16-bit integers with 32-bit values, so its values differ there.
+zig-parquet is not timed on the clicks, because it returns wrong values for 8- and 16-bit integers. The files:
 
 <!-- bench: read inputs -->
 
@@ -110,7 +110,7 @@ In MiB:
 
 ## Read rows by their position
 
-Some rows of the order lines, by the readers that can seek, from a file that zparq wrote with a page index. PyArrow reads the whole row groups that hold them, and then takes the rows:
+Single rows and ranges of the order lines, from a file with a page index that zparq wrote. Only readers that can seek take part. PyArrow reads whole row groups and then selects the rows:
 
 <!-- bench: rows times -->
 
@@ -145,7 +145,7 @@ In MiB:
 
 ## Read a table of another size
 
-The peak memory, in MiB, on the order lines at three sizes, as DuckDB wrote them. One round shows it, and the values are not compared here, since the digests of 60 million rows take minutes. `bash validation/run.sh peers --tier full` compares them, for all readers but zig-parquet:
+Peak memory in MiB for order lines at three sizes, written by DuckDB. The values are not compared in this suite, because that takes minutes for 60 million rows. `bash validation/run.sh peers --tier full` compares them, for all readers except zig-parquet:
 
 <!-- bench: growth memory -->
 
@@ -159,7 +159,7 @@ The peak memory, in MiB, on the order lines at three sizes, as DuckDB wrote them
 
 ## Write a table
 
-A table that is in memory, written to one file with Zstd at level 3 and row groups of up to 2^20 rows, for which zparq's limit of 64 MiB for a group is lifted. Everything else is what each writer does by default. zparq gives a column a dictionary where one pays, writes a page index, and gives each page a checksum. The time of loading the table is not in these:
+A table in memory is written to one file, with Zstd at level 3 and row groups of up to 2^20 rows. For zparq this means a higher `max_group_bytes`. All other settings are the defaults of each writer, and for zparq they include a page index and page checksums. The time does not include loading the table:
 
 <!-- bench: write times -->
 
@@ -186,7 +186,7 @@ The size of the file, in MB:
 
 <!-- bench end -->
 
-The memory that the write takes on top of the table, in MiB:
+The memory needed for writing, on top of the table, in MiB:
 
 <!-- bench: write memory -->
 
@@ -210,22 +210,33 @@ The memory that the write takes on top of the table, in MiB:
 
 ## Choose a codec
 
-zparq alone, with every codec, and with the encodings `auto`. The page [Codecs and encodings](../wiki/Codecs-and-Encodings.md#what-a-codec-costs) has the table, with what follows from it.
+This suite runs only zparq, with every codec. Its results are in the wiki, in [Codecs and encodings](https://github.com/eneskemalergin/zparq/wiki/Codecs-and-Encodings#what-a-codec-costs).
 
-## How a number is taken
+## Method
 
-- **The values first.** Each tool prints a digest of every column it reads, or zparq digests the file that it wrote, and all must be equal. A tool that differs stops the run.
-- **Everything is read.** A program around each reader takes its batches in turn and reads every byte of their rows once, as a consumer would. ClickHouse decodes into its own columns and hands none out.
-- **The calls.** `RecordBatchReader` in zparq, `ParquetRecordBatchReader` in parquet-rs, `GetRecordBatchReader` in Arrow C++, `iter_batches` in PyArrow, `to_arrow_reader` in DuckDB, `sink_batches` in Polars, the Arrow stream of a DataFrame in DataFusion, `columnBatches` in zig-parquet, and a query with the Null format in ClickHouse. A table is written by zparq's `RecordWriter`, the `ArrowWriter` of parquet-rs, PyArrow's `write_table`, DuckDB's `COPY`, and the `write_parquet` of Polars.
-- **One batch for each input.** zebrac, a batch runner, runs all tools of a case in complete rounds and in a changing order, so they see the same machine. The first round is a warm-up and does not count.
-- **Processor time.** `usage.zig` starts each tool and records its processor time, user and system, and its peak memory, of which the median of the rounds counts. Other work on the machine lengthens it too, but less than the time on the wall. The results have both, with the count of instructions.
-- **Without the start.** What a tool takes to read a file of eight rows, or to load the table that it writes, is measured in the same batch and taken away. The Python tools need 0.1 to 0.3 seconds before they read anything.
-- **The least of five rounds.** Other work on the machine can only add to a time. Over eight batches the least of five moved by 6 to 10%, and the median by 9 to 17%. The results keep every round.
-- **Equal terms.** Each tool is held to one thread and one core, and has the settings and the memory allocator it comes with otherwise. zparq is built for the processor of the machine, as Zig does by default. The others are built to run on many processors. Built like them, zparq takes 4 to 10% longer.
+- **Same values.** Each tool prints a digest of every column it reads. For writing, zparq digests the file that each tool wrote. If a digest differs, the run stops.
+- **Same work.** Each reader returns batches of 65,536 rows, and the program around it reads every byte of them once. ClickHouse has no such interface, so it decodes into its own columns.
+- **Same machine.** [zebrac](https://github.com/eneskemalergin/zebrac) runs all tools of a case in turns, in a changing order. The first round is a warm-up and is not counted.
+- **Processor time,** user and system, not wall time. It is less sensitive to other programs on the machine. The best of five rounds counts, because other programs can only make a run slower. Repeated runs differ by 6 to 10%.
+- **Without startup.** The time to read a file of eight rows, or to load the table, is measured too and subtracted. Python tools need 0.1 to 0.3 seconds before they start to read.
+- **Peak memory** is the median of the rounds, for the whole process.
+- **One thread,** and default settings otherwise. zparq is compiled for the processor of the machine, as Zig does by default, while the other tools are generic builds. A generic build of zparq takes 4 to 10% longer.
+
+The functions that are timed:
+
+- **zparq:** `RecordBatchReader`, `RecordWriter`
+- **parquet-rs:** `ParquetRecordBatchReader`, `ArrowWriter`
+- **Arrow C++:** `GetRecordBatchReader`
+- **PyArrow:** `iter_batches`, `write_table`
+- **DuckDB:** `to_arrow_reader`, `COPY`
+- **Polars:** `sink_batches`, `write_parquet`
+- **DataFusion:** the Arrow stream of a DataFrame
+- **ClickHouse:** a query with `FORMAT Null`
+- **zig-parquet:** `columnBatches`
 
 ## Run it
 
-The other tools, the real files, and zparq's own programs come first ([tools](../tools/README.md)):
+You need Linux with systemd, [zebrac](https://github.com/eneskemalergin/zebrac) on the path, about 8 GB of disk space, and what [`tools/README.md`](../tools/README.md#requirements) lists. Install the other tools and the files, and build zparq's programs:
 
 ```bash
 bash tools/install.sh build python parquet-rs arrow-cpp clickhouse zig-parquet real-data
@@ -236,17 +247,17 @@ Then:
 
 ```bash
 python3 bench/bench.py list                    # suites, inputs, and tools
-python3 bench/bench.py run                     # all of them, about 35 minutes
+python3 bench/bench.py run                     # everything, about 35 minutes
 python3 bench/bench.py run write --case taxi   # one input, about a minute
-python3 bench/report.py                        # the tables of this page, README.md, and the wiki
-python3 bench/figures.py                       # the figures, with ImageMagick
+python3 bench/report.py                        # update the tables here, in README.md, and in the wiki
+python3 bench/figures.py                       # draw the figures, with ImageMagick
 ```
 
-`ZPARQ_ZIG` names the Zig command, `zig` by default. A run needs `zebrac` on the path, and a systemd user session, which holds each batch to one core and 8 GB. Timed runs take turns through the lock `/var/tmp/zparq-real-time.lock`.
+Each run is limited to one core and 8 GB of memory. Runs that are started at the same time wait for each other. Set `ZPARQ_ZIG` if your Zig command is not `zig`.
 
 ## Compare two versions
 
-`compare.py` answers whether a change made zparq faster or smaller, in about a minute:
+`compare.py` shows in about a minute whether a change made zparq faster or slower:
 
 ```bash
 python3 bench/compare.py                 # the working tree against main
@@ -254,4 +265,4 @@ python3 bench/compare.py v0.2.0          # against any revision
 python3 bench/compare.py HEAD~1 --seconds 20 --reads hits_1 --writes --snappy
 ```
 
-It builds both versions, runs them in turns on eight files read, four written with Zstd, and five written with Snappy and a dictionary on every column, and prints for each the times, their ratio, the ratio of the instructions, and the peak memory. Instructions do not vary with the load of the machine, so they settle a difference of a few percent that the times leave open.
+It builds both versions, runs them in turns on 17 reads and writes, and prints times, instructions, and peak memory. For differences of a few percent, trust the instructions. They do not depend on what else the machine is doing. This also needs `perf` and GNU `time`.

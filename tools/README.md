@@ -1,47 +1,54 @@
 # Comparison tools
 
-Installs the pinned peers that [validation](../validation/README.md) and the [benchmarks](../bench/README.md) compare zparq with. Using zparq needs none of them.
+`install.sh` installs the other Parquet readers and the test files that the [validation](../validation/README.md) and the [benchmarks](../bench/README.md) use. You do not need them to use zparq or to run its unit tests.
 
 ```bash
-bash tools/install.sh status                 # pinned version and state of each peer
+bash tools/install.sh status                 # what is installed
 bash tools/install.sh build all --jobs 4     # build what is missing or changed
-bash tools/install.sh check all              # receipts, links, and smoke checks, offline
+bash tools/install.sh check all              # test the installed programs, offline
 ```
 
-## Peers
-
-- `python`: PyArrow, DuckDB, Polars, and DataFusion in a virtual environment on CPython 3.14; `tools/bin/peer-python` runs it. The reference readers, the writers of the test and benchmark inputs, the Python stream adapters (`peers/py/*_stream.py`), and the writers that the benchmarks time (`peers/py/table_write.py`). Every wheel is pinned by its SHA-256 in `python-requirements.txt`.
-- `check-python`: the newest PyArrow, DuckDB, Polars, and DataFusion in an environment of their own (`check-requirements.txt`), run by `tools/bin/check-python`. The checks of validation use it. The generated files and the benchmarks stay with `python`, since a new version writes other bytes and has another speed.
-- `parquet-rs`: `parquet-rs-dump`, `parquet-rs-stream`, and `parquet-rs-table`, built from `peers/parquet-rs` with its `Cargo.lock`. The dump is validation's second, independent value oracle; the stream adapter reads columns as record batches, and the table program writes a table from memory.
-- `arrow-cpp`: `arrow-cpp-stream`, built against the libparquet of the PyArrow wheel.
-- `clickhouse`: `clickhouse-local`, the release binary of a pinned ClickHouse LTS line, checked against its SHA-256 pin.
-- `zig-parquet`: `zig-parquet-stream`, which reads columns as record batches with its C codecs.
-- `parquet-testing`: the Apache Parquet test files, validation's conformance corpus.
-- `kcov`: line coverage of the unit tests, built against the system's libdw.
-- `arm64`: the codec libraries and the C library of Fedora for ARM64, and `arm64-run PROGRAM`, which runs a program of that processor under QEMU. `tools/.local/installs/arm64/current` is the `--search-prefix` of a build for it.
-- `real-data`: the real-world corpus, not programs. `peers/real-data/corpus.tsv` lists every file with its source, SHA-256, tier, use case, writer, codec, and row and field counts. Downloads (NYC TLC trips, ClickBench `hits` partitions, a text dataset with a revision-pinned URL) are fetched and checked against their pins. Generated files are written deterministically by `peers/real-data/corpus.py` with the pinned PyArrow and DuckDB (nested events, time series, a codec and page matrix, column counts, TPC-H lineitem and orders at scale factors 0.1 and 1, lineitem at 10, and a 100-million-row stream), and each is checked against its pin; `hits_1x6.parquet` is `hits_1` written six times by `make_long.py`. The files are linked from `.local/installs/real-data/current/`; `shape.py` checks each file's rows and fields. Validation's `real` stages and the benchmarks read them from there.
-
-The stream adapters use one thread. They read every column (or `--columns A,B`) as Arrow batches of 65,536 rows, and read every byte of a batch's rows once. A batch can be a slice of a larger array or share its strings with the batch before, and what belongs to other rows is not read. Those of the readers that can seek take `--rows A:B,C:D` as well, ranges of rows counted over the whole file. They print `pass rows=N batches=N`, and the Python ones the bytes they read; with `--digest` they also print one `FIELD` line per column, with the digests of `zparq-stream`, so that their output can be compared. `stream_smoke.py` checks each adapter against PyArrow's digests on a fixture of two row groups.
-
-## How an installation works
-
-- `versions.sh` pins each peer: versions, source URLs, and the SHA-256 of each download. `python-requirements.txt` holds the PyPI wheels with their SHA-256 digests; pip installs them with `--require-hashes`. Fedora packages are pinned by `name-version-release.arch` and checked against the system's signing keys instead.
-- `recipes.sh` holds one recipe per peer: its version, the peers it needs, the programs it publishes, how it builds, and its smoke check. A recipe builds only inside its installation and a work directory under `/var/tmp`, never in `peers/`. Zig and Cargo keep their package caches in their own default places (`~/.cache/zig`, `~/.cargo`), outside `.local/`. The zig-parquet build fetches five packages into the Zig cache (lz4, brotli, snappy, zstd, zlib), so it needs the network or a warm cache.
-- `common.sh` holds the shared parts: work directories, downloads, receipts, links.
-- `install.sh` builds each peer into `.local/installs/PEER/VERSION-IDENTITY/`. The identity covers the pins, the recipe, the adapter sources in `peers/`, the shared helpers that the recipe calls (directly or through another helper), the compiler, and the identities of the peers it builds from, so a change to any of them builds a new installation and an unchanged one is reused. A helper that only one recipe calls rebuilds only that recipe's peer.
-
-The adapter sources are identified by their SHA-256 digests. The alternatives miss real edits: file modification time and size do not survive a checkout, and git identity does not see uncommitted changes, which is the usual state while an adapter is being edited. A skipped rebuild would time the wrong program, and the digest of a few kilobytes costs far less than the process starts of a `status` run. The checks in `peers/stream_smoke.py` are not part of the identity: `check` runs them on every call, from the current sources. The recipe functions, their smoke functions included, are. `parquet-rs`, `clickhouse`, and `zig-parquet` need Python only for their smoke check. `build` installs Python first to run it, but a Python pin change does not rebuild them.
-- A build writes `receipt.tsv`, then runs the smoke check: every stream adapter must print PyArrow's digests, and the dump must read a fixture exactly. Only then are the programs linked into `tools/bin`.
-- Downloads are kept in `.local/sources/` and checked on every use. Nothing is installed system-wide.
-- A build of a peer whose identity, receipt, and links are unchanged reuses it without running the smoke check again; `check` runs the smoke check of every installed peer, so a damaged installation shows there.
-- Installations are never deleted. A superseded one stays where it is, a failed one is renamed `*.failed-TIME`, and `status` counts both. A prefix left by a killed build (no receipt) is renamed `*.interrupted-TIME` before the peer is built again.
-- One install runs at a time. `build` and `check` stop at once with a message when another install holds `.local/install.lock`; `status` never waits for the lock.
-
-`bash validation/run.sh tools` runs `check all` and `validation/checks/tools_test.sh`, which exercises the installer itself against a throwaway root.
+Everything goes into `tools/.local/` and `tools/bin/`, about 8 GB, and nothing is installed system-wide.
 
 ## Requirements
 
-Bash, GNU coreutils, util-linux (`flock`), curl, and tar for every peer. Per peer: CPython 3.14 as `python3.14` (`python`, `real-data`), Cargo and Rust (`parquet-rs`), g++ (`arrow-cpp`), Zig 0.17.1 as `zig` or `zig017` (`zig-parquet`), and CMake, make, g++, gcc, dnf, rpmkeys, rpm2cpio, and cpio, with the system libdw and libelf from `elfutils-libs` (`kcov`). `arm64` needs dnf, rpmkeys, rpm2cpio, cpio, and `qemu-aarch64-static` (Fedora's `qemu-user-static-aarch64`).
+The scripts are tested on Fedora on x86-64. On other distributions, `kcov` and `arm64` do not build, because they use Fedora packages. The others should.
+
+- For everything: Bash, GNU coreutils, util-linux, curl, and tar.
+- `python`, `check-python`, `real-data`: CPython 3.14 as `python3.14`.
+- `parquet-rs`: Rust with Cargo.
+- `arrow-cpp`: g++.
+- `zig-parquet`: Zig 0.17.1 as `zig` or `zig017`.
+- `kcov`: CMake, make, gcc, g++, dnf, rpmkeys, rpm2cpio, cpio, and `elfutils-libs`.
+- `arm64`: dnf, rpmkeys, rpm2cpio, cpio, and `qemu-aarch64-static`.
+
+## What it installs
+
+- `python`: PyArrow, DuckDB, Polars, and DataFusion in a virtual environment, run by `tools/bin/peer-python`. They write the test files and take part in the benchmarks.
+- `check-python`: newer versions of the same four, run by `tools/bin/check-python`. The validation compares zparq with these.
+- `parquet-rs`: three small programs around the Rust library, to print values, to read batches, and to write tables.
+- `arrow-cpp`: a reader built with the Arrow C++ library in the PyArrow wheel.
+- `clickhouse`: `clickhouse-local`, a release binary.
+- `zig-parquet`: a reader built with zig-parquet and its C codecs.
+- `parquet-testing`: Apache's Parquet test files.
+- `real-data`: large files, listed with source and hash in `peers/real-data/corpus.tsv`. Some are downloaded: New York taxi trips, ClickHouse's web clicks, and film reviews. The others are generated by `peers/real-data/corpus.py`, among them TPC-H tables made with DuckDB's `tpch` extension.
+- `kcov`: a program that measures line coverage.
+- `arm64`: the compression libraries for ARM64, and `arm64-run`, which runs ARM64 programs with QEMU.
+
+## The readers
+
+Each reader is wrapped in a small program with the same interface. It reads all columns, or those in `--columns A,B`, on one thread, as Arrow batches of 65,536 rows, and touches every byte once. Some also take `--rows A:B,C:D`. With `--digest`, it prints a hash for each column, so that the results can be compared. `peers/stream_smoke.py` tests each one against PyArrow.
+
+## How it works
+
+- `versions.sh` pins the versions, URLs, and SHA-256 hashes of all downloads. Python wheels are pinned in `python-requirements.txt` and `check-requirements.txt`, and Fedora packages by exact version and signature.
+- `recipes.sh` has a function for each step of each program, and `common.sh` the shared helpers.
+- Each build goes into its own folder, `.local/installs/NAME/VERSION-HASH/`. The hash covers the pins, the recipe, the sources in `peers/`, and the compiler. A changed input therefore gives a new build, and an unchanged one is reused.
+- A build is linked into `tools/bin` only after a test run succeeds.
+- Old builds are not deleted. `status` counts them, and you can remove their folders.
+- Only one `build` can run at a time.
+
+`bash validation/run.sh tools` runs `check all` and tests the installer itself.
 
 ## Layout
 

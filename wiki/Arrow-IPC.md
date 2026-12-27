@@ -1,6 +1,6 @@
 # Arrow IPC
 
-Arrow IPC is Arrow's own wire and file format. It frames the buffers an Arrow array holds in memory as messages, so a reader maps them back into arrays without decoding any values. A stream is a schema message, then dictionaries and record batches, then an end marker, read front to back from a pipe or a socket. A file holds the same messages between magic bytes, and ends with a footer that lists every batch, so a reader can find any batch without reading the ones before it.
+Arrow IPC is Arrow's format for sending arrays between processes and storing them in files. It writes the buffers of an array as they are in memory, so reading them back needs no decoding. A stream consists of the schema, dictionaries, and record batches, and is read from front to back, for example from a pipe or a socket. A file has the same content and ends with a footer that lists the position of every batch.
 
 ```mermaid
 flowchart TB
@@ -15,13 +15,13 @@ flowchart TB
     stream ~~~ file
 ```
 
-<p align="center"><sub><b>Figure 1.</b> The messages of each format. A file also begins and ends with the magic bytes <code>ARROW1</code>. A stream has no index; the footer gives the position of every batch.</sub></p>
+<p align="center"><sub><b>Figure 1.</b> The two formats. A file also begins and ends with the bytes <code>ARROW1</code>.</sub></p>
 
-zparq writes both from the struct arrays and C streams of [Arrow exchange](Arrow-Exchange), and reads both back as the same kind of arrays.
+zparq writes both from struct arrays and C streams, and reads both into struct arrays ([Arrow exchange](Arrow-Exchange)).
 
 ## Writing
 
-`ipc.StreamWriter` and `ipc.FileWriter` take a schema at `init` and write it at once. The example program turns every batch of `pruning.parquet` into an IPC file with Zstd-compressed buffers:
+`ipc.StreamWriter` and `ipc.FileWriter` take the schema at `init`. This example converts `pruning.parquet` to an IPC file with Zstd compression:
 
 ```zig
 var records = try zparq.RecordBatchReader.init(gpa, reader, .{ .max_rows = 1000 });
@@ -55,32 +55,29 @@ tags: list<element: int32>
 same as the Parquet file: True
 ```
 
-`examples/read_ipc.py` opens the file with PyArrow 25.0.1, prints its batch count, row count, and schema, and compares the table with PyArrow's reading of `pruning.parquet`. There is one batch per row group, because `max_rows` is 1000 and a batch never spans two row groups.
+`examples/read_ipc.py` opens the file with PyArrow and compares it with the Parquet file.
 
-- `writeArray(array)` writes one record batch and borrows the array for the call. A root struct with nulls fails with `error.InvalidArray`, because an IPC record batch has no validity for its rows. `writeStream(stream)` writes every batch of a C stream and releases each array after writing it.
-- `finish()` writes the end marker (and, for a file, the footer) and flushes. `deinit()` only frees. A writer that fails stays failed, and its output has no end marker or footer.
-- `compression` (default `null`) compresses each buffer: `.zstd` as one Zstandard frame at level 1, `.lz4_frame` as one LZ4 frame. A buffer that does not shrink is stored as it is.
-- A sliced array is written as its values, with bitmaps and offsets rebased. View arrays are the exception: their data buffers are written whole, as the producer holds them.
+- `writeArray(array)` writes one record batch. The struct itself must not have nulls, since the format has no place for them. `writeStream(stream)` writes all batches of a C stream.
+- `finish()` writes the end marker, and the footer of a file. After an error, the writer cannot be used again, and its output is incomplete.
+- `compression` is off by default. `.zstd` and `.lz4_frame` compress each buffer that gets smaller.
+- Of a sliced array, only the slice is written. The exception is view arrays, whose data buffers are written whole.
 
 ## Reading
 
-- `ipc.StreamReader.init(allocator, source, options)` reads a stream from a `*std.Io.Reader` you keep. `arrowSchema()` returns the schema. `nextArray()` returns each batch as an owned struct array, and `null` at the end.
-- `ipc.FileReader.openBuffer(allocator, bytes, options)` reads a file held in memory. It checks the magic and the footer first, then reads the messages in order. Nothing may follow the last message but the end marker.
-- `ipc.exportStream(reader)` and `ipc.exportFileStream(file)` wrap either reader as an Arrow C stream, with the lifetimes of `arrow.exportRecordStream`.
+- `ipc.StreamReader.init(allocator, source)` reads a stream from a `*std.Io.Reader`. `arrowSchema()` returns the schema, and `nextArray()` each batch as a struct array, then `null` at the end.
+- `ipc.FileReader.openBuffer(allocator, bytes)` does the same for a file in memory. It reads the batches in order.
+- `ipc.exportStream(reader)` and `ipc.exportFileStream(file)` wrap either reader as an Arrow C stream.
 
-Every message is checked before its arrays are returned: flatbuffer offsets and tables against the metadata, buffer extents against the body, offsets for order and for their end against the data they index, null counts against the validity bitmap, view references against their data buffers, and dictionary indices against the dictionary. A violation is a named error, and no part of the batch is returned. Values are passed on as they are stored: text is not checked for UTF-8, nor a decimal against its precision or a time against the length of a day.
+zparq checks the structure of every message before it returns an array: lengths, offsets, null counts, views, and dictionary indices. Damaged input gives an error and no array. The values themselves are not checked, so a string can contain invalid UTF-8.
 
-Each message body is one allocation. The arrays of a batch point into it, and it is freed when the last of them is released. Memory grows with the bytes that arrive ([Memory and limits](Memory-and-Limits#arrow-ipc)).
+The arrays of a batch point into its message, whose memory is freed when you release the last of them ([Memory and limits](Memory-and-Limits#arrow-ipc)).
 
 ## Dictionaries
 
-A dictionary-encoded field carries its dictionary in a separate message.
+A stream can have a new dictionary for every batch, but the format allows a file only one dictionary per field. A `FileWriter` fails with `error.DictionaryReplacement` if a later batch has a different one.
 
-- The stream writer sends a dictionary before each record batch that uses one. The stream reader keeps one dictionary per dictionary id, replaces it when a new one arrives, and shares it among the batches that use it.
-- A file holds one dictionary per field, as the format requires. The file writer writes a field's first dictionary and nothing for a later batch whose dictionary is equal. It fails with `error.DictionaryReplacement` for a later batch whose dictionary differs.
-
-A `RecordBatchReader` with [`dictionary_fields`](Record-Batches#byte-arrays-as-dictionaries-or-views) builds each batch's dictionary from that batch's rows, so its batches usually differ and need the stream format.
+With [`dictionary_fields`](Record-Batches#byte-arrays-as-dictionaries-or-views), a `RecordBatchReader` builds a new dictionary for each batch, so write those batches as a stream.
 
 ## Types
 
-Which Arrow types IPC writes and reads, and which it refuses with `error.UnsupportedType`, are in the Arrow table of [Coverage](Coverage#arrow-formats). A message without the continuation marker, the layout Arrow used before format 0.15, is refused with `error.InvalidStream`.
+[Coverage](Coverage#arrow-formats) lists the types that IPC supports. Any other fails with `error.UnsupportedType`. The message format from before Arrow 0.15 is not supported, and fails with `error.InvalidStream`.

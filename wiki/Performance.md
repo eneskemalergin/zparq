@@ -1,6 +1,6 @@
 # Performance
 
-The time of a job in zparq grows with the values it has to produce, and its memory hardly grows at all: a file of 600,000 order lines and one of 60 million are both read in about 15 MiB. The numbers here come from the benchmarks in the repository (`bench/`), where every tool runs on one core and is timed only when its values equal zparq's.
+zparq reads a file of 60 million rows in about 15 MiB of memory, as it does one of 600,000. The numbers below compare it with eight other readers and four writers, all on one core.
 
 <p align="center">
   <picture>
@@ -9,11 +9,13 @@ The time of a job in zparq grows with the values it has to produce, and its memo
     <img alt="Four jobs, reading a whole file, three columns, and some rows, and writing a table: a row for every other tool, with its time and its memory as multiples of zparq's." src="assets/bench-jobs-light.png">
   </picture>
 </p>
-<p align="center"><sub><b>Figure 1.</b> Every other tool against zparq, the dashed line at 1x. Right of it, zparq is ahead: the other tool takes more time or more memory. A dot is the mean over a job's inputs, and the bar behind it their range.</sub></p>
+<p align="center"><sub><b>Figure 1.</b> Time and memory of other tools, relative to zparq. Right of the dashed line, the other tool is slower or needs more memory. A dot is the mean over the inputs of a job, and the bar their range.</sub></p>
 
 ## Read a whole file
 
-zparq's share of the time and the peak memory of the fastest other reader of each file. Under 1 favors zparq:
+<!-- bench: headline --> zparq reads each of the 8 files in 15 to 38 MiB of memory. The fastest other reader takes 1.3 to 1.5 times as long, and parquet-rs, which needs the least memory of the others, 1.4 to 6.0 times as much. <!-- bench end -->
+
+For each file, zparq compared with whichever other reader was the fastest. A time of 0.70 means that zparq needs 70% of the time of that reader:
 
 <!-- bench: fastest -->
 
@@ -32,7 +34,7 @@ zparq's share of the time and the peak memory of the fastest other reader of eac
 
 ## Memory and the size of a file
 
-A reader that streams holds a window of rows and one page of each column, whatever the length of the file. These are the peaks of the whole process, in MiB, on the order lines of TPC-H at three sizes:
+A stream needs memory for a batch of rows and one page of each column, so the length of the file does not matter. This is the peak memory of the whole process, in MiB, for TPC-H order lines at three sizes:
 
 <!-- bench: growth memory -->
 
@@ -44,11 +46,11 @@ A reader that streams holds a window of rows and one page of each column, whatev
 
 <!-- bench end -->
 
-[Memory and limits](Memory-and-Limits#cursors-and-record-streams) has the formula behind zparq's column.
+[Memory and limits](Memory-and-Limits#cursors-and-record-streams) explains what the memory is used for.
 
 ## Read less
 
-The fastest way to read a file is to leave most of it alone. Three columns of 105 take a fraction of the time of the whole, since a Parquet file holds each column apart:
+Parquet stores each column separately, so reading only the columns you need saves most of the time. Here each tool reads three columns: of 19 in the taxi trips, 105 in the web clicks, and 16 in the order lines:
 
 <!-- bench: columns times -->
 
@@ -61,7 +63,7 @@ The fastest way to read a file is to leave most of it alone. Three columns of 10
 
 <!-- bench end -->
 
-Rows can be left out as well, by a [range](Rows-by-Range) or by a [filter](Filters-and-Pruning). With a page index in the file, zparq reads only the pages that hold the wanted rows:
+You can also skip rows, with a [range](Rows-by-Range) or a [filter](Filters-and-Pruning). If the file has a page index, zparq reads only the pages that it needs:
 
 <!-- bench: rows times -->
 
@@ -74,11 +76,11 @@ Rows can be left out as well, by a [range](Rows-by-Range) or by a [filter](Filte
 
 <!-- bench end -->
 
-These are rows of 6 million order lines with 16 columns, in a file that zparq wrote. PyArrow reads the whole row groups that hold them. The scattered ones are single rows from all over the file: a hundred of them touch one page in eight, and a thousand three in four.
+The file has 6 million order lines and was written by zparq. The scattered rows are single rows from all over the file: 100 of them are spread over an eighth of the pages, and 1,000 over three quarters. PyArrow reads whole row groups.
 
 ## Write a table
 
-The times are of the write alone, from a table in memory, with Zstd at level 3 in every writer:
+Every tool writes a table from memory to a file, with Zstd at level 3:
 
 <!-- bench: write times -->
 
@@ -92,7 +94,7 @@ The times are of the write alone, from a table in memory, with Zstd at level 3 i
 
 <!-- bench end -->
 
-The files that they make, in MB:
+The size of the files, in MB:
 
 <!-- bench: write sizes -->
 
@@ -109,17 +111,16 @@ The files that they make, in MB:
 
 ## What makes a difference in your program
 
-- **The build mode.** A Debug build takes 4 to 10 times as long ([Installation](Installation#choose-the-build-mode)).
-- **The processor.** A program built for any x86-64 processor takes 4 to 10% longer than one built for its own ([Installation](Installation#choose-the-processor)).
-- **One stream, many times.** A stream keeps its buffers when you `rewind` it or move it with `selectRows`, so open it once.
-- **Arrays released early.** Release each Arrow array before you ask for the next one, and the stream decodes into the same memory again.
-- **Threads.** zparq starts none. Several threads can read one file, each with a `Reader` of its own and some of the row groups.
+- **Build in release mode.** A Debug build is 4 to 10 times slower ([Installation](Installation#choose-the-build-mode)).
+- **Reuse the stream.** `rewind` and `selectRows` keep its buffers, so do not open a new one for every lookup.
+- **Release Arrow arrays early.** If you release an array before you ask for the next one, the stream reuses its memory.
+- **Use several threads yourself.** zparq starts none, but each of your threads can open its own `Reader` and take some of the row groups.
 
 ## How it is measured
 
-- **Values first.** The digest of every column must be the same in all tools before any of them is timed.
-- **Processor time**, user and system, without what a tool takes to start or to load a table. The runs of a case take turns, so all tools see the same machine.
-- **Peak memory** is the most that the process held at once, interpreter and libraries included, and the median of the rounds. For a write it is what the write takes on top of the table.
-- **Equal terms.** Each tool is held to one thread, and has its own defaults otherwise. zparq is built for the processor of the machine, as Zig does by default, and the others to run on many.
+- A tool is timed only if it returns the same values as zparq. The one exception is the memory table for 60 million rows, whose values are compared by the validation suite instead.
+- Time is processor time, without the start of the program or the loading of a table.
+- Peak memory is that of the whole process, including a Python interpreter. For writing, it is what the write needs on top of the table.
+- Every tool runs on one thread with its default settings otherwise. zparq is compiled for the processor of the machine, as Zig does by default, and the others are generic builds. A generic build of zparq takes 4 to 10% longer.
 
-`bench/README.md` has the inputs, the versions, every table, and the commands to run it yourself.
+[`bench/README.md`](https://github.com/eneskemalergin/zparq/blob/main/bench/README.md) has the versions, all tables, and the commands to repeat the measurements.

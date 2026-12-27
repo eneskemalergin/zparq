@@ -1,65 +1,62 @@
 # For contributors
 
-How to build zparq, test a change, and see what it does to files, speed, and memory.
+`zig build test` is all you need for most changes. The longer checks, against other readers and real files, are optional. They need Linux and about 8 GB of downloads and builds.
 
 ## Build and test
 
-`zig build test` runs the unit tests: those beside the code in `src/`, and those that use the public API alone, in `tests/`. They need no Python, no network, and no large files.
+The unit tests are in `src/`, beside the code, and in `tests/`, for the public API. They take less than a minute and need nothing but Zig and the compression libraries.
 
 ```sh
 zig build test --summary all                         # in Debug
-zig build test -Doptimize=ReleaseFast --summary all  # as programs run it; `fast` on Zig 0.17
+zig build test -Doptimize=ReleaseFast --summary all  # `fast` on Zig 0.17
 zig build test -Dtest-suite=public -Dtest-filter=footer
-zig build fmt                                        # the formatting of every shipped file
+zig build fmt                                        # check the formatting
 ```
 
-- `-Dtest-suite` takes `public`, `internal`, or `all`, and `-Dtest-filter` a part of a test's name.
-- The tests check every allocation: one that is not freed fails the test that made it.
+`-Dtest-suite` can be `public`, `internal`, or `all`, and `-Dtest-filter` takes part of a test's name. A test that leaks memory fails.
 
 ## The folders
 
-- **`src/`**: the library. `root.zig` exports the public names, and the rest is internal.
-- **`tests/`**: tests of the public API, by subject. `tests/data` has the small files that they and this wiki read.
-- **`examples/`**: the programs of this wiki.
-- **`docs/api.md`**: every public name, with what it borrows, owns, and returns.
-- **`validation/`**: the long checks against other readers. **`tools/`** installs those readers, and **`bench/`** times them.
+- **`src/`**: the library. `root.zig` exports the public API, and everything else is internal.
+- **`tests/`**: tests of the public API. `tests/data` has small files, written by PyArrow, DuckDB, and fastparquet.
+- **`examples/`**: the programs in this wiki.
+- **`docs/api.md`**: the API reference.
+- **`validation/`**: checks against other readers. **`tools/`** installs those readers, and **`bench/`** measures them.
 
-The package that a project fetches holds `src/`, `tests/`, `docs/`, and the build files.
+A project that depends on zparq downloads only `src/`, `tests/`, `docs/`, and the build files.
 
 ## Check a change
 
-The comparisons need the other readers and the real files, about 8 GB in all. `tools/install.sh` builds and downloads them into the checkout, each pinned by its digest:
+To compare zparq with other readers, install them first. The script puts them into the checkout and checks each download against a pinned hash. It is made for Fedora; [`tools/README.md`](https://github.com/eneskemalergin/zparq/blob/main/tools/README.md) lists what it needs.
 
 ```sh
 bash tools/install.sh build all
 ```
 
-There are three commands. A stage that passed is not run again until one of its inputs changes, so a small change costs its own stages:
+Then run the checks. They are split into stages, and a stage runs again only when something that it depends on has changed:
 
-- **`bash validation/run.sh`**, or with the names of stages, such as `run.sh read write`, while you work, four to six minutes for all of them: whole files read and written beside other tools, random tables, damaged files, failed allocations, and real files.
-- **`bash validation/run.sh release`**, before a change is merged, six to eight minutes: also larger real files, the coverage, and the installer of the other readers.
-- **`bash validation/run.sh peers`**, after a change to `tools/`: the values of seven other readers on the real files.
+- **`bash validation/run.sh`** compares files read and written with other tools, and tries random tables, damaged files, and failing allocations. It takes 4 to 6 minutes, or less if you name stages, such as `run.sh read write`.
+- **`bash validation/run.sh release`** adds larger files and the test coverage, and takes 6 to 8 minutes. It is run before a change is merged.
+- **`--times 10`** makes ten times as many random and damaged files. Use it after a change to a parser.
 
-After a change to a parser or to a bounds check, `--times 10` makes ten times as many random tables and damaged files.
-
-`validation/README.md` describes each stage. A run leaves its logs in `tmp/validation/`.
+[`validation/README.md`](https://github.com/eneskemalergin/zparq/blob/main/validation/README.md) describes the stages. The logs are in `tmp/validation/`.
 
 ## Measure a change
 
-Time alone misleads: the same program can take a tenth more or less from one build to the next, by where its loops lie in memory. So the checks count instructions, which repeat, and a claim about speed needs both numbers from one run:
+Two builds of the same code can differ by 10% in time, just because the compiler placed a loop at another address. Compare the number of instructions as well, which does not vary:
 
 ```sh
 python3 bench/compare.py main            # this tree against main, about a minute
-python3 bench/bench.py run columns       # zparq beside the other readers, about two minutes
-python3 bench/report.py                  # the tables of README.md, bench/, and this wiki
+python3 bench/bench.py run columns       # zparq against the other readers, about two minutes
+python3 bench/report.py                  # update the tables in README.md, bench/, and this wiki
 ```
 
-`compare.py` reads and writes a set of files with both versions in turns, and prints time, instructions, and peak memory. When a change is meant to cost or save work, `validation/checks/work.py --record` writes the new counts. `bench/README.md` says how the [published numbers](Performance) are taken.
+`compare.py` prints time, instructions, and peak memory of both versions. If a change is meant to need more or fewer instructions, `validation/checks/work.py --record` stores the new counts.
 
-## Rules that a change keeps
+## Principles
 
-- A file that zparq cannot read ends in a named error. It never gives values that the file does not hold.
-- No valid file, row, or value is refused for its size, and memory follows what the file holds.
-- zparq starts no threads and opens nothing on its own.
-- What zparq writes is standard Parquet, and at least two other readers get the same values from it.
-- A change of the API or of written files is in `CHANGELOG.md`.
+- If zparq cannot read a file correctly, it returns an error. It never returns wrong values.
+- It has no size limits of its own.
+- It starts no threads and opens no files.
+- Files that it writes must give the same values in at least two other readers.
+- `CHANGELOG.md` mentions every change that users notice.

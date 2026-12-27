@@ -4,7 +4,7 @@ A Parquet file stores a table one column at a time. Its rows are cut into row gr
 
 ## The layout
 
-`pruning.parquet`, one of the test files, holds 3000 rows of four columns (`id`, `key`, `name`, and a list column `tags`) in three row groups of 1000 rows. PyArrow wrote it with small pages, so the structure shows at a glance:
+`pruning.parquet`, one of the test files, holds 3000 rows of four columns (`id`, `key`, `name`, and a list column `tags`) in three row groups of 1000 rows. PyArrow wrote it with small pages, so that all parts are visible at this scale:
 
 <p align="center">
   <picture>
@@ -24,7 +24,7 @@ Opening reads the magic at both ends, the footer's length, and the footer. Nothi
 
 ## Pages
 
-A page is a header followed by a body. The header gives the page's type, its compressed and uncompressed sizes, its value count, and optionally a CRC-32 of the stored body. The body holds the levels and the values, compressed with the chunk's codec in the way the page's version sets.
+A page is a header followed by a body. The header gives the page's type, its compressed and uncompressed sizes, its value count, and optionally a CRC-32 of the stored body. The body holds the levels and the values. What is compressed depends on the version of the page.
 
 - A **dictionary page**, when a chunk has one, comes first. It holds each distinct value once, in PLAIN encoding, and data pages store indices into it. A writer whose dictionary grows too large switches the rest of the chunk to plain values.
 - A **data page v1** stores the levels and the values together, and compresses them together.
@@ -51,7 +51,7 @@ The `items` column of `nested_strings.parquet` is an optional list of optional s
 - **Repetition level** says where an entry continues. 0 starts a new row; 1 adds another element to the current row's list.
 - A flat optional column has a maximum definition level of 1 and no repetition levels: one entry per row, 0 for null and 1 for a value. A required flat column stores no levels at all.
 
-zparq returns these levels unchanged, and from them builds the layout Arrow uses for lists. [Reading columns](Reading-Columns#lists-and-nesting) shows both for this file.
+zparq returns these levels as they are stored, and builds Arrow's list layout from them. [Reading columns](Reading-Columns#lists-and-nesting) shows both for this file.
 
 ## Statistics and the page index
 

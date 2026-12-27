@@ -1,6 +1,6 @@
 # Tables of structs
 
-Most programs that hold a table have a struct for its rows already. zparq takes that struct as the schema: each field is a column with the field's name, a list inside a row is a slice, and a value that may be missing is an optional. `TableWriter` writes rows of the struct to a file, and `TableReader` reads them back, from any file that has those columns.
+If your program has a struct for the rows of a table, zparq can use it as the schema. Each field is a column of the same name, a slice is a list, and an optional field can be null. `TableWriter` writes such rows to a file, and `TableReader` reads them from any file that has the columns.
 
 ```zig
 const Reading = struct {
@@ -25,11 +25,11 @@ while (try table.next()) |rows| for (rows) |row| {
 };
 ```
 
-The programs on this page are functions of `examples/tables.zig`, which `zig build examples` compiles. `Created` in them is a file with a buffer and a writer.
+The programs below are functions in `examples/tables.zig`, which `zig build examples` compiles. `TableReader` and `TableWriter` stand for `zparq.TableReader` and `zparq.writer.TableWriter`, `Out` for `*std.Io.Writer`, and `Created` is a helper that opens a file for writing, with a buffer.
 
 ## The struct of a file
 
-A report of DIA-NN has some 70 to 130 columns, and nobody wants to type their names. This command prints the struct for the rows of a file:
+You do not have to type the struct for a file with a hundred columns. This command prints it:
 
 ```console
 $ ./zig-out/bin/tables report zig-out/report.parquet
@@ -42,7 +42,7 @@ const Row = struct {
 };
 ```
 
-`report` writes a small table with four of DIA-NN's columns and made-up numbers, for the runs here. A name that Zig would not accept stands in `@"..."`. Lists and structs come out as they nest:
+`report` writes a small sample file, with four columns of a [DIA-NN](https://github.com/vdemichev/DiaNN) report and made-up values. Names that are not valid in Zig are quoted as `@"..."`. Nested columns become nested structs and slices:
 
 ```console
 $ ./zig-out/bin/tables struct tests/data/nested.parquet
@@ -55,7 +55,7 @@ const Row = struct {
 };
 ```
 
-Take the printed struct as a start, and cut it down. A field that you leave out is a column that is not read. The question marks are there because the writer declared every column nullable, as most do, and you can drop each one where you know better.
+Delete the fields you do not need, and zparq will not read those columns. Most writers declare every column nullable, which is why the fields are optional. Remove the `?` where you know that a column has no nulls.
 
 ## What a field can be
 
@@ -76,15 +76,15 @@ Take the printed struct as a start, and cut it down. A field that you leave out 
 | `types.ByteList` | as `u8`              | LIST         |
 | a `struct`       | as its fields        | none         |
 
-- `?T` is stored as `T`, and may be null. Any other field is declared as one without nulls.
-- An `enum` is written as the text of its name, and read back from it. A text that is none of its names fails with `error.UnknownName`.
-- `[]const u8` is text and must be UTF-8 when it is written. `types.Binary` holds bytes that are not, in its field `bytes`, and `types.ByteList` a list of small numbers, in `items`.
-- Lists and structs may hold any of these, to any depth.
-- Any other type stops the compiler with a message that names it. So does a packed struct, whose fields share bytes, and a struct that holds itself.
+- `?T` is stored as `T` and can be null. A field without `?` is written as a required column.
+- An `enum` is stored as the name of its value. Reading a string that is not one of the names fails with `error.UnknownName`.
+- `[]const u8` is a string, and must be valid UTF-8 when it is written. For other bytes, use `zparq.types.Binary`, whose field is `bytes`. For a list of `u8` numbers, use `zparq.types.ByteList`, whose field is `items`.
+- Lists and structs can contain any of these types, nested to any depth.
+- Any other type is a compile error that names the field's type. So are packed structs and structs that contain themselves.
 
 ## A report as a table of proteins
 
-A search engine reports precursors, and a study wants proteins. This program reads four columns of a DIA-NN report, keeps what passes a q-value of 1%, and adds up the quantities of each protein in each run. Then it writes one row for each protein, with the runs as a list of structs, the way QPX stores its tables:
+DIA-NN reports one row per precursor (a peptide with its charge), but a study usually needs one row per protein. This program reads four columns of a report, keeps rows with a q-value of at most 1%, and sums the quantities of each protein in each run. It writes one row per protein, with the runs as a list of structs, as [QPX](https://github.com/bigbio/qpx) files have them:
 
 ```zig
 const Precursor = struct {
@@ -152,11 +152,11 @@ const Row = struct {
 };
 ```
 
-The rows of a block are valid until the next call, and so are their texts. That is why the program copies each protein and run once, with `arena.dupe`, and nothing else.
+The rows of a block and their strings are valid only until the next call of `next`. That is why the program copies each protein and run name with `arena.dupe` when it first sees it.
 
 ## Peaks of an mzPeak archive
 
-An mzPeak file is a ZIP archive with Parquet files inside, and its peaks are a struct in a single column. The field `point` is therefore a struct too, and names three of its fields:
+[mzPeak](https://github.com/HUPO-PSI/mzPeak) is a format for mass spectra: a ZIP archive with Parquet files inside. Each peak is a struct in the column `point`, so the field `point` is a struct too, with the three members that this program needs:
 
 ```zig
 const Peak = struct { point: struct { spectrum_index: u64, mz: f64, intensity: f32 } };
@@ -187,18 +187,18 @@ $ ./zig-out/bin/tables peaks zig-out/small.mzpeak 400 450
 30 of 600 peaks, the highest at 420.0600 in spectrum 0
 ```
 
-The filter skips row groups and pages that cannot hold such a peak, and the rest comes back whole, so the loop still compares each one ([Filters and pruning](Filters-and-Pruning)). `openMember` is in [Recipes](Recipes#open-a-file-inside-a-zip-archive).
+The filter skips row groups and pages without such peaks. It does not drop single rows, so the loop checks each peak itself ([Filters and pruning](Filters-and-Pruning)). `openMember` is explained in [Recipes](Recipes#open-a-file-inside-a-zip-archive).
 
 ## When the struct and the file differ
 
-- **Order and number.** Columns are found by name, in any order. Those that the struct does not name are not read.
-- **Wider types.** An `i64` takes a column of `i32`, and an `f64` one of `f32`. The other way round fails with `error.TypeMismatch`, since values could be lost.
-- **A column that may be missing.** Give its field a default value, such as `unit: Unit = .celsius`, and every row has that value when the file has no such column. Without a default, `init` fails with `error.NoSuchColumn`. So one struct can read the reports of several versions.
-- **Nulls** need an optional field. A plain field is accepted for a nullable column, and `next` fails with `error.UnexpectedNull` if a null does come.
-- **Dates and times** come as the integers that they are stored as, in the unit of the file. `reader.metadata.schema` names the unit.
-- **A map** is a list of structs with the fields `key` and `value`.
+- **Order.** Columns are matched by name, so their order does not matter. Columns that the struct does not name are not read.
+- **Wider types.** An `i64` field accepts an `i32` column, and an `f64` field an `f32` column. The reverse fails with `error.TypeMismatch`, because values could be lost.
+- **Missing columns.** If a field has a default value, such as `unit: Unit = .celsius`, the column may be missing, and every row gets the default. Without a default, `init` fails with `error.NoSuchColumn`. This lets one struct read files from several versions of a program.
+- **Nulls.** A field without `?` accepts a nullable column, but `next` fails with `error.UnexpectedNull` if it meets a null.
+- **Dates and times** are read as the stored integers, in the unit of the file. `reader.metadata.schema` tells you the unit.
+- **Maps** are read as a list of structs with the fields `key` and `value`.
 
-An error of Zig carries no text, so set the option `misfit` to learn which field it is about:
+Zig errors carry no message. Set the option `misfit` to find out which field caused one:
 
 ```zig
 var misfit: []const u8 = "";
@@ -208,20 +208,20 @@ var table: zparq.TableReader(Row) = try .init(gpa, &reader, .{ .misfit = &misfit
 
 ## Rows, columns, or all at once
 
-| Call            | Takes or gives     | Rows lie       |
-| --------------- | ------------------ | -------------- |
-| `append`        | one row            | copied         |
-| `appendSlice`   | a slice of rows    | in your memory |
-| `appendColumns` | slices of fields   | in your memory |
-| `next`          | up to 256 rows     | until the next |
-| `nextColumns`   | the same rows      | until the next |
-| `readAll`       | every row          | in your arena  |
+| Call            | Writes or returns   | Data                      |
+| --------------- | ------------------- | ------------------------- |
+| `append`        | one row             | copied into a buffer      |
+| `appendSlice`   | a slice of rows     | read from your memory     |
+| `appendColumns` | a slice per field   | read from your memory     |
+| `next`          | up to 256 rows      | valid until the next call |
+| `nextColumns`   | a slice per field   | valid until the next call |
+| `readAll`       | all remaining rows  | copied into your arena    |
 
-- `appendSlice` is faster than `append` for rows that you hold already, and `appendColumns` faster still, since both read them where they lie. The items of a `std.MultiArrayList` are such slices.
-- `nextColumns` gives a slice for each field, such as `columns.mz`. Numbers without nulls, in the type of the file, are not even copied.
-- `readAll(arena)` is for a small table that you want to keep.
-- The options of a `TableWriter` are those of a [`RecordWriter`](Writing-Files#from-arrow-recordwriter), and it writes the same file. A `TableReader` takes `rows`, `row_groups`, `filter`, and the sizes of a batch, as a [`RecordBatchReader`](Record-Batches) does.
+- `appendSlice` is faster than `append`, and `appendColumns` is the fastest, because they do not copy rows first. The fields of a `std.MultiArrayList` can be passed to `appendColumns`.
+- `nextColumns` returns a slice for each field, such as `columns.mz`. Numbers without nulls are not copied if the field has the type of the column.
+- `readAll(arena)` suits a small table that you want to keep in memory.
+- `TableWriter` takes the options of [`RecordWriter`](Writing-Files#from-arrow-recordwriter) and writes the same file. `TableReader` takes the options `rows`, `row_groups`, `filter`, `max_rows`, and `max_output_bytes` of [`RecordBatchReader`](Record-Batches).
 
-## What needs another way in
+## When a struct does not fit
 
-Structs have no field for dates, times, and decimals when writing. Such a column takes a [`RecordWriter`](Writing-Files#from-arrow-recordwriter), whose Arrow schema says what a number means. A table whose columns are known only when the program runs has no struct at all, and is read with a [`RecordBatchReader`](Record-Batches).
+There is no field type yet that writes a date, a time, a decimal, or a map. Write such columns with a [`RecordWriter`](Writing-Files#from-arrow-recordwriter), which takes an Arrow schema. If the columns are known only at run time, read them with a [`RecordBatchReader`](Record-Batches).

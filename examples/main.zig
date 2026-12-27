@@ -1,6 +1,5 @@
-//! The example programs of the wiki. Each command is one function, and a page shows it.
-//!
-//! The inputs are files of `tests/data`, and the outputs go to the path given.
+//! The example programs of the wiki, with one function for each command. They read files from
+//! `tests/data` and write to the path that you pass.
 
 const std = @import("std");
 const zparq = @import("zparq");
@@ -76,20 +75,22 @@ fn numberAt(comptime T: type, args: []const [:0]const u8, index: usize) !T {
 
 fn inspect(out: Out, reader: *const zparq.Reader) !void {
     const file = reader.metadata;
-    try out.print("{d} rows in {d} row groups, by {s}\n", .{ file.num_rows, file.row_groups.len, file.created_by orelse "an unnamed writer" });
+    try out.print("{d} rows in {d} row group{s}, by {s}\n", .{ file.num_rows, file.row_groups.len, if (file.row_groups.len == 1) "" else "s", file.created_by orelse "an unnamed writer" });
     for (file.key_value_metadata) |pair| try out.print("{s}: {d} bytes\n", .{ pair.key, if (pair.value) |value| value.len else 0 });
     for (file.columns, 0..) |column, index| {
         var bytes: i64 = 0;
         var nulls: i64 = 0;
         var dictionary = false;
+        var codec: zparq.Codec = .uncompressed;
         for (file.row_groups) |group| {
             const chunk = group.columns[index];
+            codec = chunk.codec;
             bytes += chunk.total_compressed_size;
             dictionary = dictionary or chunk.encodings.has(.rle_dictionary);
             if (chunk.statistics) |statistics| nulls += statistics.null_count orelse 0;
         }
         for (column.path, 0..) |part, i| try out.print("{s}{s}", .{ if (i == 0) "" else ".", part });
-        try out.print(" {t} {t} bytes={d} nulls={d}{s}\n", .{ column.physical_type, file.row_groups[0].columns[index].codec, bytes, nulls, if (dictionary) " dictionary" else "" });
+        try out.print(" {t} {t} bytes={d} nulls={d}{s}\n", .{ column.physical_type, codec, bytes, nulls, if (dictionary) " dictionary" else "" });
     }
 }
 
@@ -161,7 +162,8 @@ fn lookup(gpa: std.mem.Allocator, out: Out, reader: *const zparq.Reader, wanted:
     var count: usize = 0;
     while (try stream.next()) |batch| {
         const ids = try batch.columns[0].values(i64);
-        for ([_]usize{ 0, batch.rows - 1 }) |i| try out.print("{d} {s}\n", .{ ids[i], batch.columns[1].byteArray(i) });
+        const last = batch.rows - 1;
+        try out.print("{d} {s} to {d} {s}\n", .{ ids[0], batch.columns[1].byteArray(0), ids[last], batch.columns[1].byteArray(last) });
         count += batch.rows;
     }
     try out.print("rows={d} ranges={d}\n", .{ count, found.items.len });

@@ -1,10 +1,10 @@
-"""Writes the tables of the pages from bench/results/.
+"""Writes the benchmark tables in README.md, bench/README.md, and the wiki from bench/results/.
 
     python3 bench/report.py            write them
-    python3 bench/report.py --check    fail when a page does not hold the tables of the results
+    python3 bench/report.py --check    fail if a table does not match the results
 
-A page marks the place of a table with `<!-- bench: NAME -->` and `<!-- bench end -->`. What stands
-between the two is replaced, and the rest of the page is never touched.
+A table stands between `<!-- bench: NAME -->` and `<!-- bench end -->`. Only the text between these
+two comments is replaced.
 """
 
 import json
@@ -30,7 +30,7 @@ def cases(suite):
 
 
 def mean(values):
-    """The geometric mean, which gives the same answer whichever tool a ratio is over."""
+    """The geometric mean, so that a ratio and its inverse average to inverse values."""
     values = list(values)
     return exp(sum(map(log, values)) / len(values))
 
@@ -47,7 +47,7 @@ def table(head, rows):
 
 
 def number(value):
-    """Three digits, which is as exact as a timing is."""
+    """Three significant digits below 1,000, and whole numbers above."""
     return f"{value:,.0f}" if value >= 100 else f"{value:.1f}" if value >= 10 else f"{value:.2f}"
 
 
@@ -83,13 +83,19 @@ def fastest():
     return table(["File", "Fastest other reader", "Time", "Peak"], rows)
 
 
-def leanest():
-    """How much memory the reader takes that comes closest to zparq in it, over the files."""
+def headline():
+    """Whole files in one paragraph: zparq's memory, the fastest other reader of each file, and the leanest over all."""
     found = list(cases("read").values())
+    peaks = [lanes["zparq"]["peak_mib"] for lanes in found]
+    ahead = [min(lane["ms"] for tool, lane in lanes.items() if tool != "zparq") / lanes["zparq"]["ms"] for lanes in found]
     everywhere = [tool for tool in found[0] if tool != "zparq" and all(tool in lanes for lanes in found)]
     ratios = {tool: [lanes[tool]["peak_mib"] / lanes["zparq"]["peak_mib"] for lanes in found] for tool in everywhere}
     tool = min(ratios, key=lambda tool: mean(ratios[tool]))
-    return f"{TOOLS[tool].title}, the leanest of the others, needs {min(ratios[tool]):.1f} to {max(ratios[tool]):.1f} times as much memory."
+    return (
+        f"zparq reads each of the {len(found)} files in {min(peaks):.0f} to {max(peaks):.0f} MiB of memory. The fastest other reader takes "
+        f"{min(ahead):.1f} to {max(ahead):.1f} times as long, and {TOOLS[tool].title}, which needs the least memory of the others, "
+        f"{min(ratios[tool]):.1f} to {max(ratios[tool]):.1f} times as much."
+    )
 
 
 def codecs():
@@ -117,7 +123,7 @@ def machine():
 
 TABLES = {
     "fastest": fastest,
-    "leanest": leanest,
+    "headline": headline,
     "codecs": codecs,
     **{f"{suite} times": lambda suite=suite: times(suite) for suite in ("read", "columns", "rows", "write")},
     **{f"{suite} memory": lambda suite=suite: amounts(suite, "peak_mib") for suite in ("read", "columns", "rows", "growth")},
