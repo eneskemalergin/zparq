@@ -31,7 +31,7 @@ Three changes need action:
 - **Older lists and maps** (`readRowGroup`, `RecordBatchReader`):
   - Lists with two levels are supported. The Avro writer of parquet-java still writes them by default.
   - Maps with the annotation MAP_KEY_VALUE are supported, and a map without values becomes a list of its keys.
-- **Linux on ARM64**: zparq is now tested on ARM64 as well, under the emulator QEMU.
+- **Linux on ARM64**: zparq is now tested on ARM64 as well.
 
 ### Changed
 

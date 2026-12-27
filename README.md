@@ -137,7 +137,7 @@ The [wiki](https://github.com/eneskemalergin/zparq/wiki) has the rest.
 zparq is in early development. This is version 0.4.0, and until 1.0 any release may change the API; the [changelog](CHANGELOG.md) says what changed.
 
 - It runs on one thread. Several threads can read one file, each with its own `Reader`.
-- It is tested on Linux: on x86-64, and on ARM64 under an emulator.
+- It is tested on Linux, on x86-64 and ARM64.
 - It does not support encrypted files, bloom filters, INTERVAL columns, or remote storage.
 
 ## Development

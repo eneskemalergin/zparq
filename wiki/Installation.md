@@ -5,7 +5,7 @@ zparq is a Zig package that compiles from source into your program. It links fou
 ## Requirements
 
 - Zig 0.16.0 or 0.17.1.
-- Linux on x86-64 or ARM64. The ARM64 build is tested under QEMU, not on real hardware.
+- Linux on x86-64 or ARM64. CI tests both with the libraries of Ubuntu 24.04.
 - The development packages of the compression libraries:
 
   | Library    | Fedora             | Debian, Ubuntu   | Arch         | For    |
