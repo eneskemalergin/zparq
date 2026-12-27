@@ -19,7 +19,7 @@ A change is ready to merge when:
 - damaged input still cannot crash zparq: lengths, offsets, and counts are checked before use, and a failure returns a named error;
 - written files are still standard Parquet that other readers accept.
 
-You need no other tools for this. I run the long checks against other readers and real files before merging; [validation/README.md](validation/README.md) describes them if you want to run them too.
+You need no other tools for this. CI runs the tests with both versions of Zig on x86-64, and on ARM64, so you do not have to. I run the long checks against other readers and real files before merging; [validation/README.md](validation/README.md) describes them if you want to run them too.
 
 If a change is meant to make zparq faster, include the output of `python3 bench/compare.py main` from your machine.
 

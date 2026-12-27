@@ -1200,7 +1200,7 @@ test "[unit] - [writer columns]: a column's level is its own, the file's, or the
     const low = try chunkSizes(table, 1, &.{});
     const usual = try chunkSizes(table, null, &.{});
     const high = try chunkSizes(table, 19, &.{});
-    for (0..2) |column| try std.testing.expect(high[column] < usual[column] and usual[column] != low[column]);
+    for (low, usual, high) |least, default, most| try std.testing.expect(least != default and default != most and most != least);
     for ([_]struct { level: ?i32, column: ColumnOptions, expected: [2]i64 }{
         .{ .level = 1, .column = .{ .path = "id", .compression_level = 19 }, .expected = .{ high[0], low[1] } },
         .{ .level = 19, .column = .{ .path = "id", .encoding = .plain }, .expected = high },

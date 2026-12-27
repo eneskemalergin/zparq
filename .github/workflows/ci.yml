@@ -1,0 +1,204 @@
+name: CI
+
+# Checks every pull request and every push to main, and runs only what the changed files need.
+#
+# - changes: seconds. Picks the jobs (.github/scripts/changes.sh), and checks what needs no build: the
+#   version in every file, the links between the documents, and the benchmark tables.
+# - test: the unit tests on what zparq supports, with the compression libraries of Ubuntu: Zig 0.16 on
+#   x86-64 and on an ARM64 machine, and Zig 0.17 on x86-64. The lanes with Zig 0.16 also write and
+#   read random tables and read damaged files. The x86-64 lanes name the processor, since a native
+#   build would depend on the machine that a run gets.
+# - package: the source package that `zig fetch` gets, used from an empty project. On main it is kept
+#   for seven days, and the release workflow publishes it for a tag.
+# - citation, workflows: only when their files change.
+# - result: the one check that a branch rule requires, whichever jobs ran.
+#
+# The tests in the fast release mode run before a release (release.yml). The comparison with other
+# readers, the large files, and the benchmarks need several gigabytes and run elsewhere
+# (validation/run.sh).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  # Every commit pushed to main keeps its run: the release looks for it.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  changes:
+    name: Changes and documents
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      test: ${{ steps.changes.outputs.test }}
+      package: ${{ steps.changes.outputs.package }}
+      citation: ${{ steps.changes.outputs.citation }}
+      workflows: ${{ steps.changes.outputs.workflows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pick the jobs
+        id: changes
+        env:
+          # Empty when started by hand, and then every job runs.
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: .github/scripts/changes.sh "${BASE}" | tee -a "${GITHUB_OUTPUT}"
+      - name: Check the versions
+        run: .github/scripts/release.sh version
+      - name: Check the links
+        run: python3 -I .github/scripts/links.py
+      - name: Check the benchmark tables
+        run: python3 -B bench/report.py --check
+
+  test:
+    name: ${{ matrix.system }}, Zig ${{ matrix.zig }}
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: x86_64, runner: ubuntu-24.04, zig: 0.16.0, cpu: x86_64_v3, robust: true }
+          - { system: x86_64, runner: ubuntu-24.04, zig: 0.17.1, cpu: x86_64_v3, robust: false }
+          - { system: aarch64, runner: ubuntu-24.04-arm, zig: 0.16.0, cpu: baseline, robust: true }
+    env:
+      CPU: ${{ matrix.cpu }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+        with:
+          zig: ${{ matrix.zig }}
+      - name: Check the format
+        if: matrix.system == 'x86_64' && matrix.robust
+        run: zig build fmt
+      - name: Test
+        run: zig build test -Dcpu="${CPU}" --summary all
+      # Without AVX2, other vector code runs.
+      - name: Test for any x86-64 processor
+        if: matrix.system == 'x86_64' && matrix.robust
+        run: zig build test -Dcpu=baseline --summary all
+      - name: Build and run the examples
+        run: |
+          set -euo pipefail
+          zig build examples -Dcpu="${CPU}"
+          zig-out/bin/tables report zig-out/report.parquet
+          zig-out/bin/tables proteins zig-out/report.parquet zig-out/proteins.parquet
+          zig-out/bin/examples inspect zig-out/proteins.parquet
+      - name: Check random tables and damaged files
+        if: matrix.robust
+        working-directory: validation
+        run: |
+          set -euo pipefail
+          zig build validate-test --summary all
+          zig build -Doptimize=ReleaseSafe -Dcpu="${CPU}"
+          zig-out/bin/validate random --seed 1 --cases 1000
+          zig-out/bin/validate paths ../tests/data/*.parquet | tail -n 1
+          zig-out/bin/validate corrupt --seed 1 --max-offsets 100 ../tests/data/*.parquet | tail -n 1
+          zig-out/bin/validate leaks ../tests/data/*.parquet | tail -n 1
+
+  package:
+    name: Source package
+    needs: changes
+    if: needs.changes.outputs.package == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+      - name: Build the package and use it
+        run: .github/scripts/release.sh package "${RUNNER_TEMP}/package"
+      - name: Keep the package
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-source
+          path: ${{ runner.temp }}/package/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  citation:
+    name: CITATION.cff
+    needs: changes
+    if: needs.changes.outputs.citation == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate
+        run: pipx run --spec cffconvert==2.0.0 cffconvert --validate -i CITATION.cff
+
+  workflows:
+    name: Workflow files
+    needs: changes
+    if: needs.changes.outputs.workflows == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # actionlint 1.7.12 does not know the self-repository `uses: $/...` syntax; only that message
+      # is ignored.
+      - name: actionlint
+        run: >-
+          docker run --rm -v "${PWD}:/repo" -w /repo
+          rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          -color -ignore 'specifying action "\$/'
+      - name: shellcheck
+        run: shellcheck .github/scripts/*.sh
+      - name: zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: 1.33.1
+          advanced-security: false
+          annotations: true
+
+  result:
+    name: CI result
+    if: always()
+    needs: [changes, test, package, citation, workflows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Check the required jobs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          failed="$(jq -r '
+            .changes.outputs as $picked | to_entries[]
+            | (if .key == "changes" then "true" else $picked[.key] // "" end) as $needed
+            | select((($needed == "true" and .value.result == "success") or ($needed == "false" and .value.result == "skipped")) | not)
+            | "::error::\(.key): \(.value.result)"
+          ' <<< "${NEEDS}")"
+          [ -z "${failed}" ] || { echo "${failed}"; exit 1; }

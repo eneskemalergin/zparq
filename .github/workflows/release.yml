@@ -1,0 +1,197 @@
+name: Release
+
+# Publishes a release for a vX.Y.Z tag, in three steps; the first failure stops it.
+#
+# - gate: the tag is annotated and signed; every file names its version (.github/scripts/release.sh);
+#   the tagged commit is on main; and main's CI on that commit has passed and kept the source package.
+#   A tag pushed with main finds that run still going and waits for it.
+# - test: the unit tests in the fast release mode, for each compiler and processor. They take the
+#   longest to compile, so they run here and not on every push.
+# - publish: the package that CI has tested, with SHA256SUMS and the changelog entry as notes, as a
+#   draft first, so a failed upload or attestation can be re-run without a half-published release;
+#   then the build provenance attestation; and only then the public release.
+#
+# Started by hand on main, it rehearses the gate and the tests for main's version and publishes
+# nothing. A commit whose push needed no package, or whose package expired after seven days, gets one
+# by running CI on main by hand; then run this workflow on the tag again.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    name: Tag, versions, and main's CI
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read # find main's CI run and its package
+    outputs:
+      tag: ${{ steps.versions.outputs.tag }}
+      version: ${{ steps.versions.outputs.version }}
+      run: ${{ steps.ci.outputs.run }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the version in every file
+        id: versions
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          set -euo pipefail
+          version="$(.github/scripts/release.sh version "${TAG}")"
+          printf 'tag=v%s\nversion=%s\n' "${version}" "${version}" | tee -a "${GITHUB_OUTPUT}"
+      - name: Check the tag is annotated and signed
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # A lightweight tag points at the commit itself; an annotated tag is an object of its own.
+          ref="$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq '.object.type + " " + .object.sha')"
+          read -r kind sha <<< "${ref}"
+          [ "${kind}" = tag ] || { echo "::error::${TAG} is a lightweight tag; release from an annotated, signed tag"; exit 1; }
+          # GitHub verifies a signature only against keys registered on an account, so one it cannot
+          # verify is a warning; a tag with no signature at all stops the release.
+          verification="$(gh api "repos/${GH_REPO}/git/tags/${sha}" --jq '"\(.verification.verified) \(.verification.reason)"')"
+          read -r verified reason <<< "${verification}"
+          [ "${reason}" != unsigned ] || { echo "::error::${TAG} is not signed"; exit 1; }
+          if [ "${verified}" = true ]; then
+            echo "${TAG} is signed, and GitHub verified the signature"
+          else
+            echo "::warning::${TAG} is signed, but GitHub could not verify the signature (${reason})"
+          fi
+      - name: Check the commit is on main
+        run: |
+          set -euo pipefail
+          # "ahead" or "identical": main has the tagged commit.
+          status="$(gh api "repos/${GH_REPO}/compare/${GITHUB_SHA}...main" --jq .status)"
+          [ "${status}" = ahead ] || [ "${status}" = identical ] ||
+            { echo "::error::${GITHUB_SHA} is not on main (main is ${status} of it)"; exit 1; }
+      - name: Find main's passed CI run that kept the package
+        id: ci
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 1200))
+          while :; do
+            pending=false
+            while IFS=$'\t' read -r id status conclusion; do
+              [ -n "${id}" ] || continue
+              if [ "${status}" != completed ]; then
+                pending=true
+              elif [ "${conclusion}" = success ] &&
+                gh api "repos/${GH_REPO}/actions/runs/${id}/artifacts" \
+                  --jq '.artifacts[] | select(.name == "release-source" and (.expired | not)) | .id' | grep -q .; then
+                echo "CI run ${id} on main passed and kept the package"
+                echo "run=${id}" >> "${GITHUB_OUTPUT}"
+                exit 0
+              fi
+            done < <(gh run list --workflow ci.yml --branch main --commit "${GITHUB_SHA}" --limit 20 \
+              --json databaseId,event,status,conclusion \
+              --jq '.[] | select(.event == "push" or .event == "workflow_dispatch") | [.databaseId, .status, .conclusion] | @tsv')
+            if ! ${pending}; then
+              echo "::error::no passed CI run on main kept a source package for ${GITHUB_SHA}; run CI on main by hand, then this workflow again"
+              exit 1
+            fi
+            ((SECONDS < deadline)) || { echo "::error::CI on main is still running for ${GITHUB_SHA}"; exit 1; }
+            sleep 30
+          done
+
+  test:
+    name: ${{ matrix.system }}, Zig ${{ matrix.zig }}, ${{ matrix.mode }}
+    needs: gate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - { system: x86_64, runner: ubuntu-24.04, zig: 0.16.0, mode: ReleaseFast, cpu: x86_64_v3 }
+          - { system: x86_64, runner: ubuntu-24.04, zig: 0.17.1, mode: fast, cpu: x86_64_v3 }
+          - { system: aarch64, runner: ubuntu-24.04-arm, zig: 0.16.0, mode: ReleaseFast, cpu: baseline }
+    env:
+      CPU: ${{ matrix.cpu }}
+      MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+        with:
+          zig: ${{ matrix.zig }}
+      - name: Test
+        run: zig build test -Doptimize="${MODE}" -Dcpu="${CPU}" --summary all
+
+  publish:
+    name: Publish
+    needs: [gate, test]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release and upload its files
+      actions: read # download the package CI kept
+      id-token: write # sign the attestation
+      attestations: write # store the attestation
+      artifact-metadata: write # link the attestation to the release files
+    env:
+      TAG: ${{ needs.gate.outputs.tag }}
+      VERSION: ${{ needs.gate.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the tag still names the verified commit
+        run: |
+          set -euo pipefail
+          tagged="$(gh api "repos/${GH_REPO}/commits/${TAG}" --jq .sha)"
+          [ "${tagged}" = "${GITHUB_SHA}" ] || { echo "::error::${TAG} moved to ${tagged} during the release"; exit 1; }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ needs.gate.outputs.run }}
+          github-token: ${{ github.token }}
+          name: release-source
+          path: ${{ runner.temp }}/assets
+      - name: Write the checksums and notes
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/assets"
+          archive="zparq-${VERSION}-source.tar.gz"
+          [ "$(find . -maxdepth 1 -type f | wc -l)" -eq 1 ] && [ -s "${archive}" ] ||
+            { echo "::error::expected only ${archive}, found: $(ls)"; exit 1; }
+          sha256sum "${archive}" > SHA256SUMS
+          "${GITHUB_WORKSPACE}/.github/scripts/release.sh" notes > "${RUNNER_TEMP}/notes.md"
+      - name: Create or resume the draft release
+        run: |
+          set -euo pipefail
+          if draft="$(gh release view "${TAG}" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            [ "${draft}" = true ] || { echo "::error::${TAG} is already published"; exit 1; }
+          else
+            gh release create "${TAG}" --draft --verify-tag --title "zparq ${VERSION}" --notes-file "${RUNNER_TEMP}/notes.md"
+          fi
+          gh release upload "${TAG}" "${RUNNER_TEMP}/assets"/* --clobber
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/assets/SHA256SUMS
+      - name: Publish the release
+        run: gh release edit "${TAG}" --draft=false --latest --verify-tag

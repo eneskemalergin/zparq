@@ -41,6 +41,10 @@ Then run the checks. They are split into stages, and a stage runs again only whe
 
 [`validation/README.md`](https://github.com/eneskemalergin/zparq/blob/main/validation/README.md) describes the stages. The logs are in `tmp/validation/`.
 
+## What CI does
+
+Every pull request and every push to `main` runs the unit tests on Ubuntu, with Zig 0.16 and 0.17 on x86-64 and with Zig 0.16 on ARM64. CI also reads random tables and damaged files, and uses the source package from an empty project. It runs only the parts that a change needs, so a change to the documents takes seconds. The comparison with other readers is not part of it.
+
 ## Measure a change
 
 Two builds of the same code can differ by 10% in time, just because the compiler placed a loop at another address. Compare the number of instructions as well, which does not vary:
