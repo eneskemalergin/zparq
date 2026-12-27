@@ -308,6 +308,7 @@ pub fn parse(allocator: std.mem.Allocator, footer: []const u8, deepest: u16) Err
         },
         3 => if (try r.value(i64, field) < 0) return error.InvalidMetadata,
         4 => if (meta.schema.len == 0) {
+            if (field.type != .list) return error.InvalidThrift;
             groups_before_schema = r;
             try r.skipField(field.type);
         } else {
@@ -1088,8 +1089,10 @@ test "[failure] - [file metadata]: rejects known fields of the wrong type" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const version_as_flag = .{.{ 1, false }};
+    const row_groups_as_number = .{.{ 4, long(0) }};
     const created_by_as_number = .{.{ 6, long(0) }};
     try std.testing.expectError(error.InvalidThrift, parseFooter(&arena, version_as_flag));
+    try std.testing.expectError(error.InvalidThrift, parseFooter(&arena, row_groups_as_number));
     try std.testing.expectError(error.InvalidThrift, parseFooter(&arena, created_by_as_number));
 }
 
