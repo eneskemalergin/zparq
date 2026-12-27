@@ -1,13 +1,13 @@
 //! Commands for tables of Zig structs.
 //!
-//! `struct-write` writes one table in three ways: from structs, from slices of their fields, and
-//! from Arrow arrays that are ready, which is the work of a `RecordWriter` alone. What a
-//! `TableWriter` costs is the difference. The rows are those of a protein table: names that come
-//! again, numbers with nulls, and a state. A block of them is made before the write, and written
-//! as often as `--blocks` says. All three ways give the same bytes.
+//! `struct-write` writes the same table in three ways: from structs, from slices of their fields,
+//! and from prepared Arrow arrays. The last is the work of a `RecordWriter` alone, so the
+//! difference is the cost of a `TableWriter`. The rows resemble a table of proteins, with repeated
+//! names, numbers with nulls, and a state. One block of rows is prepared first and written
+//! `--blocks` times. All three ways give the same bytes.
 //!
-//! `struct-read` reads one of two real files into the struct of its rows: taxi trips, which are
-//! flat, or events with lists, a map, and structs.
+//! `struct-read` reads one of two real files into structs: taxi trips, which are flat, or events
+//! with lists, a map, and structs.
 
 const std = @import("std");
 const zparq = @import("zparq");

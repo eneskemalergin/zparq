@@ -1,10 +1,9 @@
-//! What the programs of validation share: the words of a command line, the Parquet file that a
-//! command reads, the new file that it writes, and the fields and the records of a file.
+//! Shared by the validation programs: command line arguments, input and output files, and the
+//! fields and records of a file.
 //!
-//! A command declares its options as a struct with their defaults, and returns `error.Usage` for
-//! words that it does not know. A list in that struct takes one element each time its option is
-//! given. No file is written over. With `--discard` in place of the new file's name, its bytes
-//! are only counted.
+//! A command declares its options as a struct with default values, and returns `error.Usage` for
+//! unknown arguments. An option whose type is a list can be given several times. Existing files are
+//! never overwritten. With `--discard` in place of an output file, the bytes are only counted.
 
 const std = @import("std");
 const zparq = @import("zparq");

@@ -1,8 +1,8 @@
-//! Columns read by a cursor: steps of any size give the rows of the whole column, views may borrow
-//! from a page, and a cursor that failed stays failed.
+//! Columns read with a cursor: steps of any size return the rows of the whole column, a view can
+//! point into its page, and a cursor stays failed after an error.
 //!
-//! The lending file has PLAIN pages, so the views of its required columns lie in the page and are
-//! not copied. Each way of writing has to take such views.
+//! One fixture has PLAIN pages, so the views of its required columns point into the page and are
+//! not copied. Every writer must accept such views.
 
 const std = @import("std");
 const zparq = @import("zparq");

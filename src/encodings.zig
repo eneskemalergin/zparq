@@ -1,14 +1,14 @@
-//! The encodings of values in a page: the RLE/bit-packed hybrid, PLAIN byte arrays, dictionaries,
-//! the delta encodings, the reading of ALP, and the writing of BYTE_STREAM_SPLIT. `decode.zig`
-//! reads values of a fixed width. Internal.
+//! The value encodings: the RLE and bit-packing hybrid, PLAIN byte arrays, dictionaries, the delta
+//! encodings, BYTE_STREAM_SPLIT (writing only), and ALP (reading only). `decode.zig` reads values
+//! of fixed width. Internal.
 //!
-//! A decoder borrows its input and gives any number of values in a step, or one vector in the case
-//! of ALP. What it reads is checked against the bytes that remain, so input that ends early, a
-//! value wider than its bit width, and an index past a dictionary's end fail with `CorruptPage`.
+//! A decoder borrows its input and returns any number of values per call, or one vector in the case
+//! of ALP. All input is checked against the remaining bytes: input that ends early, a value that
+//! exceeds its bit width, and an index beyond the dictionary fail with `CorruptPage`.
 //!
-//! An encoder takes the PLAIN bytes that the writer has collected, and assumes that they are well
-//! formed. `DictionaryBuilder` numbers the values of a chunk in the order of their first use. Two
-//! of them are the same when their bytes are, so -0.0 and 0.0 are not.
+//! An encoder takes the PLAIN bytes that the writer has collected, and assumes that they are valid.
+//! `DictionaryBuilder` numbers the distinct values of a chunk in the order of their first use.
+//! Values are compared by their bytes, so -0.0 and 0.0 are different.
 
 const std = @import("std");
 const builtin = @import("builtin");

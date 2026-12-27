@@ -1,8 +1,8 @@
-//! What a file states of its column chunks and pages, compared with the source. A `Summary` has the
-//! least and the greatest value of some rows, of the NaN values only when there are no others.
+//! Compares the statistics of column chunks and pages with the source. A `Summary` has the smallest
+//! and the largest value of some rows, and NaN only if there is no other value.
 //!
-//! A file states each bound that is not too long, when there are values. A stated bound is the
-//! value itself, or a shorter byte array that bounds it as well, and is a text if the value is one.
+//! A file must state every bound that is not too long. A bound is either the value itself or a
+//! shorter byte array that is still a valid bound, and it is valid UTF-8 if the value is.
 
 const std = @import("std");
 const zparq = @import("zparq");

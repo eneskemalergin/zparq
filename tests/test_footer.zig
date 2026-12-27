@@ -1,7 +1,7 @@
-//! Finding and parsing a footer through the open functions. The expected metadata is what PyArrow
-//! reports for the fixtures that `tools/fixtures.py` writes.
+//! Finding and parsing the footer. The expected metadata is what PyArrow reports for the fixtures
+//! that `tools/fixtures.py` writes.
 //!
-//! Some tests change one number of a footer in place, and a constant names its byte.
+//! Some tests change one number of a footer in place. A constant names the position of its byte.
 
 const std = @import("std");
 const zparq = @import("zparq");

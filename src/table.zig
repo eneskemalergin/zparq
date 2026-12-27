@@ -1,14 +1,14 @@
-//! Tables of Zig structs: `TableWriter` makes a column of each field of a struct, and `TableReader`
-//! makes rows of it from the columns of those names.
+//! Tables of Zig structs: `TableWriter` stores each field of a struct as a column, and
+//! `TableReader` fills structs from the columns with those names.
 //!
-//! All about a type is settled when the program is compiled. `kindOf` says what a type is stored
-//! as, or refuses it, `Description` holds its Arrow schema, and a leaf column is the path of
-//! fields that leads to it. A `Source` hands the column writers one block of rows of one column at
-//! a time, read from the memory of the program. Only `append` copies rows, into a small buffer.
+//! Types are resolved at compile time. `kindOf` maps a Zig type to its storage or rejects it,
+//! `Description` has its Arrow schema, and a leaf column is identified by the path of fields that
+//! leads to it. The writer passes a `Source` to the column writers, which reads a block of values
+//! of one column directly from the rows. Only `append` copies rows, into a small buffer.
 //!
-//! The reader works on Arrow arrays. A `Column` knows where the file holds a field and in which
-//! type, and fills that field in a block of rows. Texts stay where the arrays have them, and so do
-//! lists of numbers that the file stores in the type of the struct.
+//! The reader works on Arrow arrays. A `Column` knows the position and the type of a field in the
+//! file, and fills this field in a block of rows. Strings are not copied, and neither are lists of
+//! numbers if the file has the same type as the struct.
 
 const std = @import("std");
 
@@ -47,17 +47,17 @@ fn kindOf(comptime T: type) Kind {
         .@"enum" => if (isExhaustive(T)) return .bytes,
         .pointer => |pointer| if (pointer.child != u8 and T == []const pointer.child) return .list,
         .@"struct" => |container| {
-            if (container.layout == .@"packed") @compileError("the fields of a packed struct share bytes, so " ++ @typeName(T) ++ " has no columns; an integer of its size does");
+            if (container.layout == .@"packed") @compileError("the packed struct " ++ @typeName(T) ++ " cannot be a column; use an integer of the same size");
             if (namesOf(T).len > 0) return .group;
         },
         else => {},
     }
-    @compileError("no column holds the type " ++ @typeName(T) ++ "; docs/api.md lists those that have one");
+    @compileError("unsupported column type " ++ @typeName(T) ++ "; docs/api.md lists the supported types");
 }
 
 fn checkRow(comptime Row: type) void {
     @setEvalBranchQuota(quota);
-    if (@typeInfo(Row) != .@"struct" or kindOf(Row) != .group) @compileError("a row is a struct with a field for each column, not " ++ @typeName(Row));
+    if (@typeInfo(Row) != .@"struct" or kindOf(Row) != .group) @compileError("a row must be a struct with one field per column, not " ++ @typeName(Row));
     checkFields(Row, &.{});
 }
 
@@ -65,10 +65,10 @@ fn checkFields(comptime T: type, comptime holders: []const type) void {
     const Value = Present(T);
     if (kindOf(Value) == .list) checkFields(Item(Value), holders);
     if (kindOf(Value) != .group) return;
-    for (holders) |Holder| if (Holder == Value) @compileError("a table has a fixed number of columns, but " ++ @typeName(Value) ++ " holds itself");
+    for (holders) |Holder| if (Holder == Value) @compileError("the struct " ++ @typeName(Value) ++ " contains itself, so its columns cannot be listed");
     for (namesOf(Value)) |name| {
         const Held = @FieldType(Value, name);
-        if (@offsetOf(Value, name) % @alignOf(Held) != 0 or @alignOf(Value) < @alignOf(Held)) @compileError("the field " ++ name ++ " of " ++ @typeName(Value) ++ " lacks the alignment of its type");
+        if (@offsetOf(Value, name) % @alignOf(Held) != 0 or @alignOf(Value) < @alignOf(Held)) @compileError("the field " ++ name ++ " of " ++ @typeName(Value) ++ " is not aligned for its type");
         checkFields(Held, holders ++ &[_]type{Value});
     }
 }

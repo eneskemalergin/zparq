@@ -1,13 +1,12 @@
-//! Bits and bytes, many at a time: bitmaps, levels as masks, short values as one number, and the
-//! check of UTF-8. Internal.
+//! Operations on many bits or bytes at once: bitmaps, masks of levels, prefixes of byte strings as
+//! numbers, and UTF-8 validation. Internal.
 //!
-//! Bit `i` of a bitmap is bit `i % 8` of byte `i / 8`, as in Parquet's bit packing and in Arrow.
-//! Debug builds assert that a bitmap holds the range that a caller names, and release builds assume
-//! it. A mask has a bit for each of at most `level_block` levels.
+//! Bit `i` of a bitmap is bit `i % 8` of byte `i / 8`, as in Parquet and Arrow. Debug builds assert
+//! that a range lies within its bitmap, and release builds rely on it. A mask has one bit for each
+//! of up to `level_block` levels.
 //!
-//! A short key is the first `short_key_width` bytes of a value as a big-endian number. Keys order
-//! as their values do, and two values no longer than a key are equal when their lengths and keys
-//! are.
+//! A short key is the first `short_key_width` bytes of a value as a big-endian number, so keys sort
+//! like the values. Two values that fit into a key are equal if their keys and lengths are equal.
 
 const std = @import("std");
 

@@ -1,12 +1,12 @@
-//! Columns read whole, from memory and from files, sound and damaged. The expected values of a
-//! fixture are those that `tools/fixtures.py` gave PyArrow or DuckDB to write.
+//! Whole columns, read from memory and from files, valid and damaged. The expected values are those
+//! that `tools/fixtures.py` passed to PyArrow or DuckDB.
 //!
-//! Several tests build a page by hand. Its header states, in Thrift's compact protocol, the type of
-//! the page, its two sizes, the number of values, and the encodings of values and levels. A body
-//! begins with the level sections.
+//! Several tests build a page by hand. Its header has the type of the page, its two sizes, the
+//! number of values, and the encodings of values and levels, in Thrift's compact protocol. The body
+//! starts with the levels.
 //!
-//! Damaged pages are read whole, by cursors, and as records. Each read has to end in values or in a
-//! named error, and the testing allocator finds what is left behind.
+//! Damaged pages are read as whole columns, with cursors, and as records. Each read must return
+//! values or an error, and the testing allocator detects leaks.
 
 const std = @import("std");
 const zparq = @import("zparq");

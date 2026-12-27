@@ -1,9 +1,9 @@
-//! Arrow exchange: chunks moved out, arrays taken in, record streams, and the Arrow type of each
+//! Arrow exchange: exported chunks, imported arrays, record streams, and the Arrow type of each
 //! annotation.
 //!
-//! Streamed arrays are compared with `readRowGroupFields` for the same rows: validity, offsets from
-//! the first row of the batch, and values, null slots included. Arrays have to stay valid after
-//! their stream and their reader, so some tests hold them to the end.
+//! Streamed arrays are compared with `readRowGroupFields` for the same rows: validity, offsets, and
+//! values, including the slots of nulls. Arrays must stay valid after their stream and reader are
+//! gone, so some tests keep them until the end.
 
 const std = @import("std");
 const zparq = @import("zparq");

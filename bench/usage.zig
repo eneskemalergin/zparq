@@ -1,11 +1,10 @@
-//! Runs one program and appends a line to a file: the program's peak memory in KiB, and its
-//! processor time and wall time in microseconds. zebrac runs the batches and counts instructions;
-//! this adds what it does not measure.
+//! Runs a program and appends a line to a file, with its peak memory in KiB and its processor time
+//! and wall time in microseconds. zebrac, which runs the benchmarks, does not measure these.
 //!
 //!     usage FILE /PATH/TO/PROGRAM [ARG...]
 //!
-//! The program starts from this small process, so its peak is its own and not that of the harness.
-//! The exit status is the program's, or 127 when it did not run.
+//! The program starts from this small process, so its peak memory is not that of the benchmark
+//! script. The exit status is that of the program, or 127 if it could not start.
 
 const builtin = @import("builtin");
 const std = @import("std");

@@ -1,6 +1,6 @@
-//! The public API of zparq: Parquet read and written by columns and by records, Arrow C Data
-//! exchange, and Arrow IPC. What a namespace leaves out of its file is internal. `docs/api.md`
-//! describes every name.
+//! The public API of zparq: reading and writing Parquet by column, by batch, and as Zig structs,
+//! the Arrow C Data interface, and Arrow IPC. Everything that is not exported here is internal.
+//! `docs/api.md` describes every name.
 
 const std = @import("std");
 

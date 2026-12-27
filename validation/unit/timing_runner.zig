@@ -1,11 +1,12 @@
-//! Test runner that times each unit test in processor time, which other programs on the machine
-//! stretch less than elapsed time. A test gets a fresh testing allocator, and fails when it leaks
-//! or logs an error. Each has a line with its result, its microseconds, and its name.
+//! A test runner that measures the processor time of each unit test, which is less sensitive to
+//! other programs than elapsed time. Each test gets a new testing allocator, and fails if it leaks
+//! or logs an error. The output has one line per test, with its result, its time in microseconds,
+//! and its name.
 //!
-//! `--seed=N` is the seed of the property tests, 0 by default, and `--only=TEXT` runs the tests
-//! that have the text in their names. With `--limits`, a test fails that takes over 250 ms three
-//! times, and so does a suite over 10 s. `std.testing.fuzz` calls `fuzz`, which runs a target once
-//! for each input of its corpus.
+//! `--seed=N` sets the seed of the property tests, 0 by default, and `--only=TEXT` selects tests by
+//! name. With `--limits`, a test fails if it takes more than 250 ms three times in a row, and the
+//! suite if it takes more than 10 s. `std.testing.fuzz` calls `fuzz`, which runs a target once for
+//! each input of its corpus.
 
 const builtin = @import("builtin");
 const std = @import("std");

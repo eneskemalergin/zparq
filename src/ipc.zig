@@ -1,15 +1,15 @@
-//! Arrow IPC streams and files: a reader, a writer, the flatbuffer messages that both consist of,
-//! and the compression of bodies.
+//! Arrow IPC streams and files: a reader, a writer, the flatbuffer messages, and the compression of
+//! message bodies.
 //!
-//! The reader checks a message before it trusts it: its framing, extents, offsets, null counts,
-//! views, and dictionary indices. An array points into the body of its message, which is kept until
-//! the last array on it is released. A file is read as the stream that it contains, and has to hold
-//! as many messages as its footer counts.
+//! The reader checks each message before it uses it: framing, sizes, offsets, null counts, views,
+//! and dictionary indices. The arrays of a batch point into the body of its message, which is freed
+//! when the last of them is released. A file is read from front to back like a stream, and must
+//! have as many messages as its footer says.
 //!
-//! The writer takes the schema and arrays of `RecordWriter`. Values go out where they lie, and only
-//! bitmaps and offsets of a slice are moved to start at 0. A dictionary goes out before each batch
-//! that uses it. A file has room for one per field, so another one fails with
-//! `DictionaryReplacement`.
+//! The writer takes the same schemas and arrays as `RecordWriter`. Values are written without a
+//! copy. Only the bitmaps and offsets of a sliced array are rebuilt to start at 0. Dictionaries are
+//! written before each batch that uses them. A file can have only one per field, so a second,
+//! different one fails with `DictionaryReplacement`.
 
 const std = @import("std");
 

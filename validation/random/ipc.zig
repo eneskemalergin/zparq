@@ -1,5 +1,5 @@
-//! The table of a case as an Arrow IPC stream or file: its source, or records of a file, some
-//! fields of them as dictionaries.
+//! The table of a case as an Arrow IPC stream or file, from the source or from records of a file,
+//! with some fields as dictionaries.
 
 const std = @import("std");
 const zparq = @import("zparq");

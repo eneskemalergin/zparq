@@ -1,13 +1,14 @@
-//! Compresses and decompresses pages, and computes their checksum. Internal.
+//! Compresses and decompresses pages, and computes their checksums. Internal.
 //!
-//! Snappy is `snappy.zig`. The C libraries libzstd, libdeflate, liblz4, and Brotli's two do the
-//! rest, and allocate their state outside the caller's allocator. `Scratch` keeps the state of
-//! reading from one page to the next, and `Encoder` that of writing. A library's state is made on
-//! the first page that needs it.
+//! Snappy is implemented in `snappy.zig`. The other codecs use the C libraries libzstd, libdeflate,
+//! liblz4, and Brotli, which allocate their own state with malloc. `Scratch` keeps this state
+//! between pages when reading, and `Encoder` when writing. It is created for the first page that
+//! needs it.
 //!
-//! A page has to fill the output exactly, whose length is the size that its header declares.
-//! Malformed input and any other length fail with `CorruptCompressedData` or
-//! `DecompressedSizeMismatch`. `compress` needs room for `maxCompressedSize` bytes.
+//! A page must decompress to exactly the size in its header. Malformed input and any other size
+//! fail with `CorruptCompressedData` or `DecompressedSizeMismatch`. `largestFrom` is the highest
+//! ratio that each format can reach, which exposes impossible sizes before memory is allocated for
+//! them.
 
 const std = @import("std");
 

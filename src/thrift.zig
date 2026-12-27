@@ -1,14 +1,14 @@
-//! Reads and writes Thrift's compact protocol, for footers, page headers, and page indexes.
-//! Internal.
+//! Reads and writes Thrift's compact protocol, which Parquet uses for footers, page headers, and
+//! page indexes. Internal.
 //!
-//! The reader borrows its input and never allocates. Every length and count is checked against the
-//! bytes that remain, so a caller may size an allocation by it, and malformed or truncated input
-//! fails with `InvalidThrift`, where `short` tells that more bytes might have helped. Nesting ends
-//! at `max_depth`, so skipping an unknown field cannot exhaust the stack.
+//! The reader borrows its input and does not allocate. Every length and count is checked against
+//! the remaining bytes, so callers can use it to size an allocation. Malformed or truncated input
+//! fails with `InvalidThrift`, and `short` is set if more bytes could have helped. Nesting is
+//! limited to `max_depth`, so that skipping an unknown field cannot overflow the stack.
 //!
-//! `readStruct` gives the fields of a struct one by one, and `saw` tells which ids it had. Each
-//! field has to be read or skipped before the next one: `value` fails when it has another type than
-//! the one asked for, and `optional` skips it and gives null.
+//! `readStruct` iterates over the fields of a struct, and `saw` tells which ids were present. Each
+//! field must be read or skipped before the next one. `value` fails if the field has another type,
+//! and `optional` skips such a field and returns null.
 
 const std = @import("std");
 

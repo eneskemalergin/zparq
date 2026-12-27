@@ -1,13 +1,13 @@
-//! One program for every command of validation. It is compiled once and installed under several
-//! names: as `zparq-NAME` it runs the command NAME, and under any other name, such as `validate`,
-//! the command that its first word names.
+//! One program for all commands of validation. It is compiled once and installed under several
+//! names. As `zparq-NAME` it runs the command NAME, and under any other name, such as `validate`,
+//! the command in its first argument.
 //!
-//! The exit status is 0 when a command found nothing wrong, 1 when it did or could not go on, 2 for
-//! words that it does not know, and 3 when there was nothing to check.
+//! The exit status is 0 if a command found no problem, 1 if it found one or failed, 2 for invalid
+//! arguments, and 3 if there was nothing to check.
 //!
-//! A safety build has a ceiling on its memory, so that a damaged file cannot take that of the
-//! checks beside it. It also fills every new and every freed allocation, and has its own `memset`
-//! for that, since the one that Zig 0.16 links stores one byte at a time.
+//! Builds with safety checks limit their memory, so that a damaged file cannot take it from other
+//! checks. They also fill new and freed memory, with a faster `memset` than the one in Zig 0.16,
+//! which stores one byte at a time.
 
 const builtin = @import("builtin");
 const std = @import("std");

@@ -1,14 +1,14 @@
-//! Allocators for the checks. The library has no limit of its own, so `Ceiling` keeps a file that
-//! states 2 GiB from taking the memory of the other checks.
+//! Allocators for the checks. `Ceiling` limits the memory of a check, because the library itself
+//! has no limit and some test files state sizes of 2 GiB.
 //!
-//! `Places` notes where in the code a run allocates, so that a sweep can fail each such place once
-//! and not thousands of allocations. A place is a call stack, and a second one when it allocates
-//! more than once, as a list does that grows.
+//! `Places` records where in the code a run allocates, so that a sweep can fail each place once
+//! instead of thousands of single allocations. A place is a call stack. A stack that allocates
+//! repeatedly, such as a growing list, counts as two.
 //!
-//! `Ledger` records every live allocation, so it finds each leak, and each free or resize of memory
-//! that is not live or has another size. `settle` ends a case, says whether it was clean, and takes
-//! back what it left, which serves the next cases. A block has a power of two as its size, and lies
-//! at a multiple of it or of a page. `peak` is the most bytes live since the caller cleared it.
+//! `Ledger` tracks all live allocations and detects leaks, double frees, and frees with a wrong
+//! size. `settle` ends a case, reports whether it was clean, and reclaims what it leaked. Blocks
+//! have a power of two as their size, and are aligned to it or to a page. `peak` is the maximum
+//! number of live bytes since the caller reset it.
 
 const std = @import("std");
 

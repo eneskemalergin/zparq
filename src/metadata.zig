@@ -1,13 +1,13 @@
-//! Parses what a file says about itself, all of it Thrift structs: the footer, the headers of
-//! pages, and the page indexes of a column chunk.
+//! Parses the metadata of a file, which is stored as Thrift structs: the footer, the page headers,
+//! and the page indexes.
 //!
-//! The tables of a footer come from the allocator given to `parse`, which has to be an arena, since
-//! a failed parse frees nothing. Names, key-value pairs, and statistics borrow the footer's bytes,
-//! and the bounds of a `ColumnIndex` those of the index.
+//! `parse` needs an arena as its allocator, because it does not free anything when it fails. Names,
+//! key-value pairs, and statistics point into the bytes of the footer, and the bounds of a
+//! `ColumnIndex` into those of the index.
 //!
-//! Sizes and counts are checked before anything is allocated or read by them. A known field of the
-//! wrong type fails with `InvalidThrift`, except one that readers can do without, such as a
-//! statistic, which counts as missing. Unknown fields are skipped, so files of later writers open.
+//! Sizes and counts are checked before they are used for an allocation or a read. A known field
+//! with the wrong type fails with `InvalidThrift`. Only optional fields, such as statistics, are
+//! treated as missing instead. Unknown fields are skipped, so files from newer writers open.
 
 const std = @import("std");
 
@@ -281,7 +281,7 @@ pub const Error = error{
     OutOfMemory,
 };
 
-pub fn parse(allocator: std.mem.Allocator, footer: []const u8, deepest: u16) Error!FileMetaData {
+pub fn parse(allocator: std.mem.Allocator, footer: []const u8, nesting_limit: u16) Error!FileMetaData {
     var meta: FileMetaData = .{
         .version = 0,
         .num_rows = 0,
@@ -304,7 +304,7 @@ pub fn parse(allocator: std.mem.Allocator, footer: []const u8, deepest: u16) Err
             if (list.len == 0) return error.InvalidSchema;
             meta.schema = try roomFor(SchemaNode, 3, allocator, &r, list.len);
             for (meta.schema) |*node| node.* = try parseSchemaElement(&r, list.elem);
-            meta.columns = try buildColumns(allocator, meta.schema, deepest);
+            meta.columns = try buildColumns(allocator, meta.schema, nesting_limit);
         },
         3 => if (try r.value(i64, field) < 0) return error.InvalidMetadata,
         4 => if (meta.schema.len == 0) {
@@ -489,13 +489,13 @@ fn parseGeography(r: *thrift.Reader, given: thrift.Type) Error!Geography {
     return geography;
 }
 
-pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, deepest: u16) Error![]Column {
+pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, nesting_limit: u16) Error![]Column {
     const Group = struct { remaining: u32, def: u16, rep: u16 };
 
     var leaf_count: usize = 0;
     for (nodes[1..]) |node| leaf_count += @intFromBool(!node.isGroup());
     const columns = try allocator.alloc(Column, leaf_count);
-    const levels = @as(usize, deepest) + 1;
+    const levels = @as(usize, nesting_limit) + 1;
     const open = try allocator.alloc(Group, levels);
     const names = try allocator.alloc([]const u8, levels);
     const lists = try allocator.alloc(u16, levels);
@@ -506,7 +506,7 @@ pub fn buildColumns(allocator: std.mem.Allocator, nodes: []const SchemaNode, dee
     for (nodes[1..], 1..) |node, index| {
         while (open[depth].remaining == 0) : (depth -= 1) if (depth == 0) return error.InvalidSchema;
         open[depth].remaining -= 1;
-        if (depth == deepest) return error.SchemaTooDeep;
+        if (depth == nesting_limit) return error.SchemaTooDeep;
         names[depth] = node.name;
         var def = open[depth].def;
         var rep = open[depth].rep;

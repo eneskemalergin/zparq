@@ -1,6 +1,7 @@
-//! Writes the table of a case as Parquet: its source by a `RecordWriter`, or what was read of a
-//! file of it by any of the writers. The options are any under which a writer takes every sound
-//! table. Most tables of long values get large Snappy pages, which a reader takes in parts.
+//! Writes the table of a case as Parquet: the source with a `RecordWriter`, or records read from a
+//! file with any of the writers. The options are random, but such that a writer accepts every valid
+//! table. Most tables with long values get large Snappy pages, which a reader decompresses in
+//! steps.
 
 const std = @import("std");
 const zparq = @import("zparq");

@@ -1,14 +1,14 @@
-//! Decodes the pages of a column chunk into a `ColumnChunk`: the steps of a page, their kernels,
-//! and the `PageReader` that every read goes through, that of a whole chunk too. Internal.
+//! Decodes the pages of a column chunk into a `ColumnChunk`. Every read goes through the
+//! `PageReader` in this file. Internal.
 //!
-//! A page decodes in steps, so a leaf holds the values that its caller asked for and not those of a
-//! whole page. `startDataPage` checks a page and sets a `Cursor` to its first entry, and
-//! `decodeEntries` appends the next ones to the batch. Not even the body of a large Snappy page is
-//! held whole: it is read through a window. The dictionary stays in `Scratch` for the chunk.
+//! A page is decoded in steps, so a column needs memory for the values that the caller asked for,
+//! not for a whole page. `startDataPage` checks a page and sets a `Cursor` to its first entry, and
+//! `decodeEntries` appends the next entries to the batch. A large Snappy page is decompressed in
+//! steps too, through a window. The dictionary stays in `Scratch` until the chunk is finished.
 //!
-//! A `PageReader` borrows its reader and keeps the buffers of its chunk from page to page. What one
-//! call alone needs is in `Shared`, which the caller hands over, so that the leaves of a stream use
-//! one set of buffers.
+//! A `PageReader` borrows its reader and reuses its buffers from page to page. Buffers that are
+//! only needed during a call are in `Shared`, which the caller passes in, so that all columns of a
+//! stream can use the same ones.
 
 const std = @import("std");
 

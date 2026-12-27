@@ -1,10 +1,9 @@
-//! Record batches: the same rows as whole columns, records that cross pages, the limits on a batch
-//! and on decoding, the memory that a stream holds, single columns in place of whole fields, and
-//! byte arrays as dictionaries and views.
+//! Record batches: the same rows as whole columns, records that span pages, the size of batches,
+//! the memory of a stream, the selection of single leaf columns, and byte arrays as dictionaries
+//! and views.
 //!
-//! A column read whole is what batches are compared with, entry by entry. Some files are built by
-//! hand, with pages whose codec asks for a window of 1 MiB, which shows how many windows live at
-//! once.
+//! Batches are compared with whole columns, entry by entry. Some files are built by hand, with
+//! pages whose codec needs a window of 1 MiB, which shows how many windows exist at the same time.
 
 const std = @import("std");
 const zparq = @import("zparq");

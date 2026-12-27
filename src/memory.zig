@@ -1,8 +1,8 @@
-//! Huge pages, which make a large buffer cheap to fill. Internal.
+//! Asks the kernel for huge pages, which makes filling a large new buffer cheaper. Internal.
 //!
-//! A new buffer costs a page fault for every 4 KiB that is written to it, and one for every 2 MiB
-//! where the kernel gives huge pages. They are asked for only in memory of libc's allocator, since
-//! other allocators resize whole mappings, which the advice would split. The kernel may ignore it.
+//! A new buffer costs a page fault for every 4 KiB written, but only one for every 2 MiB with huge
+//! pages. This is used only with libc's allocator. Other allocators may resize their mappings,
+//! which the advice would split. The kernel is free to ignore the request.
 
 const std = @import("std");
 const builtin = @import("builtin");

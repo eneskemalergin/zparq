@@ -1,15 +1,15 @@
-//! Whole records of several columns: the stream that reads them in batches, the Arrow arrays that
-//! hold them, and the filters that leave out row groups and pages.
+//! Reads several columns together: the stream of record batches, the Arrow arrays built from them,
+//! and the filters that skip row groups and pages.
 //!
-//! A `RecordBatchReader` borrows its reader. Each leaf decodes into a window of its own, and a
-//! batch takes the records that are complete in all of them, so none is ever split. What `next`
-//! returns lies in the windows and is valid until the next call. An array of `nextArray` owns its
-//! storage: it takes over the windows of leaves that Arrow stores alike, and the stream decodes
-//! into them again once the array is released. After an error the stream gives `CursorFailed` until
-//! it is rewound.
+//! A `RecordBatchReader` borrows its reader. Each leaf column decodes into its own window. A batch
+//! consists of the records that are complete in all windows, so no record is ever split. The batch
+//! that `next` returns points into the windows and is valid until the next call. `nextArray`
+//! returns arrays that own their memory. They take over the windows of columns that Arrow stores in
+//! the same form, and give them back to the stream when they are released. After an error, the
+//! stream returns `CursorFailed` until it is rewound.
 //!
-//! A filter only leaves out what the statistics prove to hold no match, so a batch may hold rows
-//! that do not match. Statistics that are missing or malformed leave out nothing.
+//! A filter skips data only if the statistics prove that nothing in it matches, so a batch can
+//! still contain rows that do not match. Missing or malformed statistics skip nothing.
 
 const std = @import("std");
 

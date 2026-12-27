@@ -1,14 +1,14 @@
-//! Opens a Parquet file that lies in memory or in a file, and reads its columns: a chunk at once,
-//! or a flat leaf page by page.
+//! Opens a Parquet file from memory or from an open file, and reads its columns: a whole column
+//! chunk at once, or a flat column page by page.
 //!
-//! A `Reader` borrows the bytes or the open file until `deinit`, and owns the parsed footer. A
-//! `ColumnChunk` owns its values and keeps the capacity of its buffers when it is filled again.
-//! After a failed read it may hold a part of them. A `ColumnCursor` borrows its reader, and what
-//! `next` returns is valid until the next call. After an error it gives `CursorFailed` until it is
-//! rewound or selects a chunk.
+//! A `Reader` borrows the bytes or the file until `deinit`, and owns the parsed footer. A
+//! `ColumnChunk` owns its values. It keeps its buffers when it is filled again, and can contain
+//! partial data after an error. A `ColumnCursor` borrows its reader, and the view that `next`
+//! returns is valid until the next call. After an error, the cursor returns `CursorFailed` until it
+//! is rewound or moved to another chunk.
 //!
-//! `LeafEntries`, `NestedRows`, and `FlatRows` are rows where they lie, on their way to a writer.
-//! They are internal, as is every `pub` name that `root.zig` leaves out.
+//! `LeafEntries`, `NestedRows`, and `FlatRows` describe rows that a writer reads in place. They are
+//! internal, like every `pub` name that `root.zig` does not export.
 
 const std = @import("std");
 

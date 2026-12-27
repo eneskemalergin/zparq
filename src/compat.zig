@@ -1,8 +1,9 @@
-//! Shims for source that builds with both Zig 0.16 and Zig 0.17. The formatter of 0.17 rewrites
-//! `@intFromEnum` and `@enumFromInt` to builtins that 0.16 does not have, so both conversions go
-//! through functions that it leaves alone. `repeatSlice` stands in for `**`, which 0.17 no
-//! longer has, and `defaultOf` finds the default value of a struct's field, which the two versions
-//! describe in different forms. Both are for `comptime` contexts. Internal.
+//! Helpers for code that compiles with both Zig 0.16 and Zig 0.17. Internal.
+//!
+//! `zig fmt` of 0.17 rewrites `@intFromEnum` and `@enumFromInt` to builtins that 0.16 does not
+//! have, so both conversions go through functions here. `repeatSlice` replaces the operator `**`,
+//! which 0.17 removed. `defaultOf` returns the default value of a struct field, which the two
+//! versions describe differently. The last two are for comptime use.
 
 const std = @import("std");
 

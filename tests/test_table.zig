@@ -1,10 +1,10 @@
 //! Tables of Zig structs, written and read back. Random rows of several struct types are written,
-//! and each cell that a reader finds is compared with the field that it came from. The file must
-//! be the one that a `RecordWriter` makes of the same arrays, and it must not matter whether the
-//! rows come one by one, as a slice, or as slices of columns.
+//! and every cell that a reader finds is compared with the field that it came from. The file must
+//! be the same as the one a `RecordWriter` makes of the same arrays, whether the rows are written
+//! one by one, as slices, or as columns.
 //!
-//! A `TableReader` must give the same rows back in every form. What a struct and a file may differ
-//! in, and the error for each way in which they may not, have a table of their own.
+//! A `TableReader` must return the same rows in every form. One table lists the differences between
+//! struct and file that are allowed, and another the errors for those that are not.
 
 const std = @import("std");
 const zparq = @import("zparq");

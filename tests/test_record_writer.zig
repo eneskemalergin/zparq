@@ -1,9 +1,9 @@
-//! Arrow rows written as row groups by `RecordWriter`: from arrays over plain memory, from the
-//! stream of a reader, and from streams that fail.
+//! Arrow rows written with `RecordWriter`: from arrays over plain memory, from the stream of a
+//! reader, and from streams that fail.
 //!
-//! Tests of the byte limit count what a row costs: its values, 4 bytes for the length of a text,
-//! and 3 for a value that may be null. Nested rows are taken apart in blocks. The file depends
-//! neither on the size of a block nor on how the rows are spread over the arrays that bring them.
+//! Tests of the byte limit count the size of a row: its values, 4 bytes for the length of a string,
+//! and 3 bytes for a value that can be null. Nested rows are split in blocks. The file must depend
+//! neither on the size of a block nor on how the rows are spread over the arrays.
 
 const std = @import("std");
 const zparq = @import("zparq");

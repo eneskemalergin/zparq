@@ -1,14 +1,14 @@
-//! Arrow's C Data and C Stream interfaces: batches and streams handed out, arrays taken in, and the
-//! rows of a struct array shredded into the leaves of a Parquet schema.
+//! The Arrow C Data and C Stream interfaces: exporting batches and streams, importing arrays, and
+//! splitting the rows of a struct array into the leaf columns of a Parquet schema.
 //!
-//! An exported array and its schema own their storage until each is released, in any order, and the
-//! allocator has to outlive both. An array of another producer is borrowed for one call. Its caller
-//! vouches that the pointers are valid for the lengths that it states. The lengths, offsets, and
-//! values are checked, and fail with `InvalidArray`.
+//! An exported array and its schema own their memory and can be released in any order. The
+//! allocator must outlive both. An imported array is borrowed for one call. Its lengths, offsets,
+//! and values are checked and fail with `InvalidArray`, but the caller has to guarantee that its
+//! pointers are valid.
 //!
-//! `Records` is the Parquet shape of an Arrow struct, and the `Shredder` takes the rows of one for
-//! the `RecordWriter`. It checks all the rows of an array first, and then reads them without
-//! checks. Every `pub` name that `root.zig` leaves out is internal.
+//! `Records` is the Parquet schema of an Arrow struct, and a `Shredder` splits its rows into
+//! columns for the `RecordWriter`. It checks all rows of an array first and then reads them without
+//! checks. Every `pub` name that `root.zig` does not export is internal.
 
 const std = @import("std");
 const builtin = @import("builtin");

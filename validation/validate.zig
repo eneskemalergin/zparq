@@ -1,10 +1,9 @@
-//! The in-process checks of whole files. Each prints a line for every file, `pass`, `skip`, or
-//! `FAIL`, and what it counted, and at last how many files there were.
+//! Checks of whole files within one process. Each check prints a line for every file, `pass`,
+//! `skip`, or `FAIL`, with what it counted, and a summary at the end.
 //!
-//! `leaks` and `corrupt` read a file on every public path. An error of a read is one of its right
-//! answers, because they are about memory: only a failed allocation ends a run, and no run may
-//! leak, free what it does not hold, or crash. A sweep is split between processes by its parts.
-//! A skipped file was not checked, so it makes the run incomplete.
+//! `leaks` and `corrupt` read a file in every way that the public API offers. They are about
+//! memory, so an error is a valid result. But no run may leak, free memory twice, or crash. A sweep
+//! can be split between processes. A skipped file was not checked, which makes the run incomplete.
 
 const std = @import("std");
 const zparq = @import("zparq");

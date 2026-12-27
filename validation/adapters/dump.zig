@@ -1,9 +1,10 @@
-//! `dump` prints one JSON object for each leaf column of each row group, byte for byte as the
-//! program of `tools/peers/parquet-rs` does for the same reading: the values that are present, then
-//! the levels. A value is the hexadecimal form of its bytes, those of numbers in little-endian
-//! order, and a boolean is "0" or "1". A column that cannot be read has the name of the error.
+//! `dump` prints one JSON object for each leaf column of each row group, in the same form as the
+//! program in `tools/peers/parquet-rs`: first the values that are not null, then the levels. A
+//! value is written as hexadecimal bytes, numbers in little-endian order, and booleans as "0" or
+//! "1". For a column that cannot be read, it prints the name of the error.
 //!
-//! The default reader has a stream for each field, whose error stands for each of its leaves.
+//! By default, each field is read with its own stream. If that fails, the error counts for all
+//! leaves of the field.
 
 const std = @import("std");
 const zparq = @import("zparq");

@@ -1,10 +1,9 @@
-//! Random Arrow data for checks of the writers: schemas with every type that `RecordWriter` takes,
-//! nested a few levels deep, and arrays for them that begin at an offset, have nulls, and have
-//! empty lists.
+//! Random Arrow data for tests of the writers: schemas with all types that `RecordWriter` supports,
+//! nested up to a few levels, and arrays with offsets, nulls, and empty lists.
 //!
-//! A maker with `breaks` makes some arrays that a writer has to refuse: a null where none may be,
-//! text that is not UTF-8, or offsets that go back. With `repeats` the values repeat, so a
-//! dictionary stays small. Its arena holds everything that it makes.
+//! With `breaks`, some arrays are invalid: a null in a required field, a string that is not UTF-8,
+//! or decreasing offsets. With `repeats`, values repeat, so that dictionaries stay small. The arena
+//! of a maker owns everything that it creates.
 
 const std = @import("std");
 const Arrow = @import("zparq").arrow;

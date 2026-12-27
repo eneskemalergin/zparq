@@ -1,5 +1,5 @@
-//! A project that depends on zparq as a user's would. The package comes from an archive of the
-//! repository's files, so only those that `build.zig.zon` lists in `.paths` reach this build.
+//! A project that depends on zparq like any other. The package comes from an archive with only the
+//! files that `build.zig.zon` lists in `.paths`.
 
 const builtin = @import("builtin");
 const std = @import("std");

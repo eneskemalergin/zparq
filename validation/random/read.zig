@@ -1,12 +1,10 @@
-//! Reads a file of a case on every path, and compares it with the source: what it states of its
-//! columns, its records three times with other options, one row group at once, and each flat column
-//! by a cursor. Some arrays are compared only after later ones have been read, which must not
-//! change them.
+//! Reads the file of a case in every way and compares it with the source: its metadata, its records
+//! three times with different options, one whole row group, and each flat column with a cursor.
+//! Some arrays are compared only after later ones have been read, which must not change them.
 //!
-//! A `Reading` is what a stream is asked for, and the fields, the leaves, and the rows of the
-//! source that it must give for it. It is `typed` when the types must be those of the source, which
-//! a Parquet file does not keep as they are. Of a map, some leaves of the keys and some of the
-//! values are read, or none.
+//! A `Reading` describes what a stream is asked for, and the fields, leaves, and rows that it must
+//! return. It is `typed` if the types must be those of the source, which Parquet does not always
+//! preserve. For a map, it reads some, all, or none of the leaves of its keys and values.
 
 const std = @import("std");
 const zparq = @import("zparq");

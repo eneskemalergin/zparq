@@ -1,12 +1,12 @@
-//! Builds what validation runs: one program for all commands, the C library for the Python checks,
-//! the tests of the program, and the unit tests of zparq again, timed or for coverage. The root
-//! build knows nothing of it.
+//! Builds the programs for validation: one program with all commands, the C library for the Python
+//! checks, the tests of the program, and the unit tests of zparq with timing or for coverage. The
+//! root build does not use this file.
 //!
-//! The program is compiled once and installed under each name that it runs as, which `program.zig`
-//! reads. The unit tests have the roots of the root `build.zig`, so a change to one is made in
-//! both. The timed ones have a runner of their own, and kcov reads the line tables of the LLVM
-//! backend. LLVM builds them for every processor but x86-64, because Zig's own backend for ARM64
-//! takes memory without end.
+//! The program is compiled once and installed under several names, which `program.zig` reads. The
+//! unit tests have the same root files as in the root `build.zig`, so a change must be made in
+//! both. The timed tests have their own runner. Coverage needs the debug information of the LLVM
+//! backend. LLVM is also used for every processor but x86-64, because Zig's own ARM64 backend can
+//! use up all memory.
 
 const std = @import("std");
 
@@ -55,16 +55,16 @@ pub fn build(b: *std.Build) void {
     const validate_test = b.step("validate-test", "Run the tests of the program, and compile the structs that must be refused");
     validate_test.dependOn(&b.addRunArtifact(validator_tests).step);
     for ([_][2][]const u8{
-        .{ "itself", "Tree holds itself" },
-        .{ "each_other", "Husband holds itself" },
-        .{ "flags", "the fields of a packed struct share bytes, so refused.Flags has no columns; an integer of its size does" },
-        .{ "unaligned", "the field b of refused.Unaligned lacks the alignment of its type" },
-        .{ "odd_integer", "no column holds the type u7; docs/api.md lists those that have one" },
-        .{ "writable", "no column holds the type []u8; docs/api.md lists those that have one" },
-        .{ "array", "no column holds the type [3]f32; docs/api.md lists those that have one" },
-        .{ "open_enum", "no column holds the type refused.Open; docs/api.md lists those that have one" },
-        .{ "nothing", "no column holds the type refused.Nothing; docs/api.md lists those that have one" },
-        .{ "number", "a row is a struct with a field for each column, not i32" },
+        .{ "itself", "the struct refused.Tree contains itself, so its columns cannot be listed" },
+        .{ "each_other", "the struct refused.Parent contains itself, so its columns cannot be listed" },
+        .{ "flags", "the packed struct refused.Flags cannot be a column; use an integer of the same size" },
+        .{ "unaligned", "the field b of refused.Unaligned is not aligned for its type" },
+        .{ "odd_integer", "unsupported column type u7; docs/api.md lists the supported types" },
+        .{ "writable", "unsupported column type []u8; docs/api.md lists the supported types" },
+        .{ "array", "unsupported column type [3]f32; docs/api.md lists the supported types" },
+        .{ "open_enum", "unsupported column type refused.Open; docs/api.md lists the supported types" },
+        .{ "nothing", "unsupported column type refused.Nothing; docs/api.md lists the supported types" },
+        .{ "number", "a row must be a struct with one field per column, not i32" },
     }) |refusal| {
         const options = b.addOptions();
         options.addOption([]const u8, "row", refusal[0]);

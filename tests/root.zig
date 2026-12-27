@@ -1,4 +1,4 @@
-//! The public behavior of `zparq`, a suite for each subject that a caller knows.
+//! Tests of the public API of `zparq`, one file per subject.
 
 test {
     _ = @import("test_footer.zig");

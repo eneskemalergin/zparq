@@ -1,11 +1,10 @@
-//! Which rows are read: by filters, and by ranges of rows. Every row that matches a filter comes
-//! back, rows stay in the order of the file or of the ranges, and row groups and pages that are
-//! not needed are not read.
+//! Filters and ranges of rows. Every matching row must be returned, rows keep the order of the file
+//! or of the ranges, and row groups and pages that are not needed must not be read.
 //!
-//! `tools/fixtures.py` has the recipe of each value of `pruning.parquet`, three row groups of 1,000
-//! rows. The number of rows that come back shows which pages were read, since a page is read whole.
-//! In the file for the ranges, what a row holds follows from its number, so a batch is checked
-//! without another read. Pages that a read has no need of are overwritten, so that it would fail.
+//! `tools/fixtures.py` defines the values of `pruning.parquet`, which has three row groups of 1,000
+//! rows. The number of returned rows shows which pages were read, because pages are returned whole.
+//! In the file for the ranges, the values of a row follow from its number, so a batch can be
+//! checked directly. Pages that must not be read are overwritten, so that reading them fails.
 
 const std = @import("std");
 const zparq = @import("zparq");

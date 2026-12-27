@@ -1,5 +1,5 @@
-//! Reads a file by the public API, and prints the path, the rows, and the nulls of each leaf column
-//! of the first row group.
+//! Reads a file with the public API and prints the path, the row count, and the null count of each
+//! leaf column in the first row group.
 
 const std = @import("std");
 const zparq = @import("zparq");

@@ -1,13 +1,12 @@
-//! Files made by `Writer` and `BufferedWriter`: pages, row groups, statistics, and schemas, input
-//! that is refused, failures of the sink or the allocator, what a caller decides about the layout
-//! of a file, and the encodings and dictionaries that `auto` chooses.
+//! Files made by `Writer` and `BufferedWriter`: pages, row groups, statistics, and schemas,
+//! rejected input, failures of the sink or the allocator, layout options, and the encodings and
+//! dictionaries that `auto` chooses.
 //!
-//! A `File` is written, opened again, and compared with the columns that it was made from, so a
-//! test says only what else has to hold. In a sweep of allocation failures only the writer has the
-//! failing allocator. One test states the bytes of a whole file, so the layout of pages and footer
-//! cannot change unnoticed. The columns of the table for the encodings are named after what suits
-//! their values. For the dictionaries, the same rows are written with one, without, and by the
-//! policy, and the sizes are compared.
+//! A `File` is written, opened again, and compared with its source columns. In a sweep of
+//! allocation failures, only the writer uses the failing allocator. One test compares the bytes of
+//! a whole file, so that a change in the layout does not go unnoticed. The columns in the table for
+//! the encodings are named after the values that suit each one. For dictionaries, the same rows are
+//! written with a dictionary, without one, and with the policy `auto`, and the sizes are compared.
 
 const std = @import("std");
 const zparq = @import("zparq");

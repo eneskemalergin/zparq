@@ -1,14 +1,12 @@
-//! Fixtures and helpers that the suites share. The fixtures are small files that PyArrow or DuckDB
-//! wrote by the recipes in `tools/fixtures.py`.
+//! Fixtures and helpers for the tests. The fixtures are small files that `tools/fixtures.py` wrote
+//! with PyArrow and DuckDB.
 //!
-//! A `Table` is columns made from slices, where an optional type makes a column with nulls, and a
-//! `Typed` is an Arrow array. A `Table` has garbage below its nulls, which has to read back as zero
-//! or as nothing.
+//! A `Table` is a set of columns made from slices, where an optional type gives a column with
+//! nulls. A `Typed` is an Arrow array with its schema. A `Table` has arbitrary values in the place
+//! of nulls, which must read back as zero or as an empty string.
 //!
-//! Zig 0.16 and 0.17 name some things in two ways: the members of a type's info, the conversions of
-//! enums, and the repetition of a text. The helpers for these compile with both, and the formatter
-//! leaves the conversions alone, since that of 0.17 would rename them to builtins that 0.16 has
-//! not.
+//! Zig 0.16 and 0.17 differ in type information, enum conversions, and the repetition of strings.
+//! The helpers for these compile with both.
 
 const std = @import("std");
 const zparq = @import("zparq");

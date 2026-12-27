@@ -1,9 +1,9 @@
-//! The source of a case: Arrow arrays of a random schema, with which its files are compared. One
-//! source in ten is broken, and only a `sound` one must be written.
+//! The source of a case: Arrow arrays with a random schema, with which its files are compared. One
+//! source in ten is invalid, and only a `sound` one must be accepted by a writer.
 //!
 //! Rows are numbered over all arrays, and leaves in the order of the file's columns. The path of a
-//! leaf names the children that lead to it from its top-level field. A row may have any number of
-//! values of a leaf that is `listed`.
+//! leaf lists the children that lead to it from its top-level field. A leaf is `listed` if a row
+//! can have any number of its values.
 
 const std = @import("std");
 const zparq = @import("zparq");

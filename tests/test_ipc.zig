@@ -1,9 +1,9 @@
 //! Arrow IPC streams and files through the public API: written from record streams, read back,
-//! written again, and damaged.
+//! rewritten, and damaged.
 //!
-//! A message is a marker of 4 bytes, the length of its metadata in 4 bytes, the metadata, and its
-//! body. A file ends with its footer, the length of that in 4 bytes, and 6 bytes of magic. The
-//! tests find the places that they damage by this.
+//! A message has a marker of 4 bytes, the length of its metadata in 4 bytes, the metadata, and the
+//! body. A file ends with the footer, its length in 4 bytes, and 6 magic bytes. The tests use this
+//! to find the bytes that they change.
 
 const std = @import("std");
 const zparq = @import("zparq");

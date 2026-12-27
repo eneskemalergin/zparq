@@ -1,6 +1,6 @@
-//! Random filters, and the rows that a stream reads under them. A stream may leave out any row that
-//! does not match, but no other. A filter has one or two terms, on leaves with at most one value in
-//! a row. A literal is a value of the source or one close to it.
+//! Random filters, and the rows that a stream returns for them. A stream can leave out rows that do
+//! not match, but no others. A filter has one or two terms, on columns with at most one value per
+//! row. A literal is a value from the source, or close to one.
 
 const std = @import("std");
 const zparq = @import("zparq");

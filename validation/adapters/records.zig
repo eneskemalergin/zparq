@@ -1,10 +1,10 @@
-//! Two commands that write the records of a Parquet file by a `RecordWriter`. `record-write`
-//! hands them over as they are read, and `table` when all have been read, for the time and the
-//! memory of a write alone.
+//! Two commands that write the records of a Parquet file with a `RecordWriter`. `record-write`
+//! passes them on as they are read. `table` reads all of them first, to measure the time and the
+//! memory of writing alone.
 //!
-//! Without DEST, `table` ends when it has read, so that this time can be taken away from that of
-//! a write. With DEST, it prints the bytes of the file, and by how many KiB the write raised the
-//! peak memory of the process above the table. Unlike the other commands, it writes over a file.
+//! Without DEST, `table` stops after reading, so that this time can be subtracted. With DEST, it
+//! prints the size of the file, and by how many KiB writing raised the peak memory of the process.
+//! Unlike the other commands, it overwrites an existing file.
 
 const std = @import("std");
 const zparq = @import("zparq");

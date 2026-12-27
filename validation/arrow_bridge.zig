@@ -1,9 +1,10 @@
-//! A C library by which the Python checks take Arrow arrays from zparq and give it theirs, over the
-//! C stream interface: a file as a stream, a stream as a file, and a copy of one array.
+//! A C library that lets the Python checks exchange Arrow arrays with zparq over the C stream
+//! interface: a file as a stream, a stream as a file, and a copy of a single array.
 //!
-//! A function returns null, or the name of the error that stopped it. The stream of a file owns the
-//! file, and its arrays stay valid without it. A stream or an array that is given stays with the
-//! caller. Every allocation is a mapping of its own, so a use of freed memory ends the process.
+//! Each function returns null, or the name of the error. The stream of a file owns the file, and
+//! its arrays stay valid without the stream. The caller keeps ownership of the streams and arrays
+//! that it passes in. Every allocation is a separate mapping, so using freed memory crashes the
+//! process.
 
 const std = @import("std");
 const zparq = @import("zparq");

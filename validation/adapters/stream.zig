@@ -1,11 +1,11 @@
-//! `stream` reads the top-level fields of a file as a consumer does, through the Arrow C stream
-//! of the default reader, and reads every byte of every buffer. It prints the rows, the batches,
-//! and the bytes, or `refused` and the name of the error.
+//! `stream` reads the top-level fields of a file through the Arrow C stream of a
+//! `RecordBatchReader`, and touches every byte of every buffer, as a consumer would. It prints the
+//! number of rows, batches, and bytes, or `refused` and the name of the error.
 //!
-//! The digests of a field do not depend on where its batches end, nor on the layout of its byte
-//! arrays: a byte for each row that says whether it has a value, then for each value its length,
-//! if it is a byte array, and its bytes. A nested value is hashed as a text. The stream programs
-//! of the other readers print the same digests, and `checks/real_peers.py` compares them.
+//! The digests of a field do not depend on the size of the batches or on the layout of its strings.
+//! They cover a byte for each row that tells whether it has a value, then for each value its bytes,
+//! with the length first for byte arrays. Nested values are hashed as text. The programs of the
+//! other readers print the same digests, and `checks/real_peers.py` compares them.
 
 const std = @import("std");
 const zparq = @import("zparq");

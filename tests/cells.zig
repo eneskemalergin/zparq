@@ -1,14 +1,13 @@
-//! The values of Arrow arrays, read from their buffers without the library, so that a check
-//! compares what was written with what was read, and not two results of the same code.
+//! Reads the values of Arrow arrays directly from their buffers, without the library, so that tests
+//! do not compare the library with itself.
 //!
-//! A `Cell` is one value of an array in any layout that the library gives or takes. Its `index`
-//! counts from the start of the buffers. `visit` hands over the values of one leaf, and null for
-//! each entry that has none, which is a null at any depth or an empty list.
+//! A `Cell` is one value of an array in any layout that the library supports. Its `index` counts
+//! from the start of the buffers. `visit` returns the values of one leaf, and null for every entry
+//! without a value, which is a null at any depth or an empty list.
 //!
-//! `same` and `isRead` compare a source with what a file gives back for it. `kept` says for each
-//! leaf of the table whether it was read, and `first` is the first leaf of the compared field. A
-//! file gives back text, bytes, and lists in the `Form` that was asked for, and the times of any
-//! zone in UTC.
+//! `same` and `isRead` compare a source with what was read from a file. `kept` marks the leaves of
+//! the table that were read, and `first` is the first leaf of the compared field. Strings, bytes,
+//! and lists are expected in the requested `Form`, and times of any zone in UTC.
 
 const std = @import("std");
 const zparq = @import("zparq");

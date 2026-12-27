@@ -1,7 +1,7 @@
-//! What the parts of a case of `random` share. zparq allocates with `gpa`, which finds every leak,
-//! and the case keeps its own things in `arena`. `file` lies in memory. `step` says what the case
-//! is at, and `what` how it went wrong there. A refused case had a broken source, or a row larger
-//! than a row group may be, and skipped rows are those that a filter left out.
+//! The state that the parts of a `random` case share. zparq allocates with `gpa`, which detects
+//! leaks, and the case itself uses `arena`. `file` is in memory. `step` is the current step of the
+//! case, and `what` describes the failure. A case counts as refused if its source was invalid or a
+//! row was larger than a row group can be. Skipped rows are those that a filter left out.
 
 const std = @import("std");
 

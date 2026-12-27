@@ -1,14 +1,14 @@
-//! Snappy's raw block format: decoded whole, in parts, or through a window that holds a part of the
-//! block, and encoded. Internal.
+//! Snappy's raw block format: a decoder that works on whole blocks, in steps, or through a window,
+//! and an encoder. Internal.
 //!
-//! `Decoder` takes the input, the output, or both in parts. An input that others follow can keep
-//! fewer than `ahead` bytes unread, and the caller puts those in front of the next one. Copies
-//! repeat the output so far, and any byte after it may be overwritten. A `Window` moves on when its
-//! reader asks for later bytes, and never goes back.
+//! A `Decoder` can receive its input and output in parts. It can leave up to `ahead` bytes of a
+//! part unread, and the caller then puts them in front of the next part. Copies read from the
+//! output written so far, and the bytes after it can be overwritten. A `Window` keeps only the last
+//! part of the output and moves forward as its reader asks for later bytes.
 //!
-//! `Encoder` writes the same bytes on every processor. Its search follows Google's snappy,
-//! https://github.com/google/snappy, whose license is in NOTICE. It asserts that the input is below
-//! 4 GiB and that the output holds `maxEncodedSize` bytes.
+//! The `Encoder` writes the same bytes on every processor. Its search follows Google's snappy,
+//! https://github.com/google/snappy, whose license is in NOTICE. The input must be smaller than 4
+//! GiB, and the output must have room for `maxEncodedSize` bytes.
 
 const std = @import("std");
 const builtin = @import("builtin");

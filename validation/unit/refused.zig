@@ -1,11 +1,11 @@
-//! Structs that no table can hold. The build compiles this file once for each of them, and expects
-//! the message of the library, never a program and never a compiler that gives up.
+//! Structs that cannot be a table. The build compiles this file once for each of them and expects
+//! the error message of the library.
 
 const zparq = @import("zparq");
 
 const Tree = struct { name: []const u8, children: []const Tree };
-const Husband = struct { wife: []const Wife };
-const Wife = struct { husband: ?Husband };
+const Parent = struct { children: []const Child };
+const Child = struct { parent: ?Parent };
 const Flags = packed struct { a: bool, b: bool };
 const Unaligned = extern struct { a: u8, b: i64 align(1) };
 const Open = enum(u8) { x, _ };
@@ -13,7 +13,7 @@ const Nothing = struct {};
 
 const rows = .{
     .itself = Tree,
-    .each_other = Husband,
+    .each_other = Parent,
     .flags = struct { id: u32, flags: Flags },
     .unaligned = Unaligned,
     .odd_integer = struct { a: u7 },

@@ -1,13 +1,13 @@
-//! `random` writes tables of random types and values, and reads them back. The seed and the number
-//! of a case make the same case again.
+//! `random` writes tables with random types and values, and reads them back. The seed and the
+//! number of a case reproduce it.
 //!
-//! A case writes its source twice, in other slices, which must give the same bytes. It reads the
-//! file on every path, and compares each value with the source, which `cells.zig` reads from the
-//! Arrow buffers. So a fault that writing and reading share shows too. Then the table goes one more
-//! way: through Arrow IPC, or by another writer into a second file, which is read like the first.
+//! Each case writes its source twice, split into different slices, which must give the same bytes.
+//! It reads the file in every way and compares each value with the source, which `cells.zig` reads
+//! directly from the Arrow buffers, so an error that the writer and the reader share is also found.
+//! The table then takes one more route: through Arrow IPC, or through another writer into a second
+//! file.
 //!
-//! One source in ten is broken. A writer may refuse it, and otherwise writes what can be seen of
-//! it.
+//! One source in ten is invalid. A writer can reject it, or write its valid part.
 
 const std = @import("std");
 const zparq = @import("zparq");

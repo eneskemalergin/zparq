@@ -1,13 +1,13 @@
-//! The three writers, the pages that they make, and the statistics of both.
+//! The writers, the pages that they produce, and the statistics of pages and column chunks.
 //!
-//! A writer borrows its sink until `deinit`, and its input for one call. Input that is refused
-//! before any of it is taken leaves the writer usable. Every other error ends it, and the file has
-//! no footer then. `finish` writes the footer and flushes, and `deinit` only frees.
+//! A writer borrows its sink until `deinit`, and its input only during a call. If a call rejects
+//! its input before using any of it, the writer stays usable. Any other error ends the writer, and
+//! the file gets no footer. `finish` writes the footer and flushes. `deinit` only frees memory.
 //!
-//! No writer holds rows but those of its open pages. A `ChunkWriter` makes the pages of one column
-//! chunk. Where a page ends depends on the limits and not on how the rows arrive, so the same rows
-//! make the same file. A finished page waits, compressed, until its place in the file is known:
-//! after the dictionary of its chunk and after the chunks before it.
+//! A `ChunkWriter` makes the pages of one column chunk. Page boundaries depend on the options and
+//! not on how the rows are split over the calls, so the same rows always give the same file. A
+//! finished page is kept, compressed, until its position in the file is known: after the dictionary
+//! of its chunk, and after the chunks before it.
 
 const std = @import("std");
 

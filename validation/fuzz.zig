@@ -1,13 +1,13 @@
-//! `fuzz` damages files and reads them, thousands of times a second. A case changes one to three
-//! places of one file, one case in five in its footer, and every second case is read without the
-//! checksums of its pages, so that damage gets past them. The seed and the number of a case give
-//! the same damage again.
+//! `fuzz` damages files and reads them, thousands of times per second. Each case changes one to
+//! three places in a file. One case in five changes the footer, and every second case is read
+//! without page checksums, so that the damage is not caught early. The seed and the number of a
+//! case reproduce it.
 //!
-//! A read must not leak, free what it does not hold, take too long or too much memory, or hand out
-//! an array that is not `sound`. To refuse a damaged file is right, and so is every column that
-//! reads as in the undamaged one. A column that reads otherwise may be right too, since damage can
-//! make other values, so other readers judge a few cases of each kind. Cases are of one kind when
-//! the same became of each of their columns.
+//! A read must not leak, free memory twice, take too long or too much memory, or return an array
+//! that is not `sound`. An error is a correct result, and so is a column with the same values as in
+//! the undamaged file. Other values can be correct too, because damage can produce a different
+//! valid file. For those, a few cases of each kind are checked with other readers. Two cases are of
+//! the same kind if all their columns had the same outcome.
 
 const std = @import("std");
 const zparq = @import("zparq");
