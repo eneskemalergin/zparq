@@ -241,15 +241,19 @@ class Rows:
 
 
 def long_file(zparq, path):
-    """What differs between PyArrow's batches of a file and zparq's in its three layouts of byte arrays."""
+    """What differs between PyArrow's batches of a file and zparq's in its three layouts of byte arrays.
+    PyArrow keeps what an iterator has read, so each row group has one of its own."""
     file = pq.ParquetFile(path)
     streams = {form: Rows(zparq.read(path, form)) for form in ("plain", "dictionary", "view")}
     types = {form: in_form(file.schema_arrow, form) for form in streams}
-    for number, batch in enumerate(file.iter_batches(65_536, use_threads=False)):
-        table = pa.Table.from_batches([batch])
-        for form, rows in streams.items():
-            if not equal_values(table, rows.take(len(batch)), types[form]):
-                return [f"stream, {form}: other types or values in the rows from {65_536 * number}"]
+    first = 0
+    for group in range(file.num_row_groups):
+        for batch in file.iter_batches(65_536, row_groups=[group], use_threads=False):
+            table = pa.Table.from_batches([batch])
+            for form, rows in streams.items():
+                if not equal_values(table, rows.take(len(batch)), types[form]):
+                    return [f"stream, {form}: other types or values in the rows from {first}"]
+            first += len(batch)
     return [f"stream, {form}: more rows" for form, rows in streams.items() if rows.take(1).num_rows]
 
 
