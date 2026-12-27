@@ -72,7 +72,7 @@ try writer.finish();
 ```console
 $ ./zig-out/bin/examples write zig-out/readings.parquet
 $ ./zig-out/bin/examples inspect zig-out/readings.parquet
-10000 rows in 1 row groups, by zparq version 0.3.0
+10000 rows in 1 row groups, by zparq version 0.4.0
 station: 4 bytes
 time int64 zstd bytes=33997 nulls=0
 sensor byte_array zstd bytes=180 nulls=0 dictionary
@@ -217,7 +217,7 @@ fn openMember(init: std.process.Init, archive: std.Io.File, name: []const u8) !z
 ```console
 $ zip -q -0 -j zig-out/archive.zip zig-out/readings.parquet
 $ ./zig-out/bin/examples member zig-out/archive.zip readings.parquet
-10000 rows in 1 row groups, by zparq version 0.3.0
+10000 rows in 1 row groups, by zparq version 0.4.0
 station: 4 bytes
 time int64 zstd bytes=33997 nulls=0
 sensor byte_array zstd bytes=180 nulls=0 dictionary
@@ -244,7 +244,7 @@ fn inspectInput(init: std.process.Init, out: Out) !void {
 
 ```console
 $ cat zig-out/readings.parquet | ./zig-out/bin/examples inspect - | head -1
-10000 rows in 1 row groups, by zparq version 0.3.0
+10000 rows in 1 row groups, by zparq version 0.4.0
 ```
 
 The reader borrows the bytes, so they are freed after it.

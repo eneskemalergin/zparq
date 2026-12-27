@@ -6,13 +6,18 @@ All notable changes to zparq are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
+A program can read and write the rows of a table as Zig structs, without describing a schema. zparq also refuses no valid file, row, or value for its size any more, and reads ALP pages and the lists and maps of older writers. Values are the same as in 0.3.0, except where a fault below is fixed. Code that sets an option for a limit needs an edit before it compiles.
+
 Three changes need action:
 
-- **Remove the options for limits from your code.** zparq refuses no valid file, row, or value for its size, so these options are gone. A program that needs a ceiling on memory passes an allocator that has one, and gets `OutOfMemory`.
+- **Remove the options for limits from your code.** Nothing valid is refused for its size any more, so they are gone. A program that needs a ceiling on memory passes an allocator that has one, and gets `OutOfMemory`.
   - `ReaderOptions` loses `max_footer_bytes`, `max_index_bytes`, `max_uncompressed_page_bytes`, `max_header_bytes`, `max_chunk_bytes`, `max_decode_bytes`, and `limits`, whose `max_nesting` is an option of its own.
   - Cursors and record batches lose `max_stored_page_bytes`, `max_header_bytes`, and `max_decode_bytes`.
   - `WriterOptions` loses `max_row_groups` and `max_footer_bytes`.
   - `ipc.StreamReader.init` and `ipc.FileReader.openBuffer` take no options.
+  - The errors `BodyTooLarge`, `DecodeTooLarge`, `GroupTooLarge`, `HeaderTooLarge`, `IndexTooLarge`, `MetadataTooLarge`, and `OutputTooLarge` are gone with them.
 - **Read again the FIXED_LEN_BYTE_ARRAY columns that arrow-rs wrote from Arrow dictionaries.** arrow-rs up to 60.0.0 stored a length before each of their values, and versions 0.1.0 to 0.3.0 of zparq could take those lengths for values, without an error.
 - **Read again, as Arrow data, the files whose lists have no LIST annotation.** The Protocol Buffers writer of parquet-java stores repeated fields so by default. Versions 0.1.0 to 0.3.0 gave the elements in place of the lists where every row had exactly one, and failed with `InvalidMetadata` otherwise.
 
@@ -21,15 +26,16 @@ Three changes need action:
 - **Tables of Zig structs** (`writer.TableWriter`, `TableReader`): a program names a struct, and zparq writes rows of it to a file, or reads them from one. Every field is a column, with the lists and structs inside it.
   - The writer takes rows one by one, as slices, or as slices of their columns.
   - The reader finds the columns by name, in any order. A field may have a wider type than its column, and one with a default value may have no column.
+  - Dates, times, decimals, and maps have no field type yet, so a table with such columns is written with a `RecordWriter`.
 - **ALP pages**: zparq reads FLOAT and DOUBLE columns in this encoding, which parquet-rs 60 can write.
-- **Linux on ARM64**: zparq is tested as an ARM64 program too, under the emulator QEMU. It reads the same values as on x86-64, and writes uncompressed and Snappy files that are the same byte for byte.
 - **Older lists and maps** (`readRowGroup`, `RecordBatchReader`): zparq reads the forms of older writers by the rules of the format.
   - Lists stored in two levels are read. The Avro writer of parquet-java still stores them so by default.
   - A group with the annotation MAP_KEY_VALUE is a map, and a map without values is a list of its keys.
+- **Linux on ARM64**: zparq is tested as an ARM64 program too, under the emulator QEMU. It reads the same values as on x86-64, and writes uncompressed and Snappy files that are the same byte for byte.
 
 ### Changed
 
-- **Large files and values**: nothing valid is refused for its size any more. Before, the default limits refused the spectral libraries that DIA-NN 2 saves, which have one page for each column.
+- **Large files and values**: the default limits refused the spectral libraries that DIA-NN 2 saves, which have one page for each column, and these are read now.
   - A record larger than `max_output_bytes` comes in a batch of its own, a value larger than `max_page_bytes` is written on a page of its own, and a row larger than `max_group_bytes` in a row group of its own.
   - A damaged page that states more bytes than its codec can make of the stored ones fails with `DecompressedSizeMismatch`, before any memory is set aside.
 - **Version 2 pages** (`page_version`): a page that the codec does not make smaller is stored without it, so files of version 2 pages can be a little smaller. DuckDB 2.0.1 fails on empty pages that are compressed with the old LZ4 codec, and reads these.

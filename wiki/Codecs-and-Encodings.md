@@ -81,7 +81,7 @@ BOOLEAN and INT96 columns never have one. In a file, `RLE_DICTIONARY` among the 
 
 ```console
 $ ./zig-out/bin/examples inspect zig-out/readings.parquet
-10000 rows in 1 row groups, by zparq version 0.3.0
+10000 rows in 1 row groups, by zparq version 0.4.0
 station: 4 bytes
 time int64 zstd bytes=33997 nulls=0
 sensor byte_array zstd bytes=180 nulls=0 dictionary

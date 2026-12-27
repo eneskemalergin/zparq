@@ -33,7 +33,7 @@ One of the example programs writes 42 rows in this way, a small report in the fo
 ```console
 $ ./zig-out/bin/tables report zig-out/report.parquet
 $ ./zig-out/bin/examples inspect zig-out/report.parquet
-42 rows in 1 row groups, by zparq version 0.3.0
+42 rows in 1 row groups, by zparq version 0.4.0
 Run byte_array zstd bytes=113 nulls=0 dictionary
 Protein.Group byte_array zstd bytes=88 nulls=0
 Q.Value float zstd bytes=92 nulls=0 dictionary
