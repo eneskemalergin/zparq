@@ -181,7 +181,7 @@ build_peer() {
 
 check_peer() {
   local peer=$1 id prefix dep
-  prefix=$(installed_prefix "$peer") || { printf '%-16s missing\n' "$peer"; return 1; }
+  prefix=$(installed_prefix "$peer") || { printf '%-16s missing\n' "$peer"; return 3; }
   identity_of "$peer"
   id=${IDENTITIES[$peer]}
   [[ $(receipt_get "$prefix/receipt.tsv" identity) == "$id" ]] || { printf '%-16s stale (pins, recipe, adapter, or compiler changed)\n' "$peer"; return 1; }
@@ -238,7 +238,8 @@ main() {
     check)
       (( ${#targets[@]} )) || usage_error "check needs a peer or all"
       flock --nonblock --shared "$lock" || fail "a build holds $LOCAL_DIR/install.lock; try again when it finishes"
-      for peer in "${targets[@]}"; do check_peer "$peer" || status=1; done
+      # A failed peer outranks a missing one, which exits with 3.
+      for peer in "${targets[@]}"; do check_peer "$peer" || { local failed=$?; (( status == 1 )) || status=$failed; }; done
       return "$status"
       ;;
     -h | --help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' ;;
